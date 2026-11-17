@@ -364,6 +364,9 @@ impl Shell {
         if self.can_create() {
             targets.push(Focus::New);
         }
+        if self.nav.page == Page::Home {
+            targets.extend((0..=self.tabs.len()).map(Focus::Tab));
+        }
         if self.nav.page == Page::List {
             targets.push(Focus::Search);
             targets.extend((0..=self.tabs.len()).map(Focus::Tab));
@@ -492,11 +495,7 @@ impl Shell {
                     .iter()
                     .copied()
                     .collect::<std::collections::HashSet<_>>()
-                    != if self.nav.page == Page::List {
-                        self.nav.list.tab.into_iter().collect()
-                    } else {
-                        std::collections::HashSet::new()
-                    }
+                    != self.nav.list.tab.into_iter().collect()
         };
     }
     fn save_card(&mut self) -> Task<Message> {
@@ -1251,21 +1250,13 @@ impl Shell {
                     self.description = Document::default();
                     self.load_metadata(
                         chrono::Local::now().fixed_offset(),
-                        if self.nav.page == Page::List {
-                            self.nav.list.tab.into_iter().collect()
-                        } else {
-                            vec![]
-                        },
+                        self.nav.list.tab.into_iter().collect(),
                         vec![],
                     );
                     if !self.demo && self.can_create() {
                         self.card_session = Some(Arc::new(Mutex::new(CardSession::new(
                             chrono::Local::now().fixed_offset(),
-                            if self.nav.page == Page::List {
-                                self.nav.list.tab
-                            } else {
-                                None
-                            },
+                            self.nav.list.tab,
                         ))));
                     }
                     self.editing = true;
@@ -1381,12 +1372,18 @@ impl Shell {
             .cards
             .iter()
             .filter(|c| {
-                self.nav.page == Page::Home
-                    || (self
+                (self.nav.page == Page::Home
+                    && self
                         .nav
                         .list
                         .tab
-                        .is_none_or(|id| c.manifest.tabs.contains(&id))
+                        .is_none_or(|id| c.manifest.tabs.contains(&id)))
+                    || (self.nav.page == Page::List
+                        && self
+                            .nav
+                            .list
+                            .tab
+                            .is_none_or(|id| c.manifest.tabs.contains(&id))
                         && self.nav.list.filter.matches(&c.manifest)
                         && (query.is_empty()
                             || c.manifest
@@ -1428,11 +1425,53 @@ impl Shell {
         active: bool,
     ) -> Element<'a, Message> {
         let focused = self.focus.as_ref() == Some(&focus);
-        button(text(label).size(14))
-            .padding([8, 12])
+        use crate::ui::icons::Icon;
+        let icon = match focus {
+            Focus::Settings => Some(Icon::Settings),
+            Focus::New => Some(Icon::New),
+            Focus::Close => Some(Icon::Close),
+            Focus::Edit => Some(Icon::Edit),
+            Focus::Save | Focus::ConfirmSave => Some(Icon::Save),
+            Focus::Cancel | Focus::CancelEdit => Some(Icon::Cancel),
+            Focus::Discard => Some(Icon::Discard),
+            Focus::CreateLibrary => Some(Icon::FolderPlus),
+            Focus::OpenLibrary => Some(Icon::Folder),
+            Focus::AddTag => Some(Icon::Tag),
+            Focus::Details => Some(Icon::Details),
+            Focus::Reduce => Some(Icon::Motion),
+            Focus::Format(index) => [
+                Icon::Paragraph,
+                Icon::Heading1,
+                Icon::Heading2,
+                Icon::Bold,
+                Icon::Italic,
+            ]
+            .get(index)
+            .copied(),
+            _ => None,
+        };
+        let content: Element<'a, Message> = match icon {
+            Some(icon) => container(icon.view()).center(24).into(),
+            None => text(label).size(14).into(),
+        };
+        let control = button(content)
+            .padding(if icon.is_some() { [8, 8] } else { [8, 12] })
             .on_press(message)
-            .style(move |_, status| tokens::control(status, active, focused))
+            .style(move |_, status| tokens::control(status, active, focused));
+        if icon.is_some() {
+            iced::widget::tooltip(
+                control,
+                container(text(label).size(13))
+                    .padding([6, 10])
+                    .style(tokens::panel),
+                iced::widget::tooltip::Position::Top,
+            )
+            .gap(6)
+            .delay(std::time::Duration::from_millis(350))
             .into()
+        } else {
+            control.into()
+        }
     }
     pub fn view(&self) -> Element<'_, Message> {
         let padding = if self.size.width < 1100. {
@@ -1440,30 +1479,35 @@ impl Shell {
         } else {
             tokens::PAGE_PADDING
         };
+        let navigation = row![
+            self.action(
+                "Главная",
+                Focus::Home,
+                Message::Navigate(Intent::Page(Page::Home)),
+                self.nav.page == Page::Home
+            ),
+            self.action(
+                "Список",
+                Focus::List,
+                Message::Navigate(Intent::Page(Page::List)),
+                self.nav.page == Page::List
+            )
+        ]
+        .spacing(4)
+        .align_y(iced::Alignment::Center);
         let header = container(
             row![
-                text("DreamList").size(20),
-                self.action(
-                    "Главная",
-                    Focus::Home,
-                    Message::Navigate(Intent::Page(Page::Home)),
-                    self.nav.page == Page::Home
-                ),
-                self.action(
-                    "Список",
-                    Focus::List,
-                    Message::Navigate(Intent::Page(Page::List)),
-                    self.nav.page == Page::List
-                ),
-                iced::widget::Space::new().width(Fill),
-                self.action(
+                container(text("DreamList").size(20)).width(Fill),
+                navigation,
+                container(self.action(
                     "Настройки",
                     Focus::Settings,
                     Message::Navigate(Intent::Open(Overlay::Settings)),
                     false
-                )
+                ))
+                .width(Fill)
+                .align_right(Fill)
             ]
-            .spacing(4)
             .align_y(iced::Alignment::Center),
         )
         .height(tokens::HEADER_HEIGHT)
@@ -1474,31 +1518,50 @@ impl Shell {
         } else {
             "Список"
         };
-        let mut content = column![
-            row![
-                text(title).size(tokens::TITLE_SIZE),
-                iced::widget::Space::new().width(Fill)
-            ]
-            .align_y(iced::Alignment::Center)
+        let mut tabs = row![self.action(
+            "Все",
+            Focus::Tab(0),
+            Message::Tab(0),
+            self.nav.list.tab.is_none()
+        )]
+        .spacing(8);
+        for (index, tab) in self.tabs.iter().enumerate() {
+            tabs = tabs.push(self.action(
+                &tab.name,
+                Focus::Tab(index + 1),
+                Message::Tab(index + 1),
+                self.nav.list.tab == Some(tab.id),
+            ));
+        }
+        let mut controls = row![
+            text(title).size(if self.size.width < 1100. {
+                24.
+            } else {
+                tokens::TITLE_SIZE
+            }),
+            scrollable(tabs)
+                .direction(iced::widget::scrollable::Direction::Horizontal(
+                    iced::widget::scrollable::Scrollbar::new()
+                ))
+                .width(Fill)
         ]
-        .spacing(tokens::SECTION_GAP);
+        .spacing(24)
+        .align_y(iced::Alignment::Center);
         if self.can_create() {
-            content = content.push(row![
-                text(if self.demo {
-                    "Демонстрационная библиотека · изменения не записываются на диск"
-                } else {
-                    ""
-                })
-                .size(13)
-                .color(tokens::MUTED),
-                iced::widget::Space::new().width(Fill),
-                self.action(
-                    "Записать сон",
-                    Focus::New,
-                    Message::Navigate(Intent::Open(Overlay::NewCard)),
-                    false
-                )
-            ]);
+            controls = controls.push(self.action(
+                "Записать сон",
+                Focus::New,
+                Message::Navigate(Intent::Open(Overlay::NewCard)),
+                false,
+            ));
+        }
+        let mut content = column![controls].spacing(tokens::SECTION_GAP);
+        if self.demo {
+            content = content.push(
+                text("Демонстрационная библиотека · изменения не записываются на диск")
+                    .size(13)
+                    .color(tokens::MUTED),
+            );
         }
         if self.nav.page == Page::Home {
             content = content.push(
@@ -1528,22 +1591,6 @@ impl Shell {
                 .style(tokens::panel),
             );
         } else {
-            let mut tabs = row![self.action(
-                "Все карточки",
-                Focus::Tab(0),
-                Message::Tab(0),
-                self.tab == 0
-            )]
-            .spacing(8);
-            for (index, tab) in self.tabs.iter().enumerate() {
-                tabs = tabs.push(self.action(
-                    &tab.name,
-                    Focus::Tab(index + 1),
-                    Message::Tab(index + 1),
-                    self.nav.list.tab == Some(tab.id),
-                ));
-            }
-            content = content.push(tabs.wrap());
             content = content.push(
                 text_input("Поиск по снам", &self.nav.list.search)
                     .id("search")
@@ -2132,6 +2179,22 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn home_membership_switch_filters_recent_cards_and_seeds_new_draft() {
+        let mut shell = Shell::with_demo(true);
+        let tab = shell.tabs[0].id;
+        let _ = shell.update(Message::Tab(1));
+        assert!(
+            shell
+                .visible_cards()
+                .iter()
+                .all(|c| c.manifest.tabs.contains(&tab))
+        );
+        let _ = shell.update(Message::Navigate(Intent::Open(Overlay::NewCard)));
+        assert_eq!(shell.memberships, vec![tab]);
+        shell.update_dirty();
+        assert!(!shell.nav.dirty);
+    }
     #[test]
     fn metadata_only_new_draft_requires_leave_confirmation() {
         let mut shell = Shell::with_demo(true);

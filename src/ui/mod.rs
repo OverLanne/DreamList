@@ -1,5 +1,6 @@
 pub mod card_layout;
 pub mod fonts;
+pub mod icons;
 pub mod motion;
 
 pub mod editor_bounds;

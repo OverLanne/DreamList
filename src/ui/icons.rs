@@ -1,0 +1,57 @@
+//! Small local vector icons: no font glyph or network dependency at runtime.
+use iced::widget::svg;
+
+#[derive(Clone, Copy)]
+pub enum Icon {
+    Settings,
+    New,
+    Close,
+    Edit,
+    Save,
+    Cancel,
+    Folder,
+    FolderPlus,
+    Tag,
+    Details,
+    Paragraph,
+    Heading1,
+    Heading2,
+    Bold,
+    Italic,
+    Motion,
+    Discard,
+}
+impl Icon {
+    pub fn view(self) -> svg::Svg<'static> {
+        let path = match self {
+            Self::Settings => {
+                r#"<path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/>"#
+            }
+            Self::New => r#"<path d="M12 5v14M5 12h14"/>"#,
+            Self::Close | Self::Cancel => r#"<path d="m6 6 12 12M18 6 6 18"/>"#,
+            Self::Edit => r#"<path d="m4 16-1 5 5-1L20 8l-4-4ZM14 6l4 4"/>"#,
+            Self::Save => r#"<path d="M5 3h12l4 4v14H3V3ZM7 3v6h10V3M7 21v-8h10v8"/>"#,
+            Self::Folder => r#"<path d="M3 6h7l2 3h9v11H3Z"/>"#,
+            Self::FolderPlus => r#"<path d="M3 6h7l2 3h9v11H3ZM12 11v7M8.5 14.5h7"/>"#,
+            Self::Tag => r#"<path d="M3 3h8l10 10-8 8L3 11Z"/><circle cx="7.5" cy="7.5" r="1"/>"#,
+            Self::Details => {
+                r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16M18 9v6"/>"#
+            }
+            Self::Paragraph => r#"<path d="M13 21V3h7M18 3v18M13 3H9a5 5 0 0 0 0 10h4"/>"#,
+            Self::Heading1 => r#"<path d="M3 5v14M12 5v14M3 12h9M17 9l3-2v12M17 19h6"/>"#,
+            Self::Heading2 => {
+                r#"<path d="M2 5v14M11 5v14M2 12h9M16 9c0-4 7-4 7 0 0 3-7 5-7 10h7"/>"#
+            }
+            Self::Bold => r#"<path d="M6 3h7a4.5 4.5 0 0 1 0 9H6Zm0 9h8a4.5 4.5 0 0 1 0 9H6Z"/>"#,
+            Self::Italic => r#"<path d="M10 3h10M4 21h10M15 3 9 21"/>"#,
+            Self::Motion => r#"<path d="M4 8h8M2 12h8M4 16h8M15 5l6 7-6 7"/>"#,
+            Self::Discard => r#"<path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/>"#,
+        };
+        let data = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#dedce6" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">{path}</svg>"##
+        );
+        svg(svg::Handle::from_memory(data.into_bytes()))
+            .width(20)
+            .height(20)
+    }
+}
