@@ -2082,6 +2082,35 @@ impl Shell {
 mod tests {
     use super::*;
     #[test]
+    fn cancel_restores_all_sidebar_fields_without_changing_saved_card() {
+        let mut shell = Shell::with_demo(true);
+        let saved = shell.cards[0].clone();
+        let _ = shell.update(Message::Navigate(Intent::Open(Overlay::Card(
+            saved.manifest.id,
+        ))));
+        let _ = shell.update(Message::Edit);
+        let _ = shell.update(Message::Date("invalid".into()));
+        shell.note = "Discard this note".into();
+        shell.memberships.clear();
+        shell.tag_input = "Temporary tag".into();
+        let _ = shell.update(Message::AddTag);
+        assert!(shell.nav.dirty);
+        let _ = shell.update(Message::CancelEdit);
+        assert!(!shell.editing);
+        assert!(!shell.nav.dirty);
+        assert_eq!(shell.note, saved.note);
+        assert_eq!(shell.note_content.text(), saved.note);
+        assert_eq!(shell.description, saved.description);
+        assert_eq!(shell.memberships, saved.manifest.tabs);
+        assert_eq!(shell.selected_tags, saved.manifest.tags);
+        assert!(shell.pending_tags.is_empty());
+        assert_eq!(
+            shell.date_input,
+            super::super::card_fields::display_date(saved.manifest.dream_at)
+        );
+        assert_eq!(shell.cards[0], saved);
+    }
+    #[test]
     fn tag_staging_is_deduplicated_and_read_only_is_protected() {
         let mut shell = Shell::with_demo(true);
         shell.nav.overlay = Some(Overlay::NewCard);
