@@ -77,6 +77,7 @@ impl EditHistory {
         };
     }
     pub fn backspace(&mut self) {
+        let original = self.selection;
         if self.selection.range().is_empty() {
             if self.selection.focus == 0 {
                 return;
@@ -84,6 +85,22 @@ impl EditHistory {
             self.selection.anchor = self.selection.focus - 1;
         }
         self.insert("");
+        if let Some(snapshot) = self.undo.last_mut() {
+            snapshot.selection = original;
+        }
+    }
+    pub fn delete(&mut self) {
+        let original = self.selection;
+        if self.selection.range().is_empty() {
+            if self.selection.focus >= self.document.glyphs.len() {
+                return;
+            }
+            self.selection.anchor = self.selection.focus + 1;
+        }
+        self.insert("");
+        if let Some(snapshot) = self.undo.last_mut() {
+            snapshot.selection = original;
+        }
     }
     pub fn toggle(&mut self, bold: bool) {
         let range = self.selection.range();
@@ -153,9 +170,11 @@ mod tests {
     fn composition_and_emoji_delete_as_units() {
         let mut editor = EditHistory::default();
         editor.insert("Сон 👩‍🚀");
+        let cursor = editor.selection;
         editor.backspace();
         assert_eq!(editor.document.plain(), "Сон ");
         editor.undo();
+        assert_eq!(editor.selection, cursor);
         assert_eq!(editor.document.plain(), "Сон 👩‍🚀");
         editor.select(4, 5);
         editor.insert("月");
