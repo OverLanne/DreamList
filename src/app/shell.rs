@@ -1647,21 +1647,16 @@ impl Shell {
             );
         } else {
             let available = self.size.width - 2. * padding;
-            let columns = crate::ui::card_layout::columns_for(available, tokens::GAP);
-            let width = crate::ui::card_layout::CARD_WIDTH;
+            let columns = ((available + tokens::GAP) / (200. + tokens::GAP))
+                .floor()
+                .max(1.);
+            let width = ((available - (columns - 1.) * tokens::GAP) / columns).clamp(180., 220.);
             let height = width * (2.5 - 0.9 * self.density.value());
-            let mut grid = column![].spacing(tokens::GAP);
-            for cards in cards.chunks(columns) {
-                let mut line = row![].width(Fill).align_y(iced::Alignment::Start);
-                for (index, card) in cards.iter().enumerate() {
-                    if index > 0 {
-                        line = line.push(iced::widget::Space::new().width(Fill));
-                    }
-                    line = line.push(self.tile(card, width, height));
-                }
-                grid = grid.push(line);
+            let mut grid = row![].spacing(tokens::GAP);
+            for card in cards {
+                grid = grid.push(self.tile(card, width, height));
             }
-            content = content.push(grid);
+            content = content.push(grid.wrap());
         }
         let page = column![
             header,
