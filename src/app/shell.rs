@@ -671,6 +671,23 @@ impl Shell {
                 }
             }
         }
+        // Mutations must be gated at dispatch as well as in widget callbacks.
+        if (!self.editing || self.nav.saving)
+            && matches!(
+                &message,
+                Message::Title(_)
+                    | Message::Note(_)
+                    | Message::NoteAction(_)
+                    | Message::Date(_)
+                    | Message::ToggleTab(_)
+                    | Message::ToggleTag(_)
+                    | Message::TagInput(_)
+                    | Message::AddTag
+                    | Message::Format(_)
+            )
+        {
+            return Task::none();
+        }
         if !captured
             && self.editing
             && self.native_ready
@@ -1825,20 +1842,22 @@ impl Shell {
                 .unwrap_or_default(),
             _ => "Новая карточка".into(),
         };
-        let mut body = column![
-            row![
-                text(caption).size(16),
-                iced::widget::Space::new().width(Fill),
-                self.action(
-                    "Закрыть",
-                    Focus::Close,
-                    Message::Navigate(Intent::Close),
-                    false
-                )
-            ]
-            .align_y(iced::Alignment::Center)
+        let mut heading = row![
+            text(caption).size(16),
+            iced::widget::Space::new().width(Fill)
         ]
-        .spacing(12);
+        .spacing(12)
+        .align_y(iced::Alignment::Center);
+        if !self.editing {
+            heading = heading.push(self.action("Редактировать", Focus::Edit, Message::Edit, false));
+        }
+        heading = heading.push(self.action(
+            "Закрыть",
+            Focus::Close,
+            Message::Navigate(Intent::Close),
+            false,
+        ));
+        let mut body = column![heading].spacing(12);
         if self.editing {
             body = body.push(
                 text_input("Название (необязательно)", &self.title)
@@ -1922,6 +1941,28 @@ impl Shell {
                 note.on_action(Message::NoteAction)
             });
         } else {
+            let memberships = self
+                .tabs
+                .iter()
+                .filter(|t| self.memberships.contains(&t.id))
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let tags = self
+                .tags
+                .iter()
+                .filter(|t| self.selected_tags.contains(&t.id))
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if !memberships.is_empty() {
+                side = side
+                    .push(text("Вкладки").size(13))
+                    .push(text(memberships).size(14));
+            }
+            if !tags.is_empty() {
+                side = side.push(text("Теги").size(13)).push(text(tags).size(14));
+            }
             side = side.push(text("Замечание").size(18)).push(
                 text(if self.note.is_empty() {
                     "Замечаний пока нет"
@@ -1989,8 +2030,6 @@ impl Shell {
                 ]
                 .spacing(8),
             );
-        } else {
-            body = body.push(self.action("Редактировать", Focus::Edit, Message::Edit, false));
         }
         if self.nav.saving {
             body = body.push(text("Сохранение…").size(13));
