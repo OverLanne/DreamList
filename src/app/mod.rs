@@ -5,3 +5,4 @@ pub mod shell;
 pub mod card_session;
 pub mod loading;
 pub mod session;
+pub mod worker;

@@ -1,4 +1,5 @@
 //! Two-page shell. --demo exercises navigation without touching a user library.
+use super::card_session::{CardSession, SaveNotice};
 use super::navigation::{Dialog, Effect, Intent, LeaveChoice, Navigation, Overlay, Page};
 use super::{
     loading::{LoadState, Loader},
@@ -19,7 +20,11 @@ use iced::{
         text_input,
     },
 };
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Focus {
     Home,
@@ -45,6 +50,8 @@ pub enum Message {
         super::navigation::RequestToken,
         Result<Option<Session>, String>,
     ),
+    Editable(CardId, Result<Arc<Mutex<CardSession>>, String>),
+    Persisted(Result<(SavedCard, SaveNotice), String>),
     Navigate(Intent),
     Key(iced::keyboard::Event),
     Resize(Size),
@@ -67,6 +74,7 @@ pub enum Message {
 pub struct Shell {
     nav: Navigation,
     loader: Loader<Session>,
+    card_session: Option<Arc<Mutex<CardSession>>>,
     demo: bool,
     cards: Vec<SavedCard>,
     tabs: Vec<crate::domain::model::Tab>,
@@ -132,6 +140,7 @@ impl Shell {
         Self {
             nav: Navigation::default(),
             loader: Loader::default(),
+            card_session: None,
             demo,
             cards,
             tabs,
@@ -191,22 +200,16 @@ impl Shell {
     }
     fn load_library(&mut self) -> Task<Message> {
         let token = self.loader.switch_library();
-        let (sender, receiver) = iced::futures::channel::oneshot::channel();
-        std::thread::spawn(move || {
-            let result = crate::storage::settings::SettingsStore::application_support_path()
-                .map_err(|e| e.to_string())
-                .and_then(|path| Session::from_settings(&path));
-            let _ = sender.send(result);
-        });
-        Task::perform(
-            async move {
-                receiver
-                    .await
-                    .unwrap_or_else(|_| Err("Загрузка библиотеки прервана".into()))
+        super::worker::run(
+            || {
+                crate::storage::settings::SettingsStore::application_support_path()
+                    .map_err(|e| e.to_string())
+                    .and_then(|path| Session::from_settings(&path))
             },
             move |result| Message::Loaded(token, result),
         )
     }
+
     fn animating(&self) -> bool {
         self.density.active() || self.motion.values().any(|(a, b)| a.active() || b.active())
     }
@@ -302,6 +305,7 @@ impl Shell {
     fn effect(&mut self, effect: Effect) -> Task<Message> {
         match effect {
             Effect::Quit => iced::exit(),
+            Effect::Save if !self.demo && self.card_session.is_some() => self.save_card(),
             Effect::Save => {
                 let success = self.save_demo();
                 let next = self.nav.saved(success);
@@ -309,6 +313,52 @@ impl Shell {
             }
             _ => Task::none(),
         }
+    }
+    fn update_dirty(&mut self) {
+        self.nav.dirty = if let Some(Overlay::Card(id)) = self.nav.overlay {
+            let base = self.cards.iter().find(|c| c.manifest.id == id);
+            base.is_none_or(|card| {
+                card.manifest.title != crate::domain::model::normalized_title(Some(&self.title))
+                    || card.note != self.note
+            })
+        } else {
+            !self.title.trim().is_empty() || !self.note.trim().is_empty()
+        };
+    }
+    fn save_card(&mut self) -> Task<Message> {
+        let (Some(editor), LoadState::Ready(session)) = (&self.card_session, &self.loader.state)
+        else {
+            self.error = "Библиотека недоступна".into();
+            self.nav.saved(false);
+            return Task::none();
+        };
+        let editor = editor.clone();
+        let library = session.library.clone();
+        let title = self.title.clone();
+        let note = self.note.clone();
+        self.nav.saving = true;
+        super::worker::run(
+            move || {
+                let mut editor = editor
+                    .lock()
+                    .map_err(|_| "Сессия карточки недоступна".to_string())?;
+                let draft = editor.draft_mut()?;
+                draft.title = crate::domain::model::normalized_title(Some(&title));
+                draft.note = note;
+                let mut library = library
+                    .lock()
+                    .map_err(|_| "Сессия библиотеки недоступна".to_string())?;
+                let notice = editor.save(&mut library, &HashMap::new())?;
+                Ok((
+                    editor
+                        .saved()
+                        .expect("successful save produces a snapshot")
+                        .clone(),
+                    notice,
+                ))
+            },
+            Message::Persisted,
+        )
     }
     fn save_demo(&mut self) -> bool {
         if self.nav.overlay == Some(Overlay::Settings) {
@@ -487,22 +537,100 @@ impl Shell {
             Message::Title(value) => {
                 self.focus = Some(Focus::Title);
                 self.title = value;
-                self.nav.dirty = true;
+                self.update_dirty();
             }
             Message::Note(value) => {
                 self.focus = Some(Focus::Note);
                 self.note = value;
-                self.nav.dirty = true;
+                self.update_dirty();
             }
             Message::Edit => {
                 if self.demo {
                     self.editing = true;
                     self.focus = Some(Focus::Title);
                     task = self.focus_task();
+                } else if let (Some(Overlay::Card(id)), LoadState::Ready(session)) =
+                    (self.nav.overlay, &self.loader.state)
+                {
+                    if self.nav.saving {
+                        return Task::none();
+                    }
+                    self.nav.saving = true;
+                    let library = session.library.clone();
+                    task = super::worker::run(
+                        move || {
+                            let library = library
+                                .lock()
+                                .map_err(|_| "Сессия библиотеки недоступна".to_string())?;
+                            let mut editor = CardSession::open(&library, id)?;
+                            editor.begin_edit();
+                            Ok(Arc::new(Mutex::new(editor)))
+                        },
+                        move |result| Message::Editable(id, result),
+                    );
                 }
             }
+            Message::Editable(id, result) => {
+                self.nav.saving = false;
+                if self.nav.overlay == Some(Overlay::Card(id)) {
+                    match result {
+                        Ok(session) => {
+                            if let Ok(editor) = session.lock()
+                                && let Some(draft) = editor.draft()
+                            {
+                                self.title = draft.title.clone().unwrap_or_default();
+                                self.note = draft.note.clone();
+                                if let Some(base) = editor.saved()
+                                    && let Some(card) =
+                                        self.cards.iter_mut().find(|c| c.manifest.id == id)
+                                {
+                                    *card = base.clone();
+                                }
+                            }
+                            self.card_session = Some(session);
+                            self.editing = true;
+                            self.focus = Some(Focus::Title);
+                            task = self.focus_task();
+                        }
+                        Err(error) => {
+                            self.error = error;
+                            self.nav.dialog = Some(Dialog::Error);
+                        }
+                    }
+                }
+            }
+            Message::Persisted(result) => match result {
+                Ok((card, notice)) => {
+                    if let Some(existing) = self
+                        .cards
+                        .iter_mut()
+                        .find(|c| c.manifest.id == card.manifest.id)
+                    {
+                        *existing = card;
+                    }
+                    self.editing = false;
+                    self.card_session = None;
+                    self.focus = Some(Focus::Edit);
+                    let effect = self.nav.saved(true);
+                    task = self.effect(effect);
+                    if let Some(error) = notice.index_error {
+                        self.error =
+                            format!("Карточка сохранена. Индекс требует восстановления: {error}");
+                        self.nav.dialog = Some(Dialog::Error);
+                    }
+                }
+                Err(error) => {
+                    self.error = error;
+                    self.nav.saved(false);
+                }
+            },
             Message::Save => {
-                if self.nav.overlay.is_some()
+                if self.nav.saving {
+                    return Task::none();
+                }
+                if !self.demo && self.card_session.is_some() {
+                    task = self.save_card();
+                } else if self.nav.overlay.is_some()
                     && (self.editing || self.nav.overlay == Some(Overlay::Settings))
                     && !self.save_demo()
                 {
@@ -530,6 +658,7 @@ impl Shell {
             task = Task::batch([task, self.measure_positions(true)]);
         }
         if old_overlay != self.nav.overlay {
+            self.card_session = None;
             self.hover = None;
             self.editing = false;
             match self.nav.overlay {
@@ -888,7 +1017,7 @@ impl Shell {
                 self.backdrop(
                     container(
                         column![
-                            text("Не удалось сохранить").size(24),
+                            text("Сообщение").size(24),
                             text(&self.error),
                             self.action("Закрыть", Focus::Close, Message::Dismiss, false)
                         ]
@@ -937,6 +1066,9 @@ impl Shell {
                 false
             )
         ]);
+        if self.nav.saving {
+            body = body.push(text("Выполняется операция…").size(13).color(tokens::MUTED));
+        }
         match overlay {
             Overlay::Settings => {
                 body = body.push(
@@ -963,13 +1095,17 @@ impl Shell {
                 body = body.push(text("Название").size(13)).push(
                     text_input("Необязательное название", &self.title)
                         .id("title")
-                        .on_input(Message::Title)
+                        .on_input_maybe(
+                            (!self.nav.saving).then_some(Message::Title as fn(String) -> Message),
+                        )
                         .padding(12),
                 );
                 body = body.push(text("Замечание").size(13)).push(
                     text_input("Отдельное замечание", &self.note)
                         .id("note")
-                        .on_input(Message::Note)
+                        .on_input_maybe(
+                            (!self.nav.saving).then_some(Message::Note as fn(String) -> Message),
+                        )
                         .padding(12),
                 );
                 body = body.push(self.action("Сохранить", Focus::Save, Message::Save, true));

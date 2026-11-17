@@ -22,7 +22,7 @@ enum Mode {
 pub struct CardSession {
     mode: Mode,
 }
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct SaveNotice {
     pub cleanup_pending: bool,
     pub index_error: Option<String>,
