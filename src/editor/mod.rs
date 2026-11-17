@@ -1,4 +1,5 @@
 //! Experimental rich-text document used to validate the iced input adapter.
+pub mod blocks;
 pub mod history;
 
 use serde::{Deserialize, Serialize};

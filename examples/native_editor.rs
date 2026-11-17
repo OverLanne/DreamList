@@ -1,6 +1,10 @@
 //! macOS native rich text interoperability probe inside an iced window.
 #[cfg(target_os = "macos")]
 mod probe {
+    use dreamlist::editor::{
+        Marks,
+        blocks::{BlockDocument, Kind, Span},
+    };
     use iced::widget::{button, column, row, text};
     use iced::{Element, Task, Theme, window};
     use objc2::{class, msg_send, runtime::AnyObject};
@@ -104,7 +108,9 @@ mod probe {
                             Message::Heading(level)=>{
                                 let size=match level {1=>30.0,2=>24.0,_=>20.0};
                                 let font:*mut AnyObject=msg_send![class!(NSFont),systemFontOfSize:size];
-                                let range:NSRange=msg_send![editor,selectedRange];
+                                let selected:NSRange=msg_send![editor,selectedRange];
+                                let value:*mut NSString=msg_send![editor,string];
+                                let range:NSRange=msg_send![value,paragraphRangeForRange:selected];
                                 let _:()=msg_send![editor,setFont:font, range:range];
                             }
                             Message::Bullet|Message::Numbered=>{
@@ -114,7 +120,14 @@ mod probe {
                                 let array:*mut AnyObject=msg_send![class!(NSArray),arrayWithObject:list];
                                 let style:*mut AnyObject=msg_send![class!(NSMutableParagraphStyle),new];
                                 let _:()=msg_send![style,setTextLists:array];
+                                let selected:NSRange=msg_send![editor,selectedRange];
+                                let value:*mut NSString=msg_send![editor,string];
+                                let range:NSRange=msg_send![value,paragraphRangeForRange:selected];
+                                let storage:*mut AnyObject=msg_send![editor,textStorage];
+                                let key=NSString::from_str("NSParagraphStyle");
+                                let _:()=msg_send![storage,addAttribute:&*key, value:style, range:range];
                                 let _:()=msg_send![editor,setDefaultParagraphStyle:style];
+                                let _:()=msg_send![editor,setNeedsDisplay:true];
                                 let _:()=msg_send![style,release];let _:()=msg_send![list,release];
                             }
                             Message::Restore=>{
@@ -156,9 +169,32 @@ mod probe {
                                     runs.push(serde_json::json!({"text":(*substring).to_string(),"size":size,"bold":traits&2!=0,"italic":traits&1!=0}));
                                     index=range.location+range.length;
                                 }
+                                let mut blocks=BlockDocument::from_spans(runs.iter().map(|run|Span{text:run["text"].as_str().unwrap_or("").into(),marks:Marks{bold:run["bold"].as_bool().unwrap_or(false),italic:run["italic"].as_bool().unwrap_or(false)}}));
+                                let paragraph_key=NSString::from_str("NSParagraphStyle");
+                                let mut offset=0;
+                                for block in &mut blocks.blocks {
+                                    if offset<length {
+                                        let mut effective=NSRange::new(0,0);
+                                        let font:*mut AnyObject=msg_send![storage,attribute:&*key, atIndex:offset, effectiveRange:&mut effective];
+                                        let size:f64=if font.is_null(){20.0}else{msg_send![font,pointSize]};
+                                        block.kind=if size>=29.0 {Kind::Heading1}else if size>=23.0 {Kind::Heading2}else{Kind::Paragraph};
+                                        let style:*mut AnyObject=msg_send![storage,attribute:&*paragraph_key, atIndex:offset, effectiveRange:&mut effective];
+                                        if !style.is_null(){
+                                            let lists:*mut AnyObject=msg_send![style,textLists];
+                                            let count:usize=msg_send![lists,count];
+                                            if count>0 {
+                                                let list:*mut AnyObject=msg_send![lists,objectAtIndex:0usize];
+                                                let format:*mut NSString=msg_send![list,markerFormat];
+                                                block.kind=if (*format).to_string().contains("decimal"){Kind::Numbered}else{Kind::Bullet};
+                                            }
+                                        }
+                                    }
+                                    offset+=block.spans.iter().map(|s|s.text.encode_utf16().count()).sum::<usize>()+1;
+                                }
                                 let json=serde_json::to_string(&runs).unwrap_or_else(|e|e.to_string());
+                                let block_json=serde_json::to_string(&blocks).unwrap_or_else(|e|e.to_string());
                                 SNAPSHOT.with(|s|*s.borrow_mut()=Some(json.clone()));
-                                return json;
+                                return block_json;
                             }
                             _=>{}
                         }
