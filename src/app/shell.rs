@@ -329,10 +329,10 @@ impl Shell {
                 _ if self.editing => {
                     let mut targets = vec![Focus::Close, Focus::Title, Focus::Description];
                     targets.extend((0..5).map(Focus::Format));
-                    if self.size.width < 1100. {
+                    if self.size.width < 1180. {
                         targets.push(Focus::Details);
                     }
-                    if self.size.width >= 1100. || self.details_open {
+                    if self.size.width >= 1180. || self.details_open {
                         targets.push(Focus::Date);
                         targets.extend(self.tabs.iter().map(|t| Focus::Membership(t.id)));
                         targets.extend(
@@ -347,7 +347,7 @@ impl Shell {
                     targets
                 }
                 _ => {
-                    if self.size.width < 1100. {
+                    if self.size.width < 1180. {
                         vec![
                             Focus::Close,
                             Focus::Description,
@@ -1705,7 +1705,7 @@ impl Shell {
                 .spacing(24),
             )
             .padding(28)
-            .width(580)
+            .width(480)
             .style(tokens::panel);
             layers = layers.push(self.backdrop(dialog.into()));
         }
@@ -1721,7 +1721,7 @@ impl Shell {
                         .spacing(20),
                     )
                     .padding(28)
-                    .width(560)
+                    .width(460)
                     .style(tokens::panel)
                     .into(),
                 ),
@@ -1750,139 +1750,128 @@ impl Shell {
         if matches!(overlay, Overlay::Card(_) | Overlay::NewCard) {
             return self.card_overlay(overlay);
         }
-        let mut body = column![].spacing(20);
-        let title = match overlay {
-            Overlay::Settings => "Настройки",
-            Overlay::NewCard => "Новая карточка",
-            Overlay::Card(_) => "Карточка",
+        let library_state = if self.demo {
+            "Демонстрационная библиотека"
+        } else if matches!(self.loader.state, LoadState::Ready(_)) {
+            "Подключена"
+        } else {
+            "Не подключена"
         };
-        body = body.push(row![
-            text(title).size(24),
-            iced::widget::Space::new().width(Fill),
-            self.action(
-                "Закрыть",
-                Focus::Close,
-                Message::Navigate(Intent::Close),
-                false
-            )
-        ]);
-        if self.nav.saving {
-            body = body.push(text("Выполняется операция…").size(13).color(tokens::MUTED));
-        }
-        match overlay {
-            Overlay::Settings => {
-                if !self.demo {
-                    body = body.push(
-                        row![
-                            self.action(
-                                "Создать библиотеку…",
-                                Focus::CreateLibrary,
-                                Message::ChooseLibrary(true),
-                                false
-                            ),
-                            self.action(
-                                "Открыть библиотеку…",
-                                Focus::OpenLibrary,
-                                Message::ChooseLibrary(false),
-                                false
-                            )
-                        ]
-                        .spacing(8),
-                    );
-                    if let LoadState::Ready(session) = &self.loader.state {
-                        body = body.push(text(session.path.display().to_string()).size(13));
-                    }
-                }
-                body = body.push(
-                    text(if self.demo {
-                        "Демонстрационная библиотека"
-                    } else {
-                        if matches!(self.loader.state, LoadState::Ready(_)) {
-                            "Библиотека подключена"
-                        } else {
-                            "Папка библиотеки не выбрана"
-                        }
-                    })
+        let mut library = column![
+            text("Библиотека").size(18),
+            text(library_state).size(13).color(tokens::MUTED)
+        ]
+        .spacing(10);
+        if let LoadState::Ready(session) = &self.loader.state {
+            library = library.push(text(session.path.display().to_string()).size(13));
+        } else if !self.demo {
+            library = library.push(
+                text("Выберите папку для хранения ваших снов.")
+                    .size(13)
                     .color(tokens::MUTED),
-                );
-                body = body.push(self.action(
-                    if self.reduce {
-                        "Уменьшение анимации: включено"
-                    } else {
-                        "Уменьшение анимации: выключено"
-                    },
-                    Focus::Reduce,
-                    Message::Reduce,
-                    self.reduce,
-                ));
-                body = body.push(self.action("Применить", Focus::Save, Message::Save, true));
-            }
-            _ if self.editing => {
-                body = body.push(text("Название").size(13)).push(
-                    text_input("Необязательное название", &self.title)
-                        .id("title")
-                        .on_input_maybe(
-                            (!self.nav.saving).then_some(Message::Title as fn(String) -> Message),
-                        )
-                        .padding(12),
-                );
-                body = body.push(text("Замечание").size(13)).push(
-                    text_input("Отдельное замечание", &self.note)
-                        .id("note")
-                        .on_input_maybe(
-                            (!self.nav.saving).then_some(Message::Note as fn(String) -> Message),
-                        )
-                        .padding(12),
-                );
-                body = body.push(self.action("Сохранить", Focus::Save, Message::Save, true));
-            }
-            Overlay::Card(id) => {
-                if let Some(card) = self.cards.iter().find(|c| c.manifest.id == id) {
-                    body = body.push(
-                        text(format!(
-                            "№{} · {}",
-                            card.manifest.number.get(),
-                            card.manifest.dream_at.format("%d.%m.%Y %H:%M")
-                        ))
-                        .size(13)
-                        .color(tokens::MUTED),
-                    );
-                    body = body.push(text(card.manifest.title.as_deref().unwrap_or("")).size(30));
-                    let note = container(
-                        column![
-                            text("Замечание").size(20),
-                            text(&card.note),
-                            text("Связи").size(20),
-                            text("Связей пока нет").color(tokens::MUTED)
-                        ]
-                        .spacing(16),
-                    )
-                    .padding(20)
-                    .style(tokens::panel);
-                    if self.size.width >= 1100. {
-                        body = body.push(
-                            row![
-                                container(text(card.description.plain())).width(Fill),
-                                note.width(280)
-                            ]
-                            .spacing(24),
-                        );
-                    } else {
-                        body = body
-                            .push(text(card.description.plain()))
-                            .push(note.width(Fill));
-                    }
-                    body =
-                        body.push(self.action("Редактировать", Focus::Edit, Message::Edit, false));
-                }
-            }
-            _ => {}
+            );
         }
-        let panel = container(scrollable(body).height((self.size.height - 180.).max(320.)))
-            .padding(28)
-            .width((self.size.width - 80.).min(1100.))
-            .style(tokens::panel);
-        self.backdrop(panel.into())
+        if !self.demo {
+            library = library.push(
+                row![
+                    self.action(
+                        "Создать библиотеку в пустой папке",
+                        Focus::CreateLibrary,
+                        Message::ChooseLibrary(true),
+                        false
+                    ),
+                    self.action(
+                        "Открыть существующую библиотеку",
+                        Focus::OpenLibrary,
+                        Message::ChooseLibrary(false),
+                        false
+                    ),
+                ]
+                .spacing(8),
+            );
+        }
+        let toggle = iced::widget::toggler(self.reduce)
+            .label("Уменьшить анимации")
+            .size(22)
+            .on_toggle(|_| Message::Reduce);
+        let motion = column![
+            text("Движение").size(18),
+            row![
+                toggle,
+                iced::widget::Space::new().width(Fill),
+                text(if self.reduce {
+                    "Включено"
+                } else {
+                    "Выключено"
+                })
+                .size(13)
+                .color(if self.reduce {
+                    tokens::PRIMARY
+                } else {
+                    tokens::MUTED
+                })
+            ]
+            .align_y(iced::Alignment::Center)
+            .spacing(12),
+            text(if self.system_reduce {
+                "macOS уже ограничивает анимации. Системная настройка имеет приоритет."
+            } else if self.reduce {
+                "Переходы и эффекты наведения отображаются без движения."
+            } else {
+                "Плавные переходы и эффекты наведения включены."
+            })
+            .size(13)
+            .color(tokens::MUTED)
+        ]
+        .spacing(12);
+        let motion = container(motion).padding(16).style(move |_| {
+            let mut style = tokens::panel(&iced::Theme::Dark);
+            if self.focus == Some(Focus::Reduce) {
+                style.border.color = tokens::PRIMARY;
+            }
+            style
+        });
+        let body = column![
+            row![
+                text("Настройки").size(22),
+                iced::widget::Space::new().width(Fill),
+                self.action(
+                    "Закрыть",
+                    Focus::Close,
+                    Message::Navigate(Intent::Close),
+                    false
+                )
+            ]
+            .align_y(iced::Alignment::Center),
+            container(library)
+                .padding(16)
+                .width(Fill)
+                .style(tokens::panel),
+            motion,
+            row![
+                text(if self.nav.saving {
+                    "Сохранение…"
+                } else if self.nav.dirty {
+                    "Есть несохранённые изменения"
+                } else {
+                    "Изменений нет"
+                })
+                .size(12)
+                .color(tokens::MUTED),
+                iced::widget::Space::new().width(Fill),
+                self.action("Применить настройки", Focus::Save, Message::Save, true)
+            ]
+            .align_y(iced::Alignment::Center)
+        ]
+        .spacing(16);
+        self.backdrop(
+            container(scrollable(body).height(iced::Length::Shrink))
+                .max_height((self.size.height - 120.).max(320.))
+                .padding(20)
+                .width((self.size.width - 96.).min(560.))
+                .style(tokens::panel)
+                .into(),
+        )
     }
     fn card_overlay(&self, overlay: Overlay) -> Element<'_, Message> {
         let caption = match overlay {
@@ -2058,7 +2047,7 @@ impl Shell {
             .padding(16)
             .style(tokens::panel)
             .into();
-        if self.size.width >= 1100. {
+        if self.size.width >= 1180. {
             body = body.push(
                 row![description, container(side).width(300).height(Fill)]
                     .spacing(24)
@@ -2094,8 +2083,8 @@ impl Shell {
         }
         self.backdrop(
             container(body.height(Fill))
-                .height((self.size.height - 100.).max(400.))
-                .width((self.size.width - 80.).min(1100.))
+                .height((self.size.height * 0.82).clamp(440., 700.))
+                .width((self.size.width - 112.).min(980.))
                 .padding(24)
                 .style(tokens::panel)
                 .into(),
