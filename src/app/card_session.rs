@@ -1,0 +1,199 @@
+//! Card lifecycle shared by the UI and file-backed save worker.
+use crate::{
+    domain::{
+        ids::{CardId, MediaId, TabId, TagId},
+        model::{DraftCard, EditSession, SavedCard, Tag, name_key, normalized_name},
+    },
+    storage::{card::LoadedCard, library::Library},
+};
+use chrono::{DateTime, FixedOffset};
+use std::collections::HashMap;
+
+#[derive(Debug)]
+enum Mode {
+    View(LoadedCard),
+    Edit {
+        base: Option<LoadedCard>,
+        session: Box<EditSession>,
+    },
+    Closed,
+}
+#[derive(Debug)]
+pub struct CardSession {
+    mode: Mode,
+}
+#[derive(Debug, Default)]
+pub struct SaveNotice {
+    pub cleanup_pending: bool,
+    pub index_error: Option<String>,
+}
+impl CardSession {
+    pub fn open(library: &Library, id: CardId) -> Result<Self, String> {
+        Ok(Self {
+            mode: Mode::View(library.read_card(id).map_err(|e| e.to_string())?),
+        })
+    }
+    pub fn new(dream_at: DateTime<FixedOffset>, tab: Option<TabId>) -> Self {
+        let mut draft = DraftCard::new(dream_at);
+        draft.tabs.extend(tab);
+        Self {
+            mode: Mode::Edit {
+                base: None,
+                session: Box::new(EditSession {
+                    base: None,
+                    draft,
+                    pending_tags: vec![],
+                }),
+            },
+        }
+    }
+    pub fn editing(&self) -> bool {
+        matches!(self.mode, Mode::Edit { .. })
+    }
+    pub fn dirty(&self) -> bool {
+        matches!(&self.mode, Mode::Edit { session, .. } if session.dirty())
+    }
+    pub fn saved(&self) -> Option<&SavedCard> {
+        match &self.mode {
+            Mode::View(base)
+            | Mode::Edit {
+                base: Some(base), ..
+            } => Some(base.card()),
+            _ => None,
+        }
+    }
+    pub fn draft(&self) -> Option<&DraftCard> {
+        match &self.mode {
+            Mode::Edit { session, .. } => Some(&session.draft),
+            _ => None,
+        }
+    }
+    pub fn draft_mut(&mut self) -> Result<&mut DraftCard, String> {
+        match &mut self.mode {
+            Mode::Edit { session, .. } => Ok(&mut session.draft),
+            _ => Err("Карточка открыта для просмотра".into()),
+        }
+    }
+    pub fn begin_edit(&mut self) -> bool {
+        if !matches!(self.mode, Mode::View(_)) {
+            return false;
+        }
+        let Mode::View(base) = std::mem::replace(&mut self.mode, Mode::Closed) else {
+            unreachable!()
+        };
+        let session = EditSession {
+            base: Some(base.card().clone()),
+            draft: DraftCard::from(base.card()),
+            pending_tags: vec![],
+        };
+        self.mode = Mode::Edit {
+            base: Some(base),
+            session: Box::new(session),
+        };
+        true
+    }
+    /// Returns true when cancelling a new card closes it entirely.
+    pub fn cancel(&mut self) -> bool {
+        if !self.editing() {
+            return false;
+        }
+        let Mode::Edit { base, .. } = std::mem::replace(&mut self.mode, Mode::Closed) else {
+            unreachable!()
+        };
+        match base {
+            Some(base) => {
+                self.mode = Mode::View(base);
+                false
+            }
+            None => true,
+        }
+    }
+    pub fn add_tag(
+        &mut self,
+        name: &str,
+        catalog: &crate::domain::model::Catalog,
+    ) -> Result<TagId, String> {
+        let Mode::Edit { session, .. } = &mut self.mode else {
+            return Err("Карточка открыта для просмотра".into());
+        };
+        let name = normalized_name(name);
+        if name.is_empty() {
+            return Err("Название тега не может быть пустым".into());
+        }
+        let key = name_key(&name);
+        let id = if let Some(tag) = catalog
+            .tags
+            .iter()
+            .chain(&session.pending_tags)
+            .find(|tag| tag.key == key)
+        {
+            tag.id
+        } else {
+            let id = TagId::new();
+            session.pending_tags.push(Tag {
+                id,
+                name,
+                key,
+                color: None,
+            });
+            id
+        };
+        if !session.draft.tags.contains(&id) {
+            session.draft.tags.push(id);
+        }
+        Ok(id)
+    }
+    /// Offset is explicit, so changing the system time zone cannot reinterpret input.
+    pub fn set_date(&mut self, value: &str) -> Result<(), String> {
+        let date = DateTime::parse_from_rfc3339(value)
+            .map_err(|_| "Укажите дату, время и смещение: 2026-11-17T23:30:00+03:00")?;
+        self.draft_mut()?.dream_at = date;
+        Ok(())
+    }
+    /// Caller runs this on the storage worker with exclusive access to Library.
+    /// Failure leaves the complete edit session available for correction/retry.
+    pub fn save(
+        &mut self,
+        library: &mut Library,
+        media: &HashMap<MediaId, Vec<u8>>,
+    ) -> Result<SaveNotice, String> {
+        let Mode::Edit { base, session } = &self.mode else {
+            return Err("Нет изменений для сохранения".into());
+        };
+        let mut draft = session.draft.clone();
+        let mut new_tags: Vec<Tag> = vec![];
+        for pending in &session.pending_tags {
+            if !draft.tags.contains(&pending.id) {
+                continue;
+            }
+            if let Some(existing) = library
+                .catalog()
+                .tags
+                .iter()
+                .chain(&new_tags)
+                .find(|tag| tag.key == pending.key)
+            {
+                for id in &mut draft.tags {
+                    if *id == pending.id {
+                        *id = existing.id;
+                    }
+                }
+            } else {
+                new_tags.push(pending.clone());
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        draft.tags.retain(|id| seen.insert(*id));
+        let outcome = match base {
+            Some(base) => library.save_edit_media(base, &draft, &new_tags, media),
+            None => library.save_new(&draft, &new_tags, media),
+        }
+        .map_err(|e| e.to_string())?;
+        let notice = SaveNotice {
+            cleanup_pending: outcome.cleanup_pending,
+            index_error: outcome.index_error,
+        };
+        self.mode = Mode::View(outcome.snapshot);
+        Ok(notice)
+    }
+}
