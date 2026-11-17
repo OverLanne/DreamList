@@ -338,7 +338,7 @@ impl Shell {
                 ],
                 _ if self.editing => {
                     let mut targets = vec![Focus::Close, Focus::Title, Focus::Description];
-                    targets.extend((0..5).map(Focus::Format));
+                    targets.extend((0..6).map(Focus::Format));
                     if self.size.width < 1180. {
                         targets.push(Focus::Details);
                     }
@@ -881,7 +881,9 @@ impl Shell {
                     1 => Command::Heading(1),
                     2 => Command::Heading(2),
                     3 => Command::Bold,
-                    _ => Command::Italic,
+                    4 => Command::Italic,
+                    5 => Command::Clear,
+                    _ => return Task::none(),
                 };
                 let generation = self.native_generation;
                 return Self::on_window(move |_| {
@@ -1508,6 +1510,7 @@ impl Shell {
                 Icon::Heading2,
                 Icon::Bold,
                 Icon::Italic,
+                Icon::Clear,
             ]
             .get(index)
             .copied(),
@@ -1969,9 +1972,16 @@ impl Shell {
                     ),
             );
             let mut toolbar = row![].spacing(4);
-            for (index, label) in ["Абзац", "H1", "H2", "Жирный", "Курсив"]
-                .into_iter()
-                .enumerate()
+            for (index, label) in [
+                "Абзац",
+                "H1",
+                "H2",
+                "Жирный",
+                "Курсив",
+                "Очистить стили абзаца",
+            ]
+            .into_iter()
+            .enumerate()
             {
                 toolbar = toolbar.push(self.action(
                     label,

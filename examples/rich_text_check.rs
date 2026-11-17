@@ -77,6 +77,44 @@ fn main() {
                 view.set_hidden(false);
             }
         }
+        let mut view = RichTextView::new(
+            main,
+            NSRect::new(NSPoint::new(0., 0.), NSSize::new(600., 400.)),
+            &Document::default(),
+            true,
+        )
+        .unwrap();
+        view.command(Command::Heading(1)).unwrap();
+        view.command(Command::Bold).unwrap();
+        view.command(Command::Italic).unwrap();
+        view.insert_plain_text("Новый сон 🌙").unwrap();
+        let typed = view.document().unwrap();
+        match &typed.blocks[0] {
+            Block::Heading { level, spans } => {
+                assert_eq!(*level, 1);
+                assert_eq!(spans[0].text, "Новый сон 🌙");
+                assert!(spans[0].marks.bold && spans[0].marks.italic);
+            }
+            other => panic!("Expected typed heading, got {other:?}"),
+        }
+        view.command(Command::Clear).unwrap();
+        let cleared = view.document().unwrap();
+        match &cleared.blocks[0] {
+            Block::Paragraph { spans } => {
+                assert_eq!(spans[0].text, "Новый сон 🌙");
+                assert!(!spans[0].marks.bold && !spans[0].marks.italic);
+            }
+            other => panic!("Expected cleared paragraph, got {other:?}"),
+        }
+        let mut readonly = RichTextView::new(
+            main,
+            NSRect::new(NSPoint::new(0., 0.), NSSize::new(600., 400.)),
+            &typed,
+            false,
+        )
+        .unwrap();
+        assert!(readonly.insert_plain_text("forbidden").is_err());
+        assert_eq!(readonly.document().unwrap(), typed);
         let _: () = msg_send![pool, drain];
     }
     println!(

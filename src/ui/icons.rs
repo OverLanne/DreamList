@@ -20,6 +20,7 @@ pub enum Icon {
     Italic,
     Motion,
     Discard,
+    Clear,
 }
 impl Icon {
     pub fn view(self) -> svg::Svg<'static> {
@@ -45,6 +46,7 @@ impl Icon {
             Self::Bold => r#"<path d="M6 3h7a4.5 4.5 0 0 1 0 9H6Zm0 9h8a4.5 4.5 0 0 1 0 9H6Z"/>"#,
             Self::Italic => r#"<path d="M10 3h10M4 21h10M15 3 9 21"/>"#,
             Self::Motion => r#"<path d="M4 8h8M2 12h8M4 16h8M15 5l6 7-6 7"/>"#,
+            Self::Clear => r#"<path d="m3 14 10-11 8 8-10 10H9ZM7 10l8 8M11 21h10"/>"#,
             Self::Discard => r#"<path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/>"#,
         };
         let data = format!(

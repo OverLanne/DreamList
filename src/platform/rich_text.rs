@@ -67,6 +67,7 @@ pub enum Command {
     Heading(u8),
     Bullet,
     Numbered,
+    Clear,
 }
 pub struct RichTextView {
     scroll: Retained<AnyObject>,
@@ -95,6 +96,7 @@ impl RichTextView {
             let editor = Retained::from_raw(editor).ok_or("Не удалось создать редактор")?;
             let _: () = msg_send![&*editor, setFrame: NSRect::new(Default::default(), frame.size)];
             let _: () = msg_send![&*editor, setRichText: true];
+            let _: () = msg_send![&*editor, setImportsGraphics: false];
             let _: () = msg_send![&*editor, setAllowsUndo: true];
             let _: () = msg_send![&*editor, setEditable: editable];
             let _: () = msg_send![&*editor, setSelectable: true];
@@ -179,6 +181,19 @@ impl RichTextView {
     pub fn editable(&self) -> bool {
         self.editable
     }
+    /// Insert plain text through TextKit, preserving active typing attributes and undo.
+    pub fn insert_plain_text(&mut self, text: &str) -> Result<(), String> {
+        if !self.editable {
+            return Err("Карточка открыта для просмотра".into());
+        }
+        // SAFETY: NSString and the selected range belong to this main-thread editor.
+        unsafe {
+            let value = NSString::from_str(text);
+            let range: NSRange = msg_send![&*self.editor, selectedRange];
+            let _: () = msg_send![&*self.editor, insertText: &*value, replacementRange: range];
+        }
+        Ok(())
+    }
     pub fn command(&mut self, command: Command) -> Result<(), String> {
         if !self.editable {
             return Err("Карточка открыта для просмотра".into());
@@ -190,10 +205,62 @@ impl RichTextView {
         // SAFETY: main-thread retained NSTextView; ranges come from its selection.
         unsafe {
             match command {
+                Command::Clear => {
+                    let selection: NSRange = msg_send![editor, selectedRange];
+                    let font_key = NSString::from_str("NSFont");
+                    let paragraph_key = NSString::from_str("NSParagraphStyle");
+                    let font: *mut AnyObject = msg_send![class!(NSFont), systemFontOfSize: 20.0f64];
+                    let style: *mut AnyObject =
+                        msg_send![class!(NSParagraphStyle), defaultParagraphStyle];
+                    let value: *mut NSString = msg_send![editor, string];
+                    let paragraph: NSRange = msg_send![value, paragraphRangeForRange: selection];
+                    if paragraph.length > 0 {
+                        let allowed: bool = msg_send![editor, shouldChangeTextInRange: paragraph, replacementString: std::ptr::null::<NSString>()];
+                        if !allowed {
+                            return Err("Изменение отклонено".into());
+                        }
+                        let value: *mut NSString = msg_send![editor, string];
+                        let paragraph: NSRange =
+                            msg_send![value, paragraphRangeForRange: selection];
+                        let storage: *mut AnyObject = msg_send![editor, textStorage];
+                        let _: () = msg_send![storage, addAttribute: &*font_key, value: font, range: paragraph];
+                        let _: () = msg_send![storage, addAttribute: &*paragraph_key, value: style, range: paragraph];
+                    }
+                    let attributes: *mut AnyObject = msg_send![editor, typingAttributes];
+                    let mutable: *mut AnyObject = msg_send![attributes, mutableCopy];
+                    let _: () = msg_send![mutable, setObject: font, forKey: &*font_key];
+                    let _: () = msg_send![mutable, setObject: style, forKey: &*paragraph_key];
+                    let _: () = msg_send![editor, setTypingAttributes: mutable];
+                    let _: () = msg_send![mutable, release];
+                    let _: () = msg_send![editor, didChangeText];
+                }
                 Command::Bold | Command::Italic => {
                     let selection: NSRange = msg_send![editor, selectedRange];
                     if selection.length == 0 {
-                        return Err("Выделите текст".into());
+                        let key = NSString::from_str("NSFont");
+                        let attributes: *mut AnyObject = msg_send![editor, typingAttributes];
+                        let mutable: *mut AnyObject = msg_send![attributes, mutableCopy];
+                        let mut font: *mut AnyObject = msg_send![attributes, objectForKey: &*key];
+                        if font.is_null() {
+                            font = msg_send![class!(NSFont), systemFontOfSize: 20.0f64];
+                        }
+                        let manager: *mut AnyObject =
+                            msg_send![class!(NSFontManager), sharedFontManager];
+                        let mask = if matches!(command, Command::Bold) {
+                            2usize
+                        } else {
+                            1usize
+                        };
+                        let traits: usize = msg_send![manager, traitsOfFont: font];
+                        let converted: *mut AnyObject = if traits & mask != 0 {
+                            msg_send![manager, convertFont: font, toNotHaveTrait: mask]
+                        } else {
+                            msg_send![manager, convertFont: font, toHaveTrait: mask]
+                        };
+                        let _: () = msg_send![mutable, setObject: converted, forKey: &*key];
+                        let _: () = msg_send![editor, setTypingAttributes: mutable];
+                        let _: () = msg_send![mutable, release];
+                        return Ok(());
                     }
                     let allowed: bool = msg_send![editor,shouldChangeTextInRange:selection, replacementString:std::ptr::null::<NSString>()];
                     if !allowed {
@@ -270,6 +337,19 @@ impl RichTextView {
                     let manager: *mut AnyObject =
                         msg_send![class!(NSFontManager), sharedFontManager];
                     let key = NSString::from_str("NSFont");
+                    if range.length == 0 {
+                        let attributes: *mut AnyObject = msg_send![editor, typingAttributes];
+                        let mutable: *mut AnyObject = msg_send![attributes, mutableCopy];
+                        let mut font: *mut AnyObject = msg_send![attributes, objectForKey: &*key];
+                        if font.is_null() {
+                            font = msg_send![class!(NSFont), systemFontOfSize: 20.0f64];
+                        }
+                        let converted: *mut AnyObject =
+                            msg_send![manager, convertFont: font, toSize: size];
+                        let _: () = msg_send![mutable, setObject: converted, forKey: &*key];
+                        let _: () = msg_send![editor, setTypingAttributes: mutable];
+                        let _: () = msg_send![mutable, release];
+                    }
                     let mut index = range.location;
                     let end = range.location + range.length;
                     while index < end {
