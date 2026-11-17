@@ -668,6 +668,9 @@ name = "dreamlist"
 version = "0.1.0"
 dependencies = [
  "iced",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "unicode-segmentation",

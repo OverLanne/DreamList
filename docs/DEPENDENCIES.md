@@ -140,6 +140,7 @@
 | iced_widget | 0.14.2 | MIT |
 | iced_winit | 0.14.1 | MIT |
 | indexmap | 2.14.2 | Apache-2.0 OR MIT |
+| itoa | 1.0.19 | MIT OR Apache-2.0 |
 | jni | 0.22.4 | MIT OR Apache-2.0 |
 | jni-macros | 0.22.4 | MIT OR Apache-2.0 |
 | jni-sys | 0.3.1 | MIT OR Apache-2.0 |
@@ -257,6 +258,7 @@
 | serde | 1.0.229 | MIT OR Apache-2.0 |
 | serde_core | 1.0.229 | MIT OR Apache-2.0 |
 | serde_derive | 1.0.229 | MIT OR Apache-2.0 |
+| serde_json | 1.0.154 | MIT OR Apache-2.0 |
 | serde_repr | 0.1.21 | MIT OR Apache-2.0 |
 | shlex | 2.0.1 | MIT OR Apache-2.0 |
 | signal-hook-registry | 1.4.8 | MIT OR Apache-2.0 |
@@ -384,8 +386,11 @@
 | zeno | 0.3.3 | Apache-2.0 OR MIT |
 | zerocopy | 0.8.63 | BSD-2-Clause OR Apache-2.0 OR MIT |
 | zerocopy-derive | 0.8.63 | BSD-2-Clause OR Apache-2.0 OR MIT |
+| zmij | 1.0.23 | MIT |
 | zvariant | 5.15.1 | MIT |
 | zvariant_derive | 5.15.1 | MIT |
 | zvariant_utils | 4.2.0 | MIT |
 
 Известное предупреждение: транзитивный `block 0.1.6` отмечен Cargo как future-incompatible; текущая сборка успешна. Перед обновлением toolchain повторить проверку.
+
+Прямые зависимости исследовательских прототипов: serde/serde_json (JSON), unicode-segmentation (графемы), raw-window-handle, objc2 и objc2-foundation (macOS bridge). AppKit, AVFoundation и AVKit — системные framework macOS.
