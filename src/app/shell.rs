@@ -2128,42 +2128,64 @@ impl Shell {
         )
         .height(100. * inner)
         .clip(true);
-        let tile = container(
-            column![
-                text(format!("№{}", card.manifest.number.get()))
-                    .size(13)
-                    .color(tokens::MUTED),
-                iced::widget::Space::new().height(Fill),
-                text(card.manifest.title.as_deref().unwrap_or("")).size(22),
-                text(card.manifest.dream_at.format("%d.%m.%Y %H:%M").to_string())
-                    .size(13)
-                    .color(tokens::MUTED),
-                details
-            ]
-            .spacing(12),
-        )
-        .id(format!("tile-{id}"))
-        .padding(12)
-        .width(width)
-        .height(height)
-        .style(move |_| container::Style {
-            background: Some(
-                iced::gradient::Linear::new(iced::Radians(std::f32::consts::PI))
-                    .add_stop(0., iced::Color::from_rgb8(25, 23, 31))
-                    .add_stop(1., tokens::PANEL)
-                    .into(),
-            ),
-            border: iced::Border {
-                color: if focused {
-                    tokens::PRIMARY
-                } else {
-                    iced::Color::from_rgba(1., 1., 1., 0.05 + outer * 0.15)
+        let mut tile_content = column![
+            text(format!("№{}", card.manifest.number.get()))
+                .size(13)
+                .color(tokens::MUTED),
+            iced::widget::Space::new().height(Fill),
+            text(card.manifest.title.as_deref().unwrap_or("")).size(22),
+            text(card.manifest.dream_at.format("%d.%m.%Y %H:%M").to_string())
+                .size(13)
+                .color(tokens::MUTED),
+        ]
+        .spacing(12);
+        if !card.manifest.tags.is_empty() {
+            let mut tags = row![].spacing(6);
+            for id in &card.manifest.tags {
+                if let Some(tag) = self.tags.iter().find(|tag| tag.id == *id) {
+                    tags = tags.push(
+                        container(
+                            text(tag.name.clone())
+                                .size(12)
+                                .wrapping(iced::widget::text::Wrapping::None),
+                        )
+                        .padding([4, 8])
+                        .style(tokens::panel),
+                    );
+                }
+            }
+            tile_content = tile_content.push(
+                scrollable(tags)
+                    .direction(iced::widget::scrollable::Direction::Horizontal(
+                        iced::widget::scrollable::Scrollbar::new(),
+                    ))
+                    .width(Fill)
+                    .height(34),
+            );
+        }
+        let tile = container(tile_content.push(details))
+            .id(format!("tile-{id}"))
+            .padding(12)
+            .width(width)
+            .height(height)
+            .style(move |_| container::Style {
+                background: Some(
+                    iced::gradient::Linear::new(iced::Radians(std::f32::consts::PI))
+                        .add_stop(0., iced::Color::from_rgb8(25, 23, 31))
+                        .add_stop(1., tokens::PANEL)
+                        .into(),
+                ),
+                border: iced::Border {
+                    color: if focused {
+                        tokens::PRIMARY
+                    } else {
+                        iced::Color::from_rgba(1., 1., 1., 0.05 + outer * 0.15)
+                    },
+                    width: if focused { 2. } else { 1. },
+                    radius: tokens::RADIUS.into(),
                 },
-                width: if focused { 2. } else { 1. },
-                radius: tokens::RADIUS.into(),
-            },
-            ..Default::default()
-        });
+                ..Default::default()
+            });
         mouse_area(float(tile).scale(if self.reduce || self.system_reduce {
             1.
         } else {
@@ -2179,6 +2201,41 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_date_keeps_file_backed_draft_and_pending_navigation() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = tempfile::tempdir().unwrap();
+        let session =
+            super::super::session::Session::connect(settings.path(), root.path(), true, false)
+                .unwrap();
+        let library = session.library.clone();
+        let mut shell = Shell::with_demo(false);
+        shell.loader.state = LoadState::Ready(session);
+        let _ = shell.update(Message::Navigate(Intent::Open(Overlay::NewCard)));
+        shell.description = Document::from_plain("Keep this draft");
+        let _ = shell.update(Message::Date("30.02.2026 12:00 +03:00".into()));
+        let _ = shell.update(Message::Navigate(Intent::Close));
+        let _ = shell.update(Message::Choice(LeaveChoice::Save));
+        assert_eq!(shell.nav.dialog, Some(Dialog::Error));
+        assert!(!shell.nav.saving);
+        assert!(shell.nav.dirty);
+        assert!(shell.editing);
+        assert_eq!(shell.description.plain(), "Keep this draft");
+        assert_eq!(shell.date_input, "30.02.2026 12:00 +03:00");
+        assert!(
+            library
+                .lock()
+                .unwrap()
+                .indexed_card_ids()
+                .unwrap()
+                .is_empty()
+        );
+        let _ = shell.update(Message::Dismiss);
+        assert_eq!(shell.nav.dialog, Some(Dialog::ConfirmLeave));
+        let _ = shell.update(Message::Choice(LeaveChoice::Cancel));
+        assert_eq!(shell.nav.overlay, Some(Overlay::NewCard));
+        assert!(shell.editing);
+    }
     #[test]
     fn home_membership_switch_filters_recent_cards_and_seeds_new_draft() {
         let mut shell = Shell::with_demo(true);
