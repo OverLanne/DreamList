@@ -1162,6 +1162,15 @@ impl Shell {
             Message::Persisted(result) => match result {
                 Ok((card, notice)) => {
                     let id = card.manifest.id;
+                    // The committed snapshot may normalize title or resolve tag IDs.
+                    self.title = card.manifest.title.clone().unwrap_or_default();
+                    self.note = card.note.clone();
+                    self.description = card.description.clone();
+                    self.load_metadata(
+                        card.manifest.dream_at,
+                        card.manifest.tabs.clone(),
+                        card.manifest.tags.clone(),
+                    );
                     if let Some(existing) = self.cards.iter_mut().find(|c| c.manifest.id == id) {
                         *existing = card;
                     } else {
@@ -2206,6 +2215,29 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn persisted_snapshot_replaces_staged_metadata_before_view() {
+        let mut shell = Shell::with_demo(true);
+        let saved = shell.cards[0].clone();
+        shell.nav.overlay = Some(Overlay::Card(saved.manifest.id));
+        shell.editing = true;
+        shell.selected_tags = vec![TagId::new()];
+        shell.title = "stale staged title".into();
+        shell.note = "stale staged note".into();
+        shell.nav.saving = true;
+        let notice = super::super::card_session::SaveNotice {
+            cleanup_pending: false,
+            index_error: None,
+        };
+        let _ = shell.update(Message::Persisted(Ok((saved.clone(), notice))));
+        assert!(!shell.editing);
+        assert!(!shell.nav.saving);
+        assert_eq!(shell.selected_tags, saved.manifest.tags);
+        assert_eq!(shell.memberships, saved.manifest.tabs);
+        assert_eq!(shell.title, saved.manifest.title.unwrap_or_default());
+        assert_eq!(shell.note, saved.note);
+        assert_eq!(shell.original_date, saved.manifest.dream_at);
+    }
     #[test]
     fn invalid_date_keeps_file_backed_draft_and_pending_navigation() {
         let root = tempfile::tempdir().unwrap();
