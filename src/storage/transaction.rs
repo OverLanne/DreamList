@@ -1,0 +1,344 @@
+//! Durable multi-file replace. Caller must hold the library OS lock throughout.
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashSet,
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    path::{Component, Path, PathBuf},
+};
+use uuid::Uuid;
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    path: String,
+    old_hash: Option<String>,
+    new_hash: String,
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Journal {
+    version: u32,
+    id: Uuid,
+    entries: Vec<Entry>,
+}
+#[derive(Debug)]
+pub struct WriteFile {
+    pub path: String,
+    pub bytes: Vec<u8>,
+}
+pub fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+fn invalid(message: &str) -> Box<dyn std::error::Error + Send + Sync> {
+    io::Error::new(io::ErrorKind::InvalidData, message).into()
+}
+/// Reject symlinks in every existing component, not merely at the leaf.
+pub fn checked_path(root: &Path, relative: &str) -> Result<PathBuf> {
+    if relative.is_empty() || relative.contains('\\') {
+        return Err(invalid("Некорректный относительный путь"));
+    }
+    let mut result = root.to_path_buf();
+    for component in Path::new(relative).components() {
+        match component {
+            Component::Normal(part) => result.push(part),
+            _ => return Err(invalid("Путь выходит за библиотеку")),
+        }
+        match fs::symlink_metadata(&result) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(invalid("Символическая ссылка внутри библиотеки"));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(result)
+}
+fn sync_dir(path: &Path) -> Result<()> {
+    File::open(path)?.sync_all()?;
+    Ok(())
+}
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+fn ensure_parent(root: &Path, path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid("Нет родительской папки"))?;
+    let mut cursor = root.to_path_buf();
+    for part in parent.strip_prefix(root)?.components() {
+        cursor.push(part);
+        if !cursor.exists() {
+            fs::create_dir(&cursor)?;
+            sync_dir(cursor.parent().unwrap())?;
+        }
+    }
+    Ok(())
+}
+fn replace(
+    root: &Path,
+    relative: &str,
+    bytes: &[u8],
+    temporary: &Path,
+    stage: &str,
+    hook: &mut impl FnMut(&str),
+) -> Result<()> {
+    let target = checked_path(root, relative)?;
+    ensure_parent(root, &target)?;
+    // Temporary copies stay inside the journal directory, so retirement also
+    // removes artifacts from a crash before rename. Originals/backups stay intact.
+    match fs::remove_file(temporary) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    write_new(temporary, bytes)?;
+    sync_dir(temporary.parent().unwrap())?;
+    hook(&format!("{stage}.ready"));
+    fs::rename(temporary, &target)?;
+    hook(&format!("{stage}.renamed"));
+    sync_dir(target.parent().unwrap())?;
+    sync_dir(temporary.parent().unwrap())
+}
+
+fn optional_read(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+fn validate_destination(path: &str) -> Result<()> {
+    if [
+        "library.json",
+        ".dreamlist/catalog.json",
+        ".dreamlist/reservations.json",
+    ]
+    .contains(&path)
+    {
+        return Ok(());
+    }
+    let parts: Vec<_> = path.split('/').collect();
+    if parts.len() < 2 || Uuid::parse_str(parts[0]).is_err() {
+        return Err(invalid("Неизвестное назначение журнала"));
+    }
+    let valid = if parts.len() == 2 {
+        [
+            "card.json",
+            "description.json",
+            "description.txt",
+            "note.txt",
+        ]
+        .contains(&parts[1])
+    } else {
+        parts.len() == 3
+            && ["media", "previews"].contains(&parts[1])
+            && parts[2].split_once('.').is_some_and(|(id, ext)| {
+                Uuid::parse_str(id).is_ok() && ["jpg", "jpeg", "png", "webp", "mp4"].contains(&ext)
+            })
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(invalid("Недопустимый файл карточки в журнале"))
+    }
+}
+/// Hook is for fault injection; production passes a no-op. An error before
+/// COMMITTED leaves recovery work. No reads or further writes may precede recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitOutcome {
+    pub cleanup_pending: bool,
+}
+pub fn commit(
+    root: &Path,
+    files: Vec<WriteFile>,
+    mut hook: impl FnMut(&str),
+) -> Result<CommitOutcome> {
+    if files.is_empty() {
+        return Err(invalid("Пустая транзакция"));
+    }
+    let staging = checked_path(root, ".dreamlist/staging")?;
+    if !staging.exists() {
+        ensure_parent(root, &staging.join("placeholder"))?;
+    }
+    // Do not start another operation while any earlier transaction is pending.
+    if fs::read_dir(&staging)?.next().is_some() {
+        return Err(invalid("Сначала требуется восстановление"));
+    }
+    let id = Uuid::new_v4();
+    let folder = staging.join(id.to_string());
+    fs::create_dir(&folder)?;
+    sync_dir(&staging)?;
+    let mut journal = Journal {
+        version: 1,
+        id,
+        entries: vec![],
+    };
+    let mut destinations = HashSet::new();
+    for (index, file) in files.into_iter().enumerate() {
+        validate_destination(&file.path)?;
+        if !destinations.insert(file.path.clone()) {
+            return Err(invalid("Повторяющийся файл транзакции"));
+        }
+        let target = checked_path(root, &file.path)?;
+        let old = optional_read(&target)?;
+        if let Some(bytes) = &old {
+            write_new(&folder.join(format!("old-{index}")), bytes)?;
+        }
+        write_new(&folder.join(format!("new-{index}")), &file.bytes)?;
+        journal.entries.push(Entry {
+            path: file.path,
+            old_hash: old.as_ref().map(|bytes| hash(bytes)),
+            new_hash: hash(&file.bytes),
+        });
+        hook(&format!("prepare.{index}"));
+    }
+    write_new(&folder.join("journal.json"), &serde_json::to_vec(&journal)?)?;
+    sync_dir(&folder)?;
+    write_new(&folder.join("PREPARED"), b"1")?;
+    sync_dir(&folder)?;
+    hook("prepared");
+    for (index, entry) in journal.entries.iter().enumerate() {
+        // Detect external writes since the backup was taken, before replacing.
+        let target = checked_path(root, &entry.path)?;
+        let current = optional_read(&target)?;
+        if current.as_ref().map(|v| hash(v)) != entry.old_hash {
+            return Err(invalid("Внешнее изменение во время сохранения"));
+        }
+        let bytes = fs::read(folder.join(format!("new-{index}")))?;
+        replace(
+            root,
+            &entry.path,
+            &bytes,
+            &folder.join(format!("apply-{index}")),
+            &format!("apply.{index}"),
+            &mut hook,
+        )?;
+        hook(&format!("apply.{index}"));
+    }
+    write_new(&folder.join("COMMITTED"), b"1")?;
+    sync_dir(&folder)?;
+    hook("committed");
+    // Rename the whole journal to a cleanup-only name before deleting any backup.
+    // A crash during recursive deletion must never masquerade as pending rollback.
+    let cleanup_pending = retire(&staging, &folder, id, &mut hook).is_err();
+    if !cleanup_pending {
+        hook("retired");
+    }
+    Ok(CommitOutcome { cleanup_pending })
+}
+fn retire(staging: &Path, folder: &Path, id: Uuid, hook: &mut impl FnMut(&str)) -> Result<()> {
+    let garbage = staging.join(format!("done-{id}"));
+    fs::rename(folder, &garbage)?;
+    sync_dir(staging)?;
+    hook("cleanup.renamed");
+    fs::remove_dir_all(garbage)?;
+    sync_dir(staging)
+}
+pub fn recover(root: &Path, mut hook: impl FnMut(&str)) -> Result<usize> {
+    let staging = checked_path(root, ".dreamlist/staging")?;
+    if !staging.exists() {
+        return Ok(0);
+    }
+    let mut recovered = 0;
+    for item in fs::read_dir(&staging)? {
+        let item = item?;
+        let name = item
+            .file_name()
+            .into_string()
+            .map_err(|_| invalid("Некорректное имя журнала"))?;
+        let folder = checked_path(root, &format!(".dreamlist/staging/{name}"))?;
+        if !item.file_type()?.is_dir() {
+            return Err(invalid("Неизвестный файл в staging"));
+        }
+        if let Some(id) = name.strip_prefix("done-") {
+            Uuid::parse_str(id)?;
+            fs::remove_dir_all(folder)?;
+            sync_dir(&staging)?;
+            continue;
+        }
+        let id = Uuid::parse_str(&name)?;
+        // No user file is modified before PREPARED is durable.
+        if !folder.join("PREPARED").exists() {
+            retire(&staging, &folder, id, &mut hook)?;
+            recovered += 1;
+            continue;
+        }
+        for name in ["journal.json", "PREPARED", "COMMITTED"] {
+            let path = folder.join(name);
+            if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(invalid("Ссылка в журнале"));
+            }
+        }
+        let journal: Journal = serde_json::from_slice(&fs::read(folder.join("journal.json"))?)?;
+        if journal.version != 1 || journal.id != id || journal.entries.is_empty() {
+            return Err(invalid("Повреждённый журнал"));
+        }
+        let committed = folder.join("COMMITTED").exists();
+        let mut destinations = HashSet::new();
+        let mut rollback = vec![];
+        // Validate the entire rollback set before changing a single target.
+        for (index, entry) in journal.entries.iter().enumerate() {
+            validate_destination(&entry.path)?;
+            if !destinations.insert(&entry.path) {
+                return Err(invalid("Дубли в журнале"));
+            }
+            let target = checked_path(root, &entry.path)?;
+            let current = optional_read(&target)?;
+            let current_hash = current.as_ref().map(|v| hash(v));
+            if committed {
+                if current_hash.as_deref() != Some(&entry.new_hash) {
+                    return Err(invalid("Зафиксированный файл изменён или утрачен"));
+                }
+            } else {
+                if current_hash != entry.old_hash
+                    && current_hash.as_deref() != Some(&entry.new_hash)
+                {
+                    return Err(invalid("Внешнее изменение мешает восстановлению"));
+                }
+                let old = if let Some(expected) = &entry.old_hash {
+                    let path =
+                        checked_path(root, &format!(".dreamlist/staging/{name}/old-{index}"))?;
+                    let bytes = fs::read(path)?;
+                    if hash(&bytes) != *expected {
+                        return Err(invalid("Повреждена резервная копия"));
+                    }
+                    Some(bytes)
+                } else {
+                    None
+                };
+                rollback.push((&entry.path, old));
+            }
+        }
+        if !committed {
+            for (index, (relative, old)) in rollback.into_iter().enumerate() {
+                if let Some(bytes) = old {
+                    replace(
+                        root,
+                        relative,
+                        &bytes,
+                        &folder.join(format!("rollback-{index}")),
+                        &format!("recover.{index}"),
+                        &mut hook,
+                    )?;
+                } else {
+                    let path = checked_path(root, relative)?;
+                    if path.exists() {
+                        fs::remove_file(&path)?;
+                        sync_dir(path.parent().unwrap())?;
+                    }
+                }
+                hook(&format!("recover.{index}"));
+            }
+        }
+        retire(&staging, &folder, id, &mut hook)?;
+        recovered += 1;
+        hook("recovered");
+    }
+    Ok(recovered)
+}
