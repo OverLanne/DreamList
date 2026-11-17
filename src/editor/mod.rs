@@ -1,4 +1,6 @@
 //! Experimental rich-text document used to validate the iced input adapter.
+pub mod history;
+
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 
