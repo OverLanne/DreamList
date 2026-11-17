@@ -27,8 +27,11 @@ impl LoadedCard {
 }
 impl Library {
     pub fn read_card(&self, id: CardId) -> Result<LoadedCard> {
+        self.read_card_at(id, &id.to_string())
+    }
+    pub(super) fn read_card_at(&self, id: CardId, folder: &str) -> Result<LoadedCard> {
         self.ensure_readable()?;
-        let bytes = self.card_bytes(id)?;
+        let bytes = self.card_bytes_at(folder)?;
         let card = SavedCard {
             manifest: serde_json::from_slice(&bytes[0])?,
             description: serde_json::from_slice(&bytes[1])?,
@@ -43,7 +46,7 @@ impl Library {
         }
         // Recheck after parsing: do not publish a snapshot already changed on disk.
         let fingerprints = bytes.each_ref().map(|b| hash(b));
-        if self.card_bytes(id)?.each_ref().map(|b| hash(b)) != fingerprints {
+        if self.card_bytes_at(folder)?.each_ref().map(|b| hash(b)) != fingerprints {
             return Err("Файлы карточки изменились во время чтения".into());
         }
         Ok(LoadedCard {
@@ -79,9 +82,12 @@ impl Library {
         Ok(())
     }
     fn card_bytes(&self, id: CardId) -> Result<[Vec<u8>; 4]> {
+        self.card_bytes_at(&id.to_string())
+    }
+    fn card_bytes_at(&self, folder: &str) -> Result<[Vec<u8>; 4]> {
         let mut bytes: [Vec<u8>; 4] = Default::default();
         for (index, name) in FILES.iter().enumerate() {
-            bytes[index] = fs::read(checked_path(self.root(), &format!("{id}/{name}"))?)?;
+            bytes[index] = fs::read(checked_path(self.root(), &format!("{folder}/{name}"))?)?;
         }
         Ok(bytes)
     }
@@ -92,6 +98,7 @@ impl Library {
 pub struct SaveOutcome {
     pub snapshot: LoadedCard,
     pub cleanup_pending: bool,
+    pub index_error: Option<String>,
 }
 impl Library {
     pub fn save_edit(
@@ -108,6 +115,32 @@ impl Library {
         base: &LoadedCard,
         draft: &crate::domain::model::DraftCard,
         new_tags: &[crate::domain::model::Tag],
+        hook: impl FnMut(&str),
+    ) -> Result<SaveOutcome> {
+        self.save_edit_media_with_hook(
+            base,
+            draft,
+            new_tags,
+            &std::collections::HashMap::new(),
+            hook,
+        )
+    }
+    pub fn save_edit_media(
+        &mut self,
+        base: &LoadedCard,
+        draft: &crate::domain::model::DraftCard,
+        new_tags: &[crate::domain::model::Tag],
+        media: &std::collections::HashMap<crate::domain::ids::MediaId, Vec<u8>>,
+    ) -> Result<SaveOutcome> {
+        self.save_edit_media_with_hook(base, draft, new_tags, media, |_| {})
+    }
+    #[doc(hidden)]
+    pub fn save_edit_media_with_hook(
+        &mut self,
+        base: &LoadedCard,
+        draft: &crate::domain::model::DraftCard,
+        new_tags: &[crate::domain::model::Tag],
+        media: &std::collections::HashMap<crate::domain::ids::MediaId, Vec<u8>>,
         hook: impl FnMut(&str),
     ) -> Result<SaveOutcome> {
         use super::transaction::{self, WriteFile};
@@ -148,8 +181,21 @@ impl Library {
         card.note.clone_from(&draft.note);
         card.validate()?;
         card.manifest.validate_assignments(&catalog)?;
-        for media in &card.manifest.media {
-            if !checked_path(self.root(), &format!("{}/{}", draft.id, media.path))?.is_file() {
+        for (id, bytes) in media {
+            if bytes.is_empty()
+                || base.card.manifest.media.iter().any(|m| m.id == *id)
+                || !card.manifest.media.iter().any(|m| m.id == *id)
+            {
+                return Err("Подготовленное медиа не является новым вложением карточки".into());
+            }
+        }
+        for item in &card.manifest.media {
+            let path = checked_path(self.root(), &format!("{}/{}", draft.id, item.path))?;
+            if media.contains_key(&item.id) {
+                if path.exists() {
+                    return Err("Оригинал медиа уже существует; перезапись запрещена".into());
+                }
+            } else if !path.is_file() {
                 return Err("Файл вложения отсутствует; сохранение не выполнено".into());
             }
         }
@@ -183,11 +229,26 @@ impl Library {
             .zip(&base.fingerprints)
             .map(|(name, fingerprint)| (format!("{}/{name}", draft.id), Some(fingerprint.clone())))
             .collect();
+        for item in &card.manifest.media {
+            if let Some(bytes) = media.get(&item.id) {
+                let path = format!("{}/{}", draft.id, item.path);
+                expected.insert(path.clone(), None);
+                files.push(WriteFile {
+                    path,
+                    bytes: bytes.clone(),
+                });
+            }
+        }
         expected.insert(".dreamlist/catalog.json".into(), Some(hash(&catalog_bytes)));
         let outcome = transaction::commit_checked(self.root(), files, &expected, hook)?;
         self.catalog = catalog;
+        let index_error = self
+            .index_saved_card(&card.manifest)
+            .err()
+            .map(|e| e.to_string());
         // No fallible read after COMMITTED: a cleanup/read/index failure must
         // never tell the editor that an already committed edit was not saved.
+        self.index_error.clone_from(&index_error);
         Ok(SaveOutcome {
             snapshot: LoadedCard {
                 card,
@@ -195,6 +256,7 @@ impl Library {
                 fingerprints,
             },
             cleanup_pending: outcome.cleanup_pending,
+            index_error,
         })
     }
 }
@@ -308,6 +370,11 @@ impl Library {
             hook,
         )?;
         self.catalog = catalog;
+        let index_error = self
+            .index_saved_card(&card.manifest)
+            .err()
+            .map(|e| e.to_string());
+        self.index_error.clone_from(&index_error);
         Ok(SaveOutcome {
             snapshot: LoadedCard {
                 card,
@@ -315,6 +382,7 @@ impl Library {
                 fingerprints,
             },
             cleanup_pending: outcome.cleanup_pending,
+            index_error,
         })
     }
 }

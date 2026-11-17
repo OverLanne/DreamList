@@ -30,6 +30,11 @@ fn publish_recovery_and_reserved_number_survive_each_crash() {
     for point in [
         "prepare.0",
         "prepare.3",
+        "bundle.0",
+        "bundle.1",
+        "bundle.2",
+        "bundle.3",
+        "bundle.ready",
         "prepared",
         "card.published",
         "committed",
@@ -47,6 +52,13 @@ fn publish_recovery_and_reserved_number_survive_each_crash() {
         assert_eq!(status.code(), Some(77), "{point}");
         let mut library = Library::open(temp.path()).unwrap();
         let committed = ["committed", "cleanup.renamed"].contains(&point);
+        assert!(library.index_error.is_none());
+        let db = rusqlite::Connection::open(temp.path().join(".dreamlist/index.sqlite")).unwrap();
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM cards", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, i64::from(committed));
+        drop(db);
         assert_eq!(temp.path().join(ID).exists(), committed, "{point}");
         if committed {
             assert_eq!(

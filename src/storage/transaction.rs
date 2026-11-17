@@ -178,7 +178,20 @@ pub fn commit_new_card(
 ) -> Result<CommitOutcome> {
     let id = Uuid::parse_str(card)?;
     if id.is_nil() || id.to_string() != card || checked_path(root, card)?.exists() {
-        return Err(invalid("Card directory already exists or ID is invalid"));
+        return Err(invalid("Папка карточки уже существует или ID некорректен"));
+    }
+    for name in [
+        "card.json",
+        "description.json",
+        "description.txt",
+        "note.txt",
+    ] {
+        if !files
+            .iter()
+            .any(|file| file.path == format!("{card}/{name}"))
+        {
+            return Err(invalid("Новая карточка не содержит полный набор файлов"));
+        }
     }
     commit_inner(root, files, expected, Some(card.to_owned()), hook)
 }
@@ -240,15 +253,17 @@ fn commit_inner(
         for (index, entry) in journal.entries.iter().enumerate() {
             if let Some(relative) = entry.path.strip_prefix(&format!("{card}/")) {
                 if entry.old_hash.is_some() {
-                    return Err(invalid("New card has old files"));
+                    return Err(invalid("У новой карточки найдены прежние файлы"));
                 }
                 let target = bundle.join(relative);
                 ensure_parent(&bundle, &target)?;
                 write_new(&target, &fs::read(folder.join(format!("new-{index}")))?)?;
                 sync_dir(target.parent().unwrap())?;
+                hook(&format!("bundle.{index}"));
             }
         }
         sync_dir(&bundle)?;
+        hook("bundle.ready");
     }
     write_new(&folder.join("journal.json"), &serde_json::to_vec(&journal)?)?;
     sync_dir(&folder)?;
@@ -258,7 +273,7 @@ fn commit_inner(
     if let Some(card) = &journal.new_card {
         let target = checked_path(root, card)?;
         if target.exists() {
-            return Err(invalid("Card directory appeared externally"));
+            return Err(invalid("Папка карточки создана извне"));
         }
         fs::rename(folder.join("card"), target)?;
         sync_dir(root)?;
@@ -289,6 +304,12 @@ fn commit_inner(
             &mut hook,
         )?;
         hook(&format!("apply.{index}"));
+    }
+    for entry in &journal.entries {
+        let current = optional_read(&checked_path(root, &entry.path)?)?;
+        if current.as_ref().map(|bytes| hash(bytes)).as_deref() != Some(&entry.new_hash) {
+            return Err(invalid("Файл изменён перед фиксацией транзакции"));
+        }
     }
     write_new(&folder.join("COMMITTED"), b"1")?;
     sync_dir(&folder)?;
@@ -351,7 +372,7 @@ pub fn recover(root: &Path, mut hook: impl FnMut(&str)) -> Result<usize> {
         if let Some(card) = &journal.new_card {
             let parsed = Uuid::parse_str(card)?;
             if parsed.is_nil() || parsed.to_string() != *card {
-                return Err(invalid("Invalid new card directory"));
+                return Err(invalid("Некорректная папка новой карточки"));
             }
             checked_path(root, card)?;
             if journal
@@ -359,7 +380,7 @@ pub fn recover(root: &Path, mut hook: impl FnMut(&str)) -> Result<usize> {
                 .iter()
                 .any(|e| e.path.starts_with(&format!("{card}/")) && e.old_hash.is_some())
             {
-                return Err(invalid("Invalid new card rollback"));
+                return Err(invalid("Некорректный откат новой карточки"));
             }
         }
         let committed = folder.join("COMMITTED").exists();

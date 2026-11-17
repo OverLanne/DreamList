@@ -5,3 +5,9 @@ pub mod library;
 pub mod card;
 
 mod numbering;
+
+pub mod index;
+
+pub mod settings;
+
+pub mod catalog;

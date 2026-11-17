@@ -108,3 +108,24 @@ fn process_lock_and_recovery_precede_published_catalog() {
     let reopened = Library::open(temp.path()).unwrap();
     assert_eq!(reopened.catalog(), &original);
 }
+
+#[test]
+fn recovery_without_write_access_is_unavailable_not_a_partial_library() {
+    use std::os::unix::fs::PermissionsExt;
+    let _process_test = PROCESS_TEST.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    drop(Library::create(temp.path()).unwrap());
+    assert_eq!(child(temp.path(), "partial").code(), Some(77));
+    let lock = temp.path().join(".dreamlist/lock");
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o444)).unwrap();
+    let status = Library::open_status(temp.path());
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(matches!(
+        status,
+        dreamlist::storage::library::OpenStatus::Unavailable {
+            recovery_pending: true,
+            ..
+        }
+    ));
+    assert_eq!(Library::open(temp.path()).unwrap().catalog().tabs.len(), 2);
+}

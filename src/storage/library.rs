@@ -15,12 +15,19 @@ pub struct Library {
     _lock: File,
     pub(super) manifest: LibraryManifest,
     pub(super) catalog: Catalog,
+    pub index_error: Option<String>,
+    pub diagnostics: Vec<super::index::Diagnostic>,
 }
 impl Library {
     /// Initialize only an empty directory; never replace an existing library.
     pub fn create(path: &Path) -> Result<Self> {
         fs::create_dir_all(path)?;
         let root = fs::canonicalize(path)?;
+        for entry in fs::read_dir(&root)? {
+            if entry?.file_name() != ".dreamlist" {
+                return Err("Папка для новой библиотеки должна быть пустой".into());
+            }
+        }
         let lock = Self::lock(&root)?;
         for entry in fs::read_dir(&root)? {
             if entry?.file_name() != ".dreamlist" {
@@ -54,18 +61,30 @@ impl Library {
             ],
             |_| {},
         )?;
-        Ok(Self {
+        let mut library = Self {
             root,
             _lock: lock,
             manifest,
             catalog,
-        })
+            index_error: None,
+            diagnostics: vec![],
+        };
+        match library.rebuild_index() {
+            Ok(report) => library.diagnostics = report.diagnostics,
+            Err(error) => library.index_error = Some(error.to_string()),
+        }
+        Ok(library)
     }
     pub fn open(path: &Path) -> Result<Self> {
         let root = fs::canonicalize(path)?;
         // Refuse arbitrary directories before creating any service files.
         if !checked_path(&root, ".dreamlist")?.is_dir() {
             return Err("Это не папка библиотеки DreamList".into());
+        }
+        let manifest_path = checked_path(&root, "library.json")?;
+        if manifest_path.exists() {
+            let manifest: LibraryManifest = serde_json::from_slice(&fs::read(manifest_path)?)?;
+            manifest.validate()?;
         }
         let lock = Self::lock(&root)?;
         transaction::recover(&root, |_| {})?;
@@ -75,12 +94,19 @@ impl Library {
         let catalog: Catalog =
             serde_json::from_slice(&fs::read(checked_path(&root, ".dreamlist/catalog.json")?)?)?;
         catalog.validate()?;
-        Ok(Self {
+        let mut library = Self {
             root,
             _lock: lock,
             manifest,
             catalog,
-        })
+            index_error: None,
+            diagnostics: vec![],
+        };
+        match library.rebuild_index() {
+            Ok(report) => library.diagnostics = report.diagnostics,
+            Err(error) => library.index_error = Some(error.to_string()),
+        }
+        Ok(library)
     }
     fn lock(root: &Path) -> Result<File> {
         let service = checked_path(root, ".dreamlist")?;
@@ -107,5 +133,33 @@ impl Library {
     }
     pub fn catalog(&self) -> &Catalog {
         &self.catalog
+    }
+}
+
+pub enum OpenStatus {
+    Ready(Library),
+    Unavailable {
+        reason: String,
+        recovery_pending: bool,
+    },
+}
+impl Library {
+    /// UI-facing failure state: never publish a partial read-only snapshot when
+    /// recovery needs write access. The caller can retry access or choose a copy.
+    pub fn open_status(path: &Path) -> OpenStatus {
+        match Self::open(path) {
+            Ok(library) => OpenStatus::Ready(library),
+            Err(error) => {
+                let recovery_pending = fs::canonicalize(path)
+                    .ok()
+                    .and_then(|root| checked_path(&root, ".dreamlist/staging").ok())
+                    .and_then(|p| fs::read_dir(p).ok())
+                    .is_some_and(|mut entries| entries.next().is_some());
+                OpenStatus::Unavailable {
+                    reason: error.to_string(),
+                    recovery_pending,
+                }
+            }
+        }
     }
 }

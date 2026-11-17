@@ -206,3 +206,56 @@ fn external_write_during_backup_is_not_adopted_as_the_edit_base() {
     );
     assert_eq!(draft.note, "My draft");
 }
+
+#[test]
+fn failed_write_blocks_reads_until_access_and_recovery_are_restored() {
+    use std::os::unix::fs::PermissionsExt;
+    let _process_test = PROCESS_TEST.lock().unwrap();
+    let (temp, mut library, id) = setup();
+    let base = library.read_card(id).unwrap();
+    let mut draft = dreamlist::domain::model::DraftCard::from(base.card());
+    draft.note = "Unsaved draft".into();
+    let folder = temp.path().join(ID);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+    let saved = library.save_edit(&base, &draft, &[]);
+    let read = library.read_card(id);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(saved.is_err());
+    assert!(read.is_err());
+    drop(library);
+    let library = Library::open(temp.path()).unwrap();
+    assert_eq!(library.read_card(id).unwrap().card(), base.card());
+    assert_eq!(draft.note, "Unsaved draft");
+}
+
+#[test]
+fn prepared_media_is_committed_once_and_originals_are_immutable() {
+    use dreamlist::domain::model::{DraftCard, Media, MediaKind};
+    let _process_test = PROCESS_TEST.lock().unwrap();
+    let (temp, mut library, id) = setup();
+    let base = library.read_card(id).unwrap();
+    let mut draft = DraftCard::from(base.card());
+    let media_id = dreamlist::domain::ids::MediaId::new();
+    draft.media.push(Media {
+        id: media_id,
+        path: format!("media/{media_id}.png"),
+        original_name: "PRIVATE_ORIGINAL_NAME".into(),
+        kind: MediaKind::Photo,
+        width: 1,
+        height: 1,
+        duration_ms: None,
+    });
+    let bytes = std::collections::HashMap::from([(media_id, b"prepared image fixture".to_vec())]);
+    let saved = library.save_edit_media(&base, &draft, &[], &bytes).unwrap();
+    assert!(saved.index_error.is_none());
+    let path = temp.path().join(ID).join(&draft.media[0].path);
+    assert_eq!(fs::read(&path).unwrap(), bytes[&media_id]);
+    assert!(
+        library
+            .save_edit_media(&saved.snapshot, &draft, &[], &bytes)
+            .is_err()
+    );
+    library.check_unchanged(&saved.snapshot).unwrap();
+    let db = fs::read(temp.path().join(".dreamlist/index.sqlite")).unwrap();
+    assert!(!db.windows(21).any(|w| w == b"PRIVATE_ORIGINAL_NAME"));
+}
