@@ -13,7 +13,7 @@ pub struct Library {
     root: PathBuf,
     // Ownership keeps the OS lock alive; a stale pathname alone never locks it.
     _lock: File,
-    manifest: LibraryManifest,
+    pub(super) manifest: LibraryManifest,
     catalog: Catalog,
 }
 impl Library {
