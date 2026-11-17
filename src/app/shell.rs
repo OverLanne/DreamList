@@ -54,6 +54,7 @@ pub enum Message {
     Search(String),
     Tab(usize),
     Scroll(f32),
+    Positions(bool, crate::ui::positions::Positions),
     Title(String),
     Note(String),
     Edit,
@@ -466,13 +467,21 @@ impl Shell {
                 self.nav.list.reset_scroll();
                 task = Self::scroll_list(0.);
             }
-            Message::Scroll(y) => {
+            Message::Positions(restore, positions) => {
                 if self.nav.page == Page::List {
-                    let (columns, height) = self.grid_geometry();
-                    let ids: Vec<_> = self.visible_cards().iter().map(|c| c.manifest.id).collect();
-                    self.nav
-                        .list
-                        .remember_scroll(&ids, y, columns, height, 250.);
+                    if restore {
+                        task = Self::scroll_list(self.nav.list.restore_positions(&positions.cards));
+                    } else {
+                        self.nav
+                            .list
+                            .remember_positions(&positions.cards, self.nav.list.scroll_y);
+                    }
+                }
+            }
+            Message::Scroll(y) => {
+                if self.nav.page == Page::List && self.nav.overlay.is_none() {
+                    self.nav.list.scroll_y = y;
+                    task = self.measure_positions(false);
                 }
             }
             Message::Title(value) => {
@@ -518,7 +527,7 @@ impl Shell {
             }
         }
         if old_page != self.nav.page && self.nav.page == Page::List {
-            task = Task::batch([task, Self::scroll_list(self.restored_scroll())]);
+            task = Task::batch([task, self.measure_positions(true)]);
         }
         if old_overlay != self.nav.overlay {
             self.hover = None;
@@ -543,7 +552,7 @@ impl Shell {
                 }
                 None => {
                     self.focus = self.return_focus.take();
-                    task = Task::batch([task, Self::scroll_list(self.restored_scroll())]);
+                    task = Task::batch([task, self.measure_positions(true)]);
                 }
             }
             task = Task::batch([task, self.focus_task()]);
@@ -597,22 +606,14 @@ impl Shell {
         }
         task
     }
-    fn grid_geometry(&self) -> (usize, f32) {
-        let available = self.size.width - if self.size.width < 1100. { 32. } else { 48. };
-        let columns = ((available + tokens::GAP) / (200. + tokens::GAP))
-            .floor()
-            .max(1.) as usize;
-        let width =
-            ((available - (columns - 1) as f32 * tokens::GAP) / columns as f32).clamp(180., 220.);
-        (
-            columns,
-            width * (2.5 - 0.9 * self.density.value()) + tokens::GAP,
-        )
-    }
-    fn restored_scroll(&self) -> f32 {
-        let (columns, height) = self.grid_geometry();
-        let ids: Vec<_> = self.visible_cards().iter().map(|c| c.manifest.id).collect();
-        self.nav.list.restored_scroll(&ids, columns, height, 250.)
+    fn measure_positions(&self, restore: bool) -> Task<Message> {
+        if self.nav.page != Page::List {
+            return Task::none();
+        }
+        let positions = crate::ui::positions::Positions::new(
+            self.visible_cards().iter().map(|c| c.manifest.id),
+        );
+        iced::advanced::widget::operate(positions).map(move |p| Message::Positions(restore, p))
     }
     fn scroll_list(y: f32) -> Task<Message> {
         iced::widget::operation::scroll_to(
@@ -1073,6 +1074,7 @@ impl Shell {
             ]
             .spacing(12),
         )
+        .id(format!("tile-{id}"))
         .padding(12)
         .width(width)
         .height(height)

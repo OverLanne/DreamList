@@ -37,32 +37,26 @@ impl Default for ListContext {
     }
 }
 impl ListContext {
-    pub fn remember_scroll(
-        &mut self,
-        ids: &[CardId],
-        y: f32,
-        columns: usize,
-        row_height: f32,
-        grid_top: f32,
-    ) {
+    pub fn remember_positions(&mut self, positions: &[(CardId, f32)], y: f32) {
         self.scroll_y = y;
-        let row = ((y - grid_top).max(0.) / row_height).floor() as usize;
-        self.scroll_anchor = ids.get(row * columns.max(1)).copied();
-        self.anchor_offset = y - grid_top - row as f32 * row_height;
+        let anchor = positions
+            .iter()
+            .filter(|(_, top)| top.is_finite() && *top <= y)
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .or_else(|| positions.iter().find(|(_, top)| top.is_finite()));
+        if let Some((id, top)) = anchor {
+            self.scroll_anchor = Some(*id);
+            self.anchor_offset = y - top;
+        }
     }
-    pub fn restored_scroll(
-        &self,
-        ids: &[CardId],
-        columns: usize,
-        row_height: f32,
-        grid_top: f32,
-    ) -> f32 {
+    pub fn restore_positions(&self, positions: &[(CardId, f32)]) -> f32 {
         self.scroll_anchor
-            .and_then(|id| ids.iter().position(|candidate| *candidate == id))
-            .map(|index| {
-                (grid_top + (index / columns.max(1)) as f32 * row_height + self.anchor_offset)
-                    .max(0.)
+            .and_then(|id| {
+                positions
+                    .iter()
+                    .find(|(card, y)| *card == id && y.is_finite())
             })
+            .map(|(_, top)| (top + self.anchor_offset).max(0.))
             .unwrap_or(self.scroll_y)
     }
     pub fn reset_scroll(&mut self) {

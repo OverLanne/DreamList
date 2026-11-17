@@ -66,13 +66,23 @@ fn scroll_anchor_survives_insertions_and_column_changes() {
     use dreamlist::domain::ids::CardId;
     let ids: Vec<_> = (0..20).map(|_| CardId::new()).collect();
     let mut context = ListContext::default();
-    context.remember_scroll(&ids, 875., 5, 600., 250.);
-    assert_eq!(context.scroll_anchor, Some(ids[5]));
+    let positions: Vec<_> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (*id, 250. + (i / 5) as f32 * 600.))
+        .collect();
+    context.remember_positions(&positions, 875.);
+    assert_eq!(context.scroll_anchor, Some(ids[9]));
     let mut changed = vec![CardId::new(); 4];
     changed.extend_from_slice(&ids);
-    assert_eq!(context.restored_scroll(&changed, 3, 360., 250.), 1355.);
+    let positions: Vec<_> = changed
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (*id, 320. + (i / 3) as f32 * 360.))
+        .collect();
+    assert_eq!(context.restore_positions(&positions), 1785.);
     context.reset_scroll();
-    assert_eq!(context.restored_scroll(&changed, 3, 360., 250.), 0.);
+    assert_eq!(context.restore_positions(&positions), 0.);
 }
 #[test]
 fn loading_errors_are_not_empty_libraries_and_old_results_are_ignored() {
@@ -87,4 +97,17 @@ fn loading_errors_are_not_empty_libraries_and_old_results_are_ignored() {
     let retry = loader.begin();
     loader.complete(retry, Ok(Some(vec![])));
     assert_eq!(loader.state, LoadState::Ready(vec![]));
+}
+
+#[test]
+fn measured_anchor_accounts_for_wrapped_headers_and_missing_cards() {
+    use dreamlist::domain::ids::CardId;
+    let a = CardId::new();
+    let b = CardId::new();
+    let mut context = ListContext::default();
+    context.remember_positions(&[(a, 400.), (b, 1000.)], 1020.);
+    assert_eq!(context.restore_positions(&[(a, 500.), (b, 1160.)]), 1180.);
+    assert_eq!(context.restore_positions(&[(a, 500.)]), 1020.);
+    context.remember_positions(&[(a, 400.)], 0.);
+    assert_eq!(context.restore_positions(&[(a, 400.)]), 0.);
 }
