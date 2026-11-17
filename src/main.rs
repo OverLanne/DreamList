@@ -3,6 +3,11 @@ use iced::{Element, Task};
 
 fn main() -> iced::Result {
     iced::application(App::default, App::update, App::view)
+        .font(dreamlist::ui::fonts::REGULAR)
+        .font(dreamlist::ui::fonts::BOLD)
+        .font(dreamlist::ui::fonts::ITALIC)
+        .font(dreamlist::ui::fonts::BOLD_ITALIC)
+        .default_font(dreamlist::ui::fonts::FAMILY)
         .title("DreamList")
         .theme(iced::Theme::Dark)
         .window_size((1280.0, 850.0))

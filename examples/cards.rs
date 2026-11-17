@@ -5,6 +5,11 @@ use iced::{Background, Border, Color, Element, Fill, Subscription, Task, Theme};
 use std::time::Instant;
 fn main() -> iced::Result {
     iced::application(Cards::default, Cards::update, Cards::view)
+        .font(dreamlist::ui::fonts::REGULAR)
+        .font(dreamlist::ui::fonts::BOLD)
+        .font(dreamlist::ui::fonts::ITALIC)
+        .font(dreamlist::ui::fonts::BOLD_ITALIC)
+        .default_font(dreamlist::ui::fonts::FAMILY)
         .title("DreamList · прототип карточек")
         .theme(Theme::custom(
             "Lunaris",
