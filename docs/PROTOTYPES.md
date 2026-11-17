@@ -73,3 +73,11 @@ Rust 1.96.0, iced 0.14.0, macOS 14.4.1 arm64. `scripts/check.sh` проходи�
 Обнаружено: без меню Правка iced-окно не выполняло Cmd+V. Добавлен модуль `platform::macos::install_edit_menu` с responder-chain командами. После исправления проверена замена выделения через два абзаца на «Ночь 🌙\nЛес и ёж», Cmd+Z и Shift+Cmd+Z: текст и emoji восстановлены без потерь. Тестовые окна закрыты.
 
 TextKit 2 не исправил автоматически отрисовку списков: тип `bullet` экспортируется, но маркер не виден. Это не пройденная проверка списков. IME composition и весь G1 пока не закрыты. Восстановление JSON требует дальнейшей обработки пустых блоков и очистки унаследованных paragraph attributes.
+
+### P01 — input protocol и жизненный цикл видео
+
+`cargo run --locked --example native_input_check` выполняет настоящий NSTextInputClient-протокол в NSTextView на главном потоке: marked text, замена preedit, commit, cancellation, UTF-16 границы emoji. Проверка прошла. Это интеграционная проверка протокола, не ручной проход меню кандидатов конкретной IME.
+
+В `video` проверены локальный H.264/AAC (генератор `add_fixture_audio.swift`), ход таймлайна, seek на 1 секунду, mute, увеличение окна до 1512×858 логических точек, отсутствие native controls под диалогом, возврат плеера, закрытие и повторное открытие с нулевой позицией. Плеер теперь непосредственный дочерний NSView с autoresizing, без лишнего NSScrollView. Удаление останавливает AVPlayer, отвязывает его от view и удаляет view из родителя. Проверены fmt/Clippy/7 тестов/build. Проверка слышимого звука и измерение удерживаемых ресурсов ещё открыты; наличие AAC track само по себе их не доказывает.
+
+Сравнение направлений: AVPlayerItemVideoOutput выдаёт кадры для своего рендерера, потребует управления CVPixelBuffer/цветом/планированием кадров и загрузкой текстур; AVPlayerView уже обеспечивает системный playback, звук и Retina. Для macOS выбран кандидат AVPlayerView: перекрывающий диалог скрывает native view и ставит воспроизведение на паузу. Текстурный путь не реализован и не измерен. Источники API: https://developer.apple.com/documentation/avfoundation/avplayeritemvideooutput и https://developer.apple.com/documentation/avkit/avplayerview. G2 пока не закрыта.
