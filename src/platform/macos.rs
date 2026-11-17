@@ -56,3 +56,39 @@ pub fn reduced_motion(_main_thread: MainThreadMarker) -> bool {
         msg_send![workspace, accessibilityDisplayShouldReduceMotion]
     }
 }
+
+/// Route the application menu's Cmd+Q through iced's close-request guard.
+pub fn install_window_menu(main_thread: MainThreadMarker, view: &AnyObject) {
+    install_edit_menu(main_thread);
+    // SAFETY: the view is borrowed from iced's live window on the AppKit thread.
+    // NSMenuItem's target is non-owning; it never outlives this sole app window.
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let menu: *mut AnyObject = msg_send![app, mainMenu];
+        if menu.is_null() {
+            return;
+        }
+        let count: isize = msg_send![menu, numberOfItems];
+        if count == 0 {
+            return;
+        }
+        let root: *mut AnyObject = msg_send![menu, itemAtIndex: 0isize];
+        let submenu: *mut AnyObject = msg_send![root, submenu];
+        if submenu.is_null() {
+            return;
+        }
+        let window: *mut AnyObject = msg_send![view, window];
+        if window.is_null() {
+            return;
+        }
+        let count: isize = msg_send![submenu, numberOfItems];
+        for index in 0..count {
+            let item: *mut AnyObject = msg_send![submenu, itemAtIndex: index];
+            let key: *mut NSString = msg_send![item, keyEquivalent];
+            if !key.is_null() && (&*key).to_string() == "q" {
+                let _: () = msg_send![item, setAction: sel!(performClose:)];
+                let _: () = msg_send![item, setTarget: window];
+            }
+        }
+    }
+}

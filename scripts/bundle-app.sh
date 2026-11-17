@@ -1,0 +1,29 @@
+#!/bin/sh
+# Local development bundle; --demo uses isolated in-memory fixtures.
+set -eu
+case "${1:-}" in
+  --demo)
+    app_name=DreamListDemo; app_id=local.dreamlist.demo; app_executable=shell
+    cargo build --locked --example shell
+    app_binary=target/debug/examples/shell
+    ;;
+  '')
+    app_name=DreamList; app_id=local.dreamlist.dev; app_executable=dreamlist
+    cargo build --locked
+    app_binary=target/debug/dreamlist
+    ;;
+  *) echo 'Usage: scripts/bundle-app.sh [--demo]' >&2; exit 2 ;;
+esac
+app_bundle="target/$app_name.app"
+mkdir -p "$app_bundle/Contents/MacOS"
+cp "$app_binary" "$app_bundle/Contents/MacOS/$app_executable"
+python3 - "$app_bundle" "$app_name" "$app_id" "$app_executable" <<'PY'
+import pathlib, plistlib, sys
+bundle, name, identifier, executable = sys.argv[1:]
+pathlib.Path(bundle, 'Contents', 'Info.plist').write_bytes(plistlib.dumps({
+ 'CFBundleExecutable': executable, 'CFBundleIdentifier': identifier,
+ 'CFBundleName': name, 'CFBundlePackageType': 'APPL', 'NSHighResolutionCapable': True,
+}))
+PY
+codesign --force --sign - "$app_bundle"
+echo "$app_bundle"

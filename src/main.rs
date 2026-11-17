@@ -1,33 +1,22 @@
-use iced::widget::{column, container, text};
-use iced::{Element, Task};
-
+use dreamlist::{
+    app::shell::Shell,
+    ui::{fonts, theme},
+};
 fn main() -> iced::Result {
-    iced::application(App::default, App::update, App::view)
-        .font(dreamlist::ui::fonts::REGULAR)
-        .font(dreamlist::ui::fonts::BOLD)
-        .font(dreamlist::ui::fonts::ITALIC)
-        .font(dreamlist::ui::fonts::BOLD_ITALIC)
-        .default_font(dreamlist::ui::fonts::FAMILY)
+    iced::application(Shell::boot, Shell::update, Shell::view)
+        .font(fonts::REGULAR)
+        .font(fonts::BOLD)
+        .font(fonts::ITALIC)
+        .font(fonts::BOLD_ITALIC)
+        .default_font(fonts::FAMILY)
         .title("DreamList")
-        .theme(iced::Theme::Dark)
-        .window_size((1280.0, 850.0))
+        .theme(theme::theme())
+        .subscription(Shell::subscription)
+        .window(iced::window::Settings {
+            size: iced::Size::new(1280., 850.),
+            min_size: Some(iced::Size::new(900., 640.)),
+            exit_on_close_request: false,
+            ..Default::default()
+        })
         .run()
-}
-
-#[derive(Default)]
-struct App;
-
-#[derive(Debug, Clone)]
-enum Message {}
-
-impl App {
-    fn update(&mut self, message: Message) -> Task<Message> {
-        match message {}
-    }
-
-    fn view(&self) -> Element<'_, Message> {
-        container(column![text("DreamList").size(30), text("Библиотека снов")].spacing(12))
-            .padding(24)
-            .into()
-    }
 }
