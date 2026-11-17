@@ -1,6 +1,14 @@
 //! Responsive card proportions in logical pixels (independent of Retina scale).
 pub const COMPACT_BELOW_WIDTH: f32 = 1100.;
 pub const COMPACT_BELOW_HEIGHT: f32 = 760.;
+pub const CARD_WIDTH: f32 = 220.;
+
+/// A row never squeezes cards to make another column fit.
+pub fn columns_for(available: f32, minimum_gap: f32) -> usize {
+    ((available + minimum_gap) / (CARD_WIDTH + minimum_gap))
+        .floor()
+        .max(1.) as usize
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Density {
     Full,
@@ -25,6 +33,17 @@ impl Density {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn grid_adds_a_column_only_when_fixed_cards_and_minimum_gaps_fit() {
+        assert_eq!(columns_for(220., 16.), 1);
+        assert_eq!(columns_for(455., 16.), 1);
+        assert_eq!(columns_for(456., 16.), 2);
+        for width in [852., 1232., 1464., 1920.] {
+            let columns = columns_for(width, 16.);
+            assert!(columns as f32 * CARD_WIDTH + (columns - 1) as f32 * 16. <= width);
+            assert!((columns + 1) as f32 * CARD_WIDTH + columns as f32 * 16. > width);
+        }
+    }
     #[test]
     fn small_width_or_height_selects_compact_without_changing_full_size() {
         assert_eq!(Density::for_window(1280., 850.).card_height(200.), 500.);
