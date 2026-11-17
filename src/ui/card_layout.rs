@@ -1,6 +1,20 @@
 //! Responsive card proportions in logical pixels (independent of Retina scale).
 pub const COMPACT_BELOW_WIDTH: f32 = 1100.;
 pub const COMPACT_BELOW_HEIGHT: f32 = 760.;
+pub const CARD_WIDTH: f32 = 220.;
+
+/// All rows share column positions, including a partially filled last row.
+pub fn grid(available: f32, minimum_gap: f32) -> (usize, f32) {
+    let columns = ((available + minimum_gap) / (CARD_WIDTH + minimum_gap))
+        .floor()
+        .max(1.) as usize;
+    let gap = if columns > 1 {
+        (available - columns as f32 * CARD_WIDTH) / (columns - 1) as f32
+    } else {
+        minimum_gap
+    };
+    (columns, gap)
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Density {
     Full,
@@ -25,6 +39,22 @@ impl Density {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resize_changes_gaps_without_changing_card_width_or_column_alignment() {
+        for available in [868., 1000., 1232., 1400.] {
+            let (columns, gap) = grid(available, 16.);
+            assert!(gap >= 16.);
+            assert!(
+                (columns as f32 * CARD_WIDTH + (columns - 1) as f32 * gap - available).abs()
+                    < 0.001
+            );
+        }
+        assert_eq!(grid(455., 16.).0, 1);
+        assert_eq!(grid(456., 16.), (2, 16.));
+        assert_eq!(grid(1232., 16.).0, 5);
+        assert_eq!(grid(1280., 16.).0, 5);
+        assert!(grid(1280., 16.).1 > grid(1232., 16.).1);
+    }
     #[test]
     fn small_width_or_height_selects_compact_without_changing_full_size() {
         assert_eq!(Density::for_window(1280., 850.).card_height(200.), 500.);
