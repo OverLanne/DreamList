@@ -58,8 +58,7 @@ pub fn reduced_motion(_main_thread: MainThreadMarker) -> bool {
 }
 
 /// Route the application menu's Cmd+Q through iced's close-request guard.
-pub fn install_window_menu(main_thread: MainThreadMarker, view: &AnyObject) {
-    install_edit_menu(main_thread);
+pub fn install_window_menu(_main_thread: MainThreadMarker, view: &AnyObject) {
     // SAFETY: the view is borrowed from iced's live window on the AppKit thread.
     // NSMenuItem's target is non-owning; it never outlives this sole app window.
     unsafe {

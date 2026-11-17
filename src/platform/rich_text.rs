@@ -1,0 +1,478 @@
+//! Main-thread owned TextKit editor. Persistence remains a Rust Document.
+use crate::{
+    domain::rich_text::Document,
+    editor::{
+        Marks,
+        blocks::{BlockDocument, Kind, Span},
+    },
+};
+use objc2::{MainThreadMarker, class, msg_send, rc::Retained, runtime::AnyObject};
+use objc2_foundation::{NSRange, NSRect, NSSize, NSString};
+
+use objc2::{DefinedClass, MainThreadOnly, define_class, sel};
+use objc2_foundation::NSObject;
+use std::cell::Cell;
+define_class!(
+    // SAFETY: NSObject has no additional subclass invariants; callbacks run on AppKit's main thread.
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Cell<bool>]
+    struct DreamListTextObserver;
+    impl DreamListTextObserver {
+        #[unsafe(method(textDidChange:))]
+        fn text_changed(&self, _notification: &AnyObject) { self.ivars().set(true); }
+    }
+);
+impl DreamListTextObserver {
+    fn new(main: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(main).set_ivars(Cell::new(false));
+        // SAFETY: NSObject init has this exact signature.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+#[derive(Debug, Clone, Copy)]
+pub enum Command {
+    Bold,
+    Italic,
+    Undo,
+    Redo,
+    Heading(u8),
+    Bullet,
+    Numbered,
+}
+pub struct RichTextView {
+    scroll: Retained<AnyObject>,
+    editor: Retained<AnyObject>,
+    _main: MainThreadMarker,
+    editable: bool,
+    observer: Retained<DreamListTextObserver>,
+}
+impl RichTextView {
+    pub fn new(
+        main: MainThreadMarker,
+        frame: NSRect,
+        document: &Document,
+        editable: bool,
+    ) -> Result<Self, String> {
+        document.validate()?;
+        // SAFETY: AppKit objects are created and retained on the main thread.
+        unsafe {
+            let _: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            let scroll: *mut AnyObject = msg_send![class!(NSScrollView), alloc];
+            let scroll: *mut AnyObject = msg_send![scroll, initWithFrame: frame];
+            let scroll =
+                Retained::from_raw(scroll).ok_or("Не удалось создать прокрутку редактора")?;
+            let editor: *mut AnyObject = msg_send![class!(NSTextView), alloc];
+            let editor: *mut AnyObject = msg_send![editor, initUsingTextLayoutManager: true];
+            let editor = Retained::from_raw(editor).ok_or("Не удалось создать редактор")?;
+            let _: () = msg_send![&*editor, setFrame: NSRect::new(Default::default(), frame.size)];
+            let _: () = msg_send![&*editor, setRichText: true];
+            let _: () = msg_send![&*editor, setAllowsUndo: true];
+            let _: () = msg_send![&*editor, setEditable: editable];
+            let _: () = msg_send![&*editor, setSelectable: true];
+            let _: () = msg_send![&*editor, setVerticallyResizable: true];
+            let _: () = msg_send![&*editor, setHorizontallyResizable: false];
+            let _: () = msg_send![&*editor, setAutoresizingMask: 2usize];
+            let container: *mut AnyObject = msg_send![&*editor, textContainer];
+            let _: () = msg_send![container, setWidthTracksTextView: true];
+            let _: () =
+                msg_send![container, setContainerSize: NSSize::new(frame.size.width, f64::MAX)];
+            let background: *mut AnyObject =
+                msg_send![class!(NSColor), colorWithCalibratedWhite: 0.04f64, alpha: 1.0f64];
+            let foreground: *mut AnyObject =
+                msg_send![class!(NSColor), colorWithCalibratedWhite: 0.95f64, alpha: 1.0f64];
+            let _: () = msg_send![&*editor, setBackgroundColor: background];
+            let _: () = msg_send![&*editor, setTextColor: foreground];
+            let _: () = msg_send![&*editor, setInsertionPointColor: foreground];
+            let _: () = msg_send![&*scroll, setHasVerticalScroller: true];
+            let _: () = msg_send![&*scroll, setDocumentView: &*editor];
+            let observer = DreamListTextObserver::new(main);
+            let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+            let name = NSString::from_str("NSTextDidChangeNotification");
+            let _: () = msg_send![center, addObserver: &*observer, selector: sel!(textDidChange:), name: &*name, object: &*editor];
+            let mut view = Self {
+                scroll,
+                editor,
+                _main: main,
+                editable,
+                observer,
+            };
+            view.load(document)?;
+            Ok(view)
+        }
+    }
+    pub fn attach(&self, parent: &AnyObject) {
+        // SAFETY: self carries a non-Send main-thread marker; parent is a live borrowed NSView.
+        unsafe {
+            let _: () = msg_send![parent, addSubview: &*self.scroll];
+        }
+    }
+    pub fn set_frame(&self, frame: NSRect) {
+        // SAFETY: retained view, main thread.
+        unsafe {
+            let _: () = msg_send![&*self.scroll, setFrame: frame];
+        }
+    }
+    pub fn set_hidden(&self, hidden: bool) {
+        // SAFETY: retained view, main thread. Hidden overlays cannot receive text input.
+        unsafe {
+            if hidden {
+                let window: *mut AnyObject = msg_send![&*self.editor, window];
+                if !window.is_null() {
+                    let _: bool =
+                        msg_send![window, makeFirstResponder: std::ptr::null::<AnyObject>()];
+                }
+            }
+            let _: () = msg_send![&*self.scroll, setHidden: hidden];
+        }
+    }
+    pub fn focus(&self) {
+        // SAFETY: the window is borrowed only during this synchronous call.
+        unsafe {
+            let window: *mut AnyObject = msg_send![&*self.editor, window];
+            if !window.is_null() {
+                let _: bool = msg_send![window, makeFirstResponder: &*self.editor];
+            }
+        }
+    }
+    /// Avoid exporting a large document on frames where no edit occurred.
+    pub fn take_changed(&self) -> bool {
+        self.observer.ivars().replace(false)
+    }
+    pub fn editable(&self) -> bool {
+        self.editable
+    }
+    pub fn command(&mut self, command: Command) -> Result<(), String> {
+        if !self.editable {
+            return Err("Карточка открыта для просмотра".into());
+        }
+        if matches!(command, Command::Heading(level) if level > 2) {
+            return Err("Допустимы абзац, H1 и H2".into());
+        }
+        let editor = &*self.editor;
+        // SAFETY: main-thread retained NSTextView; ranges come from its selection.
+        unsafe {
+            match command {
+                Command::Bold | Command::Italic => {
+                    let selection: NSRange = msg_send![editor, selectedRange];
+                    if selection.length == 0 {
+                        return Err("Выделите текст".into());
+                    }
+                    let allowed: bool = msg_send![editor,shouldChangeTextInRange:selection, replacementString:std::ptr::null::<NSString>()];
+                    if !allowed {
+                        return Err("Изменение отклонено".into());
+                    }
+                    let storage: *mut AnyObject = msg_send![editor, textStorage];
+                    let key = NSString::from_str("NSFont");
+                    let manager: *mut AnyObject =
+                        msg_send![class!(NSFontManager), sharedFontManager];
+                    let trait_mask = if matches!(command, Command::Bold) {
+                        2usize
+                    } else {
+                        1usize
+                    };
+                    let mut effective = NSRange::new(0, 0);
+                    let first: *mut AnyObject = msg_send![storage,attribute:&*key, atIndex:selection.location, effectiveRange:&mut effective];
+                    let first_traits: usize = if first.is_null() {
+                        0
+                    } else {
+                        msg_send![manager,traitsOfFont:first]
+                    };
+                    let remove = first_traits & trait_mask != 0;
+                    let mut index = selection.location;
+                    let end = selection.location + selection.length;
+                    while index < end {
+                        let mut effective = NSRange::new(0, 0);
+                        let mut font: *mut AnyObject = msg_send![storage,attribute:&*key, atIndex:index, effectiveRange:&mut effective];
+                        if font.is_null() {
+                            font = msg_send![class!(NSFont),systemFontOfSize:20.0f64];
+                        }
+                        let converted: *mut AnyObject = if remove {
+                            msg_send![manager,convertFont:font, toNotHaveTrait:trait_mask]
+                        } else {
+                            msg_send![manager,convertFont:font, toHaveTrait:trait_mask]
+                        };
+                        let next = (effective.location + effective.length).min(end);
+                        if next <= index {
+                            break;
+                        }
+                        let range = NSRange::new(index, next - index);
+                        let _: () =
+                            msg_send![storage,addAttribute:&*key, value:converted, range:range];
+                        index = next;
+                    }
+                    let _: () = msg_send![editor, didChangeText];
+                    let _: () = msg_send![editor,setNeedsDisplay:true];
+                }
+                Command::Undo => {
+                    let manager: *mut AnyObject = msg_send![editor, undoManager];
+                    if !manager.is_null() {
+                        let _: () = msg_send![manager, undo];
+                    }
+                }
+                Command::Redo => {
+                    let manager: *mut AnyObject = msg_send![editor, undoManager];
+                    if !manager.is_null() {
+                        let _: () = msg_send![manager, redo];
+                    }
+                }
+                Command::Heading(level) => {
+                    let size = match level {
+                        1 => 30.0,
+                        2 => 24.0,
+                        _ => 20.0,
+                    };
+                    let selected: NSRange = msg_send![editor, selectedRange];
+                    let value: *mut NSString = msg_send![editor, string];
+                    let range: NSRange = msg_send![value,paragraphRangeForRange:selected];
+                    let allowed: bool = msg_send![editor,shouldChangeTextInRange:range, replacementString:std::ptr::null::<NSString>()];
+                    if !allowed {
+                        return Err("Изменение отклонено".into());
+                    }
+                    let storage: *mut AnyObject = msg_send![editor, textStorage];
+                    let manager: *mut AnyObject =
+                        msg_send![class!(NSFontManager), sharedFontManager];
+                    let key = NSString::from_str("NSFont");
+                    let mut index = range.location;
+                    let end = range.location + range.length;
+                    while index < end {
+                        let mut effective = NSRange::new(0, 0);
+                        let mut font: *mut AnyObject = msg_send![storage,attribute:&*key, atIndex:index, effectiveRange:&mut effective];
+                        if font.is_null() {
+                            font = msg_send![class!(NSFont),systemFontOfSize:20.0f64];
+                        }
+                        let converted: *mut AnyObject =
+                            msg_send![manager,convertFont:font, toSize:size];
+                        let next = (effective.location + effective.length).min(end);
+                        if next <= index {
+                            break;
+                        }
+                        let _: () = msg_send![storage,addAttribute:&*key, value:converted, range:NSRange::new(index,next-index)];
+                        index = next;
+                    }
+                    let _: () = msg_send![editor, didChangeText];
+                }
+                Command::Bullet | Command::Numbered => {
+                    let list: *mut AnyObject = msg_send![class!(NSTextList), alloc];
+                    let marker = NSString::from_str(if matches!(command, Command::Bullet) {
+                        "{disc}"
+                    } else {
+                        "{decimal}."
+                    });
+                    let list: *mut AnyObject =
+                        msg_send![list,initWithMarkerFormat:&*marker, options:0usize];
+                    let array: *mut AnyObject = msg_send![class!(NSArray),arrayWithObject:list];
+                    let style: *mut AnyObject = msg_send![class!(NSMutableParagraphStyle), new];
+                    let _: () = msg_send![style,setTextLists:array];
+                    let selected: NSRange = msg_send![editor, selectedRange];
+                    let value: *mut NSString = msg_send![editor, string];
+                    let range: NSRange = msg_send![value,paragraphRangeForRange:selected];
+                    let allowed: bool = msg_send![editor,shouldChangeTextInRange:range, replacementString:std::ptr::null::<NSString>()];
+                    if !allowed {
+                        let _: () = msg_send![style, release];
+                        let _: () = msg_send![list, release];
+                        return Err("Изменение отклонено".into());
+                    }
+                    let storage: *mut AnyObject = msg_send![editor, textStorage];
+                    let key = NSString::from_str("NSParagraphStyle");
+                    let _: () = msg_send![storage,addAttribute:&*key, value:style, range:range];
+                    let _: () = msg_send![editor, didChangeText];
+                    let _: () = msg_send![editor,setNeedsDisplay:true];
+                    let _: () = msg_send![style, release];
+                    let _: () = msg_send![list, release];
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn load(&mut self, document: &Document) -> Result<(), String> {
+        let document = document.to_editor()?;
+        let editor = &*self.editor;
+        // SAFETY: validated document; all ranges count UTF-16 units as required by AppKit.
+        unsafe {
+            let value = NSString::from_str(&document.plain());
+            let _: () = msg_send![editor,setString:&*value];
+            let storage: *mut AnyObject = msg_send![editor, textStorage];
+            let manager: *mut AnyObject = msg_send![class!(NSFontManager), sharedFontManager];
+            let font_key = NSString::from_str("NSFont");
+            let paragraph_key = NSString::from_str("NSParagraphStyle");
+            let mut offset = 0;
+            let total: usize = msg_send![storage, length];
+            let empty_attributes: *mut AnyObject = msg_send![class!(NSDictionary), dictionary];
+            let _: () =
+                msg_send![storage,setAttributes:empty_attributes,range:NSRange::new(0,total)];
+            let count = document.blocks.len();
+            for (block_index, block) in document.blocks.into_iter().enumerate() {
+                let start = offset;
+                let size = match block.kind {
+                    Kind::Heading1 => 30.0f64,
+                    Kind::Heading2 => 24.0,
+                    _ => 20.0,
+                };
+                let block_length = block
+                    .spans
+                    .iter()
+                    .map(|span| span.text.encode_utf16().count())
+                    .sum::<usize>();
+                let attributed_length = block_length + usize::from(block_index + 1 < count);
+                let base_font: *mut AnyObject = msg_send![class!(NSFont),systemFontOfSize:size];
+                let paragraph_style: *mut AnyObject =
+                    msg_send![class!(NSMutableParagraphStyle), new];
+                let attributes: *mut AnyObject = msg_send![class!(NSMutableDictionary), new];
+                let _: () = msg_send![attributes,setObject:base_font,forKey:&*font_key];
+                let _: () = msg_send![attributes,setObject:paragraph_style,forKey:&*paragraph_key];
+                let _: () = msg_send![storage,setAttributes:attributes,range:NSRange::new(start,attributed_length)];
+                if block_index + 1 == count {
+                    let _: () = msg_send![editor,setTypingAttributes:attributes];
+                }
+                let _: () = msg_send![attributes, release];
+                let _: () = msg_send![paragraph_style, release];
+                for span in block.spans {
+                    let length = span.text.encode_utf16().count();
+                    let mut font: *mut AnyObject = msg_send![class!(NSFont),systemFontOfSize:size];
+                    let traits = usize::from(span.marks.bold) * 2 + usize::from(span.marks.italic);
+                    if traits != 0 {
+                        font = msg_send![manager,convertFont:font, toHaveTrait:traits];
+                    }
+                    let _: () = msg_send![storage,addAttribute:&*font_key, value:font, range:NSRange::new(offset,length)];
+                    offset += length;
+                }
+                if matches!(block.kind, Kind::Bullet | Kind::Numbered) {
+                    let list: *mut AnyObject = msg_send![class!(NSTextList), alloc];
+                    let marker = NSString::from_str(if block.kind == Kind::Bullet {
+                        "{disc}"
+                    } else {
+                        "{decimal}."
+                    });
+                    let list: *mut AnyObject =
+                        msg_send![list,initWithMarkerFormat:&*marker, options:0usize];
+                    let array: *mut AnyObject = msg_send![class!(NSArray),arrayWithObject:list];
+                    let style: *mut AnyObject = msg_send![class!(NSMutableParagraphStyle), new];
+                    let _: () = msg_send![style,setTextLists:array];
+                    let _: () = msg_send![storage,addAttribute:&*paragraph_key, value:style, range:NSRange::new(start,attributed_length)];
+                    if block_index + 1 == count {
+                        let typing: *mut AnyObject = msg_send![editor, typingAttributes];
+                        let mutable: *mut AnyObject = msg_send![typing, mutableCopy];
+                        let _: () = msg_send![mutable,setObject:style,forKey:&*paragraph_key];
+                        let _: () = msg_send![editor,setTypingAttributes:mutable];
+                        let _: () = msg_send![mutable, release];
+                    }
+                    let _: () = msg_send![style, release];
+                    let _: () = msg_send![list, release];
+                }
+                offset += 1;
+            }
+            let foreground: *mut AnyObject =
+                msg_send![class!(NSColor), colorWithCalibratedWhite: 0.95f64, alpha: 1.0f64];
+            let _: () = msg_send![editor, setTextColor: foreground];
+            let undo: *mut AnyObject = msg_send![editor, undoManager];
+            if !undo.is_null() {
+                let _: () = msg_send![undo, removeAllActions];
+            }
+        }
+        self.observer.ivars().set(false);
+        Ok(())
+    }
+    pub fn document(&self) -> Result<Document, String> {
+        let editor = &*self.editor;
+        // SAFETY: effective attribute ranges come from this retained text storage.
+        unsafe {
+            let value: *mut NSString = msg_send![editor, string];
+            let storage: *mut AnyObject = msg_send![editor, textStorage];
+            let length: usize = msg_send![storage, length];
+            let key = NSString::from_str("NSFont");
+            let mut runs = Vec::new();
+            let mut index = 0;
+            while index < length {
+                let mut range = NSRange::new(0, 0);
+                let font: *mut AnyObject =
+                    msg_send![storage,attribute:&*key, atIndex:index, effectiveRange:&mut range];
+                if range.length == 0 {
+                    break;
+                }
+                let substring: *mut NSString = msg_send![value,substringWithRange:range];
+                let size: f64 = if font.is_null() {
+                    20.0
+                } else {
+                    msg_send![font, pointSize]
+                };
+                let manager: *mut AnyObject = msg_send![class!(NSFontManager), sharedFontManager];
+                let traits: usize = if font.is_null() {
+                    0
+                } else {
+                    msg_send![manager,traitsOfFont:font]
+                };
+                runs.push(serde_json::json!({"text":(*substring).to_string(),"size":size,"bold":traits&2!=0,"italic":traits&1!=0}));
+                index = range.location + range.length;
+            }
+            let mut blocks = BlockDocument::from_spans(runs.iter().map(|run| Span {
+                text: run["text"].as_str().unwrap_or("").into(),
+                marks: Marks {
+                    bold: run["bold"].as_bool().unwrap_or(false),
+                    italic: run["italic"].as_bool().unwrap_or(false),
+                },
+            }));
+            let paragraph_key = NSString::from_str("NSParagraphStyle");
+            let mut offset = 0;
+            for block in &mut blocks.blocks {
+                {
+                    let mut effective = NSRange::new(0, 0);
+                    let typing: *mut AnyObject = msg_send![editor, typingAttributes];
+                    let font: *mut AnyObject = if offset < length {
+                        msg_send![storage,attribute:&*key, atIndex:offset, effectiveRange:&mut effective]
+                    } else {
+                        msg_send![typing,objectForKey:&*key]
+                    };
+                    let size: f64 = if font.is_null() {
+                        20.0
+                    } else {
+                        msg_send![font, pointSize]
+                    };
+                    block.kind = if size >= 29.0 {
+                        Kind::Heading1
+                    } else if size >= 23.0 {
+                        Kind::Heading2
+                    } else {
+                        Kind::Paragraph
+                    };
+                    let style: *mut AnyObject = if offset < length {
+                        msg_send![storage,attribute:&*paragraph_key, atIndex:offset, effectiveRange:&mut effective]
+                    } else {
+                        msg_send![typing,objectForKey:&*paragraph_key]
+                    };
+                    if !style.is_null() {
+                        let lists: *mut AnyObject = msg_send![style, textLists];
+                        let count: usize = msg_send![lists, count];
+                        if count > 0 {
+                            let list: *mut AnyObject = msg_send![lists,objectAtIndex:0usize];
+                            let format: *mut NSString = msg_send![list, markerFormat];
+                            block.kind = if (*format).to_string().contains("decimal") {
+                                Kind::Numbered
+                            } else {
+                                Kind::Bullet
+                            };
+                        }
+                    }
+                }
+                offset += block
+                    .spans
+                    .iter()
+                    .map(|s| s.text.encode_utf16().count())
+                    .sum::<usize>()
+                    + 1;
+            }
+            Document::from_editor(&blocks)
+        }
+    }
+}
+impl Drop for RichTextView {
+    fn drop(&mut self) {
+        // SAFETY: the main-thread marker prevents moving this owner to a worker.
+        // Detach before releasing so the parent cannot retain a stale editor.
+        unsafe {
+            let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+            let _: () = msg_send![center, removeObserver: &*self.observer];
+            let _: () = msg_send![&*self.scroll, removeFromSuperview];
+        }
+    }
+}
