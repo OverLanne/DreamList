@@ -1,6 +1,8 @@
 //! Visual geometry probe using an original procedural fixture, no user media.
 use dreamlist::ui::motion::Transition;
-use iced::widget::{button, column, container, float, image, mouse_area, row, stack, text};
+use iced::widget::{
+    button, column, container, float, image, mouse_area, row, scrollable, stack, text,
+};
 use iced::{Background, Border, Color, Element, Fill, Subscription, Task, Theme};
 use std::time::Instant;
 fn main() -> iced::Result {
@@ -23,10 +25,12 @@ fn main() -> iced::Result {
             },
         ))
         .subscription(Cards::subscription)
-        .window_size((1000., 720.))
+        .window_size((1280., 850.))
         .run()
 }
 struct Cards {
+    window_size: iced::Size,
+    height: Transition,
     hover: Option<usize>,
     focus: Option<usize>,
     outer: [Transition; 4],
@@ -58,6 +62,12 @@ impl Default for Cards {
         #[cfg(not(target_os = "macos"))]
         let system_reduce = false;
         Self {
+            window_size: iced::Size::new(1280., 850.),
+            height: {
+                let mut height = Transition::default();
+                height.target(500., 0., true);
+                height
+            },
             hover: None,
             focus: None,
             outer: Default::default(),
@@ -72,6 +82,7 @@ impl Default for Cards {
 }
 #[derive(Debug, Clone)]
 enum Message {
+    Resize(iced::Size),
     Hover(usize),
     Leave(usize),
     Tick(Instant),
@@ -85,8 +96,10 @@ impl Cards {
             .outer
             .iter()
             .chain(self.inner.iter())
+            .chain(std::iter::once(&self.height))
             .any(Transition::active);
         match message {
+            Message::Resize(size) => self.window_size = size,
             Message::Hover(i) => self.hover = Some(i),
             Message::Leave(i) => {
                 if self.hover == Some(i) {
@@ -132,12 +145,22 @@ impl Cards {
                     .map(|last| now.duration_since(last).as_secs_f32())
                     .unwrap_or(0.);
                 self.last = Some(now);
+                self.height.tick(dt);
                 for animation in self.outer.iter_mut().chain(self.inner.iter_mut()) {
                     animation.tick(dt);
                 }
             }
         }
         let reduce = self.reduce || self.system_reduce;
+        self.height.target(
+            dreamlist::ui::card_layout::Density::for_window(
+                self.window_size.width,
+                self.window_size.height,
+            )
+            .card_height(200.),
+            0.3,
+            reduce,
+        );
         for i in 0..4 {
             let target = if self.hover == Some(i) || self.focus == Some(i) {
                 1.
@@ -158,6 +181,7 @@ impl Cards {
                 .outer
                 .iter()
                 .chain(self.inner.iter())
+                .chain(std::iter::once(&self.height))
                 .any(Transition::active)
             {
                 iced::window::frames().map(Message::Tick)
@@ -165,9 +189,15 @@ impl Cards {
                 Subscription::none()
             },
             iced::keyboard::listen().map(Message::Key),
+            iced::window::resize_events().map(|(_, size)| Message::Resize(size)),
         ])
     }
     fn view(&self) -> Element<'_, Message> {
+        let density = dreamlist::ui::card_layout::Density::for_window(
+            self.window_size.width,
+            self.window_size.height,
+        );
+        let card_height = self.height.value();
         let mut cards = row![].spacing(16);
         let reduce = self.reduce || self.system_reduce;
         for i in 0..4 {
@@ -175,13 +205,14 @@ impl Cards {
             let inner = self.inner[i].value();
             let focused = self.focus == Some(i);
             let cover = image(self.cover.clone())
+                .content_fit(iced::ContentFit::Cover)
                 .width(200)
-                .height(500)
+                .height(card_height)
                 .border_radius(12)
                 .scale(if reduce { 1. } else { 1. + 0.1 * inner });
             let shade = container(iced::widget::Space::new())
                 .width(200)
-                .height(500)
+                .height(card_height)
                 .style(move |_| container::Style {
                     background: Some(Background::Gradient(
                         iced::gradient::Linear::new(iced::Radians(std::f32::consts::PI))
@@ -218,7 +249,7 @@ impl Cards {
                 .spacing(12),
             )
             .width(200)
-            .height(500)
+            .height(card_height)
             .padding(12)
             .style(move |_| container::Style {
                 border: Border {
@@ -241,24 +272,31 @@ impl Cards {
                     .on_press(Message::Open(i)),
             );
         }
-        container(
-            column![
-                row![
-                    text("Карточки · геометрия 2:5").size(30),
-                    button(if reduce {
-                        "Движение уменьшено"
-                    } else {
-                        "Уменьшить движение"
-                    })
-                    .on_press(Message::Reduce)
+        scrollable(
+            container(
+                column![
+                    row![
+                        text(if density == dreamlist::ui::card_layout::Density::Compact {
+                            "Карточки · компактные"
+                        } else {
+                            "Карточки · геометрия 2:5"
+                        })
+                        .size(30),
+                        button(if reduce {
+                            "Движение уменьшено"
+                        } else {
+                            "Уменьшить движение"
+                        })
+                        .on_press(Message::Reduce)
+                    ]
+                    .spacing(24),
+                    cards.wrap(),
+                    text(&self.status).size(14)
                 ]
                 .spacing(24),
-                cards,
-                text(&self.status).size(14)
-            ]
-            .spacing(24),
+            )
+            .padding(24),
         )
-        .padding(32)
         .into()
     }
 }

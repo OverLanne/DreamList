@@ -66,6 +66,20 @@ mod tests {
         assert!(!t.active());
     }
     #[test]
+    fn card_height_resize_reverses_without_jump() {
+        let mut height = Transition::default();
+        height.target(500., 0., true);
+        height.target(320., 0.3, false);
+        height.tick(0.1);
+        let visible = height.value();
+        assert!(visible > 320. && visible < 500.);
+        height.target(500., 0.3, false);
+        assert_eq!(height.value(), visible);
+        height.tick(0.3);
+        assert_eq!(height.value(), 500.);
+        assert!(!height.active());
+    }
+    #[test]
     fn reduced_motion_snaps() {
         let mut t = Transition::default();
         t.target(1., 0.5, true);
