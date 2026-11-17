@@ -40,6 +40,9 @@ enum Focus {
     Description,
     Date,
     Details,
+    LinkDirection(bool),
+    Related(CardId),
+    LinkBack,
     Membership(TabId),
     Tag(TagId),
     TagInput,
@@ -87,6 +90,9 @@ pub enum Message {
     NoteAction(iced::widget::text_editor::Action),
     Date(String),
     ToggleDetails,
+    LinkDirection(bool),
+    Related(CardId),
+    LinkBack,
     ToggleTab(TabId),
     ToggleTag(TagId),
     TagInput(String),
@@ -132,6 +138,8 @@ pub struct Shell {
     pending_tags: Vec<Tag>,
     tag_input: String,
     details_open: bool,
+    incoming_links: bool,
+    link_history: Vec<CardId>,
     original_reduce: bool,
     tab: usize,
     error: String,
@@ -211,6 +219,8 @@ impl Shell {
             pending_tags: vec![],
             tag_input: String::new(),
             details_open: false,
+            incoming_links: false,
+            link_history: vec![],
             original_reduce: false,
             tab: 0,
             error: String::new(),
@@ -347,16 +357,31 @@ impl Shell {
                     targets
                 }
                 _ => {
+                    let mut targets = vec![Focus::Close, Focus::Description, Focus::Edit];
                     if self.size.width < 1180. {
-                        vec![
-                            Focus::Close,
-                            Focus::Description,
-                            Focus::Details,
-                            Focus::Edit,
-                        ]
-                    } else {
-                        vec![Focus::Close, Focus::Description, Focus::Edit]
+                        targets.push(Focus::Details);
                     }
+                    if self.size.width >= 1180. || self.details_open {
+                        targets.extend([Focus::LinkDirection(false), Focus::LinkDirection(true)]);
+                        if let Overlay::Card(id) = overlay {
+                            for card in &self.cards {
+                                let linked = if self.incoming_links {
+                                    card.manifest.outgoing.contains(&id)
+                                } else {
+                                    self.cards.iter().find(|c| c.manifest.id == id).is_some_and(
+                                        |c| c.manifest.outgoing.contains(&card.manifest.id),
+                                    )
+                                };
+                                if linked {
+                                    targets.push(Focus::Related(card.manifest.id));
+                                }
+                            }
+                        }
+                        if !self.link_history.is_empty() {
+                            targets.push(Focus::LinkBack);
+                        }
+                    }
+                    targets
                 }
             };
         }
@@ -412,6 +437,9 @@ impl Shell {
             Some(Focus::Close) if self.nav.dialog.is_some() => Message::Dismiss,
             Some(Focus::Close) => Message::Navigate(Intent::Close),
             Some(Focus::Details) => Message::ToggleDetails,
+            Some(Focus::LinkDirection(incoming)) => Message::LinkDirection(incoming),
+            Some(Focus::Related(id)) => Message::Related(id),
+            Some(Focus::LinkBack) => Message::LinkBack,
             Some(Focus::Membership(id)) => Message::ToggleTab(id),
             Some(Focus::Tag(id)) => Message::ToggleTag(id),
             Some(Focus::AddTag) => Message::AddTag,
@@ -1083,6 +1111,29 @@ impl Shell {
                 }
             }
             Message::ToggleDetails => self.details_open = !self.details_open,
+            Message::LinkDirection(incoming) => self.incoming_links = incoming,
+            Message::Related(id) => {
+                if self.editing
+                    || self.nav.saving
+                    || !self.cards.iter().any(|c| c.manifest.id == id)
+                {
+                    return Task::none();
+                }
+                if let Some(Overlay::Card(current)) = self.nav.overlay {
+                    self.link_history.push(current);
+                    return self
+                        .update_inner(Message::Navigate(Intent::Open(Overlay::Card(id))), true);
+                }
+            }
+            Message::LinkBack => {
+                if self.editing || self.nav.saving {
+                    return Task::none();
+                }
+                if let Some(id) = self.link_history.pop() {
+                    return self
+                        .update_inner(Message::Navigate(Intent::Open(Overlay::Card(id))), true);
+                }
+            }
             Message::ToggleTab(id) => {
                 if self.editing && !self.nav.saving {
                     if self.memberships.contains(&id) {
@@ -1239,6 +1290,7 @@ impl Shell {
             self.editing = false;
             match self.nav.overlay {
                 Some(Overlay::Settings) => {
+                    self.link_history.clear();
                     self.original_reduce = self.reduce;
                     self.focus = Some(Focus::Reduce);
                 }
@@ -1254,6 +1306,7 @@ impl Shell {
                     self.focus = Some(Focus::Edit);
                 }
                 Some(Overlay::NewCard) => {
+                    self.link_history.clear();
                     self.title.clear();
                     self.note.clear();
                     self.description = Document::default();
@@ -1272,6 +1325,7 @@ impl Shell {
                     self.focus = Some(Focus::Description);
                 }
                 None => {
+                    self.link_history.clear();
                     self.focus = self.return_focus.take();
                     task = Task::batch([task, self.measure_positions(true)]);
                 }
@@ -2018,30 +2072,79 @@ impl Shell {
                 })
                 .size(14),
             );
-            side = side.push(text("Связи").size(18)).push(
-                text(match overlay {
-                    Overlay::Card(id) => {
-                        let outgoing = self
-                            .cards
-                            .iter()
-                            .find(|c| c.manifest.id == id)
-                            .map_or(0, |c| c.manifest.outgoing.len());
-                        let incoming = self
-                            .cards
-                            .iter()
-                            .filter(|c| c.manifest.outgoing.contains(&id))
-                            .count();
-                        if outgoing + incoming == 0 {
-                            "Связей пока нет".into()
-                        } else {
-                            format!("Из этой карточки: {outgoing} · На эту карточку: {incoming}")
+            if let Overlay::Card(id) = overlay {
+                let outgoing = self
+                    .cards
+                    .iter()
+                    .find(|c| c.manifest.id == id)
+                    .map(|c| c.manifest.outgoing.clone())
+                    .unwrap_or_default();
+                let incoming: Vec<_> = self
+                    .cards
+                    .iter()
+                    .filter(|c| c.manifest.outgoing.contains(&id))
+                    .map(|c| c.manifest.id)
+                    .collect();
+                side = side.push(text("Связи").size(18));
+                for (is_incoming, label, count) in [
+                    (false, "Из этой карточки", outgoing.len()),
+                    (true, "На эту карточку", incoming.len()),
+                ] {
+                    side = side.push(self.action(
+                        label,
+                        Focus::LinkDirection(is_incoming),
+                        Message::LinkDirection(is_incoming),
+                        self.incoming_links == is_incoming,
+                    ));
+                    side = side.push(text(count.to_string()).size(12).color(tokens::MUTED));
+                }
+                let links = if self.incoming_links {
+                    incoming
+                } else {
+                    outgoing
+                };
+                if links.is_empty() {
+                    side = side.push(text("Связей пока нет").size(14).color(tokens::MUTED));
+                }
+                for linked in links {
+                    if let Some(card) = self.cards.iter().find(|c| c.manifest.id == linked) {
+                        let mut caption = column![
+                            text(format!(
+                                "№{} · {}",
+                                card.manifest.number.get(),
+                                card.manifest.dream_at.format("%d.%m.%Y %H:%M")
+                            ))
+                            .size(12)
+                        ]
+                        .spacing(4);
+                        if let Some(title) = &card.manifest.title {
+                            caption = caption.push(text(title).size(14));
                         }
+                        let focused = self.focus == Some(Focus::Related(linked));
+                        side = side.push(
+                            button(caption)
+                                .padding(10)
+                                .width(Fill)
+                                .on_press(Message::Related(linked))
+                                .style(move |_, status| tokens::control(status, false, focused)),
+                        );
+                    } else {
+                        side = side.push(
+                            text("Связанная карточка недоступна")
+                                .size(13)
+                                .color(tokens::MUTED),
+                        );
                     }
-                    _ => "Связей пока нет".into(),
-                })
-                .size(14)
-                .color(tokens::MUTED),
-            );
+                }
+                if !self.link_history.is_empty() {
+                    side = side.push(self.action(
+                        "Вернуться к предыдущей карточке",
+                        Focus::LinkBack,
+                        Message::LinkBack,
+                        false,
+                    ));
+                }
+            }
         }
         let side: Element<'_, Message> = container(scrollable(side))
             .padding(16)
@@ -2201,6 +2304,34 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn related_navigation_opens_view_and_returns_without_losing_list_context() {
+        let mut shell = Shell::with_demo(true);
+        let a = shell.cards[0].manifest.id;
+        let b = shell.cards[1].manifest.id;
+        shell.cards[0].manifest.outgoing = vec![b];
+        shell.cards[1].manifest.outgoing.clear();
+        shell.nav.page = Page::List;
+        shell.nav.list.search = "preserve search".into();
+        shell.nav.list.scroll_y = 320.;
+        let _ = shell.update(Message::Navigate(Intent::Open(Overlay::Card(a))));
+        let _ = shell.update(Message::Related(b));
+        assert_eq!(shell.nav.overlay, Some(Overlay::Card(b)));
+        assert!(!shell.editing);
+        assert_eq!(shell.link_history, vec![a]);
+        assert!(shell.cards[1].manifest.outgoing.is_empty());
+        let _ = shell.update(Message::LinkDirection(true));
+        assert!(shell.incoming_links);
+        let _ = shell.update(Message::LinkBack);
+        assert_eq!(shell.nav.overlay, Some(Overlay::Card(a)));
+        assert!(shell.link_history.is_empty());
+        assert_eq!(shell.nav.list.search, "preserve search");
+        assert_eq!(shell.nav.list.scroll_y, 320.);
+        let _ = shell.update(Message::Edit);
+        let _ = shell.update(Message::Related(b));
+        assert_eq!(shell.nav.overlay, Some(Overlay::Card(a)));
+        assert!(shell.editing);
+    }
     #[test]
     fn persisted_snapshot_replaces_staged_metadata_before_view() {
         let mut shell = Shell::with_demo(true);
