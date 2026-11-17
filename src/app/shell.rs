@@ -485,6 +485,18 @@ impl Shell {
             !self.title.trim().is_empty()
                 || !self.note.trim().is_empty()
                 || !self.description.plain().trim().is_empty()
+                || self.date_input != super::card_fields::display_date(self.original_date)
+                || !self.selected_tags.is_empty()
+                || self
+                    .memberships
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::HashSet<_>>()
+                    != if self.nav.page == Page::List {
+                        self.nav.list.tab.into_iter().collect()
+                    } else {
+                        std::collections::HashSet::new()
+                    }
         };
     }
     fn save_card(&mut self) -> Task<Message> {
@@ -2081,6 +2093,22 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn metadata_only_new_draft_requires_leave_confirmation() {
+        let mut shell = Shell::with_demo(true);
+        let _ = shell.update(Message::Navigate(Intent::Open(Overlay::NewCard)));
+        assert!(!shell.nav.dirty);
+        let tab = shell.tabs[0].id;
+        let _ = shell.update(Message::ToggleTab(tab));
+        assert!(shell.nav.dirty);
+        let _ = shell.update(Message::ToggleTab(tab));
+        assert!(!shell.nav.dirty);
+        let _ = shell.update(Message::Date("invalid".into()));
+        assert!(shell.nav.dirty);
+        let _ = shell.update(Message::Navigate(Intent::Close));
+        assert_eq!(shell.nav.dialog, Some(Dialog::ConfirmLeave));
+        assert_eq!(shell.nav.overlay, Some(Overlay::NewCard));
+    }
     #[test]
     fn cancel_restores_all_sidebar_fields_without_changing_saved_card() {
         let mut shell = Shell::with_demo(true);
