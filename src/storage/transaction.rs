@@ -154,9 +154,15 @@ fn validate_destination(path: &str) -> Result<()> {
 pub struct CommitOutcome {
     pub cleanup_pending: bool,
 }
-pub fn commit(
+pub fn commit(root: &Path, files: Vec<WriteFile>, hook: impl FnMut(&str)) -> Result<CommitOutcome> {
+    commit_checked(root, files, &std::collections::HashMap::new(), hook)
+}
+/// Compare loaded fingerprints again at backup time, closing the gap between
+/// editor validation and transaction preparation.
+pub fn commit_checked(
     root: &Path,
     files: Vec<WriteFile>,
+    expected: &std::collections::HashMap<String, Option<String>>,
     mut hook: impl FnMut(&str),
 ) -> Result<CommitOutcome> {
     if files.is_empty() {
@@ -187,6 +193,11 @@ pub fn commit(
         }
         let target = checked_path(root, &file.path)?;
         let old = optional_read(&target)?;
+        if let Some(fingerprint) = expected.get(&file.path)
+            && old.as_ref().map(|bytes| hash(bytes)) != *fingerprint
+        {
+            return Err(invalid("Файл изменился после загрузки карточки"));
+        }
         if let Some(bytes) = &old {
             write_new(&folder.join(format!("old-{index}")), bytes)?;
         }

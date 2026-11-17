@@ -1,7 +1,10 @@
+// Serialize fork-based probes: child processes briefly inherit open lock descriptors before exec.
+static PROCESS_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 use dreamlist::storage::library::Library;
 use std::fs;
 #[test]
 fn creation_defaults_persist_and_os_lock_is_released() {
+    let _process_test = PROCESS_TEST.lock().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("Сны 🌙 с пробелами");
     let library = Library::create(&root).unwrap();
@@ -22,6 +25,7 @@ fn creation_defaults_persist_and_os_lock_is_released() {
 }
 #[test]
 fn opening_never_recreates_missing_or_unknown_catalog() {
+    let _process_test = PROCESS_TEST.lock().unwrap();
     let temp = tempfile::tempdir().unwrap();
     drop(Library::create(temp.path()).unwrap());
     let path = temp.path().join(".dreamlist/catalog.json");
@@ -38,6 +42,7 @@ fn opening_never_recreates_missing_or_unknown_catalog() {
 }
 #[test]
 fn unrelated_directory_and_service_symlink_are_rejected() {
+    let _process_test = PROCESS_TEST.lock().unwrap();
     use std::os::unix::fs::symlink;
     let temp = tempfile::tempdir().unwrap();
     assert!(Library::open(temp.path()).is_err());
@@ -90,6 +95,7 @@ fn library_worker() {
 }
 #[test]
 fn process_lock_and_recovery_precede_published_catalog() {
+    let _process_test = PROCESS_TEST.lock().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let library = Library::create(temp.path()).unwrap();
     let original = library.catalog().clone();

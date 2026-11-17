@@ -1,3 +1,5 @@
+// Serialize fork-based probes: child processes briefly inherit open lock descriptors before exec.
+static PROCESS_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 use dreamlist::storage::library::Library;
 use std::{
     fs,
@@ -5,6 +7,7 @@ use std::{
 };
 #[test]
 fn reserved_numbers_survive_reopen_and_loss_of_one_counter() {
+    let _process_test = PROCESS_TEST.lock().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let mut library = Library::create(temp.path()).unwrap();
     assert_eq!(library.reserve_number().unwrap().get(), 1);
@@ -26,6 +29,7 @@ fn reserved_numbers_survive_reopen_and_loss_of_one_counter() {
 }
 #[test]
 fn trash_numbers_raise_the_bound_and_cannot_be_reused_after_purge() {
+    let _process_test = PROCESS_TEST.lock().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let mut library = Library::create(temp.path()).unwrap();
     let id = "10000000-0000-4000-8000-000000000001";
@@ -64,6 +68,7 @@ fn numbering_worker() {
 }
 #[test]
 fn reservation_crash_recovery_keeps_committed_numbers_consumed() {
+    let _process_test = PROCESS_TEST.lock().unwrap();
     for point in [
         "prepared",
         "apply.0",
@@ -95,6 +100,7 @@ fn reservation_crash_recovery_keeps_committed_numbers_consumed() {
 }
 #[test]
 fn malformed_reservation_history_is_not_discarded() {
+    let _process_test = PROCESS_TEST.lock().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let mut library = Library::create(temp.path()).unwrap();
     let path = temp.path().join(".dreamlist/reservations.json");

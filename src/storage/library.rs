@@ -14,7 +14,7 @@ pub struct Library {
     // Ownership keeps the OS lock alive; a stale pathname alone never locks it.
     _lock: File,
     pub(super) manifest: LibraryManifest,
-    catalog: Catalog,
+    pub(super) catalog: Catalog,
 }
 impl Library {
     /// Initialize only an empty directory; never replace an existing library.
