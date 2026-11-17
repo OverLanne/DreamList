@@ -49,6 +49,7 @@
 | cc | 1.11.2 | MIT OR Apache-2.0 |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 |
 | cfg_aliases | 0.2.2 | MIT |
+| chrono | 0.4.45 | MIT OR Apache-2.0 |
 | clipboard-win | 5.4.3 | BSL-1.0 |
 | clipboard_macos | 0.1.1 | Apache-2.0 |
 | clipboard_wayland | 0.2.2 | Apache-2.0 |
@@ -129,6 +130,8 @@
 | hermit-abi | 0.5.3 | MIT OR Apache-2.0 |
 | hex | 0.4.3 | MIT OR Apache-2.0 |
 | hexf-parse | 0.2.1 | CC0-1.0 |
+| iana-time-zone | 0.1.65 | MIT OR Apache-2.0 |
+| iana-time-zone-haiku | 0.1.2 | MIT OR Apache-2.0 |
 | iced | 0.14.0 | MIT |
 | iced_core | 0.14.0 | MIT |
 | iced_debug | 0.14.0 | MIT |
@@ -309,8 +312,10 @@
 | ttf-parser | 0.25.1 | MIT OR Apache-2.0 |
 | uds_windows | 1.2.1 | MIT |
 | unicode-bidi | 0.3.18 | MIT OR Apache-2.0 |
+| unicode-casefold | 0.2.0 | MIT/Apache-2.0 |
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | unicode-linebreak | 0.1.5 | Apache-2.0 |
+| unicode-normalization | 0.1.26 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | unicode-script | 0.5.9 | MIT OR Apache-2.0 |
 | unicode-segmentation | 1.13.3 | MIT OR Apache-2.0 |
 | unicode-width | 0.2.3 | MIT OR Apache-2.0 |

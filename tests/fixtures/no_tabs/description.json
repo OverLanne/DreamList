@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "blocks": [
+    {
+      "type": "paragraph",
+      "spans": [
+        {
+          "text": "Сон 🌙",
+          "marks": {
+            "bold": false,
+            "italic": false
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,196 @@
+{
+  "version": 1,
+  "id": "10000000-0000-4000-8000-000000000001",
+  "number": 1,
+  "revision": 1,
+  "title": null,
+  "dream_at": "2026-11-17T00:30:00+03:00",
+  "created_at": "2026-11-16T21:30:00Z",
+  "updated_at": "2026-11-16T21:30:00Z",
+  "tags": [],
+  "tabs": [],
+  "outgoing": [],
+  "media": [
+    {
+      "id": "20000000-0000-4000-8000-000000000001",
+      "path": "media/20000000-0000-4000-8000-000000000001.png",
+      "original_name": "Луна 1.png",
+      "kind": "photo",
+      "width": 100,
+      "height": 100,
+      "duration_ms": null
+    },
+    {
+      "id": "20000000-0000-4000-8000-000000000002",
+      "path": "media/20000000-0000-4000-8000-000000000002.png",
+      "original_name": "Луна 2.png",
+      "kind": "photo",
+      "width": 100,
+      "height": 100,
+      "duration_ms": null
+    },
+    {
+      "id": "20000000-0000-4000-8000-000000000003",
+      "path": "media/20000000-0000-4000-8000-000000000003.png",
+      "original_name": "Луна 3.png",
+      "kind": "photo",
+      "width": 100,
+      "height": 100,
+      "duration_ms": null
+    },
+    {
+      "id": "20000000-0000-4000-8000-000000000004",
+      "path": "media/20000000-0000-4000-8000-000000000004.png",
+      "original_name": "Луна 4.png",
+      "kind": "photo",
+      "width": 100,
+      "height": 100,
+      "duration_ms": null
+    },
+    {
+      "id": "20000000-0000-4000-8000-000000000005",
+      "path": "media/20000000-0000-4000-8000-000000000005.png",
+      "original_name": "Луна 5.png",
+      "kind": "photo",
+      "width": 100,
+      "height": 100,
+      "duration_ms": null
+    },
+    {
+      "id": "20000000-0000-4000-8000-000000000006",
+      "path": "media/20000000-0000-4000-8000-000000000006.png",
+      "original_name": "Луна 6.png",
+      "kind": "photo",
+      "width": 100,
+      "height": 100,
+      "duration_ms": null
+    },
+    {
+      "id": "20000000-0000-4000-8000-000000000007",
+      "path": "media/20000000-0000-4000-8000-000000000007.png",
+      "original_name": "Луна 7.png",
+      "kind": "photo",
+      "width": 100,
+      "height": 100,
+      "duration_ms": null
+    },
+    {
+      "id": "20000000-0000-4000-8000-000000000008",
+      "path": "media/20000000-0000-4000-8000-000000000008.png",
+      "original_name": "Луна 8.png",
+      "kind": "photo",
+      "width": 100,
+      "height": 100,
+      "duration_ms": null
+    },
+    {
+      "id": "20000000-0000-4000-8000-000000000009",
+      "path": "media/20000000-0000-4000-8000-000000000009.png",
+      "original_name": "Луна 9.png",
+      "kind": "photo",
+      "width": 100,
+      "height": 100,
+      "duration_ms": null
+    },
+    {
+      "id": "20000000-0000-4000-8000-000000000010",
+      "path": "media/20000000-0000-4000-8000-000000000010.png",
+      "original_name": "Луна 10.png",
+      "kind": "photo",
+      "width": 100,
+      "height": 100,
+      "duration_ms": null
+    },
+    {
+      "id": "20000000-0000-4000-8000-000000000011",
+      "path": "media/20000000-0000-4000-8000-000000000011.png",
+      "original_name": "Луна 11.png",
+      "kind": "photo",
+      "width": 100,
+      "height": 100,
+      "duration_ms": null
+    },
+    {
+      "id": "20000000-0000-4000-8000-000000000012",
+      "path": "media/20000000-0000-4000-8000-000000000012.png",
+      "original_name": "Луна 12.png",
+      "kind": "photo",
+      "width": 100,
+      "height": 100,
+      "duration_ms": null
+    },
+    {
+      "id": "20000000-0000-4000-8000-000000000013",
+      "path": "media/20000000-0000-4000-8000-000000000013.png",
+      "original_name": "Луна 13.png",
+      "kind": "photo",
+      "width": 100,
+      "height": 100,
+      "duration_ms": null
+    },
+    {
+      "id": "20000000-0000-4000-8000-000000000014",
+      "path": "media/20000000-0000-4000-8000-000000000014.png",
+      "original_name": "Луна 14.png",
+      "kind": "photo",
+      "width": 100,
+      "height": 100,
+      "duration_ms": null
+    },
+    {
+      "id": "20000000-0000-4000-8000-000000000015",
+      "path": "media/20000000-0000-4000-8000-000000000015.png",
+      "original_name": "Луна 15.png",
+      "kind": "photo",
+      "width": 100,
+      "height": 100,
+      "duration_ms": null
+    },
+    {
+      "id": "20000000-0000-4000-8000-000000000016",
+      "path": "media/20000000-0000-4000-8000-000000000016.png",
+      "original_name": "Луна 16.png",
+      "kind": "photo",
+      "width": 100,
+      "height": 100,
+      "duration_ms": null
+    },
+    {
+      "id": "20000000-0000-4000-8000-000000000017",
+      "path": "media/20000000-0000-4000-8000-000000000017.png",
+      "original_name": "Луна 17.png",
+      "kind": "photo",
+      "width": 100,
+      "height": 100,
+      "duration_ms": null
+    },
+    {
+      "id": "20000000-0000-4000-8000-000000000018",
+      "path": "media/20000000-0000-4000-8000-000000000018.png",
+      "original_name": "Луна 18.png",
+      "kind": "photo",
+      "width": 100,
+      "height": 100,
+      "duration_ms": null
+    },
+    {
+      "id": "20000000-0000-4000-8000-000000000019",
+      "path": "media/20000000-0000-4000-8000-000000000019.png",
+      "original_name": "Луна 19.png",
+      "kind": "photo",
+      "width": 100,
+      "height": 100,
+      "duration_ms": null
+    },
+    {
+      "id": "20000000-0000-4000-8000-000000000020",
+      "path": "media/20000000-0000-4000-8000-000000000020.png",
+      "original_name": "Луна 20.png",
+      "kind": "photo",
+      "width": 100,
+      "height": 100,
+      "duration_ms": null
+    }
+  ],
+  "cover": "20000000-0000-4000-8000-000000000001"
+}
