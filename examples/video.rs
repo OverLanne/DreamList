@@ -55,7 +55,7 @@ mod probe {
                             if !PLAYER_VIEW.get().is_null() {return "Плеер уже открыт".into();}
 
                             if !std::path::Path::new(&path).is_file() {return "Файл не найден".into();}
-                            let frame=NSRect::new(NSPoint::new(24.,24.),NSSize::new(700.,380.));
+                            let frame=NSRect::new(NSPoint::new(24.,200.),NSSize::new(700.,380.));
                             let scroll:*mut AnyObject=msg_send![class!(NSScrollView),alloc];
                             let scroll:*mut AnyObject=msg_send![scroll,initWithFrame:frame];
                             let _:()=msg_send![scroll,setHasVerticalScroller:true];

@@ -6,12 +6,13 @@ mod probe {
     use objc2::{class, msg_send, runtime::AnyObject};
     use objc2_foundation::{NSPoint, NSRange, NSRect, NSSize, NSString};
     use raw_window_handle::RawWindowHandle;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
     #[link(name = "AppKit", kind = "framework")]
     unsafe extern "C" {}
 
     thread_local! {static EDITOR: Cell<*mut AnyObject> = const {Cell::new(std::ptr::null_mut())};}
+    thread_local! {static SNAPSHOT: RefCell<Option<String>> = const {RefCell::new(None)};}
     #[derive(Default)]
     pub struct Probe {
         status: String,
@@ -24,6 +25,7 @@ mod probe {
         Undo,
         Redo,
         Capture,
+        Restore,
         Heading(u8),
         Bullet,
         Numbered,
@@ -45,7 +47,7 @@ mod probe {
                             let RawWindowHandle::AppKit(handle)=handle.as_raw() else{return "Нужен AppKit".into()};
                             let parent=handle.ns_view.as_ptr().cast::<AnyObject>();
                             if !EDITOR.get().is_null() {return "Редактор уже открыт".into();}
-                            let frame=NSRect::new(NSPoint::new(24.,24.),NSSize::new(700.,380.));
+                            let frame=NSRect::new(NSPoint::new(24.,200.),NSSize::new(700.,380.));
                             let scroll:*mut AnyObject=msg_send![class!(NSScrollView),alloc];
                             let scroll:*mut AnyObject=msg_send![scroll,initWithFrame:frame];
                             let _:()=msg_send![scroll,setHasVerticalScroller:true];
@@ -70,10 +72,33 @@ mod probe {
                         }
                         let editor=EDITOR.get();
                         if editor.is_null(){return "Сначала открыть поле".into();}
-                        let nil=std::ptr::null_mut::<AnyObject>();
                         match message {
-                            Message::Bold=>{let _:()=msg_send![editor,toggleBoldface:nil];}
-                            Message::Italic=>{let _:()=msg_send![editor,toggleItalics:nil];}
+                            Message::Bold|Message::Italic=>{
+                                let selection:NSRange=msg_send![editor,selectedRange];
+                                if selection.length==0 {return "Выделите текст".into();}
+                                let storage:*mut AnyObject=msg_send![editor,textStorage];
+                                let key=NSString::from_str("NSFont");
+                                let manager:*mut AnyObject=msg_send![class!(NSFontManager),sharedFontManager];
+                                let trait_mask=if matches!(message,Message::Bold){2usize}else{1usize};
+                                let mut effective=NSRange::new(0,0);
+                                let first:*mut AnyObject=msg_send![storage,attribute:&*key, atIndex:selection.location, effectiveRange:&mut effective];
+                                let first_traits:usize=if first.is_null(){0}else{msg_send![manager,traitsOfFont:first]};
+                                let remove=first_traits&trait_mask!=0;
+                                let mut index=selection.location;
+                                let end=selection.location+selection.length;
+                                while index<end {
+                                    let mut effective=NSRange::new(0,0);
+                                    let mut font:*mut AnyObject=msg_send![storage,attribute:&*key, atIndex:index, effectiveRange:&mut effective];
+                                    if font.is_null(){font=msg_send![class!(NSFont),systemFontOfSize:20.0f64];}
+                                    let converted:*mut AnyObject=if remove {msg_send![manager,convertFont:font, toNotHaveTrait:trait_mask]}else{msg_send![manager,convertFont:font, toHaveTrait:trait_mask]};
+                                    let next=(effective.location+effective.length).min(end);
+                                    if next<=index {break;}
+                                    let range=NSRange::new(index,next-index);
+                                    let _:()=msg_send![storage,addAttribute:&*key, value:converted, range:range];
+                                    index=next;
+                                }
+                                let _:()=msg_send![editor,setNeedsDisplay:true];
+                            }
                             Message::Undo=>{let manager:*mut AnyObject=msg_send![editor,undoManager];let _:()=msg_send![manager,undo];}
                             Message::Redo=>{let manager:*mut AnyObject=msg_send![editor,undoManager];let _:()=msg_send![manager,redo];}
                             Message::Heading(level)=>{
@@ -92,6 +117,28 @@ mod probe {
                                 let _:()=msg_send![editor,setDefaultParagraphStyle:style];
                                 let _:()=msg_send![style,release];let _:()=msg_send![list,release];
                             }
+                            Message::Restore=>{
+                                let saved=SNAPSHOT.with(|s|s.borrow().clone());
+                                let Some(saved)=saved else {return "Сначала прочитайте JSON".into()};
+                                let Ok(runs)=serde_json::from_str::<Vec<serde_json::Value>>(&saved) else {return "Ошибка JSON".into()};
+                                let plain:String=runs.iter().filter_map(|r|r["text"].as_str()).collect();
+                                let value=NSString::from_str(&plain);
+                                let _:()=msg_send![editor,setString:&*value];
+                                let storage:*mut AnyObject=msg_send![editor,textStorage];
+                                let manager:*mut AnyObject=msg_send![class!(NSFontManager),sharedFontManager];
+                                let key=NSString::from_str("NSFont");
+                                let mut offset=0;
+                                for run in runs {
+                                    let value=run["text"].as_str().unwrap_or("");
+                                    let length=value.encode_utf16().count();
+                                    let mut font:*mut AnyObject=msg_send![class!(NSFont),systemFontOfSize:run["size"].as_f64().unwrap_or(20.0)];
+                                    let traits=usize::from(run["bold"].as_bool().unwrap_or(false))*2+usize::from(run["italic"].as_bool().unwrap_or(false));
+                                    if traits!=0 {font=msg_send![manager,convertFont:font, toHaveTrait:traits];}
+                                    let _:()=msg_send![storage,addAttribute:&*key, value:font, range:NSRange::new(offset,length)];
+                                    offset+=length;
+                                }
+                                return "JSON восстановлен в поле".into();
+                            }
                             Message::Capture=>{
                                 let value:*mut NSString=msg_send![editor,string];
                                 let storage:*mut AnyObject=msg_send![editor,textStorage];
@@ -109,7 +156,9 @@ mod probe {
                                     runs.push(serde_json::json!({"text":(*substring).to_string(),"size":size,"bold":traits&2!=0,"italic":traits&1!=0}));
                                     index=range.location+range.length;
                                 }
-                                return serde_json::to_string(&runs).unwrap_or_else(|e|e.to_string());
+                                let json=serde_json::to_string(&runs).unwrap_or_else(|e|e.to_string());
+                                SNAPSHOT.with(|s|*s.borrow_mut()=Some(json.clone()));
+                                return json;
                             }
                             _=>{}
                         }
@@ -132,6 +181,7 @@ mod probe {
                 ]
                 .spacing(8),
                 row![
+                    button("Восстановить JSON").on_press(Message::Restore),
                     button("Абзац").on_press(Message::Heading(0)),
                     button("H1").on_press(Message::Heading(1)),
                     button("H2").on_press(Message::Heading(2)),
@@ -148,7 +198,13 @@ mod probe {
     }
     pub fn run() -> iced::Result {
         iced::application(Probe::default, Probe::update, Probe::view)
-            .title("DreamList · AppKit rich text")
+            .title(|state: &Probe| {
+                if state.status.is_empty() {
+                    "DreamList · AppKit rich text".to_owned()
+                } else {
+                    format!("DreamList · {}", state.status)
+                }
+            })
             .theme(Theme::Dark)
             .window_size((850., 650.))
             .run()
