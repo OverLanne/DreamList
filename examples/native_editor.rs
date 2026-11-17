@@ -165,9 +165,23 @@ mod probe {
                                 let font_key=NSString::from_str("NSFont");
                                 let paragraph_key=NSString::from_str("NSParagraphStyle");
                                 let mut offset=0;
-                                for block in document.blocks {
+                                let total:usize=msg_send![storage,length];
+                                let empty_attributes:*mut AnyObject=msg_send![class!(NSDictionary),dictionary];
+                                let _:()=msg_send![storage,setAttributes:empty_attributes,range:NSRange::new(0,total)];
+                                let count=document.blocks.len();
+                                for (block_index,block) in document.blocks.into_iter().enumerate() {
                                     let start=offset;
                                     let size=match block.kind {Kind::Heading1=>30.0f64,Kind::Heading2=>24.0,_=>20.0};
+                                    let block_length=block.spans.iter().map(|span|span.text.encode_utf16().count()).sum::<usize>();
+                                    let attributed_length=block_length+usize::from(block_index+1<count);
+                                    let base_font:*mut AnyObject=msg_send![class!(NSFont),systemFontOfSize:size];
+                                    let paragraph_style:*mut AnyObject=msg_send![class!(NSMutableParagraphStyle),new];
+                                    let attributes:*mut AnyObject=msg_send![class!(NSMutableDictionary),new];
+                                    let _:()=msg_send![attributes,setObject:base_font,forKey:&*font_key];
+                                    let _:()=msg_send![attributes,setObject:paragraph_style,forKey:&*paragraph_key];
+                                    let _:()=msg_send![storage,setAttributes:attributes,range:NSRange::new(start,attributed_length)];
+                                    if block_index+1==count {let _:()=msg_send![editor,setTypingAttributes:attributes];}
+                                    let _:()=msg_send![attributes,release];let _:()=msg_send![paragraph_style,release];
                                     for span in block.spans {
                                         let length=span.text.encode_utf16().count();
                                         let mut font:*mut AnyObject=msg_send![class!(NSFont),systemFontOfSize:size];
@@ -176,18 +190,20 @@ mod probe {
                                         let _:()=msg_send![storage,addAttribute:&*font_key, value:font, range:NSRange::new(offset,length)];
                                         offset+=length;
                                     }
-                                    if matches!(block.kind,Kind::Bullet|Kind::Numbered) && offset>start {
+                                    if matches!(block.kind,Kind::Bullet|Kind::Numbered) {
                                         let list:*mut AnyObject=msg_send![class!(NSTextList),alloc];
                                         let marker=NSString::from_str(if block.kind==Kind::Bullet{"{disc}"}else{"{decimal}."});
                                         let list:*mut AnyObject=msg_send![list,initWithMarkerFormat:&*marker, options:0usize];
                                         let array:*mut AnyObject=msg_send![class!(NSArray),arrayWithObject:list];
                                         let style:*mut AnyObject=msg_send![class!(NSMutableParagraphStyle),new];
                                         let _:()=msg_send![style,setTextLists:array];
-                                        let _:()=msg_send![storage,addAttribute:&*paragraph_key, value:style, range:NSRange::new(start,offset-start)];
+                                        let _:()=msg_send![storage,addAttribute:&*paragraph_key, value:style, range:NSRange::new(start,attributed_length)];
+                                        if block_index+1==count {let typing:*mut AnyObject=msg_send![editor,typingAttributes];let mutable:*mut AnyObject=msg_send![typing,mutableCopy];let _:()=msg_send![mutable,setObject:style,forKey:&*paragraph_key];let _:()=msg_send![editor,setTypingAttributes:mutable];let _:()=msg_send![mutable,release];}
                                         let _:()=msg_send![style,release];let _:()=msg_send![list,release];
                                     }
                                     offset+=1;
                                 }
+                                let undo:*mut AnyObject=msg_send![editor,undoManager];let _:()=msg_send![undo,removeAllActions];
                                 return "JSON восстановлен в поле".into();
                             }
                             Message::Capture=>{
@@ -211,12 +227,13 @@ mod probe {
                                 let paragraph_key=NSString::from_str("NSParagraphStyle");
                                 let mut offset=0;
                                 for block in &mut blocks.blocks {
-                                    if offset<length {
+                                    {
                                         let mut effective=NSRange::new(0,0);
-                                        let font:*mut AnyObject=msg_send![storage,attribute:&*key, atIndex:offset, effectiveRange:&mut effective];
+                                        let typing:*mut AnyObject=msg_send![editor,typingAttributes];
+                                        let font:*mut AnyObject=if offset<length {msg_send![storage,attribute:&*key, atIndex:offset, effectiveRange:&mut effective]}else{msg_send![typing,objectForKey:&*key]};
                                         let size:f64=if font.is_null(){20.0}else{msg_send![font,pointSize]};
                                         block.kind=if size>=29.0 {Kind::Heading1}else if size>=23.0 {Kind::Heading2}else{Kind::Paragraph};
-                                        let style:*mut AnyObject=msg_send![storage,attribute:&*paragraph_key, atIndex:offset, effectiveRange:&mut effective];
+                                        let style:*mut AnyObject=if offset<length {msg_send![storage,attribute:&*paragraph_key, atIndex:offset, effectiveRange:&mut effective]}else{msg_send![typing,objectForKey:&*paragraph_key]};
                                         if !style.is_null(){
                                             let lists:*mut AnyObject=msg_send![style,textLists];
                                             let count:usize=msg_send![lists,count];
