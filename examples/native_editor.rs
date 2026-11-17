@@ -4,7 +4,7 @@ mod probe {
     use iced::widget::{button, column, row, text};
     use iced::{Element, Task, Theme, window};
     use objc2::{class, msg_send, runtime::AnyObject};
-    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+    use objc2_foundation::{NSPoint, NSRange, NSRect, NSSize, NSString};
     use raw_window_handle::RawWindowHandle;
     use std::cell::Cell;
 
@@ -24,6 +24,9 @@ mod probe {
         Undo,
         Redo,
         Capture,
+        Heading(u8),
+        Bullet,
+        Numbered,
         Result(String),
     }
     impl Probe {
@@ -73,7 +76,41 @@ mod probe {
                             Message::Italic=>{let _:()=msg_send![editor,toggleItalics:nil];}
                             Message::Undo=>{let manager:*mut AnyObject=msg_send![editor,undoManager];let _:()=msg_send![manager,undo];}
                             Message::Redo=>{let manager:*mut AnyObject=msg_send![editor,undoManager];let _:()=msg_send![manager,redo];}
-                            Message::Capture=>{let value:*mut NSString=msg_send![editor,string];return (*value).to_string();}
+                            Message::Heading(level)=>{
+                                let size=match level {1=>30.0,2=>24.0,_=>20.0};
+                                let font:*mut AnyObject=msg_send![class!(NSFont),systemFontOfSize:size];
+                                let range:NSRange=msg_send![editor,selectedRange];
+                                let _:()=msg_send![editor,setFont:font, range:range];
+                            }
+                            Message::Bullet|Message::Numbered=>{
+                                let list:*mut AnyObject=msg_send![class!(NSTextList),alloc];
+                                let marker=NSString::from_str(if matches!(message,Message::Bullet){"{disc}"}else{"{decimal}."});
+                                let list:*mut AnyObject=msg_send![list,initWithMarkerFormat:&*marker, options:0usize];
+                                let array:*mut AnyObject=msg_send![class!(NSArray),arrayWithObject:list];
+                                let style:*mut AnyObject=msg_send![class!(NSMutableParagraphStyle),new];
+                                let _:()=msg_send![style,setTextLists:array];
+                                let _:()=msg_send![editor,setDefaultParagraphStyle:style];
+                                let _:()=msg_send![style,release];let _:()=msg_send![list,release];
+                            }
+                            Message::Capture=>{
+                                let value:*mut NSString=msg_send![editor,string];
+                                let storage:*mut AnyObject=msg_send![editor,textStorage];
+                                let length:usize=msg_send![storage,length];
+                                let key=NSString::from_str("NSFont");
+                                let mut runs=Vec::new();let mut index=0;
+                                while index<length {
+                                    let mut range=NSRange::new(0,0);
+                                    let font:*mut AnyObject=msg_send![storage,attribute:&*key, atIndex:index, effectiveRange:&mut range];
+                                    if range.length==0 {break;}
+                                    let substring:*mut NSString=msg_send![value,substringWithRange:range];
+                                    let size:f64=if font.is_null(){20.0}else{msg_send![font,pointSize]};
+                                    let manager:*mut AnyObject=msg_send![class!(NSFontManager),sharedFontManager];
+                                    let traits:usize=if font.is_null(){0}else{msg_send![manager,traitsOfFont:font]};
+                                    runs.push(serde_json::json!({"text":(*substring).to_string(),"size":size,"bold":traits&2!=0,"italic":traits&1!=0}));
+                                    index=range.location+range.length;
+                                }
+                                return serde_json::to_string(&runs).unwrap_or_else(|e|e.to_string());
+                            }
                             _=>{}
                         }
                         "Команда выполнена".into()
@@ -91,7 +128,15 @@ mod probe {
                     button("Курсив").on_press(Message::Italic),
                     button("Undo").on_press(Message::Undo),
                     button("Redo").on_press(Message::Redo),
-                    button("Прочитать").on_press(Message::Capture)
+                    button("JSON").on_press(Message::Capture)
+                ]
+                .spacing(8),
+                row![
+                    button("Абзац").on_press(Message::Heading(0)),
+                    button("H1").on_press(Message::Heading(1)),
+                    button("H2").on_press(Message::Heading(2)),
+                    button("• Список").on_press(Message::Bullet),
+                    button("1. Список").on_press(Message::Numbered)
                 ]
                 .spacing(8),
                 text(&self.status)
