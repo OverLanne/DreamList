@@ -47,6 +47,7 @@ mod probe {
                     // Objects are accessed only within this callback and its thread local.
                     unsafe {
                         if matches!(message,Message::Open) {
+                            dreamlist::platform::macos::install_edit_menu(objc2::MainThreadMarker::new().expect("window event thread"));
                             let Ok(handle)=window.window_handle() else{return "Нет window handle".into()};
                             let RawWindowHandle::AppKit(handle)=handle.as_raw() else{return "Нужен AppKit".into()};
                             let parent=handle.ns_view.as_ptr().cast::<AnyObject>();
@@ -57,7 +58,8 @@ mod probe {
                             let _:()=msg_send![scroll,setHasVerticalScroller:true];
                             let bounds=NSRect::new(NSPoint::new(0.,0.),NSSize::new(680.,380.));
                             let editor:*mut AnyObject=msg_send![class!(NSTextView),alloc];
-                            let editor:*mut AnyObject=msg_send![editor,initWithFrame:bounds];
+                            let editor:*mut AnyObject=msg_send![editor,initUsingTextLayoutManager:true];
+                            let _:()=msg_send![editor,setFrame:bounds];
                             let _:()=msg_send![editor,setRichText:true];
                             let _:()=msg_send![editor,setAllowsUndo:true];
                             let _:()=msg_send![editor,setVerticallyResizable:true];
@@ -80,6 +82,8 @@ mod probe {
                             Message::Bold|Message::Italic=>{
                                 let selection:NSRange=msg_send![editor,selectedRange];
                                 if selection.length==0 {return "Выделите текст".into();}
+                                let allowed:bool=msg_send![editor,shouldChangeTextInRange:selection, replacementString:std::ptr::null::<NSString>()];
+                                if !allowed {return "Изменение отклонено".into();}
                                 let storage:*mut AnyObject=msg_send![editor,textStorage];
                                 let key=NSString::from_str("NSFont");
                                 let manager:*mut AnyObject=msg_send![class!(NSFontManager),sharedFontManager];
@@ -101,17 +105,34 @@ mod probe {
                                     let _:()=msg_send![storage,addAttribute:&*key, value:converted, range:range];
                                     index=next;
                                 }
+                                let _:()=msg_send![editor,didChangeText];
                                 let _:()=msg_send![editor,setNeedsDisplay:true];
                             }
                             Message::Undo=>{let manager:*mut AnyObject=msg_send![editor,undoManager];let _:()=msg_send![manager,undo];}
                             Message::Redo=>{let manager:*mut AnyObject=msg_send![editor,undoManager];let _:()=msg_send![manager,redo];}
                             Message::Heading(level)=>{
                                 let size=match level {1=>30.0,2=>24.0,_=>20.0};
-                                let font:*mut AnyObject=msg_send![class!(NSFont),systemFontOfSize:size];
                                 let selected:NSRange=msg_send![editor,selectedRange];
                                 let value:*mut NSString=msg_send![editor,string];
                                 let range:NSRange=msg_send![value,paragraphRangeForRange:selected];
-                                let _:()=msg_send![editor,setFont:font, range:range];
+                                let allowed:bool=msg_send![editor,shouldChangeTextInRange:range, replacementString:std::ptr::null::<NSString>()];
+                                if !allowed {return "Изменение отклонено".into();}
+                                let storage:*mut AnyObject=msg_send![editor,textStorage];
+                                let manager:*mut AnyObject=msg_send![class!(NSFontManager),sharedFontManager];
+                                let key=NSString::from_str("NSFont");
+                                let mut index=range.location;
+                                let end=range.location+range.length;
+                                while index<end {
+                                    let mut effective=NSRange::new(0,0);
+                                    let mut font:*mut AnyObject=msg_send![storage,attribute:&*key, atIndex:index, effectiveRange:&mut effective];
+                                    if font.is_null(){font=msg_send![class!(NSFont),systemFontOfSize:20.0f64];}
+                                    let converted:*mut AnyObject=msg_send![manager,convertFont:font, toSize:size];
+                                    let next=(effective.location+effective.length).min(end);
+                                    if next<=index {break;}
+                                    let _:()=msg_send![storage,addAttribute:&*key, value:converted, range:NSRange::new(index,next-index)];
+                                    index=next;
+                                }
+                                let _:()=msg_send![editor,didChangeText];
                             }
                             Message::Bullet|Message::Numbered=>{
                                 let list:*mut AnyObject=msg_send![class!(NSTextList),alloc];
@@ -123,32 +144,49 @@ mod probe {
                                 let selected:NSRange=msg_send![editor,selectedRange];
                                 let value:*mut NSString=msg_send![editor,string];
                                 let range:NSRange=msg_send![value,paragraphRangeForRange:selected];
+                                let allowed:bool=msg_send![editor,shouldChangeTextInRange:range, replacementString:std::ptr::null::<NSString>()];
+                                if !allowed {let _:()=msg_send![style,release];let _:()=msg_send![list,release];return "Изменение отклонено".into();}
                                 let storage:*mut AnyObject=msg_send![editor,textStorage];
                                 let key=NSString::from_str("NSParagraphStyle");
                                 let _:()=msg_send![storage,addAttribute:&*key, value:style, range:range];
-                                let _:()=msg_send![editor,setDefaultParagraphStyle:style];
+                                let _:()=msg_send![editor,didChangeText];
                                 let _:()=msg_send![editor,setNeedsDisplay:true];
                                 let _:()=msg_send![style,release];let _:()=msg_send![list,release];
                             }
                             Message::Restore=>{
                                 let saved=SNAPSHOT.with(|s|s.borrow().clone());
                                 let Some(saved)=saved else {return "Сначала прочитайте JSON".into()};
-                                let Ok(runs)=serde_json::from_str::<Vec<serde_json::Value>>(&saved) else {return "Ошибка JSON".into()};
-                                let plain:String=runs.iter().filter_map(|r|r["text"].as_str()).collect();
-                                let value=NSString::from_str(&plain);
+                                let Ok(document)=serde_json::from_str::<BlockDocument>(&saved) else {return "Ошибка JSON".into()};
+                                if let Err(error)=document.validate(){return error;}
+                                let value=NSString::from_str(&document.plain());
                                 let _:()=msg_send![editor,setString:&*value];
                                 let storage:*mut AnyObject=msg_send![editor,textStorage];
                                 let manager:*mut AnyObject=msg_send![class!(NSFontManager),sharedFontManager];
-                                let key=NSString::from_str("NSFont");
+                                let font_key=NSString::from_str("NSFont");
+                                let paragraph_key=NSString::from_str("NSParagraphStyle");
                                 let mut offset=0;
-                                for run in runs {
-                                    let value=run["text"].as_str().unwrap_or("");
-                                    let length=value.encode_utf16().count();
-                                    let mut font:*mut AnyObject=msg_send![class!(NSFont),systemFontOfSize:run["size"].as_f64().unwrap_or(20.0)];
-                                    let traits=usize::from(run["bold"].as_bool().unwrap_or(false))*2+usize::from(run["italic"].as_bool().unwrap_or(false));
-                                    if traits!=0 {font=msg_send![manager,convertFont:font, toHaveTrait:traits];}
-                                    let _:()=msg_send![storage,addAttribute:&*key, value:font, range:NSRange::new(offset,length)];
-                                    offset+=length;
+                                for block in document.blocks {
+                                    let start=offset;
+                                    let size=match block.kind {Kind::Heading1=>30.0f64,Kind::Heading2=>24.0,_=>20.0};
+                                    for span in block.spans {
+                                        let length=span.text.encode_utf16().count();
+                                        let mut font:*mut AnyObject=msg_send![class!(NSFont),systemFontOfSize:size];
+                                        let traits=usize::from(span.marks.bold)*2+usize::from(span.marks.italic);
+                                        if traits!=0 {font=msg_send![manager,convertFont:font, toHaveTrait:traits];}
+                                        let _:()=msg_send![storage,addAttribute:&*font_key, value:font, range:NSRange::new(offset,length)];
+                                        offset+=length;
+                                    }
+                                    if matches!(block.kind,Kind::Bullet|Kind::Numbered) && offset>start {
+                                        let list:*mut AnyObject=msg_send![class!(NSTextList),alloc];
+                                        let marker=NSString::from_str(if block.kind==Kind::Bullet{"{disc}"}else{"{decimal}."});
+                                        let list:*mut AnyObject=msg_send![list,initWithMarkerFormat:&*marker, options:0usize];
+                                        let array:*mut AnyObject=msg_send![class!(NSArray),arrayWithObject:list];
+                                        let style:*mut AnyObject=msg_send![class!(NSMutableParagraphStyle),new];
+                                        let _:()=msg_send![style,setTextLists:array];
+                                        let _:()=msg_send![storage,addAttribute:&*paragraph_key, value:style, range:NSRange::new(start,offset-start)];
+                                        let _:()=msg_send![style,release];let _:()=msg_send![list,release];
+                                    }
+                                    offset+=1;
                                 }
                                 return "JSON восстановлен в поле".into();
                             }
@@ -191,9 +229,8 @@ mod probe {
                                     }
                                     offset+=block.spans.iter().map(|s|s.text.encode_utf16().count()).sum::<usize>()+1;
                                 }
-                                let json=serde_json::to_string(&runs).unwrap_or_else(|e|e.to_string());
                                 let block_json=serde_json::to_string(&blocks).unwrap_or_else(|e|e.to_string());
-                                SNAPSHOT.with(|s|*s.borrow_mut()=Some(json.clone()));
+                                SNAPSHOT.with(|s|*s.borrow_mut()=Some(block_json.clone()));
                                 return block_json;
                             }
                             _=>{}
