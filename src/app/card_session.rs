@@ -74,6 +74,12 @@ impl CardSession {
             _ => Err("Карточка открыта для просмотра".into()),
         }
     }
+    pub fn pending_tags_mut(&mut self) -> Result<&mut Vec<Tag>, String> {
+        match &mut self.mode {
+            Mode::Edit { session, .. } => Ok(&mut session.pending_tags),
+            _ => Err("Карточка открыта для просмотра".into()),
+        }
+    }
     pub fn begin_edit(&mut self) -> bool {
         if !matches!(self.mode, Mode::View(_)) {
             return false;

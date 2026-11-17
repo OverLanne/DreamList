@@ -7,8 +7,8 @@ use super::{
 };
 use crate::{
     domain::{
-        ids::CardId,
-        model::{CardManifest, SavedCard},
+        ids::{CardId, TabId, TagId},
+        model::{CardManifest, SavedCard, Tag},
         rich_text::Document,
     },
     ui::{card_layout::Density, motion::Transition, theme as tokens},
@@ -38,6 +38,12 @@ enum Focus {
     Title,
     Note,
     Description,
+    Date,
+    Details,
+    Membership(TabId),
+    Tag(TagId),
+    TagInput,
+    AddTag,
     Format(usize),
     CancelEdit,
     CreateLibrary,
@@ -78,6 +84,13 @@ pub enum Message {
     Positions(bool, crate::ui::positions::Positions),
     Title(String),
     Note(String),
+    NoteAction(iced::widget::text_editor::Action),
+    Date(String),
+    ToggleDetails,
+    ToggleTab(TabId),
+    ToggleTag(TagId),
+    TagInput(String),
+    AddTag,
     Edit,
     Save,
     Reduce,
@@ -110,6 +123,15 @@ pub struct Shell {
     native_ready: bool,
     title: String,
     note: String,
+    note_content: iced::widget::text_editor::Content,
+    date_input: String,
+    original_date: chrono::DateTime<chrono::FixedOffset>,
+    memberships: Vec<TabId>,
+    tags: Vec<Tag>,
+    selected_tags: Vec<TagId>,
+    pending_tags: Vec<Tag>,
+    tag_input: String,
+    details_open: bool,
     original_reduce: bool,
     tab: usize,
     error: String,
@@ -180,6 +202,15 @@ impl Shell {
             native_ready: false,
             title: String::new(),
             note: String::new(),
+            note_content: iced::widget::text_editor::Content::new(),
+            original_date: chrono::Local::now().fixed_offset(),
+            date_input: String::new(),
+            memberships: vec![],
+            tags: vec![],
+            selected_tags: vec![],
+            pending_tags: vec![],
+            tag_input: String::new(),
+            details_open: false,
             original_reduce: false,
             tab: 0,
             error: String::new(),
@@ -295,20 +326,38 @@ impl Shell {
                     Focus::Reduce,
                     Focus::Save,
                 ],
-                _ if self.editing => vec![
-                    Focus::Close,
-                    Focus::Title,
-                    Focus::Description,
-                    Focus::Format(0),
-                    Focus::Format(1),
-                    Focus::Format(2),
-                    Focus::Format(3),
-                    Focus::Format(4),
-                    Focus::Note,
-                    Focus::Save,
-                    Focus::CancelEdit,
-                ],
-                _ => vec![Focus::Close, Focus::Description, Focus::Edit],
+                _ if self.editing => {
+                    let mut targets = vec![Focus::Close, Focus::Title, Focus::Description];
+                    targets.extend((0..5).map(Focus::Format));
+                    if self.size.width < 1100. {
+                        targets.push(Focus::Details);
+                    }
+                    if self.size.width >= 1100. || self.details_open {
+                        targets.push(Focus::Date);
+                        targets.extend(self.tabs.iter().map(|t| Focus::Membership(t.id)));
+                        targets.extend(
+                            self.tags
+                                .iter()
+                                .chain(&self.pending_tags)
+                                .map(|t| Focus::Tag(t.id)),
+                        );
+                        targets.extend([Focus::TagInput, Focus::AddTag, Focus::Note]);
+                    }
+                    targets.extend([Focus::Save, Focus::CancelEdit]);
+                    targets
+                }
+                _ => {
+                    if self.size.width < 1100. {
+                        vec![
+                            Focus::Close,
+                            Focus::Description,
+                            Focus::Details,
+                            Focus::Edit,
+                        ]
+                    } else {
+                        vec![Focus::Close, Focus::Description, Focus::Edit]
+                    }
+                }
             };
         }
         let mut targets = vec![Focus::Home, Focus::List, Focus::Settings];
@@ -343,6 +392,8 @@ impl Shell {
                 Some(Focus::Search) => "search",
                 Some(Focus::Title) => "title",
                 Some(Focus::Note) => "note",
+                Some(Focus::Date) => "date",
+                Some(Focus::TagInput) => "tag-input",
                 _ => "no-text-focus",
             }),
         ])
@@ -357,6 +408,10 @@ impl Shell {
             Some(Focus::Tab(tab)) => Message::Tab(tab),
             Some(Focus::Close) if self.nav.dialog.is_some() => Message::Dismiss,
             Some(Focus::Close) => Message::Navigate(Intent::Close),
+            Some(Focus::Details) => Message::ToggleDetails,
+            Some(Focus::Membership(id)) => Message::ToggleTab(id),
+            Some(Focus::Tag(id)) => Message::ToggleTag(id),
+            Some(Focus::AddTag) => Message::AddTag,
             Some(Focus::Format(index)) => Message::Format(index),
             Some(Focus::CancelEdit) => Message::CancelEdit,
             Some(Focus::CreateLibrary) => Message::ChooseLibrary(true),
@@ -392,6 +447,20 @@ impl Shell {
             _ => Task::none(),
         }
     }
+    fn load_metadata(
+        &mut self,
+        date: chrono::DateTime<chrono::FixedOffset>,
+        memberships: Vec<TabId>,
+        tags: Vec<TagId>,
+    ) {
+        self.original_date = date;
+        self.date_input = super::card_fields::display_date(date);
+        self.memberships = memberships;
+        self.selected_tags = tags;
+        self.pending_tags.clear();
+        self.tag_input.clear();
+        self.note_content = iced::widget::text_editor::Content::with_text(&self.note);
+    }
     fn update_dirty(&mut self) {
         self.nav.dirty = if let Some(Overlay::Card(id)) = self.nav.overlay {
             let base = self.cards.iter().find(|c| c.manifest.id == id);
@@ -399,6 +468,18 @@ impl Shell {
                 card.manifest.title != crate::domain::model::normalized_title(Some(&self.title))
                     || card.note != self.note
                     || card.description != self.description
+                    || self
+                        .memberships
+                        .iter()
+                        .collect::<std::collections::HashSet<_>>()
+                        != card.manifest.tabs.iter().collect()
+                    || self
+                        .selected_tags
+                        .iter()
+                        .collect::<std::collections::HashSet<_>>()
+                        != card.manifest.tags.iter().collect()
+                    || !self.pending_tags.is_empty()
+                    || self.date_input != super::card_fields::display_date(card.manifest.dream_at)
             })
         } else {
             !self.title.trim().is_empty()
@@ -413,6 +494,17 @@ impl Shell {
             self.nav.saved(false);
             return Task::none();
         };
+        let dream_at = match super::card_fields::parse_date(&self.date_input, self.original_date) {
+            Ok(date) => date,
+            Err(error) => {
+                self.error = error;
+                self.nav.saved(false);
+                return Task::none();
+            }
+        };
+        let memberships = self.memberships.clone();
+        let selected_tags = self.selected_tags.clone();
+        let pending_tags = self.pending_tags.clone();
         let editor = editor.clone();
         let library = session.library.clone();
         let title = self.title.clone();
@@ -428,6 +520,10 @@ impl Shell {
                 draft.title = crate::domain::model::normalized_title(Some(&title));
                 draft.note = note;
                 draft.description = description;
+                draft.dream_at = dream_at;
+                draft.tabs = memberships;
+                draft.tags = selected_tags;
+                *editor.pending_tags_mut()? = pending_tags;
                 let mut library = library
                     .lock()
                     .map_err(|_| "Сессия библиотеки недоступна".to_string())?;
@@ -444,6 +540,17 @@ impl Shell {
         )
     }
     fn save_demo(&mut self) -> bool {
+        let dream_at = if self.nav.overlay != Some(Overlay::Settings) {
+            match super::card_fields::parse_date(&self.date_input, self.original_date) {
+                Ok(date) => date,
+                Err(error) => {
+                    self.error = error;
+                    return false;
+                }
+            }
+        } else {
+            self.original_date
+        };
         if self.nav.overlay == Some(Overlay::Settings) {
             self.original_reduce = self.reduce;
         } else if self.nav.overlay == Some(Overlay::NewCard)
@@ -458,6 +565,9 @@ impl Shell {
                 card.manifest.title = crate::domain::model::normalized_title(Some(&self.title));
                 card.note.clone_from(&self.note);
                 card.description = self.description.clone();
+                card.manifest.dream_at = dream_at;
+                card.manifest.tabs = self.memberships.clone();
+                card.manifest.tags = self.selected_tags.clone();
             }
         } else if self.nav.overlay == Some(Overlay::NewCard) && self.demo {
             let mut manifest: CardManifest =
@@ -476,8 +586,9 @@ impl Shell {
             manifest.title = crate::domain::model::normalized_title(Some(&self.title));
             manifest.created_at = chrono::Utc::now();
             manifest.updated_at = manifest.created_at;
-            manifest.dream_at = chrono::Local::now().fixed_offset();
-            manifest.tabs = self.nav.list.tab.into_iter().collect();
+            manifest.dream_at = dream_at;
+            manifest.tabs = self.memberships.clone();
+            manifest.tags = self.selected_tags.clone();
             let id = manifest.id;
             self.cards.push(SavedCard {
                 manifest,
@@ -486,6 +597,11 @@ impl Shell {
             });
             self.nav.overlay = Some(Overlay::Card(id));
         }
+        self.tags.extend(
+            self.pending_tags
+                .drain(..)
+                .filter(|t| self.selected_tags.contains(&t.id)),
+        );
         self.nav.dirty = false;
         self.editing = false;
         true
@@ -560,6 +676,7 @@ impl Shell {
         let relayout = matches!(
             message,
             Message::Resize(_)
+                | Message::ToggleDetails
                 | Message::Edit
                 | Message::Editable(..)
                 | Message::Persisted(..)
@@ -608,6 +725,7 @@ impl Shell {
                     Ok(session) => {
                         self.cards = session.cards.clone();
                         self.tabs = session.tabs.clone();
+                        self.tags = session.tags.clone();
                         let token = self.loader.switch_library();
                         self.loader.complete(token, Ok(Some(session)));
                         self.nav.list = Default::default();
@@ -731,6 +849,9 @@ impl Shell {
                     self.title = card.manifest.title.clone().unwrap_or_default();
                     self.note = card.note.clone();
                     self.description = card.description.clone();
+                    let date = card.manifest.dream_at;
+                    let memberships = card.manifest.tabs.clone();
+                    self.load_metadata(date, memberships, card.manifest.tags.clone());
                 }
                 self.card_session = None;
                 self.editing = false;
@@ -743,6 +864,7 @@ impl Shell {
                     if let LoadState::Ready(session) = &self.loader.state {
                         self.cards = session.cards.clone();
                         self.tabs = session.tabs.clone();
+                        self.tags = session.tags.clone();
                         self.reduce = session.reduce_motion;
                     } else {
                         self.cards.clear();
@@ -793,7 +915,13 @@ impl Shell {
                     Key::Named(Named::Enter) | Key::Named(Named::Space)
                         if !matches!(
                             self.focus,
-                            Some(Focus::Search | Focus::Title | Focus::Note)
+                            Some(
+                                Focus::Search
+                                    | Focus::Title
+                                    | Focus::Note
+                                    | Focus::Date
+                                    | Focus::Description
+                            )
                         ) =>
                     {
                         return self.activate();
@@ -865,6 +993,78 @@ impl Shell {
                 self.title = value;
                 self.update_dirty();
             }
+            Message::TagInput(value) => {
+                self.tag_input = value;
+                self.focus = Some(Focus::TagInput);
+            }
+            Message::ToggleTag(id) => {
+                if self.editing && !self.nav.saving {
+                    if self.selected_tags.contains(&id) {
+                        self.selected_tags.retain(|v| *v != id);
+                    } else {
+                        self.selected_tags.push(id);
+                    }
+                    self.update_dirty();
+                }
+            }
+            Message::AddTag => {
+                if !self.editing || self.nav.saving {
+                    return Task::none();
+                }
+                let name = crate::domain::model::normalized_name(&self.tag_input);
+                if !name.is_empty() {
+                    let key = crate::domain::model::name_key(&name);
+                    let id = if let Some(tag) = self
+                        .tags
+                        .iter()
+                        .chain(&self.pending_tags)
+                        .find(|t| t.key == key)
+                    {
+                        tag.id
+                    } else {
+                        let id = TagId::new();
+                        self.pending_tags.push(Tag {
+                            id,
+                            name,
+                            key,
+                            color: None,
+                        });
+                        id
+                    };
+                    if !self.selected_tags.contains(&id) {
+                        self.selected_tags.push(id);
+                    }
+                    self.tag_input.clear();
+                    self.update_dirty();
+                }
+            }
+            Message::NoteAction(action) => {
+                if !self.editing || self.nav.saving {
+                    return Task::none();
+                }
+                self.note_content.perform(action);
+                self.note = self.note_content.text();
+                self.focus = Some(Focus::Note);
+                self.update_dirty();
+            }
+            Message::Date(value) => {
+                if self.editing && !self.nav.saving {
+                    self.date_input = value;
+                    self.focus = Some(Focus::Date);
+                    self.update_dirty();
+                }
+            }
+            Message::ToggleDetails => self.details_open = !self.details_open,
+            Message::ToggleTab(id) => {
+                if self.editing && !self.nav.saving {
+                    if self.memberships.contains(&id) {
+                        self.memberships.retain(|v| *v != id);
+                    } else {
+                        self.memberships.push(id);
+                    }
+                    self.update_dirty();
+                }
+            }
             Message::Note(value) => {
                 self.focus = Some(Focus::Note);
                 self.note = value;
@@ -907,6 +1107,11 @@ impl Shell {
                                 self.title = draft.title.clone().unwrap_or_default();
                                 self.note = draft.note.clone();
                                 self.description = draft.description.clone();
+                                self.load_metadata(
+                                    draft.dream_at,
+                                    draft.tabs.clone(),
+                                    draft.tags.clone(),
+                                );
                                 if let Some(base) = editor.saved()
                                     && let Some(card) =
                                         self.cards.iter_mut().find(|c| c.manifest.id == id)
@@ -935,6 +1140,13 @@ impl Shell {
                         self.cards.push(card);
                     }
                     self.nav.overlay = Some(Overlay::Card(id));
+                    if let LoadState::Ready(session) = &mut self.loader.state
+                        && let Ok(library) = session.library.lock()
+                    {
+                        session.tags = library.catalog().tags.clone();
+                        self.tags = session.tags.clone();
+                    }
+                    self.pending_tags.clear();
                     self.editing = false;
                     self.card_session = None;
                     self.focus = Some(Focus::Edit);
@@ -998,6 +1210,9 @@ impl Shell {
                         self.title = card.manifest.title.clone().unwrap_or_default();
                         self.note = card.note.clone();
                         self.description = card.description.clone();
+                        let date = card.manifest.dream_at;
+                        let memberships = card.manifest.tabs.clone();
+                        self.load_metadata(date, memberships, card.manifest.tags.clone());
                     }
                     self.focus = Some(Focus::Edit);
                 }
@@ -1005,6 +1220,15 @@ impl Shell {
                     self.title.clear();
                     self.note.clear();
                     self.description = Document::default();
+                    self.load_metadata(
+                        chrono::Local::now().fixed_offset(),
+                        if self.nav.page == Page::List {
+                            self.nav.list.tab.into_iter().collect()
+                        } else {
+                            vec![]
+                        },
+                        vec![],
+                    );
                     if !self.demo && self.can_create() {
                         self.card_session = Some(Arc::new(Mutex::new(CardSession::new(
                             chrono::Local::now().fixed_offset(),
@@ -1252,11 +1476,20 @@ impl Shell {
                 container(
                     column![
                         text(format!("{} карточек", self.cards.len())).size(30),
-                        text(if self.cards.is_empty() {
-                            "Сохранённые сны появятся здесь"
-                        } else {
-                            "Последние воспоминания"
-                        })
+                        text(format!(
+                            "Тегов: {} · Последняя запись: {}",
+                            self.tags.len(),
+                            self.cards
+                                .iter()
+                                .map(|c| c.manifest.created_at)
+                                .max()
+                                .map(|date| date
+                                    .with_timezone(&chrono::Local)
+                                    .format("%d.%m.%Y %H:%M")
+                                    .to_string())
+                                .unwrap_or_else(|| "пока нет".into())
+                        ))
+                        .size(14)
                         .color(tokens::MUTED)
                     ]
                     .spacing(12),
@@ -1312,6 +1545,10 @@ impl Shell {
                 LoadState::Unconfigured if !self.demo => (
                     "Библиотека не подключена",
                     "Подключите папку с вашей библиотекой в настройках",
+                ),
+                LoadState::Ready(_) if self.cards.is_empty() => (
+                    "Здесь появятся ваши сны",
+                    "Нажмите «Записать сон», чтобы создать первую карточку",
                 ),
                 _ => ("Ничего не найдено", "Попробуйте изменить поиск или вкладку"),
             };
@@ -1615,21 +1852,124 @@ impl Shell {
         } else {
             body = body.push(container(text(&self.title).size(28)).height(44));
         }
-        body = body.push(
+        let description: Element<'_, Message> =
             container(iced::widget::Space::new().width(Fill).height(Fill))
                 .id("description")
                 .height(Fill)
-                .style(tokens::panel),
-        );
+                .width(Fill)
+                .style(tokens::panel)
+                .into();
+        let mut side = column![].spacing(12);
         if self.editing {
-            body = body.push(
-                text_input("Замечание", &self.note)
-                    .id("note")
-                    .padding(10)
+            side = side.push(text("Дата и время сна").size(13)).push(
+                text_input("ДД.ММ.ГГГГ ЧЧ:ММ +03:00", &self.date_input)
+                    .id("date")
+                    .padding(8)
+                    .size(13)
                     .on_input_maybe(
-                        (!self.nav.saving).then_some(Message::Note as fn(String) -> Message),
+                        (!self.nav.saving).then_some(Message::Date as fn(String) -> Message),
                     ),
             );
+            side = side.push(text("Вкладки").size(13));
+            for tab in &self.tabs {
+                side = side.push(self.action(
+                    &tab.name,
+                    Focus::Membership(tab.id),
+                    Message::ToggleTab(tab.id),
+                    self.memberships.contains(&tab.id),
+                ));
+            }
+            side = side.push(text("Теги").size(13));
+            for tag in self.tags.iter().chain(&self.pending_tags) {
+                side = side.push(self.action(
+                    &tag.name,
+                    Focus::Tag(tag.id),
+                    Message::ToggleTag(tag.id),
+                    self.selected_tags.contains(&tag.id),
+                ));
+            }
+            side = side.push(
+                text_input("Новый тег", &self.tag_input)
+                    .id("tag-input")
+                    .padding(8)
+                    .size(14)
+                    .on_input_maybe(
+                        (!self.nav.saving).then_some(Message::TagInput as fn(String) -> Message),
+                    ),
+            );
+            side = side.push(self.action("Добавить тег", Focus::AddTag, Message::AddTag, false));
+            side = side.push(text("Замечание").size(13));
+            let note = iced::widget::text_editor(&self.note_content)
+                .id("note")
+                .height(140)
+                .padding(10)
+                .size(14);
+            side = side.push(if self.nav.saving {
+                note
+            } else {
+                note.on_action(Message::NoteAction)
+            });
+        } else {
+            side = side.push(text("Замечание").size(18)).push(
+                text(if self.note.is_empty() {
+                    "Замечаний пока нет"
+                } else {
+                    &self.note
+                })
+                .size(14),
+            );
+            side = side.push(text("Связи").size(18)).push(
+                text(match overlay {
+                    Overlay::Card(id) => {
+                        let outgoing = self
+                            .cards
+                            .iter()
+                            .find(|c| c.manifest.id == id)
+                            .map_or(0, |c| c.manifest.outgoing.len());
+                        let incoming = self
+                            .cards
+                            .iter()
+                            .filter(|c| c.manifest.outgoing.contains(&id))
+                            .count();
+                        if outgoing + incoming == 0 {
+                            "Связей пока нет".into()
+                        } else {
+                            format!("Из этой карточки: {outgoing} · На эту карточку: {incoming}")
+                        }
+                    }
+                    _ => "Связей пока нет".into(),
+                })
+                .size(14)
+                .color(tokens::MUTED),
+            );
+        }
+        let side: Element<'_, Message> = container(scrollable(side))
+            .padding(16)
+            .style(tokens::panel)
+            .into();
+        if self.size.width >= 1100. {
+            body = body.push(
+                row![description, container(side).width(300).height(Fill)]
+                    .spacing(24)
+                    .height(Fill),
+            );
+        } else {
+            body = body.push(description);
+            body = body.push(self.action(
+                if self.details_open {
+                    "Скрыть подробности"
+                } else {
+                    "Дата, вкладки и замечание"
+                },
+                Focus::Details,
+                Message::ToggleDetails,
+                self.details_open,
+            ));
+            if self.details_open {
+                body = body.push(container(side).height(140));
+            }
+        }
+        if self.editing {
             body = body.push(
                 row![
                     self.action("Сохранить", Focus::Save, Message::Save, true),
@@ -1638,14 +1978,6 @@ impl Shell {
                 .spacing(8),
             );
         } else {
-            body = body.push(
-                text(if self.note.is_empty() {
-                    "Замечаний пока нет"
-                } else {
-                    &self.note
-                })
-                .size(14),
-            );
             body = body.push(self.action("Редактировать", Focus::Edit, Message::Edit, false));
         }
         if self.nav.saving {
@@ -1749,6 +2081,27 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tag_staging_is_deduplicated_and_read_only_is_protected() {
+        let mut shell = Shell::with_demo(true);
+        shell.nav.overlay = Some(Overlay::NewCard);
+        shell.editing = true;
+        let catalog_size = shell.tags.len();
+        shell.tag_input = "  Новый тег  ".into();
+        let _ = shell.update(Message::AddTag);
+        let id = shell.pending_tags[0].id;
+        shell.tag_input = "новый тег".into();
+        let _ = shell.update(Message::AddTag);
+        assert_eq!(shell.pending_tags.len(), 1);
+        assert_eq!(shell.selected_tags, vec![id]);
+        assert_eq!(shell.tags.len(), catalog_size);
+        shell.editing = false;
+        let date = shell.date_input.clone();
+        let _ = shell.update(Message::Date("invalid".into()));
+        let _ = shell.update(Message::ToggleTag(id));
+        assert_eq!(shell.date_input, date);
+        assert_eq!(shell.selected_tags, vec![id]);
+    }
     #[test]
     fn modal_native_acknowledgements_do_not_schedule_an_update_loop() {
         let mut shell = Shell::with_demo(true);

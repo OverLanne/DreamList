@@ -2,6 +2,7 @@ pub mod navigation;
 
 pub mod shell;
 
+pub mod card_fields;
 pub mod card_session;
 pub mod loading;
 pub mod session;
