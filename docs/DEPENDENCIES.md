@@ -1,6 +1,6 @@
 # Зависимости DreamList
 
-Проверено: Rust/Cargo 1.96.0, macOS 14.4.1, arm64. iced: feature `advanced`, стандартные renderer features. Системные framework-зависимости разрешены сборкой macOS.
+Проверено: Rust/Cargo 1.96.0, macOS 14.4.1, arm64. iced: features `advanced`, `image-without-codecs`, стандартные renderer features. Системные framework-зависимости разрешены сборкой macOS.
 
 Полный граф зафиксирован в Cargo.lock. Таблица получена из cargo metadata; лицензии ресурсов проверяются отдельно перед поставкой.
 
@@ -40,6 +40,7 @@
 | bumpalo | 3.20.4 | MIT OR Apache-2.0 |
 | bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT |
 | bytemuck_derive | 1.12.1 | Zlib OR Apache-2.0 OR MIT |
+| byteorder-lite | 0.1.0 | Unlicense OR MIT |
 | bytes | 1.12.1 | MIT |
 | calloop | 0.13.0 | MIT |
 | calloop | 0.14.5 | MIT |
@@ -74,6 +75,7 @@
 | document-features | 0.2.12 | MIT OR Apache-2.0 |
 | downcast-rs | 1.2.1 | MIT/Apache-2.0 |
 | dpi | 0.1.2 | Apache-2.0 AND MIT |
+| dreamlist | 0.1.0 | not specified |
 | dtor | 0.8.1 | Apache-2.0 OR MIT |
 | endi | 1.1.1 | MIT |
 | enumflags2 | 0.7.12 | MIT OR Apache-2.0 |
@@ -139,6 +141,7 @@
 | iced_wgpu | 0.14.0 | MIT |
 | iced_widget | 0.14.2 | MIT |
 | iced_winit | 0.14.1 | MIT |
+| image | 0.25.10 | MIT OR Apache-2.0 |
 | indexmap | 2.14.2 | Apache-2.0 OR MIT |
 | itoa | 1.0.19 | MIT OR Apache-2.0 |
 | jni | 0.22.4 | MIT OR Apache-2.0 |
@@ -148,6 +151,7 @@
 | jni-sys-macros | 0.4.1 | MIT OR Apache-2.0 |
 | jobserver | 0.1.35 | MIT OR Apache-2.0 |
 | js-sys | 0.3.107 | MIT OR Apache-2.0 |
+| kamadak-exif | 0.6.2 | BSD-2-Clause |
 | khronos-egl | 6.0.0 | MIT/Apache-2.0 |
 | khronos_api | 3.1.0 | Apache-2.0 |
 | kurbo | 0.10.4 | MIT OR Apache-2.0 |
@@ -168,7 +172,9 @@
 | memmap2 | 0.9.12 | MIT OR Apache-2.0 |
 | memoffset | 0.9.1 | MIT |
 | metal | 0.32.0 | MIT OR Apache-2.0 |
+| moxcms | 0.8.1 | BSD-3-Clause OR Apache-2.0 |
 | mundy | 0.2.3 | Apache-2.0 |
+| mutate_once | 0.1.2 | BSD-2-Clause |
 | naga | 27.0.3 | MIT OR Apache-2.0 |
 | ndk | 0.9.0 | MIT OR Apache-2.0 |
 | ndk-context | 0.1.1 | MIT OR Apache-2.0 |
@@ -229,6 +235,7 @@
 | proc-macro-crate | 3.5.0 | MIT OR Apache-2.0 |
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 |
 | profiling | 1.0.18 | MIT OR Apache-2.0 |
+| pxfm | 0.1.30 | BSD-3-Clause OR Apache-2.0 |
 | quick-xml | 0.41.0 | MIT |
 | quote | 1.0.47 | MIT OR Apache-2.0 |
 | r-efi | 5.3.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
@@ -390,7 +397,3 @@
 | zvariant | 5.15.1 | MIT |
 | zvariant_derive | 5.15.1 | MIT |
 | zvariant_utils | 4.2.0 | MIT |
-
-Известное предупреждение: транзитивный `block 0.1.6` отмечен Cargo как future-incompatible; текущая сборка успешна. Перед обновлением toolchain повторить проверку.
-
-Прямые зависимости исследовательских прототипов: serde/serde_json (JSON), unicode-segmentation (графемы), raw-window-handle, objc2 и objc2-foundation (macOS bridge). AppKit, AVFoundation и AVKit — системные framework macOS.

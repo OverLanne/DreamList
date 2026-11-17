@@ -1,8 +1,8 @@
-//! Visual geometry probe. Fixture labels are not stored in a user library.
-use iced::widget::{button, column, container, float, mouse_area, row, text};
+//! Visual geometry probe using an original procedural fixture, no user media.
+use dreamlist::ui::motion::Transition;
+use iced::widget::{button, column, container, float, image, mouse_area, row, stack, text};
 use iced::{Background, Border, Color, Element, Fill, Subscription, Task, Theme};
 use std::time::Instant;
-
 fn main() -> iced::Result {
     iced::application(Cards::default, Cards::update, Cards::view)
         .title("DreamList · прототип карточек")
@@ -21,12 +21,49 @@ fn main() -> iced::Result {
         .window_size((1000., 720.))
         .run()
 }
-#[derive(Default)]
 struct Cards {
     hover: Option<usize>,
-    values: [f32; 4],
+    focus: Option<usize>,
+    outer: [Transition; 4],
+    inner: [Transition; 4],
     last: Option<Instant>,
     reduce: bool,
+    system_reduce: bool,
+    cover: image::Handle,
+    status: String,
+}
+impl Default for Cards {
+    fn default() -> Self {
+        // Geometric checkerboard makes zoom and clipping easy to inspect.
+        let mut pixels = Vec::with_capacity(200 * 500 * 4);
+        for y in 0..500 {
+            for x in 0..200 {
+                let light = (x / 25 + y / 25) % 2 == 0;
+                pixels.extend_from_slice(if light {
+                    &[68, 62, 83, 255]
+                } else {
+                    &[30, 29, 40, 255]
+                });
+            }
+        }
+        #[cfg(target_os = "macos")]
+        let system_reduce = dreamlist::platform::macos::reduced_motion(
+            objc2::MainThreadMarker::new().expect("main thread"),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let system_reduce = false;
+        Self {
+            hover: None,
+            focus: None,
+            outer: Default::default(),
+            inner: Default::default(),
+            last: None,
+            reduce: false,
+            system_reduce,
+            cover: image::Handle::from_rgba(200, 500, pixels),
+            status: "Tab / Shift+Tab — фокус, Enter — открыть, Esc — снять фокус".into(),
+        }
+    }
 }
 #[derive(Debug, Clone)]
 enum Message {
@@ -34,9 +71,16 @@ enum Message {
     Leave(usize),
     Tick(Instant),
     Reduce,
+    Key(iced::keyboard::Event),
+    Open(usize),
 }
 impl Cards {
     fn update(&mut self, message: Message) -> Task<Message> {
+        let was_animating = self
+            .outer
+            .iter()
+            .chain(self.inner.iter())
+            .any(Transition::active);
         match message {
             Message::Hover(i) => self.hover = Some(i),
             Message::Leave(i) => {
@@ -44,79 +88,172 @@ impl Cards {
                     self.hover = None
                 }
             }
-            Message::Reduce => {
-                self.reduce = !self.reduce;
+            Message::Reduce => self.reduce = !self.reduce,
+            Message::Open(i) => self.status = format!("Открыта тестовая карточка №{}", i + 1),
+            Message::Key(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                use iced::keyboard::{Key, key::Named};
+                match key {
+                    Key::Named(Named::Tab) => {
+                        self.focus = Some(match self.focus {
+                            None => {
+                                if modifiers.shift() {
+                                    3
+                                } else {
+                                    0
+                                }
+                            }
+                            Some(i) => {
+                                if modifiers.shift() {
+                                    (i + 3) % 4
+                                } else {
+                                    (i + 1) % 4
+                                }
+                            }
+                        })
+                    }
+                    Key::Named(Named::Escape) => self.focus = None,
+                    Key::Named(Named::Enter) => {
+                        if let Some(i) = self.focus {
+                            self.status = format!("Открыта тестовая карточка №{}", i + 1)
+                        }
+                    }
+                    _ => {}
+                }
             }
+            Message::Key(_) => {}
             Message::Tick(now) => {
                 let dt = self
                     .last
-                    .map(|t| now.duration_since(t).as_secs_f32())
-                    .unwrap_or(0.0)
-                    .min(0.05);
+                    .map(|last| now.duration_since(last).as_secs_f32())
+                    .unwrap_or(0.);
                 self.last = Some(now);
-                for (i, value) in self.values.iter_mut().enumerate() {
-                    let target = if self.hover == Some(i) { 1.0 } else { 0.0 };
-                    if self.reduce {
-                        *value = target;
-                    } else if *value < target {
-                        *value = (*value + dt / 0.5).min(target)
-                    } else {
-                        *value = (*value - dt / 0.5).max(target)
-                    }
+                for animation in self.outer.iter_mut().chain(self.inner.iter_mut()) {
+                    animation.tick(dt);
                 }
             }
+        }
+        let reduce = self.reduce || self.system_reduce;
+        for i in 0..4 {
+            let target = if self.hover == Some(i) || self.focus == Some(i) {
+                1.
+            } else {
+                0.
+            };
+            self.outer[i].target(target, 0.3, reduce);
+            self.inner[i].target(target, 0.5, reduce);
+        }
+        if !was_animating {
+            self.last = None;
         }
         Task::none()
     }
     fn subscription(&self) -> Subscription<Message> {
-        iced::window::frames().map(Message::Tick)
+        Subscription::batch([
+            if self
+                .outer
+                .iter()
+                .chain(self.inner.iter())
+                .any(Transition::active)
+            {
+                iced::window::frames().map(Message::Tick)
+            } else {
+                Subscription::none()
+            },
+            iced::keyboard::listen().map(Message::Key),
+        ])
     }
     fn view(&self) -> Element<'_, Message> {
         let mut cards = row![].spacing(16);
+        let reduce = self.reduce || self.system_reduce;
         for i in 0..4 {
-            let value = self.values[i];
-            let details = if value > 0.5 {
-                "Обитель · Азатти\nФрагмент описания\nМедиа: 0 · Связи: 2"
-            } else {
-                ""
-            };
-            let inside = column![
-                text(format!("№{}", i + 1)).size(14),
-                iced::widget::Space::new().height(Fill),
-                text(if i == 1 {
-                    ""
-                } else {
-                    "Название сна"
-                })
-                .size(22),
-                text("17.11.2026 08:00").size(14),
-                text(details).size(14)
-            ]
-            .spacing(12);
-            let tile = container(inside)
-                .padding(12)
+            let outer = self.outer[i].value();
+            let inner = self.inner[i].value();
+            let focused = self.focus == Some(i);
+            let cover = image(self.cover.clone())
+                .width(200)
+                .height(500)
+                .border_radius(12)
+                .scale(if reduce { 1. } else { 1. + 0.1 * inner });
+            let shade = container(iced::widget::Space::new())
                 .width(200)
                 .height(500)
                 .style(move |_| container::Style {
                     background: Some(Background::Gradient(
                         iced::gradient::Linear::new(iced::Radians(std::f32::consts::PI))
-                            .add_stop(0., Color::from_rgb8(24, 24, 30))
-                            .add_stop(1., Color::BLACK)
+                            .add_stop(0., Color::from_rgba(0., 0., 0., 0.05 + inner * 0.15))
+                            .add_stop(1., Color::from_rgba(0., 0., 0., 0.95))
                             .into(),
                     )),
                     border: Border {
-                        color: Color::from_rgba(1., 1., 1., 0.05 + value * 0.15),
-                        width: 1.,
                         radius: 12.into(),
+                        ..Default::default()
                     },
                     ..Default::default()
                 });
+            let details = container(
+                text("Обитель · Азатти\nФрагмент описания\nМедиа: 0 · Связи: 2")
+                    .size(14)
+                    .color(Color::from_rgba(0.95, 0.95, 0.95, inner)),
+            )
+            .height(72. * inner)
+            .clip(true);
+            let content = container(
+                column![
+                    text(format!("№{}", i + 1)).size(14),
+                    iced::widget::Space::new().height(Fill),
+                    text(if i == 1 {
+                        ""
+                    } else {
+                        "Название сна"
+                    })
+                    .size(22),
+                    text("17.11.2026 08:00").size(14),
+                    details
+                ]
+                .spacing(12),
+            )
+            .width(200)
+            .height(500)
+            .padding(12)
+            .style(move |_| container::Style {
+                border: Border {
+                    color: Color::from_rgba(
+                        1.,
+                        1.,
+                        1.,
+                        if focused { 0.8 } else { 0.07 + outer * 0.13 },
+                    ),
+                    width: if focused { 2. } else { 1. },
+                    radius: 12.into(),
+                },
+                ..Default::default()
+            });
+            let tile = stack![cover, shade, content];
             cards = cards.push(
-                mouse_area(float(tile).scale(if self.reduce { 1. } else { 1. + 0.025 * value }))
+                mouse_area(float(tile).scale(if reduce { 1. } else { 1. + 0.025 * outer }))
                     .on_enter(Message::Hover(i))
-                    .on_exit(Message::Leave(i)),
+                    .on_exit(Message::Leave(i))
+                    .on_press(Message::Open(i)),
             );
         }
-        container(column![row![text("Карточки · геометрия 2:5").size(30),button(if self.reduce {"Анимация выключена"}else{"Уменьшить движение"}).on_press(Message::Reduce)].spacing(24),cards,text("Прототип: hover scale и границы. Обложки, плавное раскрытие, фокус и системная настройка ещё не приняты.").size(14)].spacing(24)).padding(32).into()
+        container(
+            column![
+                row![
+                    text("Карточки · геометрия 2:5").size(30),
+                    button(if reduce {
+                        "Движение уменьшено"
+                    } else {
+                        "Уменьшить движение"
+                    })
+                    .on_press(Message::Reduce)
+                ]
+                .spacing(24),
+                cards,
+                text(&self.status).size(14)
+            ]
+            .spacing(24),
+        )
+        .padding(32)
+        .into()
     }
 }

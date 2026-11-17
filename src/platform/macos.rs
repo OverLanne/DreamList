@@ -47,3 +47,12 @@ pub fn install_edit_menu(_main_thread: MainThreadMarker) {
         let _: () = msg_send![root, release];
     }
 }
+
+/// Read the user's preference without changing system settings.
+pub fn reduced_motion(_main_thread: MainThreadMarker) -> bool {
+    // SAFETY: NSWorkspace is accessed on the main thread; the shared object is borrowed.
+    unsafe {
+        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+        msg_send![workspace, accessibilityDisplayShouldReduceMotion]
+    }
+}
