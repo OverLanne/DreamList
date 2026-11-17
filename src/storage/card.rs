@@ -65,7 +65,7 @@ impl Library {
         }
         Ok(())
     }
-    fn ensure_readable(&self) -> Result<()> {
+    pub(super) fn ensure_readable(&self) -> Result<()> {
         let staging = checked_path(self.root(), ".dreamlist/staging")?;
         if staging.exists() {
             for entry in fs::read_dir(staging)? {
@@ -188,6 +188,126 @@ impl Library {
         self.catalog = catalog;
         // No fallible read after COMMITTED: a cleanup/read/index failure must
         // never tell the editor that an already committed edit was not saved.
+        Ok(SaveOutcome {
+            snapshot: LoadedCard {
+                card,
+                library: self.manifest().id,
+                fingerprints,
+            },
+            cleanup_pending: outcome.cleanup_pending,
+        })
+    }
+}
+
+impl Library {
+    pub fn save_new(
+        &mut self,
+        draft: &crate::domain::model::DraftCard,
+        new_tags: &[crate::domain::model::Tag],
+        media: &std::collections::HashMap<crate::domain::ids::MediaId, Vec<u8>>,
+    ) -> Result<SaveOutcome> {
+        self.save_new_with_hook(draft, new_tags, media, |_| {})
+    }
+    #[doc(hidden)]
+    pub fn save_new_with_hook(
+        &mut self,
+        draft: &crate::domain::model::DraftCard,
+        new_tags: &[crate::domain::model::Tag],
+        media: &std::collections::HashMap<crate::domain::ids::MediaId, Vec<u8>>,
+        hook: impl FnMut(&str),
+    ) -> Result<SaveOutcome> {
+        use super::transaction::{self, WriteFile};
+        use crate::domain::{
+            ids::{CardNumber, Revision},
+            model::{CardManifest, Catalog, SCHEMA, normalized_title},
+        };
+        transaction::recover(self.root(), |_| {})?;
+        if checked_path(self.root(), &draft.id.to_string())?.exists() {
+            return Err("Карточка с этим ID уже существует".into());
+        }
+        let catalog_bytes = fs::read(checked_path(self.root(), ".dreamlist/catalog.json")?)?;
+        let mut catalog: Catalog = serde_json::from_slice(&catalog_bytes)?;
+        if catalog != *self.catalog() {
+            return Err("Справочник изменён извне".into());
+        }
+        if !new_tags.is_empty() {
+            catalog.tags.extend_from_slice(new_tags);
+            catalog.revision = catalog.revision.next().ok_or("Ревизии исчерпаны")?;
+        }
+        catalog.validate()?;
+        let now = chrono::Utc::now();
+        let mut card = SavedCard {
+            manifest: CardManifest {
+                version: SCHEMA,
+                id: draft.id,
+                number: CardNumber::new(1).unwrap(),
+                revision: Revision::first(),
+                title: normalized_title(draft.title.as_deref()),
+                dream_at: draft.dream_at,
+                created_at: now,
+                updated_at: now,
+                tags: draft.tags.clone(),
+                tabs: draft.tabs.clone(),
+                outgoing: draft.outgoing.clone(),
+                media: draft.media.clone(),
+                cover: draft.cover,
+            },
+            description: draft.description.clone(),
+            note: draft.note.clone(),
+        };
+        card.description.normalize();
+        card.validate()?;
+        card.manifest.validate_assignments(&catalog)?;
+        if media.len() != card.manifest.media.len()
+            || card
+                .manifest
+                .media
+                .iter()
+                .any(|m| media.get(&m.id).is_none_or(Vec::is_empty))
+        {
+            return Err("Подготовленные вложения не соответствуют карточке".into());
+        }
+        card.manifest.number = self.reserve_number()?;
+        let bytes = [
+            serde_json::to_vec_pretty(&card.manifest)?,
+            serde_json::to_vec_pretty(&card.description)?,
+            card.description.plain().into_bytes(),
+            card.note.as_bytes().to_vec(),
+        ];
+        let fingerprints = bytes.each_ref().map(|b| hash(b));
+        let mut files: Vec<_> = FILES
+            .iter()
+            .zip(bytes)
+            .map(|(name, bytes)| WriteFile {
+                path: format!("{}/{name}", draft.id),
+                bytes,
+            })
+            .collect();
+        for item in &card.manifest.media {
+            files.push(WriteFile {
+                path: format!("{}/{}", draft.id, item.path),
+                bytes: media[&item.id].clone(),
+            });
+        }
+        let mut expected = std::collections::HashMap::new();
+        expected.insert(".dreamlist/catalog.json".into(), Some(hash(&catalog_bytes)));
+        if !new_tags.is_empty() {
+            files.push(WriteFile {
+                path: ".dreamlist/catalog.json".into(),
+                bytes: serde_json::to_vec_pretty(&catalog)?,
+            });
+        }
+        if fs::read(checked_path(self.root(), ".dreamlist/catalog.json")?)? != catalog_bytes {
+            return Err("Справочник изменён во время сохранения".into());
+        }
+        let outcome = transaction::commit_new_card(
+            self.root(),
+            &draft.id.to_string(),
+            files,
+            &expected,
+            hook,
+        )?;
+        self.catalog = catalog;
         Ok(SaveOutcome {
             snapshot: LoadedCard {
                 card,

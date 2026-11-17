@@ -22,6 +22,8 @@ struct Journal {
     version: u32,
     id: Uuid,
     entries: Vec<Entry>,
+    #[serde(default)]
+    new_card: Option<String>,
 }
 #[derive(Debug)]
 pub struct WriteFile {
@@ -163,6 +165,28 @@ pub fn commit_checked(
     root: &Path,
     files: Vec<WriteFile>,
     expected: &std::collections::HashMap<String, Option<String>>,
+    hook: impl FnMut(&str),
+) -> Result<CommitOutcome> {
+    commit_inner(root, files, expected, None, hook)
+}
+pub fn commit_new_card(
+    root: &Path,
+    card: &str,
+    files: Vec<WriteFile>,
+    expected: &std::collections::HashMap<String, Option<String>>,
+    hook: impl FnMut(&str),
+) -> Result<CommitOutcome> {
+    let id = Uuid::parse_str(card)?;
+    if id.is_nil() || id.to_string() != card || checked_path(root, card)?.exists() {
+        return Err(invalid("Card directory already exists or ID is invalid"));
+    }
+    commit_inner(root, files, expected, Some(card.to_owned()), hook)
+}
+fn commit_inner(
+    root: &Path,
+    files: Vec<WriteFile>,
+    expected: &std::collections::HashMap<String, Option<String>>,
+    new_card: Option<String>,
     mut hook: impl FnMut(&str),
 ) -> Result<CommitOutcome> {
     if files.is_empty() {
@@ -184,6 +208,7 @@ pub fn commit_checked(
         version: 1,
         id,
         entries: vec![],
+        new_card,
     };
     let mut destinations = HashSet::new();
     for (index, file) in files.into_iter().enumerate() {
@@ -209,12 +234,45 @@ pub fn commit_checked(
         });
         hook(&format!("prepare.{index}"));
     }
+    if let Some(card) = &journal.new_card {
+        let bundle = folder.join("card");
+        fs::create_dir(&bundle)?;
+        for (index, entry) in journal.entries.iter().enumerate() {
+            if let Some(relative) = entry.path.strip_prefix(&format!("{card}/")) {
+                if entry.old_hash.is_some() {
+                    return Err(invalid("New card has old files"));
+                }
+                let target = bundle.join(relative);
+                ensure_parent(&bundle, &target)?;
+                write_new(&target, &fs::read(folder.join(format!("new-{index}")))?)?;
+                sync_dir(target.parent().unwrap())?;
+            }
+        }
+        sync_dir(&bundle)?;
+    }
     write_new(&folder.join("journal.json"), &serde_json::to_vec(&journal)?)?;
     sync_dir(&folder)?;
     write_new(&folder.join("PREPARED"), b"1")?;
     sync_dir(&folder)?;
     hook("prepared");
+    if let Some(card) = &journal.new_card {
+        let target = checked_path(root, card)?;
+        if target.exists() {
+            return Err(invalid("Card directory appeared externally"));
+        }
+        fs::rename(folder.join("card"), target)?;
+        sync_dir(root)?;
+        sync_dir(&folder)?;
+        hook("card.published");
+    }
     for (index, entry) in journal.entries.iter().enumerate() {
+        if journal
+            .new_card
+            .as_ref()
+            .is_some_and(|card| entry.path.starts_with(&format!("{card}/")))
+        {
+            continue;
+        }
         // Detect external writes since the backup was taken, before replacing.
         let target = checked_path(root, &entry.path)?;
         let current = optional_read(&target)?;
@@ -290,6 +348,20 @@ pub fn recover(root: &Path, mut hook: impl FnMut(&str)) -> Result<usize> {
         if journal.version != 1 || journal.id != id || journal.entries.is_empty() {
             return Err(invalid("Повреждённый журнал"));
         }
+        if let Some(card) = &journal.new_card {
+            let parsed = Uuid::parse_str(card)?;
+            if parsed.is_nil() || parsed.to_string() != *card {
+                return Err(invalid("Invalid new card directory"));
+            }
+            checked_path(root, card)?;
+            if journal
+                .entries
+                .iter()
+                .any(|e| e.path.starts_with(&format!("{card}/")) && e.old_hash.is_some())
+            {
+                return Err(invalid("Invalid new card rollback"));
+            }
+        }
         let committed = folder.join("COMMITTED").exists();
         let mut destinations = HashSet::new();
         let mut rollback = vec![];
@@ -345,6 +417,19 @@ pub fn recover(root: &Path, mut hook: impl FnMut(&str)) -> Result<usize> {
                     }
                 }
                 hook(&format!("recover.{index}"));
+            }
+        }
+        if !committed && let Some(card) = &journal.new_card {
+            let target = checked_path(root, card)?;
+            if target.exists() {
+                for name in ["media", "previews"] {
+                    let sub = checked_path(root, &format!("{card}/{name}"))?;
+                    if sub.exists() {
+                        fs::remove_dir(sub)?;
+                    }
+                }
+                fs::remove_dir(&target)?;
+                sync_dir(root)?;
             }
         }
         retire(&staging, &folder, id, &mut hook)?;
