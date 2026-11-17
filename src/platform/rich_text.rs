@@ -9,23 +9,51 @@ use crate::{
 use objc2::{MainThreadMarker, class, msg_send, rc::Retained, runtime::AnyObject};
 use objc2_foundation::{NSRange, NSRect, NSSize, NSString};
 
+use super::editor_events::{Kind as EventKind, emit};
 use objc2::{DefinedClass, MainThreadOnly, define_class, sel};
 use objc2_foundation::NSObject;
 use std::cell::Cell;
+#[derive(Default)]
+struct ObserverState {
+    changed: Cell<bool>,
+    generation: Cell<u64>,
+}
 define_class!(
     // SAFETY: NSObject has no additional subclass invariants; callbacks run on AppKit's main thread.
     #[unsafe(super = NSObject)]
     #[thread_kind = MainThreadOnly]
-    #[ivars = Cell<bool>]
+    #[ivars = ObserverState]
     struct DreamListTextObserver;
     impl DreamListTextObserver {
         #[unsafe(method(textDidChange:))]
-        fn text_changed(&self, _notification: &AnyObject) { self.ivars().set(true); }
+        fn text_changed(&self, _notification: &AnyObject) {
+            self.ivars().changed.set(true);
+            emit(self.ivars().generation.get(), EventKind::Changed);
+        }
+        #[unsafe(method(textDidBeginEditing:))]
+        fn began(&self, _notification: &AnyObject) {
+            super::macos::native_edit_shortcuts(self.mtm(), true);
+            emit(self.ivars().generation.get(), EventKind::Focused);
+        }
+        #[unsafe(method(textDidEndEditing:))]
+        fn ended(&self, _notification: &AnyObject) {
+            super::macos::native_edit_shortcuts(self.mtm(), false);
+            emit(self.ivars().generation.get(), EventKind::Blurred);
+        }
+        #[unsafe(method(textView:doCommandBySelector:))]
+        fn command(&self, _view: &AnyObject, command: objc2::runtime::Sel) -> bool {
+            let kind = if command == sel!(cancelOperation:) { EventKind::Escape }
+                else if command == sel!(insertTab:) { EventKind::Tab(false) }
+                else if command == sel!(insertBacktab:) { EventKind::Tab(true) }
+                else { return false.into(); };
+            if self.ivars().generation.get() == 0 { return false.into(); }
+            emit(self.ivars().generation.get(), kind); true
+        }
     }
 );
 impl DreamListTextObserver {
     fn new(main: MainThreadMarker) -> Retained<Self> {
-        let this = Self::alloc(main).set_ivars(Cell::new(false));
+        let this = Self::alloc(main).set_ivars(ObserverState::default());
         // SAFETY: NSObject init has this exact signature.
         unsafe { msg_send![super(this), init] }
     }
@@ -87,9 +115,7 @@ impl RichTextView {
             let _: () = msg_send![&*scroll, setHasVerticalScroller: true];
             let _: () = msg_send![&*scroll, setDocumentView: &*editor];
             let observer = DreamListTextObserver::new(main);
-            let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
-            let name = NSString::from_str("NSTextDidChangeNotification");
-            let _: () = msg_send![center, addObserver: &*observer, selector: sel!(textDidChange:), name: &*name, object: &*editor];
+            let _: () = msg_send![&*editor, setDelegate: &*observer];
             let mut view = Self {
                 scroll,
                 editor,
@@ -100,6 +126,20 @@ impl RichTextView {
             view.load(document)?;
             Ok(view)
         }
+    }
+    pub fn set_generation(&self, generation: u64) {
+        self.observer.ivars().generation.set(generation);
+    }
+    pub fn blur(&self) {
+        // SAFETY: restore the parent responder before iced focuses one of its fields.
+        unsafe {
+            let window: *mut AnyObject = msg_send![&*self.editor, window];
+            let parent: *mut AnyObject = msg_send![&*self.scroll, superview];
+            if !window.is_null() && !parent.is_null() {
+                let _: bool = msg_send![window, makeFirstResponder: parent];
+            }
+        }
+        super::macos::native_edit_shortcuts(self._main, false);
     }
     pub fn attach(&self, parent: &AnyObject) {
         // SAFETY: self carries a non-Send main-thread marker; parent is a live borrowed NSView.
@@ -114,19 +154,16 @@ impl RichTextView {
         }
     }
     pub fn set_hidden(&self, hidden: bool) {
-        // SAFETY: retained view, main thread. Hidden overlays cannot receive text input.
+        if hidden {
+            self.blur();
+        }
+        // SAFETY: retained view on the main thread; iced remains the first responder.
         unsafe {
-            if hidden {
-                let window: *mut AnyObject = msg_send![&*self.editor, window];
-                if !window.is_null() {
-                    let _: bool =
-                        msg_send![window, makeFirstResponder: std::ptr::null::<AnyObject>()];
-                }
-            }
             let _: () = msg_send![&*self.scroll, setHidden: hidden];
         }
     }
     pub fn focus(&self) {
+        super::macos::native_edit_shortcuts(self._main, true);
         // SAFETY: the window is borrowed only during this synchronous call.
         unsafe {
             let window: *mut AnyObject = msg_send![&*self.editor, window];
@@ -137,7 +174,7 @@ impl RichTextView {
     }
     /// Avoid exporting a large document on frames where no edit occurred.
     pub fn take_changed(&self) -> bool {
-        self.observer.ivars().replace(false)
+        self.observer.ivars().changed.replace(false)
     }
     pub fn editable(&self) -> bool {
         self.editable
@@ -370,7 +407,7 @@ impl RichTextView {
                 let _: () = msg_send![undo, removeAllActions];
             }
         }
-        self.observer.ivars().set(false);
+        self.observer.ivars().changed.set(false);
         Ok(())
     }
     pub fn document(&self) -> Result<Document, String> {
@@ -467,11 +504,11 @@ impl RichTextView {
 }
 impl Drop for RichTextView {
     fn drop(&mut self) {
+        self.blur();
         // SAFETY: the main-thread marker prevents moving this owner to a worker.
         // Detach before releasing so the parent cannot retain a stale editor.
         unsafe {
-            let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
-            let _: () = msg_send![center, removeObserver: &*self.observer];
+            let _: () = msg_send![&*self.editor, setDelegate: std::ptr::null::<AnyObject>()];
             let _: () = msg_send![&*self.scroll, removeFromSuperview];
         }
     }

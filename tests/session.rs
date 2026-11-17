@@ -35,3 +35,31 @@ fn session_distinguishes_unconfigured_empty_unavailable_and_retains_lock() {
     assert!(Session::from_settings(&settings_dir).is_err());
     assert!(!tmp.path().join("unavailable").exists());
 }
+
+#[test]
+fn connecting_library_persists_only_a_successfully_opened_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let settings_dir = tmp.path().join("settings");
+    let root = tmp.path().join("dreams");
+    let session = Session::connect(&settings_dir, &root, true, false).unwrap();
+    assert_eq!(
+        SettingsStore::open(&settings_dir)
+            .unwrap()
+            .load()
+            .unwrap()
+            .library_path,
+        Some(session.path.clone())
+    );
+    assert!(Session::connect(&settings_dir, &tmp.path().join("missing"), false, false).is_err());
+    assert_eq!(
+        SettingsStore::open(&settings_dir)
+            .unwrap()
+            .load()
+            .unwrap()
+            .library_path,
+        Some(session.path.clone())
+    );
+    drop(session);
+    let reopened = Session::from_settings(&settings_dir).unwrap().unwrap();
+    assert_eq!(reopened.path, std::fs::canonicalize(root).unwrap());
+}

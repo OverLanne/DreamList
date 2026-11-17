@@ -37,6 +37,11 @@ enum Focus {
     Close,
     Title,
     Note,
+    Description,
+    Format(usize),
+    CancelEdit,
+    CreateLibrary,
+    OpenLibrary,
     Edit,
     Save,
     Reduce,
@@ -46,6 +51,15 @@ enum Focus {
 }
 #[derive(Debug, Clone)]
 pub enum Message {
+    NativeEvent(crate::platform::editor_events::Event),
+    NativeBounds(u64, Option<iced::Rectangle>),
+    NativeSnapshot(u64, Option<Box<Message>>, Result<Document, String>),
+    NativeResult(u64, Result<(), String>),
+    Format(usize),
+    CancelEdit,
+    ChooseLibrary(bool),
+    Directory(Option<std::path::PathBuf>),
+    Connected(Result<Session, String>),
     Loaded(
         super::navigation::RequestToken,
         Result<Option<Session>, String>,
@@ -75,6 +89,8 @@ pub struct Shell {
     nav: Navigation,
     loader: Loader<Session>,
     card_session: Option<Arc<Mutex<CardSession>>>,
+    settings_dir: Option<std::path::PathBuf>,
+    create_library: bool,
     demo: bool,
     cards: Vec<SavedCard>,
     tabs: Vec<crate::domain::model::Tab>,
@@ -89,6 +105,9 @@ pub struct Shell {
     reduce: bool,
     system_reduce: bool,
     editing: bool,
+    description: Document,
+    native_generation: u64,
+    native_ready: bool,
     title: String,
     note: String,
     original_reduce: bool,
@@ -132,15 +151,16 @@ impl Shell {
             }
         }
         #[cfg(target_os = "macos")]
-        let system_reduce = crate::platform::macos::reduced_motion(
-            objc2::MainThreadMarker::new().expect("main thread"),
-        );
+        let system_reduce =
+            objc2::MainThreadMarker::new().is_some_and(crate::platform::macos::reduced_motion);
         #[cfg(not(target_os = "macos"))]
         let system_reduce = false;
         Self {
             nav: Navigation::default(),
             loader: Loader::default(),
             card_session: None,
+            settings_dir: crate::storage::settings::SettingsStore::application_support_path().ok(),
+            create_library: false,
             demo,
             cards,
             tabs,
@@ -155,6 +175,9 @@ impl Shell {
             reduce: false,
             system_reduce,
             editing: false,
+            description: Document::default(),
+            native_generation: 0,
+            native_ready: false,
             title: String::new(),
             note: String::new(),
             original_reduce: false,
@@ -198,23 +221,34 @@ impl Shell {
         };
         (shell, Task::batch([task, load]))
     }
+    /// Isolated settings location used by the integration harness.
+    pub fn boot_with_settings(path: std::path::PathBuf) -> (Self, Task<Message>) {
+        let mut shell = Self::with_demo(false);
+        shell.settings_dir = Some(path);
+        let task = Task::batch([Self::window_setup(), shell.load_library()]);
+        (shell, task)
+    }
+    fn can_create(&self) -> bool {
+        self.demo || matches!(self.loader.state, LoadState::Ready(_))
+    }
     fn load_library(&mut self) -> Task<Message> {
         let token = self.loader.switch_library();
+        let directory = self.settings_dir.clone();
         super::worker::run(
-            || {
-                crate::storage::settings::SettingsStore::application_support_path()
-                    .map_err(|e| e.to_string())
+            move || {
+                directory
+                    .ok_or_else(|| "Не удалось найти папку настроек".to_string())
                     .and_then(|path| Session::from_settings(&path))
             },
             move |result| Message::Loaded(token, result),
         )
     }
-
     fn animating(&self) -> bool {
         self.density.active() || self.motion.values().any(|(a, b)| a.active() || b.active())
     }
     pub fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
+            Subscription::run(crate::platform::editor_events::stream).map(Message::NativeEvent),
             iced::event::listen_with(|event, status, _| {
                 if let iced::Event::Keyboard(event) = event {
                     let global = match &event {
@@ -254,13 +288,31 @@ impl Shell {
         }
         if let Some(overlay) = self.nav.overlay {
             return match overlay {
-                Overlay::Settings => vec![Focus::Close, Focus::Reduce, Focus::Save],
-                _ if self.editing => vec![Focus::Close, Focus::Title, Focus::Note, Focus::Save],
-                _ => vec![Focus::Close, Focus::Edit],
+                Overlay::Settings => vec![
+                    Focus::Close,
+                    Focus::CreateLibrary,
+                    Focus::OpenLibrary,
+                    Focus::Reduce,
+                    Focus::Save,
+                ],
+                _ if self.editing => vec![
+                    Focus::Close,
+                    Focus::Title,
+                    Focus::Description,
+                    Focus::Format(0),
+                    Focus::Format(1),
+                    Focus::Format(2),
+                    Focus::Format(3),
+                    Focus::Format(4),
+                    Focus::Note,
+                    Focus::Save,
+                    Focus::CancelEdit,
+                ],
+                _ => vec![Focus::Close, Focus::Description, Focus::Edit],
             };
         }
         let mut targets = vec![Focus::Home, Focus::List, Focus::Settings];
-        if self.demo {
+        if self.can_create() {
             targets.push(Focus::New);
         }
         if self.nav.page == Page::List {
@@ -275,12 +327,25 @@ impl Shell {
         targets
     }
     fn focus_task(&self) -> Task<Message> {
-        iced::widget::operation::focus(match self.focus {
-            Some(Focus::Search) => "search",
-            Some(Focus::Title) => "title",
-            Some(Focus::Note) => "note",
-            _ => "no-text-focus",
-        })
+        let native = if self.native_ready {
+            let generation = self.native_generation;
+            let focused = self.focus == Some(Focus::Description);
+            Self::on_window(move |_| {
+                crate::platform::editor_host::focus(generation, focused);
+                Message::Noop
+            })
+        } else {
+            Task::none()
+        };
+        Task::batch([
+            native,
+            iced::widget::operation::focus(match self.focus {
+                Some(Focus::Search) => "search",
+                Some(Focus::Title) => "title",
+                Some(Focus::Note) => "note",
+                _ => "no-text-focus",
+            }),
+        ])
     }
     fn activate(&mut self) -> Task<Message> {
         let message = match self.focus.clone() {
@@ -292,6 +357,10 @@ impl Shell {
             Some(Focus::Tab(tab)) => Message::Tab(tab),
             Some(Focus::Close) if self.nav.dialog.is_some() => Message::Dismiss,
             Some(Focus::Close) => Message::Navigate(Intent::Close),
+            Some(Focus::Format(index)) => Message::Format(index),
+            Some(Focus::CancelEdit) => Message::CancelEdit,
+            Some(Focus::CreateLibrary) => Message::ChooseLibrary(true),
+            Some(Focus::OpenLibrary) => Message::ChooseLibrary(false),
             Some(Focus::Edit) => Message::Edit,
             Some(Focus::Save) => Message::Save,
             Some(Focus::Reduce) => Message::Reduce,
@@ -305,6 +374,15 @@ impl Shell {
     fn effect(&mut self, effect: Effect) -> Task<Message> {
         match effect {
             Effect::Quit => iced::exit(),
+            Effect::SwitchLibrary => {
+                let create = self.create_library;
+                Self::on_window(move |_| {
+                    Message::Directory(crate::platform::macos::pick_library_directory(
+                        objc2::MainThreadMarker::new().expect("window thread"),
+                        create,
+                    ))
+                })
+            }
             Effect::Save if !self.demo && self.card_session.is_some() => self.save_card(),
             Effect::Save => {
                 let success = self.save_demo();
@@ -320,9 +398,12 @@ impl Shell {
             base.is_none_or(|card| {
                 card.manifest.title != crate::domain::model::normalized_title(Some(&self.title))
                     || card.note != self.note
+                    || card.description != self.description
             })
         } else {
-            !self.title.trim().is_empty() || !self.note.trim().is_empty()
+            !self.title.trim().is_empty()
+                || !self.note.trim().is_empty()
+                || !self.description.plain().trim().is_empty()
         };
     }
     fn save_card(&mut self) -> Task<Message> {
@@ -336,6 +417,7 @@ impl Shell {
         let library = session.library.clone();
         let title = self.title.clone();
         let note = self.note.clone();
+        let description = self.description.clone();
         self.nav.saving = true;
         super::worker::run(
             move || {
@@ -345,6 +427,7 @@ impl Shell {
                 let draft = editor.draft_mut()?;
                 draft.title = crate::domain::model::normalized_title(Some(&title));
                 draft.note = note;
+                draft.description = description;
                 let mut library = library
                     .lock()
                     .map_err(|_| "Сессия библиотеки недоступна".to_string())?;
@@ -366,13 +449,15 @@ impl Shell {
         } else if self.nav.overlay == Some(Overlay::NewCard)
             && self.title.trim().is_empty()
             && self.note.trim().is_empty()
+            && self.description.plain().trim().is_empty()
         {
-            self.error = "Добавьте название или замечание".into();
+            self.error = "Добавьте описание, название или замечание".into();
             return false;
         } else if let Some(Overlay::Card(id)) = self.nav.overlay {
             if let Some(card) = self.cards.iter_mut().find(|c| c.manifest.id == id) {
                 card.manifest.title = crate::domain::model::normalized_title(Some(&self.title));
                 card.note.clone_from(&self.note);
+                card.description = self.description.clone();
             }
         } else if self.nav.overlay == Some(Overlay::NewCard) && self.demo {
             let mut manifest: CardManifest =
@@ -396,7 +481,7 @@ impl Shell {
             let id = manifest.id;
             self.cards.push(SavedCard {
                 manifest,
-                description: Document::default(),
+                description: self.description.clone(),
                 note: self.note.clone(),
             });
             self.nav.overlay = Some(Overlay::Card(id));
@@ -405,13 +490,254 @@ impl Shell {
         self.editing = false;
         true
     }
+    fn on_window(
+        f: impl FnOnce(&objc2::runtime::AnyObject) -> Message + Send + 'static,
+    ) -> Task<Message> {
+        let mut f = Some(f);
+        iced::window::latest().then(move |id| match (id, f.take()) {
+            (Some(id), Some(f)) => iced::window::run(id, move |window| {
+                let Ok(handle) = window.window_handle() else {
+                    return Message::Noop;
+                };
+                let raw_window_handle::RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+                    return Message::Noop;
+                };
+                // SAFETY: window::run borrows the live NSView on AppKit's event thread.
+                let parent =
+                    unsafe { &*handle.ns_view.as_ptr().cast::<objc2::runtime::AnyObject>() };
+                f(parent)
+            }),
+            _ => Task::none(),
+        })
+    }
+    fn capture_native(&self, after: Option<Message>) -> Task<Message> {
+        let generation = self.native_generation;
+        Self::on_window(move |_| {
+            Message::NativeSnapshot(
+                generation,
+                after.map(Box::new),
+                crate::platform::editor_host::capture(generation),
+            )
+        })
+    }
+    fn layout_native(&self) -> Task<Message> {
+        let generation = self.native_generation;
+        iced::advanced::widget::operate(crate::ui::editor_bounds::EditorBounds::default())
+            .map(move |bounds| Message::NativeBounds(generation, bounds))
+    }
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        self.update_inner(message, false)
+    }
+    fn update_inner(&mut self, mut message: Message, captured: bool) -> Task<Message> {
+        if let Message::Key(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) = &message {
+            use iced::keyboard::{Key, key::Named};
+            if *key == Key::Named(Named::Escape) {
+                message = Message::Dismiss;
+            } else if let Key::Character(value) = key
+                && modifiers.command()
+            {
+                if value.as_str().eq_ignore_ascii_case("q") {
+                    message = Message::Navigate(Intent::Quit);
+                } else if value.as_str().eq_ignore_ascii_case("s") {
+                    message = Message::Save;
+                }
+            }
+        }
+        if !captured
+            && self.editing
+            && self.native_ready
+            && self.nav.dialog.is_none()
+            && !self.nav.saving
+            && matches!(
+                message,
+                Message::Navigate(_) | Message::Save | Message::Dismiss | Message::CancelEdit
+            )
+        {
+            return self.capture_native(Some(message));
+        }
+        let old_editing = self.editing;
+        let old_saving = self.nav.saving;
+        let relayout = matches!(
+            message,
+            Message::Resize(_)
+                | Message::Edit
+                | Message::Editable(..)
+                | Message::Persisted(..)
+                | Message::Save
+                | Message::CancelEdit
+        );
+
         let old_overlay = self.nav.overlay;
         let old_page = self.nav.page;
         let old_dialog = self.nav.dialog;
         let was_animating = self.animating();
         let mut task = Task::none();
         match message {
+            Message::ChooseLibrary(create) => {
+                if self.demo || self.nav.saving {
+                    return Task::none();
+                }
+                self.create_library = create;
+                let effect = self.nav.request(Intent::SwitchLibrary);
+                task = self.effect(effect);
+            }
+            Message::Directory(path) => {
+                if let Some(path) = path {
+                    if let LoadState::Ready(session) = &self.loader.state
+                        && std::fs::canonicalize(&path).ok().as_ref() == Some(&session.path)
+                    {
+                        return Task::none();
+                    }
+                    let Some(settings_dir) = self.settings_dir.clone() else {
+                        self.error = "Папка настроек недоступна".into();
+                        self.nav.dialog = Some(Dialog::Error);
+                        return Task::none();
+                    };
+                    self.nav.saving = true;
+                    let create = self.create_library;
+                    let reduce = self.reduce;
+                    task = super::worker::run(
+                        move || Session::connect(&settings_dir, &path, create, reduce),
+                        Message::Connected,
+                    );
+                }
+            }
+            Message::Connected(result) => {
+                self.nav.saving = false;
+                match result {
+                    Ok(session) => {
+                        self.cards = session.cards.clone();
+                        self.tabs = session.tabs.clone();
+                        let token = self.loader.switch_library();
+                        self.loader.complete(token, Ok(Some(session)));
+                        self.nav.list = Default::default();
+                        self.tab = 0;
+                        self.nav.dirty = false;
+                        self.original_reduce = self.reduce;
+                    }
+                    Err(error) => {
+                        self.error = error;
+                        self.nav.dialog = Some(Dialog::Error);
+                    }
+                }
+            }
+            Message::NativeEvent(event) => {
+                if event.generation != self.native_generation
+                    || self.nav.dialog.is_some()
+                    || self.nav.saving
+                {
+                    return Task::none();
+                }
+                use crate::platform::editor_events::Kind;
+                match event.kind {
+                    Kind::Changed => return self.capture_native(None),
+                    Kind::Focused => self.focus = Some(Focus::Description),
+                    Kind::Blurred => {}
+                    Kind::Escape => return self.update(Message::Dismiss),
+                    Kind::Tab(back) => {
+                        let targets = self.targets();
+                        let index = targets
+                            .iter()
+                            .position(|f| *f == Focus::Description)
+                            .unwrap_or(0);
+                        self.focus = Some(
+                            targets[(index + if back { targets.len() - 1 } else { 1 })
+                                % targets.len()]
+                            .clone(),
+                        );
+                        return self.focus_task();
+                    }
+                }
+            }
+            Message::NativeSnapshot(generation, after, result) => {
+                if generation != self.native_generation {
+                    return Task::none();
+                }
+                match result {
+                    Ok(document) => {
+                        if self.editing {
+                            self.description = document;
+                            self.update_dirty();
+                        }
+                        if let Some(after) = after {
+                            return self.update_inner(*after, true);
+                        }
+                    }
+                    Err(error) => {
+                        self.error = error;
+                        self.nav.dialog = Some(Dialog::Error);
+                    }
+                }
+            }
+            Message::NativeBounds(generation, bounds) => {
+                if generation != self.native_generation || self.nav.dialog.is_some() {
+                    return Task::none();
+                }
+                if let Some(bounds) = bounds {
+                    let document = self.description.clone();
+                    let editable = self.editing && !self.nav.saving;
+                    let focus = !self.native_ready && self.editing;
+                    self.native_ready = true;
+                    return Self::on_window(move |parent| {
+                        Message::NativeResult(
+                            generation,
+                            crate::platform::editor_host::sync(
+                                parent, generation, &document, bounds, editable, focus,
+                            ),
+                        )
+                    });
+                }
+            }
+            Message::NativeResult(generation, result) => {
+                if generation == self.native_generation
+                    && let Err(error) = result
+                {
+                    self.native_ready = false;
+                    self.error = error;
+                    self.nav.dialog = Some(Dialog::Error);
+                }
+            }
+            Message::Format(index) => {
+                if !self.editing || self.nav.saving {
+                    return Task::none();
+                }
+                use crate::platform::rich_text::Command;
+                let command = match index {
+                    0 => Command::Heading(0),
+                    1 => Command::Heading(1),
+                    2 => Command::Heading(2),
+                    3 => Command::Bold,
+                    _ => Command::Italic,
+                };
+                let generation = self.native_generation;
+                return Self::on_window(move |_| {
+                    Message::NativeResult(
+                        generation,
+                        crate::platform::editor_host::command(generation, command),
+                    )
+                });
+            }
+            Message::CancelEdit => {
+                if self.nav.saving {
+                    return Task::none();
+                }
+                if self.nav.overlay == Some(Overlay::NewCard) {
+                    self.nav.dirty = false;
+                    return self.update_inner(Message::Navigate(Intent::Close), true);
+                }
+                if let Some(Overlay::Card(id)) = self.nav.overlay
+                    && let Some(card) = self.cards.iter().find(|c| c.manifest.id == id)
+                {
+                    self.title = card.manifest.title.clone().unwrap_or_default();
+                    self.note = card.note.clone();
+                    self.description = card.description.clone();
+                }
+                self.card_session = None;
+                self.editing = false;
+                self.nav.dirty = false;
+                self.focus = Some(Focus::Edit);
+            }
+
             Message::Loaded(token, result) => {
                 if self.loader.complete(token, result) {
                     if let LoadState::Ready(session) = &self.loader.state {
@@ -547,7 +873,7 @@ impl Shell {
             Message::Edit => {
                 if self.demo {
                     self.editing = true;
-                    self.focus = Some(Focus::Title);
+                    self.focus = Some(Focus::Description);
                     task = self.focus_task();
                 } else if let (Some(Overlay::Card(id)), LoadState::Ready(session)) =
                     (self.nav.overlay, &self.loader.state)
@@ -580,6 +906,7 @@ impl Shell {
                             {
                                 self.title = draft.title.clone().unwrap_or_default();
                                 self.note = draft.note.clone();
+                                self.description = draft.description.clone();
                                 if let Some(base) = editor.saved()
                                     && let Some(card) =
                                         self.cards.iter_mut().find(|c| c.manifest.id == id)
@@ -589,7 +916,7 @@ impl Shell {
                             }
                             self.card_session = Some(session);
                             self.editing = true;
-                            self.focus = Some(Focus::Title);
+                            self.focus = Some(Focus::Description);
                             task = self.focus_task();
                         }
                         Err(error) => {
@@ -601,13 +928,13 @@ impl Shell {
             }
             Message::Persisted(result) => match result {
                 Ok((card, notice)) => {
-                    if let Some(existing) = self
-                        .cards
-                        .iter_mut()
-                        .find(|c| c.manifest.id == card.manifest.id)
-                    {
+                    let id = card.manifest.id;
+                    if let Some(existing) = self.cards.iter_mut().find(|c| c.manifest.id == id) {
                         *existing = card;
+                    } else {
+                        self.cards.push(card);
                     }
+                    self.nav.overlay = Some(Overlay::Card(id));
                     self.editing = false;
                     self.card_session = None;
                     self.focus = Some(Focus::Edit);
@@ -670,14 +997,26 @@ impl Shell {
                     if let Some(card) = self.cards.iter().find(|c| c.manifest.id == id) {
                         self.title = card.manifest.title.clone().unwrap_or_default();
                         self.note = card.note.clone();
+                        self.description = card.description.clone();
                     }
                     self.focus = Some(Focus::Edit);
                 }
                 Some(Overlay::NewCard) => {
                     self.title.clear();
                     self.note.clear();
+                    self.description = Document::default();
+                    if !self.demo && self.can_create() {
+                        self.card_session = Some(Arc::new(Mutex::new(CardSession::new(
+                            chrono::Local::now().fixed_offset(),
+                            if self.nav.page == Page::List {
+                                self.nav.list.tab
+                            } else {
+                                None
+                            },
+                        ))));
+                    }
                     self.editing = true;
-                    self.focus = Some(Focus::Title);
+                    self.focus = Some(Focus::Description);
                 }
                 None => {
                     self.focus = self.return_focus.take();
@@ -707,6 +1046,36 @@ impl Shell {
         {
             self.nav.list.focus = Some(id);
         }
+        let mut native_task = Task::none();
+        if old_overlay != self.nav.overlay || old_editing != self.editing {
+            self.native_generation = self
+                .native_generation
+                .checked_add(1)
+                .expect("editor generation");
+            self.native_ready = false;
+            native_task = Self::on_window(|_| {
+                crate::platform::editor_host::close();
+                Message::Noop
+            });
+        }
+        if (self.nav.dialog.is_some() || self.nav.saving)
+            && (old_dialog != self.nav.dialog || old_saving != self.nav.saving)
+        {
+            native_task = native_task.chain(Self::on_window(|_| {
+                crate::platform::editor_host::hide();
+                Message::Noop
+            }));
+        } else if self.nav.dialog.is_none()
+            && !self.nav.saving
+            && matches!(self.nav.overlay, Some(Overlay::Card(_) | Overlay::NewCard))
+            && (relayout
+                || old_overlay != self.nav.overlay
+                || old_editing != self.editing
+                || old_dialog != self.nav.dialog)
+        {
+            native_task = native_task.chain(self.layout_native());
+        }
+        task = Task::batch([task, native_task]);
         let reduce = self.reduce || self.system_reduce;
         self.density.target(
             if Density::for_window(self.size.width, self.size.height) == Density::Compact {
@@ -860,14 +1229,18 @@ impl Shell {
             .align_y(iced::Alignment::Center)
         ]
         .spacing(tokens::SECTION_GAP);
-        if self.demo {
+        if self.can_create() {
             content = content.push(row![
-                text("Демонстрационная библиотека · изменения не записываются на диск")
-                    .size(13)
-                    .color(tokens::MUTED),
+                text(if self.demo {
+                    "Демонстрационная библиотека · изменения не записываются на диск"
+                } else {
+                    ""
+                })
+                .size(13)
+                .color(tokens::MUTED),
                 iced::widget::Space::new().width(Fill),
                 self.action(
-                    "Создать карточку",
+                    "Записать сон",
                     Focus::New,
                     Message::Navigate(Intent::Open(Overlay::NewCard)),
                     false
@@ -1050,6 +1423,9 @@ impl Shell {
         .into()
     }
     fn overlay(&self, overlay: Overlay) -> Element<'_, Message> {
+        if matches!(overlay, Overlay::Card(_) | Overlay::NewCard) {
+            return self.card_overlay(overlay);
+        }
         let mut body = column![].spacing(20);
         let title = match overlay {
             Overlay::Settings => "Настройки",
@@ -1071,11 +1447,37 @@ impl Shell {
         }
         match overlay {
             Overlay::Settings => {
+                if !self.demo {
+                    body = body.push(
+                        row![
+                            self.action(
+                                "Создать библиотеку…",
+                                Focus::CreateLibrary,
+                                Message::ChooseLibrary(true),
+                                false
+                            ),
+                            self.action(
+                                "Открыть библиотеку…",
+                                Focus::OpenLibrary,
+                                Message::ChooseLibrary(false),
+                                false
+                            )
+                        ]
+                        .spacing(8),
+                    );
+                    if let LoadState::Ready(session) = &self.loader.state {
+                        body = body.push(text(session.path.display().to_string()).size(13));
+                    }
+                }
                 body = body.push(
                     text(if self.demo {
                         "Демонстрационная библиотека"
                     } else {
-                        "Папка библиотеки не выбрана"
+                        if matches!(self.loader.state, LoadState::Ready(_)) {
+                            "Библиотека подключена"
+                        } else {
+                            "Папка библиотеки не выбрана"
+                        }
                     })
                     .color(tokens::MUTED),
                 );
@@ -1157,6 +1559,106 @@ impl Shell {
             .width((self.size.width - 80.).min(1100.))
             .style(tokens::panel);
         self.backdrop(panel.into())
+    }
+    fn card_overlay(&self, overlay: Overlay) -> Element<'_, Message> {
+        let caption = match overlay {
+            Overlay::Card(id) => self
+                .cards
+                .iter()
+                .find(|c| c.manifest.id == id)
+                .map(|c| {
+                    format!(
+                        "№{} · {}",
+                        c.manifest.number.get(),
+                        c.manifest.dream_at.format("%d.%m.%Y %H:%M")
+                    )
+                })
+                .unwrap_or_default(),
+            _ => "Новая карточка".into(),
+        };
+        let mut body = column![
+            row![
+                text(caption).size(16),
+                iced::widget::Space::new().width(Fill),
+                self.action(
+                    "Закрыть",
+                    Focus::Close,
+                    Message::Navigate(Intent::Close),
+                    false
+                )
+            ]
+            .align_y(iced::Alignment::Center)
+        ]
+        .spacing(12);
+        if self.editing {
+            body = body.push(
+                text_input("Название (необязательно)", &self.title)
+                    .id("title")
+                    .padding(10)
+                    .on_input_maybe(
+                        (!self.nav.saving).then_some(Message::Title as fn(String) -> Message),
+                    ),
+            );
+            let mut toolbar = row![].spacing(4);
+            for (index, label) in ["Абзац", "H1", "H2", "Жирный", "Курсив"]
+                .into_iter()
+                .enumerate()
+            {
+                toolbar = toolbar.push(self.action(
+                    label,
+                    Focus::Format(index),
+                    Message::Format(index),
+                    false,
+                ));
+            }
+            body = body.push(toolbar);
+        } else {
+            body = body.push(container(text(&self.title).size(28)).height(44));
+        }
+        body = body.push(
+            container(iced::widget::Space::new().width(Fill).height(Fill))
+                .id("description")
+                .height(Fill)
+                .style(tokens::panel),
+        );
+        if self.editing {
+            body = body.push(
+                text_input("Замечание", &self.note)
+                    .id("note")
+                    .padding(10)
+                    .on_input_maybe(
+                        (!self.nav.saving).then_some(Message::Note as fn(String) -> Message),
+                    ),
+            );
+            body = body.push(
+                row![
+                    self.action("Сохранить", Focus::Save, Message::Save, true),
+                    self.action("Отменить", Focus::CancelEdit, Message::CancelEdit, false)
+                ]
+                .spacing(8),
+            );
+        } else {
+            body = body.push(
+                text(if self.note.is_empty() {
+                    "Замечаний пока нет"
+                } else {
+                    &self.note
+                })
+                .size(14),
+            );
+            body = body.push(self.action("Редактировать", Focus::Edit, Message::Edit, false));
+        }
+        if self.nav.saving {
+            body = body.push(text("Сохранение…").size(13));
+        }
+        self.backdrop(
+            container(body.height(Fill))
+                .height((self.size.height - 100.).max(400.))
+                .width((self.size.width - 80.).min(1100.))
+                .padding(24)
+                .style(tokens::panel)
+                .into(),
+        )
     }
     fn tile<'a>(&self, card: &'a SavedCard, width: f32, height: f32) -> Element<'a, Message> {
         let id = card.manifest.id;
@@ -1241,5 +1743,36 @@ impl Shell {
         .on_exit(Message::Leave(id))
         .on_press(Message::Navigate(Intent::Open(Overlay::Card(id))))
         .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn modal_native_acknowledgements_do_not_schedule_an_update_loop() {
+        let mut shell = Shell::with_demo(true);
+        shell.nav.overlay = Some(Overlay::NewCard);
+        shell.editing = true;
+        shell.nav.dialog = Some(Dialog::ConfirmLeave);
+        assert_eq!(shell.update(Message::Noop).units(), 0);
+        assert_eq!(shell.update(Message::NativeResult(0, Ok(()))).units(), 0);
+        shell.nav.dialog = None;
+        shell.nav.saving = true;
+        assert_eq!(shell.update(Message::Noop).units(), 0);
+    }
+    #[test]
+    fn stale_native_snapshot_cannot_replace_current_draft() {
+        let mut shell = Shell::with_demo(true);
+        shell.native_generation = 2;
+        shell.editing = true;
+        shell.description = Document::from_plain("Текущий сон");
+        let task = shell.update(Message::NativeSnapshot(
+            1,
+            Some(Box::new(Message::Save)),
+            Ok(Document::from_plain("Старый сон")),
+        ));
+        assert_eq!(task.units(), 0);
+        assert_eq!(shell.description.plain(), "Текущий сон");
     }
 }

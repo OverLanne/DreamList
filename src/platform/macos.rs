@@ -91,3 +91,65 @@ pub fn install_window_menu(_main_thread: MainThreadMarker, view: &AnyObject) {
         }
     }
 }
+
+/// Native responder shortcuts must not consume iced text-input shortcuts.
+pub fn native_edit_shortcuts(main: MainThreadMarker, active: bool) {
+    install_edit_menu(main);
+    // SAFETY: this application's menu hierarchy is accessed on the AppKit thread.
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let menu: *mut AnyObject = msg_send![app, mainMenu];
+        if menu.is_null() {
+            return;
+        }
+        let title = NSString::from_str("Правка");
+        let root: *mut AnyObject = msg_send![menu, itemWithTitle: &*title];
+        if root.is_null() {
+            return;
+        }
+        let submenu: *mut AnyObject = msg_send![root, submenu];
+        if submenu.is_null() {
+            return;
+        }
+        for (index, key) in ["z", "z", "x", "c", "v", "a"].iter().enumerate() {
+            let count: usize = msg_send![submenu, numberOfItems];
+            if index >= count {
+                break;
+            }
+            let item: *mut AnyObject = msg_send![submenu, itemAtIndex: index];
+            let key = NSString::from_str(if active { key } else { "" });
+            let _: () = msg_send![item, setKeyEquivalent: &*key];
+        }
+    }
+}
+
+/// Native directory chooser. Library initialization happens only after the user chooses.
+pub fn pick_library_directory(_main: MainThreadMarker, create: bool) -> Option<std::path::PathBuf> {
+    // SAFETY: synchronous NSOpenPanel is used solely on AppKit's main thread.
+    unsafe {
+        let panel: *mut AnyObject = msg_send![class!(NSOpenPanel), openPanel];
+        let _: () = msg_send![panel, setCanChooseDirectories: true];
+        let _: () = msg_send![panel, setCanChooseFiles: false];
+        let _: () = msg_send![panel, setAllowsMultipleSelection: false];
+        let _: () = msg_send![panel, setCanCreateDirectories: create];
+        let title = NSString::from_str(if create {
+            "Выберите пустую папку для новой библиотеки"
+        } else {
+            "Открыть библиотеку DreamList"
+        });
+        let _: () = msg_send![panel, setMessage: &*title];
+        let response: isize = msg_send![panel, runModal];
+        if response != 1 {
+            return None;
+        }
+        let url: *mut AnyObject = msg_send![panel, URL];
+        if url.is_null() {
+            return None;
+        }
+        let path: *mut NSString = msg_send![url, path];
+        if path.is_null() {
+            return None;
+        }
+        Some(std::path::PathBuf::from((&*path).to_string()))
+    }
+}

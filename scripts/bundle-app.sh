@@ -7,12 +7,17 @@ case "${1:-}" in
     cargo build --locked --example shell
     app_binary=target/debug/examples/shell
     ;;
+  --library-test)
+    app_name=DreamListLibraryTest; app_id=local.dreamlist.librarytest; app_executable=library_shell
+    cargo build --locked --example library_shell
+    app_binary=target/debug/examples/library_shell
+    ;;
   '')
     app_name=DreamList; app_id=local.dreamlist.dev; app_executable=dreamlist
     cargo build --locked
     app_binary=target/debug/dreamlist
     ;;
-  *) echo 'Usage: scripts/bundle-app.sh [--demo]' >&2; exit 2 ;;
+  *) echo 'Usage: scripts/bundle-app.sh [--demo|--library-test]' >&2; exit 2 ;;
 esac
 app_bundle="target/$app_name.app"
 mkdir -p "$app_bundle/Contents/MacOS"

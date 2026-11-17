@@ -1,16 +1,18 @@
 //! Open on a worker thread; retain the exclusive library lock for the UI session.
 use crate::{
-    domain::model::{SavedCard, Tab},
+    domain::model::{SavedCard, Tab, Tag},
     storage::{library::Library, settings::SettingsStore},
 };
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 #[derive(Clone)]
 pub struct Session {
     pub library: Arc<Mutex<Library>>,
     pub cards: Vec<SavedCard>,
+    pub path: PathBuf,
+    pub tags: Vec<Tag>,
     pub tabs: Vec<Tab>,
     pub reduce_motion: bool,
     pub diagnostics: Vec<String>,
@@ -30,6 +32,31 @@ impl Session {
             return Ok(None);
         };
         let library = Library::open(&path).map_err(|e| e.to_string())?;
+        Self::from_library(library, settings.reduce_motion).map(Some)
+    }
+    pub fn connect(
+        settings_dir: &Path,
+        path: &Path,
+        create: bool,
+        reduce_motion: bool,
+    ) -> Result<Self, String> {
+        let library = if create {
+            Library::create(path)
+        } else {
+            Library::open(path)
+        }
+        .map_err(|e| e.to_string())?;
+        let session = Self::from_library(library, reduce_motion)?;
+        let mut store = SettingsStore::open(settings_dir).map_err(|e| e.to_string())?;
+        store
+            .save(&crate::storage::settings::Settings {
+                library_path: Some(session.path.clone()),
+                reduce_motion,
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(session)
+    }
+    fn from_library(library: Library, reduce_motion: bool) -> Result<Self, String> {
         let ids = library.indexed_card_ids().map_err(|e| e.to_string())?;
         let cards = ids
             .into_iter()
@@ -46,12 +73,14 @@ impl Session {
             .iter()
             .map(|d| format!("{}: {}", d.path, d.reason))
             .collect();
-        Ok(Some(Self {
+        Ok(Self {
+            path: library.root().to_path_buf(),
+            tags: library.catalog().tags.clone(),
             library: Arc::new(Mutex::new(library)),
             cards,
             tabs,
-            reduce_motion: settings.reduce_motion,
+            reduce_motion,
             diagnostics,
-        }))
+        })
     }
 }
