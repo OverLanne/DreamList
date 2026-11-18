@@ -106,6 +106,9 @@ impl Library {
             Ok(report) => library.diagnostics = report.diagnostics,
             Err(error) => library.index_error = Some(error.to_string()),
         }
+        library
+            .diagnostics
+            .extend(super::media_cleanup::run_all(library.root()));
         Ok(library)
     }
     fn lock(root: &Path) -> Result<File> {

@@ -8,6 +8,41 @@ use crate::domain::{
     model::SavedCard,
 };
 use std::fs;
+#[derive(Debug, Clone)]
+pub enum MediaPayload {
+    Bytes(Vec<u8>),
+    File {
+        source: std::path::PathBuf,
+        sha256: String,
+        bytes: u64,
+    },
+}
+impl MediaPayload {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Bytes(bytes) => bytes.is_empty(),
+            Self::File { bytes, .. } => *bytes == 0,
+        }
+    }
+    fn enqueue(
+        &self,
+        path: String,
+        files: &mut Vec<super::transaction::WriteFile>,
+        sources: &mut Vec<super::transaction::SourceFile>,
+    ) {
+        match self {
+            Self::Bytes(bytes) => files.push(super::transaction::WriteFile {
+                path,
+                bytes: bytes.clone(),
+            }),
+            Self::File { source, sha256, .. } => sources.push(super::transaction::SourceFile {
+                path,
+                source: source.clone(),
+                expected_hash: sha256.clone(),
+            }),
+        }
+    }
+}
 const FILES: [&str; 4] = [
     "card.json",
     "description.json",
@@ -143,6 +178,30 @@ impl Library {
         media: &std::collections::HashMap<crate::domain::ids::MediaId, Vec<u8>>,
         hook: impl FnMut(&str),
     ) -> Result<SaveOutcome> {
+        let media = media
+            .iter()
+            .map(|(id, bytes)| (*id, MediaPayload::Bytes(bytes.clone())))
+            .collect();
+        self.save_edit_payloads_with_hook(base, draft, new_tags, &media, hook)
+    }
+    pub fn save_edit_payloads(
+        &mut self,
+        base: &LoadedCard,
+        draft: &crate::domain::model::DraftCard,
+        new_tags: &[crate::domain::model::Tag],
+        media: &std::collections::HashMap<crate::domain::ids::MediaId, MediaPayload>,
+    ) -> Result<SaveOutcome> {
+        self.save_edit_payloads_with_hook(base, draft, new_tags, media, |_| {})
+    }
+    fn save_edit_payloads_with_hook(
+        &mut self,
+        base: &LoadedCard,
+        draft: &crate::domain::model::DraftCard,
+        new_tags: &[crate::domain::model::Tag],
+        media: &std::collections::HashMap<crate::domain::ids::MediaId, MediaPayload>,
+        hook: impl FnMut(&str),
+    ) -> Result<SaveOutcome> {
+        let mut sources = vec![];
         use super::transaction::{self, WriteFile};
         use crate::domain::model::{Catalog, normalized_title};
         transaction::recover(self.root(), |_| {})?;
@@ -233,14 +292,28 @@ impl Library {
             if let Some(bytes) = media.get(&item.id) {
                 let path = format!("{}/{}", draft.id, item.path);
                 expected.insert(path.clone(), None);
-                files.push(WriteFile {
-                    path,
-                    bytes: bytes.clone(),
-                });
+                bytes.enqueue(path, &mut files, &mut sources);
             }
         }
+        let removed: Vec<_> = base
+            .card
+            .manifest
+            .media
+            .iter()
+            .filter(|old| !card.manifest.media.iter().any(|item| item.id == old.id))
+            .cloned()
+            .collect();
+        if let Some((cleanup, fingerprint)) =
+            super::media_cleanup::prepare(self.root(), draft.id, &removed)?
+        {
+            expected.insert(cleanup.path.clone(), fingerprint);
+            files.push(cleanup);
+        }
         expected.insert(".dreamlist/catalog.json".into(), Some(hash(&catalog_bytes)));
-        let outcome = transaction::commit_checked(self.root(), files, &expected, hook)?;
+        let outcome =
+            transaction::commit_with_sources(self.root(), files, sources, &expected, hook)?;
+        let media_cleanup_pending =
+            !outcome.cleanup_pending && super::media_cleanup::run(self.root(), draft.id).is_err();
         self.catalog = catalog;
         let index_error = self
             .index_saved_card(&card.manifest)
@@ -255,7 +328,7 @@ impl Library {
                 library: self.manifest().id,
                 fingerprints,
             },
-            cleanup_pending: outcome.cleanup_pending,
+            cleanup_pending: outcome.cleanup_pending || media_cleanup_pending,
             index_error,
         })
     }
@@ -278,6 +351,28 @@ impl Library {
         media: &std::collections::HashMap<crate::domain::ids::MediaId, Vec<u8>>,
         hook: impl FnMut(&str),
     ) -> Result<SaveOutcome> {
+        let media = media
+            .iter()
+            .map(|(id, bytes)| (*id, MediaPayload::Bytes(bytes.clone())))
+            .collect();
+        self.save_new_payloads_with_hook(draft, new_tags, &media, hook)
+    }
+    pub fn save_new_payloads(
+        &mut self,
+        draft: &crate::domain::model::DraftCard,
+        new_tags: &[crate::domain::model::Tag],
+        media: &std::collections::HashMap<crate::domain::ids::MediaId, MediaPayload>,
+    ) -> Result<SaveOutcome> {
+        self.save_new_payloads_with_hook(draft, new_tags, media, |_| {})
+    }
+    fn save_new_payloads_with_hook(
+        &mut self,
+        draft: &crate::domain::model::DraftCard,
+        new_tags: &[crate::domain::model::Tag],
+        media: &std::collections::HashMap<crate::domain::ids::MediaId, MediaPayload>,
+        hook: impl FnMut(&str),
+    ) -> Result<SaveOutcome> {
+        let mut sources = vec![];
         use super::transaction::{self, WriteFile};
         use crate::domain::{
             ids::{CardNumber, Revision},
@@ -325,7 +420,7 @@ impl Library {
                 .manifest
                 .media
                 .iter()
-                .any(|m| media.get(&m.id).is_none_or(Vec::is_empty))
+                .any(|m| media.get(&m.id).is_none_or(MediaPayload::is_empty))
         {
             return Err("Подготовленные вложения не соответствуют карточке".into());
         }
@@ -346,10 +441,11 @@ impl Library {
             })
             .collect();
         for item in &card.manifest.media {
-            files.push(WriteFile {
-                path: format!("{}/{}", draft.id, item.path),
-                bytes: media[&item.id].clone(),
-            });
+            media[&item.id].enqueue(
+                format!("{}/{}", draft.id, item.path),
+                &mut files,
+                &mut sources,
+            );
         }
         let mut expected = std::collections::HashMap::new();
         expected.insert(".dreamlist/catalog.json".into(), Some(hash(&catalog_bytes)));
@@ -362,10 +458,11 @@ impl Library {
         if fs::read(checked_path(self.root(), ".dreamlist/catalog.json")?)? != catalog_bytes {
             return Err("Справочник изменён во время сохранения".into());
         }
-        let outcome = transaction::commit_new_card(
+        let outcome = transaction::commit_new_card_with_sources(
             self.root(),
             &draft.id.to_string(),
             files,
+            sources,
             &expected,
             hook,
         )?;

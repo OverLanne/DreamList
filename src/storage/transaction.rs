@@ -58,7 +58,7 @@ fn inputs(files: Vec<WriteFile>, sources: Vec<SourceFile>) -> Vec<InputFile> {
         }))
         .collect()
 }
-fn hash_file(path: &Path) -> Result<String> {
+pub(crate) fn hash_file(path: &Path) -> Result<String> {
     let mut input = File::open(path)?;
     let mut digest = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
@@ -206,6 +206,7 @@ fn validate_destination(path: &str) -> Result<()> {
             "description.json",
             "description.txt",
             "note.txt",
+            "media_cleanup.json",
         ]
         .contains(&parts[1])
     } else {

@@ -26,6 +26,7 @@ pub struct CardSession {
 pub struct SaveNotice {
     pub cleanup_pending: bool,
     pub index_error: Option<String>,
+    pub media_warning: Option<String>,
 }
 impl CardSession {
     pub fn open(library: &Library, id: CardId) -> Result<Self, String> {
@@ -163,6 +164,22 @@ impl CardSession {
         library: &mut Library,
         media: &HashMap<MediaId, Vec<u8>>,
     ) -> Result<SaveNotice, String> {
+        let payloads = media
+            .iter()
+            .map(|(id, bytes)| {
+                (
+                    *id,
+                    crate::storage::card::MediaPayload::Bytes(bytes.clone()),
+                )
+            })
+            .collect();
+        self.save_payloads(library, &payloads)
+    }
+    pub fn save_payloads(
+        &mut self,
+        library: &mut Library,
+        media: &HashMap<MediaId, crate::storage::card::MediaPayload>,
+    ) -> Result<SaveNotice, String> {
         let Mode::Edit { base, session } = &self.mode else {
             return Err("Нет изменений для сохранения".into());
         };
@@ -191,13 +208,14 @@ impl CardSession {
         let mut seen = std::collections::HashSet::new();
         draft.tags.retain(|id| seen.insert(*id));
         let outcome = match base {
-            Some(base) => library.save_edit_media(base, &draft, &new_tags, media),
-            None => library.save_new(&draft, &new_tags, media),
+            Some(base) => library.save_edit_payloads(base, &draft, &new_tags, media),
+            None => library.save_new_payloads(&draft, &new_tags, media),
         }
         .map_err(|e| e.to_string())?;
         let notice = SaveNotice {
             cleanup_pending: outcome.cleanup_pending,
             index_error: outcome.index_error,
+            media_warning: None,
         };
         self.mode = Mode::View(outcome.snapshot);
         Ok(notice)
