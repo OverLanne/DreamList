@@ -66,9 +66,11 @@ define_class!(
         }
         #[unsafe(method(textView:doCommandBySelector:))]
         fn command(&self, view: &AnyObject, command: objc2::runtime::Sel) -> bool {
-            if command == sel!(insertNewline:) {
+            if command == sel!(insertNewline:) || command == sel!(deleteBackward:) {
                 // SAFETY: TextKit invokes the delegate on the editor's main thread.
                 unsafe {
+                    let marked: bool = msg_send![view, hasMarkedText];
+                    if marked { return false.into(); }
                     let selected: NSRange = msg_send![view, selectedRange];
                     let value: *mut NSString = msg_send![view, string];
                     let range: NSRange = msg_send![value, paragraphRangeForRange: selected];
@@ -80,8 +82,19 @@ define_class!(
                         let lists: *mut AnyObject = msg_send![style, textLists];
                         msg_send![lists, count]
                     };
-                    if (*paragraph).to_string().trim().is_empty() && count > 0 {
+                    let exits_list = if command == sel!(insertNewline:) {
+                        (*paragraph).to_string().trim().is_empty()
+                    } else { selected.length == 0 && selected.location == range.location };
+                    if exits_list && count > 0 {
+                        if range.length > 0 {
+                            let allowed: bool = msg_send![view, shouldChangeTextInRange: range, replacementString: std::ptr::null::<NSString>()];
+                            if !allowed { return true.into(); }
+                        }
                         let plain: *mut AnyObject = msg_send![class!(NSParagraphStyle), defaultParagraphStyle];
+                        if range.length > 0 {
+                            let storage: *mut AnyObject = msg_send![view, textStorage];
+                            let _: () = msg_send![storage, addAttribute: &*key, value: plain, range: range];
+                        }
                         let mutable: *mut AnyObject = msg_send![attributes, mutableCopy];
                         let _: () = msg_send![mutable, setObject: plain, forKey: &*key];
                         let _: () = msg_send![view, setTypingAttributes: mutable];
@@ -236,6 +249,38 @@ impl RichTextView {
         // SAFETY: retained main-thread NSTextView.
         unsafe { msg_send![&*self.editor, selectedRange] }
     }
+    /// Native input-method composition, kept inside TextKit until committed.
+    pub fn update_composition(&mut self, text: &str) -> Result<(), String> {
+        if !self.editable {
+            return Err("Карточка открыта для просмотра".into());
+        }
+        // SAFETY: selectedRange counts UTF-16; NSNotFound lets TextKit replace its marked range.
+        unsafe {
+            let value = NSString::from_str(text);
+            let _: () = msg_send![&*self.editor, setMarkedText: &*value, selectedRange: NSRange::new(text.encode_utf16().count(), 0), replacementRange: NSRange::new(usize::MAX, 0)];
+        }
+        Ok(())
+    }
+    pub fn has_composition(&self) -> bool {
+        // SAFETY: native input state on the main thread.
+        unsafe { msg_send![&*self.editor, hasMarkedText] }
+    }
+    pub fn move_to_start(&self) {
+        // SAFETY: zero is a valid UTF-16 caret position in every document.
+        unsafe {
+            let _: () = msg_send![&*self.editor, setSelectedRange: NSRange::new(0, 0)];
+        }
+    }
+    pub fn delete_backward(&mut self) -> Result<(), String> {
+        if !self.editable {
+            return Err("Карточка открыта для просмотра".into());
+        }
+        // SAFETY: native editing command, dispatched through the delegate.
+        unsafe {
+            let _: () = msg_send![&*self.editor, doCommandBySelector: sel!(deleteBackward:)];
+        }
+        Ok(())
+    }
     pub fn insert_newline(&mut self) -> Result<(), String> {
         if !self.editable {
             return Err("Карточка открыта для просмотра".into());
@@ -262,7 +307,11 @@ impl RichTextView {
         // SAFETY: NSString and the selected range belong to this main-thread editor.
         unsafe {
             let value = NSString::from_str(text);
-            let range: NSRange = msg_send![&*self.editor, selectedRange];
+            let range: NSRange = if self.has_composition() {
+                msg_send![&*self.editor, markedRange]
+            } else {
+                msg_send![&*self.editor, selectedRange]
+            };
             let _: () = msg_send![&*self.editor, insertText: &*value, replacementRange: range];
         }
         Ok(())

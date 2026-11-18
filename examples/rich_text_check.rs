@@ -210,6 +210,18 @@ fn main() {
                 }
                 other => panic!("Expected continuing list: {other:?}"),
             }
+            let with_list = list_view.document().unwrap();
+            list_view.move_to_start();
+            list_view.delete_backward().unwrap();
+            let without_first_marker = list_view.document().unwrap();
+            assert_eq!(without_first_marker.plain(), with_list.plain());
+            assert!(matches!(
+                without_first_marker.blocks.first(),
+                Some(Block::Paragraph { .. })
+            ));
+            list_view.load(&with_list).unwrap();
+            list_view.select_all();
+            list_view.insert_plain_text("Пункт").unwrap();
             list_view.insert_newline().unwrap();
             list_view.insert_newline().unwrap();
             list_view.insert_plain_text("Обычный абзац").unwrap();
@@ -218,6 +230,20 @@ fn main() {
                 Some(Block::Paragraph { .. })
             ));
         }
+        let mut composing = RichTextView::new(
+            main,
+            NSRect::new(NSPoint::new(0., 0.), NSSize::new(600., 400.)),
+            &Document::default(),
+            true,
+        )
+        .unwrap();
+        composing.update_composition("に").unwrap();
+        assert!(composing.has_composition());
+        composing.update_composition("日本 🌙").unwrap();
+        assert_eq!(composing.document().unwrap().plain(), "日本 🌙");
+        composing.insert_plain_text("日本 🌙").unwrap();
+        assert!(!composing.has_composition());
+        assert_eq!(composing.document().unwrap().plain(), "日本 🌙");
         let large = Document {
             version: 1,
             blocks: (0..1000)
