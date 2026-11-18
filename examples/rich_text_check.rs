@@ -193,9 +193,8 @@ fn main() {
                 true,
             )
             .unwrap();
-            list_view.insert_plain_text("Первый 🌙").unwrap();
-            list_view.select_all();
             list_view.command(command).unwrap();
+            list_view.insert_plain_text("Первый 🌙").unwrap();
             match &list_view.document().unwrap().blocks[0] {
                 Block::List { ordered, items } => {
                     assert_eq!(*ordered, matches!(command, Command::Numbered));
@@ -203,6 +202,21 @@ fn main() {
                 }
                 other => panic!("Expected list after typing: {other:?}"),
             }
+            list_view.insert_plain_text("\nВторой").unwrap();
+            match &list_view.document().unwrap().blocks[0] {
+                Block::List { items, .. } => {
+                    assert_eq!(items.len(), 2);
+                    assert_eq!(items[1][0].text, "Второй");
+                }
+                other => panic!("Expected continuing list: {other:?}"),
+            }
+            list_view.insert_newline().unwrap();
+            list_view.insert_newline().unwrap();
+            list_view.insert_plain_text("Обычный абзац").unwrap();
+            assert!(matches!(
+                list_view.document().unwrap().blocks.last(),
+                Some(Block::Paragraph { .. })
+            ));
         }
         let large = Document {
             version: 1,

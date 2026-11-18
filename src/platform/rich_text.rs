@@ -12,11 +12,12 @@ use objc2_foundation::{NSRange, NSRect, NSSize, NSString};
 use super::editor_events::{Kind as EventKind, emit};
 use objc2::{DefinedClass, MainThreadOnly, define_class, sel};
 use objc2_foundation::NSObject;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 #[derive(Default)]
 struct ObserverState {
     changed: Cell<bool>,
     generation: Cell<u64>,
+    pending_list: RefCell<Option<Retained<AnyObject>>>,
 }
 define_class!(
     // SAFETY: NSObject has no additional subclass invariants; callbacks run on AppKit's main thread.
@@ -26,7 +27,30 @@ define_class!(
     struct DreamListTextObserver;
     impl DreamListTextObserver {
         #[unsafe(method(textDidChange:))]
-        fn text_changed(&self, _notification: &AnyObject) {
+        fn text_changed(&self, notification: &AnyObject) {
+            let pending = self.ivars().pending_list.borrow_mut().take();
+            if let Some(style) = pending {
+                // SAFETY: AppKit notification carries this main-thread NSTextView.
+                // Only attributes change; marked text and its UTF-16 contents stay untouched.
+                unsafe {
+                    let view: *mut AnyObject = msg_send![notification, object];
+                    let storage: *mut AnyObject = msg_send![view, textStorage];
+                    let length: usize = msg_send![storage, length];
+                    if length > 0 {
+                        let value: *mut NSString = msg_send![view, string];
+                        let range: NSRange = msg_send![value, paragraphRangeForRange: NSRange::new(0, 0)];
+                        let key = NSString::from_str("NSParagraphStyle");
+                        let _: () = msg_send![storage, addAttribute: &*key, value: &*style, range: range];
+                        let attributes: *mut AnyObject = msg_send![view, typingAttributes];
+                        let mutable: *mut AnyObject = msg_send![attributes, mutableCopy];
+                        let _: () = msg_send![mutable, setObject: &*style, forKey: &*key];
+                        let _: () = msg_send![view, setTypingAttributes: mutable];
+                        let _: () = msg_send![mutable, release];
+                    } else {
+                        *self.ivars().pending_list.borrow_mut() = Some(style);
+                    }
+                }
+            }
             self.ivars().changed.set(true);
             emit(self.ivars().generation.get(), EventKind::Changed);
         }
@@ -41,7 +65,33 @@ define_class!(
             emit(self.ivars().generation.get(), EventKind::Blurred);
         }
         #[unsafe(method(textView:doCommandBySelector:))]
-        fn command(&self, _view: &AnyObject, command: objc2::runtime::Sel) -> bool {
+        fn command(&self, view: &AnyObject, command: objc2::runtime::Sel) -> bool {
+            if command == sel!(insertNewline:) {
+                // SAFETY: TextKit invokes the delegate on the editor's main thread.
+                unsafe {
+                    let selected: NSRange = msg_send![view, selectedRange];
+                    let value: *mut NSString = msg_send![view, string];
+                    let range: NSRange = msg_send![value, paragraphRangeForRange: selected];
+                    let paragraph: *mut NSString = msg_send![value, substringWithRange: range];
+                    let attributes: *mut AnyObject = msg_send![view, typingAttributes];
+                    let key = NSString::from_str("NSParagraphStyle");
+                    let style: *mut AnyObject = msg_send![attributes, objectForKey: &*key];
+                    let count: usize = if style.is_null() { 0 } else {
+                        let lists: *mut AnyObject = msg_send![style, textLists];
+                        msg_send![lists, count]
+                    };
+                    if (*paragraph).to_string().trim().is_empty() && count > 0 {
+                        let plain: *mut AnyObject = msg_send![class!(NSParagraphStyle), defaultParagraphStyle];
+                        let mutable: *mut AnyObject = msg_send![attributes, mutableCopy];
+                        let _: () = msg_send![mutable, setObject: plain, forKey: &*key];
+                        let _: () = msg_send![view, setTypingAttributes: mutable];
+                        let _: () = msg_send![mutable, release];
+                        self.ivars().pending_list.borrow_mut().take();
+                        let _: () = msg_send![view, didChangeText];
+                        return true.into();
+                    }
+                }
+            }
             let kind = if command == sel!(cancelOperation:) { EventKind::Escape }
                 else if command == sel!(insertTab:) { EventKind::Tab(false) }
                 else if command == sel!(insertBacktab:) { EventKind::Tab(true) }
@@ -186,6 +236,16 @@ impl RichTextView {
         // SAFETY: retained main-thread NSTextView.
         unsafe { msg_send![&*self.editor, selectedRange] }
     }
+    pub fn insert_newline(&mut self) -> Result<(), String> {
+        if !self.editable {
+            return Err("Карточка открыта для просмотра".into());
+        }
+        // SAFETY: use the native command path, including the TextKit delegate.
+        unsafe {
+            let _: () = msg_send![&*self.editor, doCommandBySelector: sel!(insertNewline:)];
+        }
+        Ok(())
+    }
     pub fn select_all(&self) {
         // SAFETY: selection alone is allowed in both editing and read-only modes.
         unsafe {
@@ -219,6 +279,7 @@ impl RichTextView {
         unsafe {
             match command {
                 Command::Clear => {
+                    self.observer.ivars().pending_list.borrow_mut().take();
                     let selection: NSRange = msg_send![editor, selectedRange];
                     let font_key = NSString::from_str("NSFont");
                     let paragraph_key = NSString::from_str("NSParagraphStyle");
@@ -400,11 +461,6 @@ impl RichTextView {
                 Command::Bullet | Command::Numbered => {
                     let value: *mut NSString = msg_send![editor, string];
                     let length: usize = msg_send![value, length];
-                    if length == 0 {
-                        return Err(
-                            "Сначала введите текст пункта, затем выберите вид списка".into()
-                        );
-                    }
                     let list: *mut AnyObject = msg_send![class!(NSTextList), alloc];
                     let marker = NSString::from_str(if matches!(command, Command::Bullet) {
                         "{disc}"
@@ -418,6 +474,9 @@ impl RichTextView {
                     let _: () = msg_send![style,setTextLists:array];
                     let _: () = msg_send![style, setHeadIndent: 28.0f64];
                     let _: () = msg_send![style, setFirstLineHeadIndent: 28.0f64];
+                    if length == 0 {
+                        *self.observer.ivars().pending_list.borrow_mut() = Retained::retain(style);
+                    }
                     let selected: NSRange = msg_send![editor, selectedRange];
                     let value: *mut NSString = msg_send![editor, string];
                     let range: NSRange = msg_send![value,paragraphRangeForRange:selected];
@@ -445,6 +504,7 @@ impl RichTextView {
         Ok(())
     }
     pub fn load(&mut self, document: &Document) -> Result<(), String> {
+        self.observer.ivars().pending_list.borrow_mut().take();
         let document = document.to_editor()?;
         let editor = &*self.editor;
         // SAFETY: validated document; all ranges count UTF-16 units as required by AppKit.
