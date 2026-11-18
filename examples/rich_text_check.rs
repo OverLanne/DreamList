@@ -132,12 +132,19 @@ fn main() {
         )
         .unwrap();
         mixed_view.select_all();
+        assert_eq!(
+            mixed_view.formatting_state()[3],
+            None,
+            "Mixed selection must have a mixed bold state"
+        );
         mixed_view.command(Command::Bold).unwrap();
+        assert_eq!(mixed_view.formatting_state()[3], Some(true));
         match &mixed_view.document().unwrap().blocks[0] {
             Block::Paragraph { spans } => assert!(spans.iter().all(|span| span.marks.bold)),
             _ => panic!("Expected paragraph"),
         }
         mixed_view.command(Command::Bold).unwrap();
+        assert_eq!(mixed_view.formatting_state()[3], Some(false));
         match &mixed_view.document().unwrap().blocks[0] {
             Block::Paragraph { spans } => assert!(spans.iter().all(|span| !span.marks.bold)),
             _ => panic!("Expected paragraph"),
@@ -149,6 +156,12 @@ fn main() {
         mixed_view.select_all();
         let before_format = mixed_view.document().unwrap();
         let before_selection = mixed_view.selection();
+        mixed_view.blur();
+        assert_eq!(
+            mixed_view.selection(),
+            before_selection,
+            "Toolbar focus must retain native selection"
+        );
         mixed_view.command(Command::Italic).unwrap();
         let after_format = mixed_view.document().unwrap();
         assert_ne!(before_format, after_format);
@@ -182,6 +195,24 @@ fn main() {
             mixed_view.document().unwrap(),
             after_text,
             "Text redo must preserve unicode and style"
+        );
+        mixed_view.load(&Document::default()).unwrap();
+        mixed_view.insert_plain_text("а").unwrap();
+        mixed_view.insert_plain_text("б").unwrap();
+        mixed_view.insert_plain_text("🌙").unwrap();
+        assert_eq!(mixed_view.document().unwrap().plain(), "аб🌙");
+        mixed_view.command(Command::Undo).unwrap();
+        assert_eq!(
+            mixed_view.document().unwrap().plain(),
+            "",
+            "Consecutive typing should coalesce"
+        );
+        mixed_view.command(Command::Redo).unwrap();
+        assert_eq!(mixed_view.document().unwrap().plain(), "аб🌙");
+        assert_eq!(
+            mixed_view.selection().location,
+            4,
+            "Redo caret uses UTF-16 units"
         );
         drop(mixed_view);
         let _: () = msg_send![window, release];

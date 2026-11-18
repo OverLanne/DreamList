@@ -65,6 +65,7 @@ fn main() {
         )
         .unwrap();
         view.attach(&*parent);
+        let _: () = msg_send![app, finishLaunching];
         let _: () = msg_send![window, center];
         let _: () = msg_send![window, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
         let _: () = msg_send![app, activateIgnoringOtherApps: true];

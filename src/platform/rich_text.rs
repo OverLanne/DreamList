@@ -7,7 +7,7 @@ use crate::{
     },
 };
 use objc2::{MainThreadMarker, class, msg_send, rc::Retained, runtime::AnyObject};
-use objc2_foundation::{NSRange, NSRect, NSSize, NSString};
+use objc2_foundation::{NSPoint, NSRange, NSRect, NSSize, NSString};
 
 use super::editor_events::{Kind as EventKind, emit};
 use objc2::{DefinedClass, MainThreadOnly, define_class, sel};
@@ -28,6 +28,11 @@ define_class!(
     impl DreamListTextObserver {
         #[unsafe(method(textDidChange:))]
         fn text_changed(&self, notification: &AnyObject) {
+            // TextKit normally invalidates glyph rectangles only; markers occupy the gutter.
+            unsafe {
+                let view: *mut AnyObject = msg_send![notification, object];
+                let _: () = msg_send![view, setNeedsDisplay: true];
+            }
             let pending = self.ivars().pending_list.borrow_mut().take();
             if let Some(style) = pending {
                 // SAFETY: AppKit notification carries this main-thread NSTextView.
@@ -53,6 +58,10 @@ define_class!(
             }
             self.ivars().changed.set(true);
             emit(self.ivars().generation.get(), EventKind::Changed);
+        }
+        #[unsafe(method(textViewDidChangeSelection:))]
+        fn selection_changed(&self, _notification: &AnyObject) {
+            emit(self.ivars().generation.get(), EventKind::Selection);
         }
         #[unsafe(method(textDidBeginEditing:))]
         fn began(&self, _notification: &AnyObject) {
@@ -157,12 +166,17 @@ impl RichTextView {
             let editor: *mut AnyObject = msg_send![clipboard_editor_class(), alloc];
             let editor: *mut AnyObject = msg_send![editor, initUsingTextLayoutManager: true];
             let editor = Retained::from_raw(editor).ok_or("Не удалось создать редактор")?;
+            let custom: bool = msg_send![&*editor, isKindOfClass: clipboard_editor_class()];
+            if !custom {
+                return Err("TextKit заменил класс редактора".into());
+            }
             let _: () = msg_send![&*editor, setFrame: NSRect::new(Default::default(), frame.size)];
             let _: () = msg_send![&*editor, setRichText: true];
             let _: () = msg_send![&*editor, setImportsGraphics: false];
             let _: () = msg_send![&*editor, setAllowsUndo: true];
             let _: () = msg_send![&*editor, setEditable: editable];
             let _: () = msg_send![&*editor, setSelectable: true];
+            let _: () = msg_send![&*editor, setTextContainerInset: NSSize::new(28., 8.)];
             let _: () = msg_send![&*editor, setVerticallyResizable: true];
             let _: () = msg_send![&*editor, setHorizontallyResizable: false];
             let _: () = msg_send![&*editor, setAutoresizingMask: 2usize];
@@ -259,6 +273,94 @@ impl RichTextView {
     /// Paste through the same sanitized path used by Cmd+V, without changing the general clipboard.
     pub fn paste_from_pasteboard(&mut self, pasteboard: &AnyObject) -> Result<(), String> {
         paste_into(&self.editor, pasteboard)
+    }
+    /// Toolbar states: Some(true/false) means uniform, None means mixed.
+    pub fn formatting_state(&self) -> [Option<bool>; 8] {
+        let mut result = [Some(false); 8];
+        let mut first = true;
+        // SAFETY: all attribute reads use valid UTF-16 indices from the native selection.
+        unsafe {
+            let selected: NSRange = msg_send![&*self.editor, selectedRange];
+            let storage: *mut AnyObject = msg_send![&*self.editor, textStorage];
+            let typing: *mut AnyObject = msg_send![&*self.editor, typingAttributes];
+            let manager: *mut AnyObject = msg_send![class!(NSFontManager), sharedFontManager];
+            let font_key = NSString::from_str("NSFont");
+            let paragraph_key = NSString::from_str("NSParagraphStyle");
+            let mut index = selected.location;
+            let end = selected.location + selected.length;
+            loop {
+                let mut font_range = NSRange::new(index, 1);
+                let mut paragraph_range = NSRange::new(index, 1);
+                let font: *mut AnyObject = if selected.length == 0 {
+                    msg_send![typing, objectForKey: &*font_key]
+                } else {
+                    msg_send![storage, attribute: &*font_key, atIndex: index, effectiveRange: &mut font_range]
+                };
+                let style: *mut AnyObject = if selected.length == 0 {
+                    msg_send![typing, objectForKey: &*paragraph_key]
+                } else {
+                    msg_send![storage, attribute: &*paragraph_key, atIndex: index, effectiveRange: &mut paragraph_range]
+                };
+                let size: f64 = if font.is_null() {
+                    20.
+                } else {
+                    msg_send![font, pointSize]
+                };
+                let traits: usize = if font.is_null() {
+                    0
+                } else {
+                    msg_send![manager, traitsOfFont: font]
+                };
+                let mut values = [false; 8];
+                values[3] = traits & 2 != 0;
+                values[4] = traits & 1 != 0;
+                let mut list = None;
+                if !style.is_null() {
+                    let lists: *mut AnyObject = msg_send![style, textLists];
+                    let count: usize = msg_send![lists, count];
+                    if count > 0 {
+                        let item: *mut AnyObject = msg_send![lists, objectAtIndex: 0usize];
+                        let marker: *mut NSString = msg_send![item, markerFormat];
+                        list = Some((*marker).to_string().contains("decimal"));
+                    }
+                }
+                let block = if let Some(ordered) = list {
+                    if ordered { 7 } else { 6 }
+                } else if size >= 29. {
+                    1
+                } else if size >= 23. {
+                    2
+                } else {
+                    0
+                };
+                values[block] = true;
+                for i in 0..8 {
+                    if first {
+                        result[i] = Some(values[i]);
+                    } else if result[i] != Some(values[i]) {
+                        result[i] = None;
+                    }
+                }
+                first = false;
+                if selected.length == 0 {
+                    break;
+                }
+                let next = font_range
+                    .location
+                    .saturating_add(font_range.length)
+                    .min(
+                        paragraph_range
+                            .location
+                            .saturating_add(paragraph_range.length),
+                    )
+                    .min(end);
+                if next <= index || next >= end {
+                    break;
+                }
+                index = next;
+            }
+        }
+        result
     }
     /// UTF-16 selection used by TextKit, including the caret for an empty range.
     pub fn selection(&self) -> NSRange {
@@ -887,9 +989,89 @@ fn paste_into(editor: &AnyObject, pasteboard: &AnyObject) -> Result<(), String> 
         let length: usize = msg_send![&*sanitized, length];
         let _: () = msg_send![editor, setSelectedRange: NSRange::new(range.location + length, 0)];
         let _: () = msg_send![editor, didChangeText];
+        let _: () =
+            msg_send![editor, scrollRangeToVisible: NSRange::new(range.location + length, 0)];
         super::macos::native_edit_shortcuts(main, true);
     }
     Ok(())
+}
+// Markers are presentation only: they never become text characters or caret stops.
+unsafe fn draw_list_markers(editor: &AnyObject) {
+    // SAFETY: called only from drawRect with an active AppKit drawing context.
+    unsafe {
+        let window: *mut AnyObject = msg_send![editor, window];
+        if window.is_null() {
+            return;
+        }
+        let value: *mut NSString = msg_send![editor, string];
+        let storage: *mut AnyObject = msg_send![editor, textStorage];
+        let length: usize = msg_send![storage, length];
+        let visible: NSRect = msg_send![editor, visibleRect];
+        let origin: NSPoint = msg_send![editor, textContainerOrigin];
+        let x = origin.x + 8.;
+        let first: usize = msg_send![editor, characterIndexForInsertionAtPoint: NSPoint::new(x, visible.origin.y + origin.y + 2.)];
+        let last: usize = msg_send![editor, characterIndexForInsertionAtPoint: NSPoint::new(x, visible.origin.y + visible.size.height - 2.)];
+        let key = NSString::from_str("NSParagraphStyle");
+        let attributes: *mut AnyObject = msg_send![class!(NSMutableDictionary), new];
+        let color: *mut AnyObject =
+            msg_send![class!(NSColor), colorWithCalibratedWhite: 0.8f64, alpha: 1.0f64];
+        let font: *mut AnyObject = msg_send![class!(NSFont), systemFontOfSize: 20.0f64];
+        let _: () =
+            msg_send![attributes, setObject: color, forKey: &*NSString::from_str("NSColor")];
+        let _: () = msg_send![attributes, setObject: font, forKey: &*NSString::from_str("NSFont")];
+        let mut index = 0usize;
+        let mut previous = std::ptr::null_mut::<AnyObject>();
+        let mut number = 0isize;
+        while index <= length {
+            if index == length && length > 0 {
+                let last_char: u16 = msg_send![value, characterAtIndex: length - 1];
+                if last_char != 10 {
+                    break;
+                }
+            }
+            let range: NSRange = msg_send![value, paragraphRangeForRange: NSRange::new(index, 0)];
+            if range.location > last {
+                break;
+            }
+            let style: *mut AnyObject = if index < length {
+                msg_send![storage, attribute: &*key, atIndex: index, effectiveRange: std::ptr::null_mut::<NSRange>()]
+            } else {
+                let typing: *mut AnyObject = msg_send![editor, typingAttributes];
+                msg_send![typing, objectForKey: &*key]
+            };
+            let lists: *mut AnyObject = if style.is_null() {
+                std::ptr::null_mut()
+            } else {
+                msg_send![style, textLists]
+            };
+            let count: usize = if lists.is_null() {
+                0
+            } else {
+                msg_send![lists, count]
+            };
+            if count > 0 {
+                let list: *mut AnyObject = msg_send![lists, objectAtIndex: 0usize];
+                number = if list == previous { number + 1 } else { 1 };
+                previous = list;
+                if range.location + range.length >= first && range.location <= last {
+                    let rect: NSRect = msg_send![editor, firstRectForCharacterRange: NSRange::new(index, usize::from(index < length)), actualRange: std::ptr::null_mut::<NSRange>()];
+                    let base: NSRect = msg_send![window, convertRectFromScreen: rect];
+                    let local: NSRect = msg_send![editor, convertRect: base, fromView: std::ptr::null::<AnyObject>()];
+                    let marker: *mut NSString = msg_send![list, markerForItemNumber: number];
+                    let _: () = msg_send![marker, drawAtPoint: NSPoint::new((local.origin.x - 26.).max(2.), local.origin.y), withAttributes: attributes];
+                }
+            } else {
+                previous = std::ptr::null_mut();
+                number = 0;
+            }
+            let next = range.location.saturating_add(range.length);
+            if next <= index {
+                break;
+            }
+            index = next;
+        }
+        let _: () = msg_send![attributes, release];
+    }
 }
 fn clipboard_editor_class() -> &'static objc2::runtime::AnyClass {
     use objc2::runtime::{AnyClass, ClassBuilder, Sel};
@@ -903,12 +1085,24 @@ fn clipboard_editor_class() -> &'static objc2::runtime::AnyClass {
             }
         }));
     }
+    unsafe extern "C" fn draw(editor: *mut AnyObject, _selector: Sel, rect: NSRect) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            let _: () = msg_send![class!(NSGraphicsContext), saveGraphicsState];
+            let _: () = msg_send![super(&*editor, class!(NSTextView)), drawRect: rect];
+            let _: () = msg_send![class!(NSGraphicsContext), restoreGraphicsState];
+            draw_list_markers(&*editor);
+        }));
+    }
     static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
     CLASS.get_or_init(|| {
         let mut builder = ClassBuilder::new(c"DreamListClipboardTextView", class!(NSTextView))
             .expect("unique editor class");
         // SAFETY: these overrides match NSTextView action method signatures.
         unsafe {
+            builder.add_method(
+                sel!(drawRect:),
+                draw as unsafe extern "C" fn(*mut AnyObject, Sel, NSRect),
+            );
             builder.add_method(
                 sel!(paste:),
                 paste as unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),

@@ -64,6 +64,7 @@ pub enum Message {
     NativeBounds(u64, Option<iced::Rectangle>),
     NativeSnapshot(u64, Option<Box<Message>>, Result<Document, String>),
     NativeResult(u64, Result<(), String>),
+    NativeFormatting(u64, Option<[Option<bool>; 8]>),
     Format(usize),
     CancelEdit,
     ChooseLibrary(bool),
@@ -127,6 +128,7 @@ pub struct Shell {
     description: Document,
     native_generation: u64,
     native_ready: bool,
+    formatting: [Option<bool>; 8],
     title: String,
     note: String,
     note_content: iced::widget::text_editor::Content,
@@ -208,6 +210,7 @@ impl Shell {
             description: Document::default(),
             native_generation: 0,
             native_ready: false,
+            formatting: [Some(false); 8],
             title: String::new(),
             note: String::new(),
             note_content: iced::widget::text_editor::Content::new(),
@@ -665,6 +668,15 @@ impl Shell {
             _ => Task::none(),
         })
     }
+    fn read_formatting(&self) -> Task<Message> {
+        let generation = self.native_generation;
+        Self::on_window(move |_| {
+            Message::NativeFormatting(
+                generation,
+                crate::platform::editor_host::formatting_state(generation),
+            )
+        })
+    }
     fn capture_native(&self, after: Option<Message>) -> Task<Message> {
         let generation = self.native_generation;
         Self::on_window(move |_| {
@@ -804,7 +816,10 @@ impl Shell {
                 }
                 use crate::platform::editor_events::Kind;
                 match event.kind {
-                    Kind::Changed => return self.capture_native(None),
+                    Kind::Changed => {
+                        return Task::batch([self.capture_native(None), self.read_formatting()]);
+                    }
+                    Kind::Selection => return self.read_formatting(),
                     Kind::Focused => self.focus = Some(Focus::Description),
                     Kind::Blurred => {}
                     Kind::Escape => return self.update(Message::Dismiss),
@@ -862,6 +877,13 @@ impl Shell {
                     });
                 }
             }
+            Message::NativeFormatting(generation, state) => {
+                if generation == self.native_generation
+                    && let Some(state) = state
+                {
+                    self.formatting = state;
+                }
+            }
             Message::NativeResult(generation, result) => {
                 if generation == self.native_generation
                     && let Err(error) = result
@@ -869,6 +891,14 @@ impl Shell {
                     self.native_ready = false;
                     self.error = error;
                     self.nav.dialog = Some(Dialog::Error);
+                }
+                if generation == self.native_generation
+                    && self.native_ready
+                    && self.editing
+                    && self.nav.dialog.is_none()
+                    && !self.nav.saving
+                {
+                    task = self.read_formatting();
                 }
             }
             Message::Format(index) => {
@@ -1492,6 +1522,12 @@ impl Shell {
         active: bool,
     ) -> Element<'a, Message> {
         let focused = self.focus.as_ref() == Some(&focus);
+        let state = if let Focus::Format(index) = focus {
+            self.formatting.get(index).copied().unwrap_or(Some(false))
+        } else {
+            Some(active)
+        };
+        let active = state == Some(true);
         use crate::ui::icons::Icon;
         let icon = match focus {
             Focus::Settings => Some(Icon::Settings),
@@ -1521,6 +1557,11 @@ impl Shell {
             _ => None,
         };
         let content: Element<'a, Message> = match icon {
+            Some(icon) if state.is_none() => {
+                row![icon.view(), text("·").size(16).color(tokens::PRIMARY)]
+                    .spacing(2)
+                    .into()
+            }
             Some(icon) => container(icon.view()).center(24).into(),
             None => text(label).size(14).into(),
         };
@@ -1531,9 +1572,16 @@ impl Shell {
         if icon.is_some() {
             iced::widget::tooltip(
                 control,
-                container(text(label).size(13))
-                    .padding([6, 10])
-                    .style(tokens::panel),
+                container(
+                    text(if state.is_none() {
+                        format!("{label} · смешанное выделение")
+                    } else {
+                        label.to_string()
+                    })
+                    .size(13),
+                )
+                .padding([6, 10])
+                .style(tokens::panel),
                 iced::widget::tooltip::Position::Top,
             )
             .gap(6)

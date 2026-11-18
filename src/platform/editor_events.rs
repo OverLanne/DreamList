@@ -4,6 +4,7 @@ use std::sync::{Mutex, OnceLock};
 #[derive(Debug, Clone, Copy)]
 pub enum Kind {
     Changed,
+    Selection,
     Escape,
     Tab(bool),
     Focused,
