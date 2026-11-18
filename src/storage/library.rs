@@ -76,6 +76,13 @@ impl Library {
         Ok(library)
     }
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_impl(path, false)
+    }
+    /// UI publishes a partial first page, then performs the full scan on its worker.
+    pub fn open_for_ui(path: &Path) -> Result<Self> {
+        Self::open_impl(path, true)
+    }
+    fn open_impl(path: &Path, reuse_index: bool) -> Result<Self> {
         let root = fs::canonicalize(path)?;
         // Refuse arbitrary directories before creating any service files.
         if !checked_path(&root, ".dreamlist")?.is_dir() {
@@ -103,9 +110,11 @@ impl Library {
             index_error: None,
             diagnostics: vec![],
         };
-        match library.rebuild_index() {
-            Ok(report) => library.diagnostics = report.diagnostics,
-            Err(error) => library.index_error = Some(error.to_string()),
+        if !reuse_index || !library.cached_index_usable().unwrap_or(false) {
+            match library.rebuild_index() {
+                Ok(report) => library.diagnostics = report.diagnostics,
+                Err(error) => library.index_error = Some(error.to_string()),
+            }
         }
         library
             .diagnostics

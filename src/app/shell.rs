@@ -161,6 +161,7 @@ pub enum Message {
     RefreshSystemMotion,
     SystemMotion(bool),
     SettingsPersisted(Result<bool, String>),
+    CatalogScanned(u64, u64, Result<Session, String>),
     IndexRebuild,
     IndexUpdated(Result<super::maintenance::Snapshot, String>),
     TrashOpen,
@@ -217,6 +218,10 @@ pub struct Shell {
     demo: bool,
     cards: Vec<SavedCard>,
     search_index: super::search_index::SearchIndex,
+    catalog_generation: u64,
+    catalog_epoch: u64,
+    catalog_scanning: bool,
+    catalog_scan_error: String,
     search_query: String,
     filters_open: bool,
     grouped: bool,
@@ -331,6 +336,10 @@ impl Shell {
             settings_dir: crate::storage::settings::SettingsStore::application_support_path().ok(),
             create_library: false,
             demo,
+            catalog_generation: 0,
+            catalog_epoch: 0,
+            catalog_scanning: false,
+            catalog_scan_error: String::new(),
             search_index: super::search_index::SearchIndex::new(&cards),
             search_query: String::new(),
             filters_open: false,
@@ -447,6 +456,8 @@ impl Shell {
         self.demo || matches!(self.loader.state, LoadState::Ready(_))
     }
     fn load_library(&mut self) -> Task<Message> {
+        self.catalog_generation += 1;
+        self.catalog_scanning = false;
         let token = self.loader.switch_library();
         let directory = self.settings_dir.clone();
         super::worker::run(
@@ -895,6 +906,21 @@ impl Shell {
             _ => Task::none(),
         }
     }
+    fn scan_catalog(&mut self) -> Task<Message> {
+        let LoadState::Ready(session) = &self.loader.state else {
+            return Task::none();
+        };
+        self.catalog_generation += 1;
+        self.catalog_scanning = true;
+        self.catalog_scan_error.clear();
+        let generation = self.catalog_generation;
+        let epoch = self.catalog_epoch;
+        let session = session.clone();
+        super::worker::run(
+            move || Session::finish_scan(session),
+            move |result| Message::CatalogScanned(generation, epoch, result),
+        )
+    }
     fn save_settings(&mut self) -> Task<Message> {
         let Some(directory) = self.settings_dir.clone() else {
             self.error = "Папка настроек недоступна".into();
@@ -1319,6 +1345,14 @@ impl Shell {
         {
             return self.capture_native(Some(message));
         }
+        if matches!(
+            &message,
+            Message::Persisted(Ok(_))
+                | Message::CatalogUpdated(Ok(_))
+                | Message::TrashUpdated(_, Ok(_))
+        ) {
+            self.catalog_epoch += 1;
+        }
         let saved_search_id = match &message {
             Message::Persisted(Ok((card, _))) => Some(card.manifest.id),
             _ => None,
@@ -1624,6 +1658,12 @@ impl Shell {
                         self.tab = 0;
                         self.nav.dirty = false;
                         self.original_reduce = self.reduce;
+                        self.catalog_generation += 1;
+                        self.catalog_scanning = false;
+                        if matches!(&self.loader.state, LoadState::Ready(session) if session.partial)
+                        {
+                            task = Task::batch([task, self.scan_catalog()]);
+                        }
                     }
                     Err(error) => {
                         self.error = error;
@@ -1797,6 +1837,9 @@ impl Shell {
                     } else {
                         self.cards.clear();
                     }
+                    if matches!(&self.loader.state, LoadState::Ready(session) if session.partial) {
+                        task = self.scan_catalog();
+                    }
                 }
             }
 
@@ -1897,6 +1940,44 @@ impl Shell {
             Message::Leave(id) => {
                 if self.hover == Some(id) {
                     self.hover = None;
+                }
+            }
+            Message::CatalogScanned(generation, epoch, result) => {
+                if generation != self.catalog_generation {
+                    return Task::none();
+                }
+                self.catalog_scanning = false;
+                if epoch != self.catalog_epoch {
+                    if matches!(&self.loader.state, LoadState::Ready(session) if session.partial) {
+                        return self.scan_catalog();
+                    }
+                    return Task::none();
+                }
+                match result {
+                    Ok(mut session) => {
+                        self.cards = session.cards.clone();
+                        self.tags = session.tags.clone();
+                        self.tabs = session.tabs.clone();
+                        self.search_index = session.search_index.clone();
+                        session.reduce_motion = self.reduce;
+                        self.loader.state = LoadState::Ready(session);
+                        if self
+                            .nav
+                            .list
+                            .tab
+                            .is_some_and(|id| !self.tabs.iter().any(|tab| tab.id == id))
+                        {
+                            self.nav.list.tab = None;
+                            self.tab = 0;
+                        }
+                        self.nav
+                            .list
+                            .filter
+                            .tags
+                            .retain(|id| self.tags.iter().any(|tag| tag.id == *id));
+                        task = Task::batch([self.load_covers(), self.measure_positions(true)]);
+                    }
+                    Err(error) => self.catalog_scan_error = error,
                 }
             }
             Message::RefreshSystemMotion => {
@@ -2062,6 +2143,8 @@ impl Shell {
                             session.tags = self.tags.clone();
                             session.tabs = self.tabs.clone();
                             session.cards = self.cards.clone();
+                            session.partial = false;
+                            session.total_hint = self.cards.len();
                             session.search_index = self.search_index.clone();
                         }
                         if action.is_some_and(|(_, action)| action == TrashAction::Trash) {
@@ -2185,6 +2268,8 @@ impl Shell {
                             session.tags = self.tags.clone();
                             session.tabs = self.tabs.clone();
                             session.cards = self.cards.clone();
+                            session.partial = false;
+                            session.total_hint = self.cards.len();
                             session.search_index = self.search_index.clone();
                         }
                         self.catalog_selection = None;
@@ -2871,13 +2956,38 @@ impl Shell {
         if self.nav.page != Page::List {
             return Task::none();
         }
-        let positions = crate::ui::positions::Positions::with_cells(
-            self.catalog_groups()
-                .into_iter()
-                .flat_map(|(group, _, cards)| {
-                    cards.into_iter().map(move |card| (card.manifest.id, group))
-                }),
-        );
+        let padding = if self.size.width < 1100. {
+            tokens::COMPACT_PADDING
+        } else {
+            tokens::PAGE_PADDING
+        };
+        let columns = crate::ui::card_layout::grid(self.size.width - 2. * padding, tokens::GAP).0;
+        let height = crate::ui::card_layout::CARD_WIDTH * (2.5 - 0.9 * self.density.value());
+        let stride = height + tokens::GAP;
+        let mut top = self.grid_top;
+        let mut cells = vec![];
+        for (group, label, cards) in self.catalog_groups() {
+            if !label.is_empty() {
+                top += 32. + tokens::GAP;
+            }
+            let count = cards.len().div_ceil(columns);
+            let rows = crate::ui::virtual_rows::visible(
+                count,
+                top,
+                self.nav.list.scroll_y,
+                self.size.height,
+                stride,
+            );
+            cells.extend(
+                cards
+                    .into_iter()
+                    .skip(rows.start * columns)
+                    .take((rows.end - rows.start) * columns)
+                    .map(|card| (card.manifest.id, group)),
+            );
+            top += count as f32 * stride;
+        }
+        let positions = crate::ui::positions::Positions::with_cells(cells);
         iced::advanced::widget::operate(positions).map(move |p| Message::Positions(restore, p))
     }
     fn scroll_list(y: f32) -> Task<Message> {
@@ -3683,6 +3793,26 @@ impl Shell {
             content = content.push(self.catalog_controls());
         }
         if let LoadState::Ready(session) = &self.loader.state {
+            if session.partial {
+                content = content.push(
+                    text(format!(
+                        "Частичная выдача · загружено {} из {} записей индекса · {}",
+                        self.cards.len(),
+                        session.total_hint,
+                        if self.catalog_scanning {
+                            "проверка в фоне"
+                        } else {
+                            "проверка не завершена"
+                        }
+                    ))
+                    .size(13)
+                    .color(tokens::MUTED),
+                );
+                if !self.catalog_scan_error.is_empty() {
+                    content =
+                        content.push(text(&self.catalog_scan_error).size(13).color(tokens::MUTED));
+                }
+            }
             for diagnostic in &session.diagnostics {
                 content = content.push(text(diagnostic).color(tokens::MUTED));
             }
@@ -5225,5 +5355,21 @@ mod tests {
         assert!(shell.filter_from.is_empty());
         assert!(shell.media.items.is_empty());
         assert!(shell.media_generation > old_generation);
+    }
+    #[test]
+    fn stale_catalog_scan_cannot_replace_a_newer_context_or_saved_projection() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = tempfile::tempdir().unwrap();
+        let session = Session::connect(settings.path(), root.path(), true, false).unwrap();
+        let mut shell = Shell::with_demo(true);
+        let current = shell.cards.clone();
+        shell.loader.state = LoadState::Ready(session.clone());
+        shell.catalog_generation = 2;
+        shell.catalog_epoch = 3;
+        let _ = shell.update(Message::CatalogScanned(1, 3, Ok(session.clone())));
+        assert_eq!(shell.cards, current);
+        let _ = shell.update(Message::CatalogScanned(2, 2, Ok(session)));
+        assert_eq!(shell.cards, current);
+        assert!(shell.catalog_scan_error.is_empty());
     }
 }

@@ -321,3 +321,34 @@ impl Library {
         rows.map(|row| Ok(row?.parse()?)).collect()
     }
 }
+
+impl Library {
+    pub(super) fn cached_index_usable(&self) -> Result<bool> {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            if checked_path(self.root(), &format!(".dreamlist/index.sqlite{suffix}"))?.exists() {
+                return Ok(false);
+            }
+        }
+        let path = checked_path(self.root(), ".dreamlist/index.sqlite")?;
+        if !path.exists() {
+            return Ok(false);
+        }
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let version: u32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version != 1 {
+            return Ok(false);
+        }
+        let check: String = db.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+        if check != "ok" {
+            return Ok(false);
+        }
+        let (library, revision, dirty): (String, String, bool) = db.query_row(
+            "SELECT library_id,catalog_revision,dirty FROM index_state",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        Ok(library == self.manifest().id.to_string()
+            && revision == self.catalog().revision.get().to_string()
+            && !dirty)
+    }
+}
