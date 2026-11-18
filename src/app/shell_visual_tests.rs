@@ -1,0 +1,266 @@
+//! Explicitly invoked offscreen layout artifacts; native AppKit subviews are not rendered here.
+use super::*;
+use iced::advanced::{Layout, layout::Limits, widget::Tree};
+#[derive(Default)]
+struct Bounds(std::collections::HashMap<&'static str, iced::Rectangle>);
+impl iced::advanced::widget::Operation for Bounds {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
+        operate(self);
+    }
+    fn container(&mut self, id: Option<&iced::advanced::widget::Id>, bounds: iced::Rectangle) {
+        for key in ["description", "card-title-view", "media-view"] {
+            if id == Some(&iced::advanced::widget::Id::new(key)) {
+                self.0.insert(key, bounds);
+            }
+        }
+    }
+}
+fn render(shell: &Shell, name: &str) {
+    for font in [
+        crate::ui::fonts::REGULAR,
+        crate::ui::fonts::BOLD,
+        crate::ui::fonts::ITALIC,
+        crate::ui::fonts::BOLD_ITALIC,
+    ] {
+        iced_tiny_skia::graphics::text::font_system()
+            .write()
+            .unwrap()
+            .load_font(std::borrow::Cow::Borrowed(font));
+    }
+    let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+        crate::ui::fonts::FAMILY,
+        iced::Pixels(16.),
+    ));
+    let mut element = shell.view();
+    let mut tree = Tree::new(element.as_widget());
+    let node =
+        element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, shell.size));
+    let input = match shell.focus {
+        Some(Focus::Search) => Some("search"),
+        Some(Focus::Title) => Some("title"),
+        Some(Focus::Date) => Some("date"),
+        Some(Focus::TagInput) => Some("tag-input"),
+        Some(Focus::CatalogName) => Some("catalog-name"),
+        _ => None,
+    };
+    if let Some(id) = input {
+        let mut operation = iced::advanced::widget::operation::focusable::focus::<()>(
+            iced::advanced::widget::Id::new(id),
+        );
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut operation);
+    }
+    let mut measured = Bounds::default();
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut measured);
+    let bounds = iced::Rectangle::with_size(shell.size);
+    assert_eq!(node.size(), shell.size);
+    element.as_widget().draw(
+        &tree,
+        &mut renderer,
+        &tokens::theme(),
+        &iced::advanced::renderer::Style {
+            text_color: tokens::TEXT,
+        },
+        Layout::new(&node),
+        iced::mouse::Cursor::Unavailable,
+        &bounds,
+    );
+    let mut pixmap =
+        tiny_skia::Pixmap::new(shell.size.width as u32, shell.size.height as u32).unwrap();
+    let mut mask = tiny_skia::Mask::new(shell.size.width as u32, shell.size.height as u32).unwrap();
+    let viewport = iced_tiny_skia::graphics::Viewport::with_physical_size(
+        iced::Size::new(shell.size.width as u32, shell.size.height as u32),
+        1.,
+    );
+    let iced::Renderer::Secondary(renderer) = &mut renderer else {
+        unreachable!()
+    };
+    renderer.draw(
+        &mut pixmap.as_mut(),
+        &mut mask,
+        &viewport,
+        &[bounds],
+        tokens::BACKGROUND,
+    );
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/p12-visual");
+    std::fs::create_dir_all(&folder).unwrap();
+    pixmap
+        .save_png(folder.join(format!(
+            "{name}-{}x{}.png",
+            shell.size.width as u32, shell.size.height as u32
+        )))
+        .unwrap();
+    if let Some(title) = measured.0.get("card-title-view") {
+        assert!(
+            title.height <= 90.1,
+            "{name}: title must not displace controls"
+        );
+    }
+    if shell.nav.dialog.is_none()
+        && matches!(shell.nav.overlay, Some(Overlay::Card(_) | Overlay::NewCard))
+        && shell.description_visible()
+    {
+        let description = measured.0.get("description").expect("visible editor frame");
+        assert!(
+            description.height >= 48.,
+            "{name}: editor too small: {description:?}"
+        );
+        assert!(
+            description.y + description.height <= shell.size.height,
+            "{name}: editor outside window"
+        );
+    }
+}
+fn resize(shell: &mut Shell, width: f32, height: f32) {
+    shell.size = Size::new(width, height);
+    shell.density.target(
+        if Density::for_window(width, height) == Density::Compact {
+            1.
+        } else {
+            0.
+        },
+        0.,
+        true,
+    );
+}
+#[test]
+#[ignore = "generate and inspect offscreen visual artifacts explicitly; native editor/player excluded"]
+fn render_visual_fixtures() {
+    let root = tempfile::tempdir().unwrap();
+    let settings = tempfile::tempdir().unwrap();
+    let session = Session::connect(settings.path(), root.path(), true, false).unwrap();
+    let mut shell = Shell::with_demo(true);
+    shell.tags = [
+        "Лунный берег",
+        "Очень длинное название тега для проверки",
+        "Лес",
+        "Повторяющийся сон",
+        "Море",
+    ]
+    .into_iter()
+    .map(|name| Tag {
+        id: TagId::new(),
+        name: name.into(),
+        key: crate::domain::model::name_key(name),
+        color: None,
+    })
+    .collect();
+    shell.demo = false;
+    shell.cards.last_mut().unwrap().manifest.tags = shell.tags.iter().map(|tag| tag.id).collect();
+    shell.cards.last_mut().unwrap().manifest.title = Some("Очень длинное название сна, которое занимает больше двух строк и должно аккуратно обрезаться".into());
+    shell.loader.state = LoadState::Ready(session);
+    shell.nav.page = Page::List;
+    for (width, height) in [(900., 640.), (1280., 850.), (1600., 1000.)] {
+        resize(&mut shell, width, height);
+        render(&shell, "list");
+    }
+    resize(&mut shell, 900., 640.);
+    shell.focus = Some(Focus::Search);
+    render(&shell, "search-focus");
+    shell.focus = None;
+    shell.filters_open = true;
+    render(&shell, "filters");
+    shell.filters_open = false;
+    shell.grouped = true;
+    render(&shell, "groups");
+    shell.grouped = false;
+    let id = shell.cards.last().unwrap().manifest.id;
+    let _ = shell.update(Message::Navigate(Intent::Open(Overlay::Card(id))));
+    render(&shell, "card-view");
+    let title = shell.title.clone();
+    shell.title = "Очень длинное название ".repeat(200);
+    render(&shell, "card-view-long-title");
+    shell.title = title;
+    shell.details_open = true;
+    render(&shell, "card-view-details");
+    shell.details_open = false;
+    shell.editing = true;
+    render(&shell, "card-edit");
+    let handle = iced::widget::image::Handle::from_rgba(32, 24, vec![90u8; 32 * 24 * 4]);
+    for index in 0..20 {
+        let id = MediaId::new();
+        let video = index % 4 == 0;
+        shell.media.items.push(crate::domain::model::Media {
+            id,
+            path: format!("media/{id}.{}", if video { "mp4" } else { "png" }),
+            original_name: format!(
+                "Вложение {index} с очень длинным именем.{}",
+                if video { "mp4" } else { "png" }
+            ),
+            kind: if video {
+                crate::domain::model::MediaKind::Video
+            } else {
+                crate::domain::model::MediaKind::Photo
+            },
+            width: 1600,
+            height: 900,
+            duration_ms: video.then_some(1000),
+        });
+        shell.media.posters.insert(id, handle.clone());
+    }
+    shell.media.cover = Some(shell.media.items[0].id);
+    render(&shell, "card-edit-20-media");
+    shell.details_open = true;
+    render(&shell, "card-edit-details");
+    shell.details_open = false;
+    shell.nav.dialog = Some(Dialog::LinkPicker);
+    render(&shell, "link-picker");
+    shell.nav.dialog = None;
+    resize(&mut shell, 1280., 850.);
+    render(&shell, "card-edit");
+    render(&shell, "card-edit-20-media");
+    shell.editing = false;
+    render(&shell, "card-view");
+    resize(&mut shell, 900., 640.);
+    shell.viewer_media = Some(shell.media.items[1].id);
+    shell.viewer_photo = Some(handle);
+    shell.viewer_zoom = 1.;
+    shell.viewer_path = Some(root.path().join("fixture.png"));
+    shell.nav.dialog = Some(Dialog::Media);
+    render(&shell, "photo-gallery");
+    shell.viewer_zoom = 2.;
+    render(&shell, "photo-gallery-zoom");
+    shell.viewer_media = Some(shell.media.items[0].id);
+    shell.viewer_path = None;
+    shell.viewer_photo = None;
+    render(&shell, "video-loading");
+    shell.nav.dialog = None;
+    shell.media.load(vec![], None);
+    shell.nav.overlay = Some(Overlay::Settings);
+    shell.nav.dialog = None;
+    for (width, height) in [(900., 640.), (1280., 850.)] {
+        resize(&mut shell, width, height);
+        render(&shell, "settings");
+    }
+    resize(&mut shell, 900., 640.);
+    shell.nav.dialog = Some(Dialog::Catalog);
+    shell.catalog_tags = true;
+    shell.focus = Some(Focus::CatalogName);
+    render(&shell, "tag-manager");
+    shell.catalog_confirm = Some((CatalogEntry::Tag(shell.tags[0].id), 234));
+    render(&shell, "tag-delete");
+    shell.catalog_confirm = None;
+    shell.nav.dialog = Some(Dialog::Trash);
+    shell.trash = shell.cards[..2].to_vec();
+    render(&shell, "trash");
+    shell.trash_confirm = Some((id, TrashAction::Purge));
+    render(&shell, "trash-purge");
+    shell.trash_confirm = None;
+    shell.error =
+        "Проверка длинного сообщения о недоступном файле и повторном открытии библиотеки. "
+            .repeat(40);
+    shell.nav.dialog = Some(Dialog::Error);
+    render(&shell, "long-error");
+    let mut empty = Shell::with_demo(false);
+    resize(&mut empty, 900., 640.);
+    render(&empty, "unconfigured");
+    empty.loader.state = shell.loader.state.clone();
+    render(&empty, "empty-home");
+    empty.nav.page = Page::List;
+    render(&empty, "empty-list");
+}

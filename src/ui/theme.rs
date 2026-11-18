@@ -73,3 +73,94 @@ pub fn control(status: button::Status, active: bool, focus: bool) -> button::Sty
         ..Default::default()
     }
 }
+
+pub fn input(
+    _: &Theme,
+    status: iced::widget::text_input::Status,
+) -> iced::widget::text_input::Style {
+    use iced::widget::text_input::Status;
+    let focused = matches!(status, Status::Focused { .. });
+    let disabled = matches!(status, Status::Disabled);
+    iced::widget::text_input::Style {
+        background: Color::from_rgb8(17, 16, 21).into(),
+        border: Border {
+            color: if focused {
+                PRIMARY
+            } else if matches!(status, Status::Hovered) {
+                Color::from_rgb8(79, 65, 96)
+            } else {
+                BORDER
+            },
+            width: if focused { 2. } else { 1. },
+            radius: 12.into(),
+        },
+        icon: MUTED,
+        placeholder: MUTED,
+        value: if disabled { MUTED } else { TEXT },
+        selection: Color::from_rgba(0.50, 0.20, 0.80, 0.40),
+    }
+}
+pub fn note_input(
+    theme: &Theme,
+    status: iced::widget::text_editor::Status,
+) -> iced::widget::text_editor::Style {
+    use iced::widget::{text_editor::Status as Editor, text_input::Status};
+    let status = match status {
+        Editor::Active => Status::Active,
+        Editor::Hovered => Status::Hovered,
+        Editor::Focused { is_hovered } => Status::Focused { is_hovered },
+        Editor::Disabled => Status::Disabled,
+    };
+    let input = input(theme, status);
+    iced::widget::text_editor::Style {
+        background: input.background,
+        border: input.border,
+        placeholder: input.placeholder,
+        value: input.value,
+        selection: input.selection,
+    }
+}
+pub fn chip(status: button::Status, selected: bool, focus: bool) -> button::Style {
+    let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: Some(
+            if selected {
+                Color::from_rgba(0.50, 0.20, 0.80, 0.20)
+            } else if hover {
+                Color::from_rgb8(39, 34, 47)
+            } else {
+                Color::from_rgb8(26, 24, 31)
+            }
+            .into(),
+        ),
+        text_color: if matches!(status, button::Status::Disabled) {
+            MUTED
+        } else {
+            TEXT
+        },
+        border: Border {
+            color: if focus || selected {
+                PRIMARY
+            } else if hover {
+                Color::from_rgb8(91, 71, 111)
+            } else {
+                Color::from_rgb8(51, 45, 60)
+            },
+            width: if focus { 2. } else { 1. },
+            radius: 100.into(),
+        },
+        ..Default::default()
+    }
+}
+pub fn chip_surface(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Color::from_rgb8(26, 24, 31).into()),
+        text_color: Some(TEXT),
+        border: Border {
+            color: Color::from_rgb8(51, 45, 60),
+            width: 1.,
+            radius: 100.into(),
+        },
+        ..Default::default()
+    }
+}

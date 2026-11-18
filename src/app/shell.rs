@@ -724,6 +724,13 @@ impl Shell {
                     Focus::FilterThrough,
                 ]);
                 targets.extend(self.tags.iter().map(|tag| Focus::FilterTag(tag.id)));
+            } else {
+                targets.extend(
+                    self.tags
+                        .iter()
+                        .filter(|tag| self.nav.list.filter.tags.contains(&tag.id))
+                        .map(|tag| Focus::FilterTag(tag.id)),
+                );
             }
             targets.extend((0..=self.tabs.len()).map(Focus::Tab));
         }
@@ -1919,6 +1926,17 @@ impl Shell {
                     {
                         return self.activate();
                     }
+                    Key::Named(Named::Backspace | Named::Delete) => match self.focus {
+                        Some(Focus::Tag(id))
+                            if self.editing && self.selected_tags.contains(&id) =>
+                        {
+                            return self.update(Message::ToggleTag(id));
+                        }
+                        Some(Focus::FilterTag(id)) if self.nav.list.filter.tags.contains(&id) => {
+                            return self.update(Message::FilterTag(id));
+                        }
+                        _ => {}
+                    },
                     Key::Named(Named::Escape) => {
                         let effect = self.nav.escape();
                         task = self.effect(effect);
@@ -3244,15 +3262,21 @@ impl Shell {
                 .chain(&self.trash)
                 .find(|card| card.manifest.id == id)
             {
-                panel = panel.push(text(format!(
-                    "№{}{}",
-                    card.manifest.number.get(),
-                    card.manifest
-                        .title
-                        .as_ref()
-                        .map(|title| format!(" · {title}"))
-                        .unwrap_or_default()
-                )));
+                panel = panel.push(
+                    container(
+                        scrollable(text(format!(
+                            "№{}{}",
+                            card.manifest.number.get(),
+                            card.manifest
+                                .title
+                                .as_ref()
+                                .map(|title| format!(" · {title}"))
+                                .unwrap_or_default()
+                        )))
+                        .height(iced::Length::Shrink),
+                    )
+                    .max_height(72),
+                );
             }
             panel = panel.push(text(match action { TrashAction::Trash => "Папка и медиа сохранятся в корзине библиотеки. Карточку можно восстановить с прежним номером.", TrashAction::Restore => "Вернутся прежние ID, номер и содержимое. Занятые ID или номер не перезаписываются.", TrashAction::Purge => "Исчезнут оригиналы, превью и файлы карточки. Восстановление через приложение станет невозможно; ссылки сохранят недоступную цель." }).size(14));
             panel = panel.push(
@@ -3391,7 +3415,7 @@ impl Shell {
             .align_y(iced::Alignment::Center)
         ]
         .spacing(16);
-        if let Some((_, count)) = self.catalog_confirm {
+        if let Some((entry, count)) = self.catalog_confirm {
             panel = panel.push(
                 text(format!(
                     "Удалить {}?",
@@ -3403,6 +3427,16 @@ impl Shell {
                 ))
                 .size(20),
             );
+            if let Some((_, name, _)) = self
+                .catalog_entries()
+                .into_iter()
+                .find(|(id, _, _)| *id == entry)
+            {
+                panel = panel.push(
+                    container(scrollable(text(name).size(16)).height(iced::Length::Shrink))
+                        .max_height(64),
+                );
+            }
             panel = panel.push(text(format!("Назначение будет снято с {count} карточек, включая корзину. Карточки и их содержимое сохранятся.")));
             panel = panel.push(
                 row![
@@ -3423,14 +3457,31 @@ impl Shell {
             );
         } else {
             let mut entries = column![].spacing(6);
+            let mut chips = row![].spacing(8).width(Fill);
             for (entry, name, count) in self.catalog_entries() {
-                entries = entries.push(self.action(
-                    &format!("{name} · {count}"),
-                    Focus::CatalogSelect(entry),
-                    Message::CatalogSelect(Some(entry)),
-                    self.catalog_selection == Some(entry),
-                ));
+                let label = format!("{name} · {count}");
+                if self.catalog_tags {
+                    chips = chips.push(self.tag_chip(
+                        &label,
+                        Focus::CatalogSelect(entry),
+                        Message::CatalogSelect(Some(entry)),
+                        self.catalog_selection == Some(entry),
+                        false,
+                    ));
+                } else {
+                    entries = entries.push(self.action(
+                        &label,
+                        Focus::CatalogSelect(entry),
+                        Message::CatalogSelect(Some(entry)),
+                        self.catalog_selection == Some(entry),
+                    ));
+                }
             }
+            let entries: Element<'_, Message> = if self.catalog_tags {
+                chips.wrap().vertical_spacing(8).into()
+            } else {
+                entries.into()
+            };
             panel = panel.push(scrollable(entries).height(Fill));
             panel = panel.push(
                 row![
@@ -3442,6 +3493,7 @@ impl Shell {
                     ),
                     text_input("Название", &self.catalog_name)
                         .id("catalog-name")
+                        .style(tokens::input)
                         .on_input_maybe(
                             (!self.nav.saving)
                                 .then_some(Message::CatalogName as fn(String) -> Message)
@@ -3507,6 +3559,68 @@ impl Shell {
                 .into(),
         )
     }
+    fn tag_chip<'a>(
+        &self,
+        label: &str,
+        focus: Focus,
+        message: Message,
+        selected: bool,
+        removable: bool,
+    ) -> Element<'a, Message> {
+        let focused = self.focus.as_ref() == Some(&focus);
+        let hint = match focus {
+            Focus::Tag(_) => format!(
+                "{} тег «{label}»",
+                if selected {
+                    "Снять"
+                } else {
+                    "Добавить"
+                }
+            ),
+            Focus::FilterTag(_) => format!(
+                "{} «{label}»",
+                if selected {
+                    "Снять фильтр"
+                } else {
+                    "Фильтровать по тегу"
+                }
+            ),
+            Focus::TagFilter(_) => format!("Показать карточки с тегом «{label}»"),
+            _ => label.to_owned(),
+        };
+        let sidebar = self.size.width >= 1180.
+            && self.nav.dialog.is_none()
+            && matches!(self.nav.overlay, Some(Overlay::Card(_) | Overlay::NewCard));
+        let label_width =
+            if sidebar { 220. } else { 300. } - if selected && removable { 18. } else { 0. };
+        let mut content = row![
+            container(
+                text(label.to_owned())
+                    .size(13)
+                    .wrapping(iced::widget::text::Wrapping::None)
+            )
+            .max_width(label_width)
+            .clip(true)
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center);
+        if selected && removable {
+            content = content.push(crate::ui::icons::Icon::Close.view().width(12).height(12));
+        }
+        let chip = button(content)
+            .padding([5, 10])
+            .on_press_maybe((!self.nav.saving).then_some(message))
+            .style(move |_, status| tokens::chip(status, selected, focused));
+        iced::widget::tooltip(
+            chip,
+            container(text(hint).size(13))
+                .padding([6, 10])
+                .style(tokens::panel),
+            iced::widget::tooltip::Position::Top,
+        )
+        .delay(std::time::Duration::from_millis(350))
+        .into()
+    }
     fn catalog_controls(&self) -> Element<'_, Message> {
         use crate::domain::query::{Direction, SortBy, TagMatch};
         let filter = &self.nav.list.filter;
@@ -3524,14 +3638,30 @@ impl Shell {
         };
         let mut panel = column![
             row![
+                text_input("Поиск по снам или № карточки", &self.nav.list.search)
+                    .id("search")
+                    .style(tokens::input)
+                    .on_input_maybe(
+                        self.nav
+                            .overlay
+                            .is_none()
+                            .then_some(Message::Search as fn(String) -> Message)
+                    )
+                    .padding([11, 14])
+                    .size(16)
+                    .width(Fill),
                 self.action(
                     "Фильтры",
                     Focus::Filters,
                     Message::Filters,
                     self.filters_open
                 ),
-                self.action("Следующая сортировка", Focus::Sort, Message::Sort, false),
-                text(sort).size(13),
+                self.action(
+                    &format!("Сортировка: {sort}. Переключить"),
+                    Focus::Sort,
+                    Message::Sort,
+                    false
+                ),
                 self.action(
                     direction,
                     Focus::Direction,
@@ -3550,32 +3680,46 @@ impl Shell {
                     Message::FilterReset,
                     false
                 ),
-                text(format!("Найдено: {}", self.visible_cards().len()))
-                    .size(13)
-                    .color(tokens::MUTED),
             ]
-            .spacing(10)
-            .align_y(iced::Alignment::Center)
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
+            row![
+                text(format!("{sort} · {direction}"))
+                    .size(12)
+                    .color(tokens::MUTED),
+                iced::widget::Space::new().width(Fill),
+                text(format!("Найдено: {}", self.visible_cards().len()))
+                    .size(12)
+                    .color(tokens::MUTED)
+            ]
+            .align_y(iced::Alignment::Center),
         ]
-        .spacing(12);
-        let active_tags = self
-            .tags
-            .iter()
-            .filter(|tag| filter.tags.contains(&tag.id))
-            .map(|tag| tag.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut conditions = vec![];
-        if !active_tags.is_empty() {
-            conditions.push(format!(
-                "{}: {active_tags}",
-                if matches!(filter.tag_match, TagMatch::All) {
+        .spacing(10);
+        if !self.filters_open && !filter.tags.is_empty() {
+            let mut chips = row![
+                text(if matches!(filter.tag_match, TagMatch::All) {
                     "Все теги"
                 } else {
                     "Любой тег"
-                }
-            ));
+                })
+                .size(12)
+                .color(tokens::MUTED)
+            ]
+            .spacing(8)
+            .width(Fill)
+            .align_y(iced::Alignment::Center);
+            for tag in self.tags.iter().filter(|tag| filter.tags.contains(&tag.id)) {
+                chips = chips.push(self.tag_chip(
+                    &tag.name,
+                    Focus::FilterTag(tag.id),
+                    Message::FilterTag(tag.id),
+                    true,
+                    true,
+                ));
+            }
+            panel = panel.push(chips.wrap().vertical_spacing(8));
         }
+        let mut conditions = vec![];
         if filter.photos {
             conditions.push("Фото".into());
         }
@@ -3632,10 +3776,12 @@ impl Shell {
                 row![
                     text_input("Дата с · ДД.ММ.ГГГГ", &self.filter_from)
                         .id("filter-from")
+                        .style(tokens::input)
                         .on_input(|v| Message::FilterDate(false, v))
                         .padding(10),
                     text_input("Дата по · ДД.ММ.ГГГГ", &self.filter_through)
                         .id("filter-through")
+                        .style(tokens::input)
                         .on_input(|v| Message::FilterDate(true, v))
                         .padding(10),
                 ]
@@ -3644,22 +3790,17 @@ impl Shell {
             if !self.filter_date_error.is_empty() {
                 panel = panel.push(text(&self.filter_date_error).size(13).color(tokens::MUTED));
             }
-            let mut tags = row![].spacing(6);
+            let mut tags = row![].spacing(8).width(Fill);
             for tag in &self.tags {
-                tags = tags.push(self.action(
+                tags = tags.push(self.tag_chip(
                     &tag.name,
                     Focus::FilterTag(tag.id),
                     Message::FilterTag(tag.id),
                     filter.tags.contains(&tag.id),
+                    true,
                 ));
             }
-            panel = panel.push(
-                scrollable(tags)
-                    .direction(iced::widget::scrollable::Direction::Horizontal(
-                        iced::widget::scrollable::Scrollbar::new(),
-                    ))
-                    .height(48),
-            );
+            panel = panel.push(tags.wrap().vertical_spacing(8));
         }
         container(panel)
             .padding(16)
@@ -3790,19 +3931,6 @@ impl Shell {
                 .width(Fill)
                 .padding(24)
                 .style(tokens::panel),
-            );
-        } else {
-            content = content.push(
-                text_input("Поиск по снам", &self.nav.list.search)
-                    .id("search")
-                    .on_input_maybe(
-                        self.nav
-                            .overlay
-                            .is_none()
-                            .then_some(Message::Search as fn(String) -> Message),
-                    )
-                    .padding(14)
-                    .size(16),
             );
         }
         if self.nav.page == Page::List {
@@ -4206,21 +4334,32 @@ impl Shell {
         .spacing(12);
         if item.is_some_and(|m| m.kind == crate::domain::model::MediaKind::Video) {
             body = body.push(
-                container(iced::widget::Space::new().width(Fill).height(Fill))
-                    .id("media-view")
-                    .width(Fill)
-                    .height(Fill),
+                container(
+                    text(if self.viewer_path.is_none() {
+                        "Проверяем видео…"
+                    } else {
+                        ""
+                    })
+                    .color(tokens::MUTED),
+                )
+                .id("media-view")
+                .center_x(Fill)
+                .center_y(Fill),
             );
         } else if let Some(photo) = &self.viewer_photo {
             let width = (self.size.width - 136.).min(960.) * self.viewer_zoom;
-            let height = (self.size.height - 220.).clamp(240., 560.) * self.viewer_zoom;
+            let height = ((self.size.height - 96.).clamp(440., 760.) - 144.) * self.viewer_zoom;
             body = body.push(
-                scrollable(container(
-                    iced::widget::image(photo.clone())
-                        .width(width)
-                        .height(height)
-                        .content_fit(iced::ContentFit::Contain),
-                ))
+                scrollable(
+                    container(
+                        iced::widget::image(photo.clone())
+                            .width(width)
+                            .height(height)
+                            .content_fit(iced::ContentFit::Contain),
+                    )
+                    .id("photo-content"),
+                )
+                .id("photo-viewport")
                 .direction(iced::widget::scrollable::Direction::Both {
                     vertical: iced::widget::scrollable::Scrollbar::new(),
                     horizontal: iced::widget::scrollable::Scrollbar::new(),
@@ -4309,12 +4448,15 @@ impl Shell {
         }
         if !self.media.items.is_empty() && self.description_visible() {
             let mut strip = row![].spacing(12);
+            let compact =
+                Density::for_window(self.size.width, self.size.height) == Density::Compact;
+            let preview_height = if compact && self.editing { 48 } else { 64 };
             for item in &self.media.items {
                 let preview: Element<'_, Message> =
                     if let Some(handle) = self.media.posters.get(&item.id) {
                         iced::widget::image(handle.clone())
                             .width(120)
-                            .height(64)
+                            .height(preview_height)
                             .content_fit(iced::ContentFit::Contain)
                             .into()
                     } else {
@@ -4327,7 +4469,7 @@ impl Shell {
                             .size(13),
                         )
                         .width(120)
-                        .height(64)
+                        .height(preview_height)
                         .center_x(Fill)
                         .center_y(Fill)
                         .into()
@@ -4376,7 +4518,11 @@ impl Shell {
                     .direction(iced::widget::scrollable::Direction::Horizontal(
                         iced::widget::scrollable::Scrollbar::new(),
                     ))
-                    .height(if self.editing { 130 } else { 92 }),
+                    .height(if self.editing {
+                        if compact { 114 } else { 130 }
+                    } else {
+                        92
+                    }),
             );
         }
         content.into()
@@ -4427,6 +4573,7 @@ impl Shell {
             body = body.push(
                 text_input("Название (необязательно)", &self.title)
                     .id("title")
+                    .style(tokens::input)
                     .padding(10)
                     .on_input_maybe(
                         (!self.nav.saving).then_some(Message::Title as fn(String) -> Message),
@@ -4454,10 +4601,29 @@ impl Shell {
                 ));
             }
             if self.description_visible() {
+                if self.size.width < 1180. {
+                    toolbar =
+                        toolbar
+                            .push(iced::widget::Space::new().width(Fill))
+                            .push(self.action(
+                                "Дата, вкладки, теги и замечание",
+                                Focus::Details,
+                                Message::ToggleDetails,
+                                false,
+                            ));
+                }
                 body = body.push(toolbar);
             }
         } else {
-            body = body.push(container(text(&self.title).size(28)).height(44));
+            let title: Element<'_, Message> = if self.title.is_empty() {
+                iced::widget::Space::new().height(44).into()
+            } else {
+                container(scrollable(text(&self.title).size(28)).height(iced::Length::Shrink))
+                    .id("card-title-view")
+                    .max_height(90)
+                    .into()
+            };
+            body = body.push(title);
         }
         if self.editing || !self.media.items.is_empty() {
             body = body.push(self.media_strip());
@@ -4474,6 +4640,7 @@ impl Shell {
             side = side.push(text("Дата и время сна").size(13)).push(
                 text_input("ДД.ММ.ГГГГ ЧЧ:ММ +03:00", &self.date_input)
                     .id("date")
+                    .style(tokens::input)
                     .padding(8)
                     .size(13)
                     .on_input_maybe(
@@ -4481,36 +4648,49 @@ impl Shell {
                     ),
             );
             side = side.push(text("Вкладки").size(13));
+            let mut memberships = row![].spacing(8).width(Fill);
             for tab in &self.tabs {
-                side = side.push(self.action(
+                memberships = memberships.push(self.action(
                     &tab.name,
                     Focus::Membership(tab.id),
                     Message::ToggleTab(tab.id),
                     self.memberships.contains(&tab.id),
                 ));
             }
+            side = side.push(memberships.wrap().vertical_spacing(8));
             side = side.push(text("Теги").size(13));
+            let mut tags = row![].spacing(8).width(Fill);
             for tag in self.tags.iter().chain(&self.pending_tags) {
-                side = side.push(self.action(
+                tags = tags.push(self.tag_chip(
                     &tag.name,
                     Focus::Tag(tag.id),
                     Message::ToggleTag(tag.id),
                     self.selected_tags.contains(&tag.id),
+                    true,
                 ));
             }
+            side = side.push(tags.wrap().vertical_spacing(8));
             side = side.push(
-                text_input("Новый тег", &self.tag_input)
-                    .id("tag-input")
-                    .padding(8)
-                    .size(14)
-                    .on_input_maybe(
-                        (!self.nav.saving).then_some(Message::TagInput as fn(String) -> Message),
-                    ),
+                row![
+                    text_input("Новый тег", &self.tag_input)
+                        .id("tag-input")
+                        .style(tokens::input)
+                        .padding(8)
+                        .size(14)
+                        .width(Fill)
+                        .on_input_maybe(
+                            (!self.nav.saving)
+                                .then_some(Message::TagInput as fn(String) -> Message)
+                        ),
+                    self.action("Добавить тег", Focus::AddTag, Message::AddTag, false)
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
             );
-            side = side.push(self.action("Добавить тег", Focus::AddTag, Message::AddTag, false));
             side = side.push(text("Замечание").size(13));
             let note = iced::widget::text_editor(&self.note_content)
                 .id("note")
+                .style(tokens::note_input)
                 .height(140)
                 .padding(10)
                 .size(14);
@@ -4541,18 +4721,21 @@ impl Shell {
             }
             if !tags.is_empty() {
                 side = side.push(text("Теги").size(13));
+                let mut chips = row![].spacing(8).width(Fill);
                 for tag in self
                     .tags
                     .iter()
                     .filter(|tag| self.selected_tags.contains(&tag.id))
                 {
-                    side = side.push(self.action(
+                    chips = chips.push(self.tag_chip(
                         &tag.name,
                         Focus::TagFilter(tag.id),
                         Message::TagFilter(tag.id),
                         false,
+                        false,
                     ));
                 }
+                side = side.push(chips.wrap().vertical_spacing(8));
             }
             side = side.push(text("Замечание").size(18)).push(
                 text(if self.note.is_empty() {
@@ -4575,16 +4758,18 @@ impl Shell {
                     .height(Fill),
             );
         } else {
-            body = body.push(self.action(
-                if self.details_open {
-                    "Скрыть подробности"
-                } else {
-                    "Дата, вкладки и замечание"
-                },
-                Focus::Details,
-                Message::ToggleDetails,
-                self.details_open,
-            ));
+            if !self.editing || self.details_open {
+                body = body.push(self.action(
+                    if self.details_open {
+                        "Скрыть подробности"
+                    } else {
+                        "Дата, вкладки, теги и замечание"
+                    },
+                    Focus::Details,
+                    Message::ToggleDetails,
+                    self.details_open,
+                ));
+            }
             if self.details_open {
                 body = body.push(container(side).height(Fill));
             } else {
@@ -4750,6 +4935,7 @@ impl Shell {
                         &self.link_search
                     )
                     .id("link-search")
+                    .style(tokens::input)
                     .on_input(Message::LinkSearch)
                     .padding(12),
                     text("До 100 результатов. Уточните запрос, чтобы найти нужную карточку.")
@@ -4834,7 +5020,7 @@ impl Shell {
                                 .wrapping(iced::widget::text::Wrapping::None),
                         )
                         .padding([4, 8])
-                        .style(tokens::panel),
+                        .style(tokens::chip_surface),
                     );
                 }
             }
@@ -5389,3 +5575,7 @@ mod tests {
         assert!(shell.catalog_scan_error.is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "shell_visual_tests.rs"]
+mod visual_tests;
