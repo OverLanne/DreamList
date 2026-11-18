@@ -2,6 +2,11 @@
 # Local development bundle; --demo uses isolated in-memory fixtures.
 set -eu
 case "${1:-}" in
+  --media-test)
+    app_name=DreamListMediaTest; app_id=local.dreamlist.mediatest; app_executable=media_shell
+    cargo build --locked --example media_shell
+    app_binary=target/debug/examples/media_shell
+    ;;
   --editor-preview)
     app_name=DreamListEditorPreview; app_id=local.dreamlist.editorpreview; app_executable=rich_text_preview
     cargo build --locked --example rich_text_preview

@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     domain::{
-        ids::{CardId, TabId, TagId},
+        ids::{CardId, MediaId, TabId, TagId},
         model::{CardManifest, SavedCard, Tag},
         rich_text::Document,
     },
@@ -47,6 +47,16 @@ enum Focus {
     Tag(TagId),
     TagInput,
     AddTag,
+    MediaOpen(MediaId),
+    MediaPrevious,
+    MediaNext,
+    MediaZoomIn,
+    MediaZoomOut,
+    MediaAttach,
+    MediaCancel,
+    MediaRemove(MediaId),
+    MediaCover(MediaId),
+    MediaEarlier(MediaId),
     Format(usize),
     CancelEdit,
     CreateLibrary,
@@ -65,6 +75,22 @@ pub enum Message {
     NativeSnapshot(u64, Option<Box<Message>>, Result<Document, String>),
     NativeResult(u64, Result<(), String>),
     NativeFormatting(u64, Option<[Option<bool>; 8]>),
+    MediaOpen(MediaId),
+    MediaStep(bool),
+    MediaZoom(f32),
+    MediaPhoto(u64, Result<iced::widget::image::Handle, String>),
+    MediaBounds(u64, Option<iced::Rectangle>),
+    MediaPlayerResult(u64, Result<(), String>),
+    MediaAttach,
+    MediaPaths(Vec<std::path::PathBuf>),
+    MediaDropped(std::path::PathBuf),
+    MediaEvent(u64, super::media_import::Event),
+    MediaCancel,
+    MediaRemove(MediaId),
+    MediaCover(MediaId),
+    MediaEarlier(MediaId),
+    MediaPosters(u64, Vec<(MediaId, std::path::PathBuf)>),
+    Covers(u64, Vec<(CardId, std::path::PathBuf)>),
     Format(usize),
     CancelEdit,
     ChooseLibrary(bool),
@@ -113,6 +139,8 @@ pub struct Shell {
     create_library: bool,
     demo: bool,
     cards: Vec<SavedCard>,
+    cover_generation: u64,
+    covers: HashMap<CardId, iced::widget::image::Handle>,
     tabs: Vec<crate::domain::model::Tab>,
     size: Size,
     focus: Option<Focus>,
@@ -140,6 +168,19 @@ pub struct Shell {
     pending_tags: Vec<Tag>,
     tag_input: String,
     details_open: bool,
+    media: super::media_state::MediaState,
+    media_generation: u64,
+    viewer_generation: u64,
+    viewer_media: Option<MediaId>,
+    viewer_path: Option<std::path::PathBuf>,
+    viewer_photo: Option<iced::widget::image::Handle>,
+    viewer_zoom: f32,
+    import_generation: u64,
+    import_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    import_status: String,
+    after_import: Option<Intent>,
+    dropped_paths: Vec<std::path::PathBuf>,
+    drop_deadline: Option<Instant>,
     incoming_links: bool,
     link_history: Vec<CardId>,
     original_reduce: bool,
@@ -195,6 +236,8 @@ impl Shell {
             create_library: false,
             demo,
             cards,
+            cover_generation: 0,
+            covers: HashMap::new(),
             tabs,
             size: Size::new(1280., 850.),
             focus: None,
@@ -222,6 +265,19 @@ impl Shell {
             pending_tags: vec![],
             tag_input: String::new(),
             details_open: false,
+            media: Default::default(),
+            media_generation: 0,
+            viewer_generation: 0,
+            viewer_media: None,
+            viewer_path: None,
+            viewer_photo: None,
+            viewer_zoom: 1.,
+            import_generation: 0,
+            import_cancel: None,
+            import_status: String::new(),
+            after_import: None,
+            dropped_paths: vec![],
+            drop_deadline: None,
             incoming_links: false,
             link_history: vec![],
             original_reduce: false,
@@ -288,12 +344,17 @@ impl Shell {
         )
     }
     fn animating(&self) -> bool {
-        self.density.active() || self.motion.values().any(|(a, b)| a.active() || b.active())
+        self.drop_deadline.is_some()
+            || self.density.active()
+            || self.motion.values().any(|(a, b)| a.active() || b.active())
     }
     pub fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
             Subscription::run(crate::platform::editor_events::stream).map(Message::NativeEvent),
             iced::event::listen_with(|event, status, _| {
+                if let iced::Event::Window(iced::window::Event::FileDropped(path)) = &event {
+                    return Some(Message::MediaDropped(path.clone()));
+                }
                 if let iced::Event::Keyboard(event) = event {
                     let global = match &event {
                         iced::keyboard::Event::KeyPressed { key, modifiers, .. } => {
@@ -323,9 +384,27 @@ impl Shell {
             },
         ])
     }
+    fn description_visible(&self) -> bool {
+        self.size.width >= 1180. || !self.details_open
+    }
     fn targets(&self) -> Vec<Focus> {
+        if self.import_cancel.is_some() {
+            return vec![Focus::MediaCancel];
+        }
         if self.nav.dialog == Some(Dialog::ConfirmLeave) {
             return vec![Focus::ConfirmSave, Focus::Discard, Focus::Cancel];
+        }
+        if self.nav.dialog == Some(Dialog::Media) {
+            let mut targets = vec![Focus::Close, Focus::MediaPrevious, Focus::MediaNext];
+            if self.viewer_media.is_some_and(|id| {
+                self.media
+                    .items
+                    .iter()
+                    .any(|m| m.id == id && m.kind == crate::domain::model::MediaKind::Photo)
+            }) {
+                targets.extend([Focus::MediaZoomOut, Focus::MediaZoomIn]);
+            }
+            return targets;
         }
         if self.nav.dialog.is_some() {
             return vec![Focus::Close];
@@ -340,8 +419,11 @@ impl Shell {
                     Focus::Save,
                 ],
                 _ if self.editing => {
-                    let mut targets = vec![Focus::Close, Focus::Title, Focus::Description];
-                    targets.extend((0..8).map(Focus::Format));
+                    let mut targets = vec![Focus::Close, Focus::Title];
+                    if self.description_visible() {
+                        targets.push(Focus::Description);
+                        targets.extend((0..8).map(Focus::Format));
+                    }
                     if self.size.width < 1180. {
                         targets.push(Focus::Details);
                     }
@@ -356,11 +438,26 @@ impl Shell {
                         );
                         targets.extend([Focus::TagInput, Focus::AddTag, Focus::Note]);
                     }
+                    targets.push(Focus::MediaAttach);
+                    targets.extend(self.media.items.iter().map(|m| Focus::MediaOpen(m.id)));
+                    for item in self
+                        .media
+                        .items
+                        .iter()
+                        .filter(|_| self.description_visible())
+                    {
+                        targets.extend([
+                            Focus::MediaCover(item.id),
+                            Focus::MediaEarlier(item.id),
+                            Focus::MediaRemove(item.id),
+                        ]);
+                    }
                     targets.extend([Focus::Save, Focus::CancelEdit]);
                     targets
                 }
                 _ => {
                     let mut targets = vec![Focus::Close, Focus::Description, Focus::Edit];
+                    targets.extend(self.media.items.iter().map(|m| Focus::MediaOpen(m.id)));
                     if self.size.width < 1180. {
                         targets.push(Focus::Details);
                     }
@@ -446,6 +543,16 @@ impl Shell {
             Some(Focus::Membership(id)) => Message::ToggleTab(id),
             Some(Focus::Tag(id)) => Message::ToggleTag(id),
             Some(Focus::AddTag) => Message::AddTag,
+            Some(Focus::MediaOpen(id)) => Message::MediaOpen(id),
+            Some(Focus::MediaPrevious) => Message::MediaStep(false),
+            Some(Focus::MediaNext) => Message::MediaStep(true),
+            Some(Focus::MediaZoomIn) => Message::MediaZoom(0.5),
+            Some(Focus::MediaZoomOut) => Message::MediaZoom(-0.5),
+            Some(Focus::MediaAttach) => Message::MediaAttach,
+            Some(Focus::MediaCancel) => Message::MediaCancel,
+            Some(Focus::MediaRemove(id)) => Message::MediaRemove(id),
+            Some(Focus::MediaCover(id)) => Message::MediaCover(id),
+            Some(Focus::MediaEarlier(id)) => Message::MediaEarlier(id),
             Some(Focus::Format(index)) => Message::Format(index),
             Some(Focus::CancelEdit) => Message::CancelEdit,
             Some(Focus::CreateLibrary) => Message::ChooseLibrary(true),
@@ -462,7 +569,12 @@ impl Shell {
     }
     fn effect(&mut self, effect: Effect) -> Task<Message> {
         match effect {
-            Effect::Quit => iced::exit(),
+            Effect::Quit => Self::on_window(|_| {
+                crate::platform::media_player::close();
+                crate::platform::editor_host::close();
+                Message::Noop
+            })
+            .chain(iced::exit()),
             Effect::SwitchLibrary => {
                 let create = self.create_library;
                 Self::on_window(move |_| {
@@ -495,6 +607,120 @@ impl Shell {
         self.tag_input.clear();
         self.note_content = iced::widget::text_editor::Content::with_text(&self.note);
     }
+    fn load_covers(&mut self) -> Task<Message> {
+        self.cover_generation += 1;
+        let generation = self.cover_generation;
+        self.covers.clear();
+        let LoadState::Ready(session) = &self.loader.state else {
+            return Task::none();
+        };
+        let root = session.path.clone();
+        let covers: Vec<_> = self
+            .cards
+            .iter()
+            .filter_map(|card| {
+                card.manifest
+                    .cover
+                    .or_else(|| card.manifest.media.first().map(|m| m.id))
+                    .map(|media| (card.manifest.id, media))
+            })
+            .collect();
+        super::worker::run(
+            move || {
+                Ok(covers
+                    .into_iter()
+                    .filter_map(|(card, media)| {
+                        let path = crate::storage::transaction::checked_path(
+                            &root,
+                            &format!("{card}/previews/{media}.png"),
+                        )
+                        .ok()?;
+                        path.is_file().then_some((card, path))
+                    })
+                    .collect())
+            },
+            move |result| Message::Covers(generation, result.unwrap_or_default()),
+        )
+    }
+    fn media_path(&self, id: MediaId) -> Option<std::path::PathBuf> {
+        if let Some(crate::storage::card::MediaPayload::File { source, .. }) =
+            self.media.payloads.get(&id)
+        {
+            return Some(source.clone());
+        }
+        let item = self.media.items.iter().find(|m| m.id == id)?;
+        let Some(Overlay::Card(card)) = self.nav.overlay else {
+            return None;
+        };
+        let LoadState::Ready(session) = &self.loader.state else {
+            return None;
+        };
+        Some(session.path.join(card.to_string()).join(&item.path))
+    }
+    fn open_media(&mut self, id: MediaId) -> Task<Message> {
+        let Some(item) = self.media.items.iter().find(|m| m.id == id).cloned() else {
+            return Task::none();
+        };
+        let Some(path) = self.media_path(id) else {
+            return Task::none();
+        };
+        super::photo_loader::cancel_pending();
+        self.viewer_generation += 1;
+        self.viewer_media = Some(id);
+        self.viewer_path = Some(path.clone());
+        self.viewer_photo = None;
+        self.viewer_zoom = 1.;
+        self.nav.dialog = Some(Dialog::Media);
+        let generation = self.viewer_generation;
+        let close = Self::on_window(|_| {
+            crate::platform::media_player::close();
+            Message::Noop
+        });
+        if item.kind == crate::domain::model::MediaKind::Video {
+            return close.chain(
+                iced::advanced::widget::operate(crate::ui::editor_bounds::EditorBounds::named(
+                    "media-view",
+                ))
+                .map(move |bounds| Message::MediaBounds(generation, bounds)),
+            );
+        }
+        let load = super::photo_loader::load(path, self.media.jobs.clone())
+            .map(move |result| Message::MediaPhoto(generation, result));
+        Task::batch([close, load])
+    }
+    fn load_media(
+        &mut self,
+        items: Vec<crate::domain::model::Media>,
+        cover: Option<MediaId>,
+    ) -> Task<Message> {
+        self.media.load(items, cover);
+        self.media_generation += 1;
+        self.import_status.clear();
+        let generation = self.media_generation;
+        if let (Some(Overlay::Card(id)), LoadState::Ready(session)) =
+            (self.nav.overlay, &self.loader.state)
+        {
+            let root = session.path.clone();
+            let items = self.media.items.clone();
+            return super::worker::run(
+                move || {
+                    Ok(items
+                        .into_iter()
+                        .filter_map(|item| {
+                            let path = crate::storage::transaction::checked_path(
+                                &root,
+                                &format!("{id}/previews/{}.png", item.id),
+                            )
+                            .ok()?;
+                            path.is_file().then_some((item.id, path))
+                        })
+                        .collect::<Vec<_>>())
+                },
+                move |result| Message::MediaPosters(generation, result.unwrap_or_default()),
+            );
+        }
+        Task::none()
+    }
     fn update_dirty(&mut self) {
         self.nav.dirty = if let Some(Overlay::Card(id)) = self.nav.overlay {
             let base = self.cards.iter().find(|c| c.manifest.id == id);
@@ -502,6 +728,8 @@ impl Shell {
                 card.manifest.title != crate::domain::model::normalized_title(Some(&self.title))
                     || card.note != self.note
                     || card.description != self.description
+                    || card.manifest.media != self.media.items
+                    || card.manifest.cover != self.media.cover
                     || self
                         .memberships
                         .iter()
@@ -521,6 +749,7 @@ impl Shell {
                 || !self.description.plain().trim().is_empty()
                 || self.date_input != super::card_fields::display_date(self.original_date)
                 || !self.selected_tags.is_empty()
+                || !self.media.items.is_empty()
                 || self
                     .memberships
                     .iter()
@@ -552,9 +781,15 @@ impl Shell {
         let title = self.title.clone();
         let note = self.note.clone();
         let description = self.description.clone();
+        let media = self.media.items.clone();
+        let cover = self.media.cover;
+        let payloads = self.media.payloads.clone();
+        let posters = self.media.poster_bytes.clone();
+        let jobs = self.media.jobs.clone();
         self.nav.saving = true;
         super::worker::run(
             move || {
+                let _jobs = jobs;
                 let mut editor = editor
                     .lock()
                     .map_err(|_| "Сессия карточки недоступна".to_string())?;
@@ -562,6 +797,8 @@ impl Shell {
                 draft.title = crate::domain::model::normalized_title(Some(&title));
                 draft.note = note;
                 draft.description = description;
+                draft.media = media;
+                draft.cover = cover;
                 draft.dream_at = dream_at;
                 draft.tabs = memberships;
                 draft.tags = selected_tags;
@@ -569,7 +806,15 @@ impl Shell {
                 let mut library = library
                     .lock()
                     .map_err(|_| "Сессия библиотеки недоступна".to_string())?;
-                let notice = editor.save(&mut library, &HashMap::new())?;
+                let mut notice = editor.save_payloads(&mut library, &payloads)?;
+                if let Some(saved) = editor.saved() {
+                    notice.media_warning = super::media_state::cache_posters(
+                        library.root(),
+                        saved.manifest.id,
+                        &posters,
+                    )
+                    .err();
+                }
                 Ok((
                     editor
                         .saved()
@@ -734,11 +979,23 @@ impl Shell {
             && !self.nav.saving
             && matches!(
                 message,
-                Message::Navigate(_) | Message::Save | Message::Dismiss | Message::CancelEdit
+                Message::Navigate(_)
+                    | Message::Save
+                    | Message::MediaPaths(_)
+                    | Message::Dismiss
+                    | Message::CancelEdit
+                    | Message::MediaAttach
+                    | Message::MediaOpen(_)
+                    | Message::ToggleDetails
             )
         {
             return self.capture_native(Some(message));
         }
+        let refresh_covers = matches!(
+            &message,
+            Message::Loaded(..) | Message::Connected(..) | Message::Persisted(Ok(_))
+        );
+        let old_description_visible = self.description_visible();
         let old_editing = self.editing;
         let old_saving = self.nav.saving;
         let relayout = matches!(
@@ -758,6 +1015,223 @@ impl Shell {
         let was_animating = self.animating();
         let mut task = Task::none();
         match message {
+            Message::MediaOpen(id) => {
+                if !self.nav.saving {
+                    task = self.open_media(id);
+                }
+            }
+            Message::MediaStep(next) => {
+                if self.nav.dialog == Some(Dialog::Media)
+                    && let Some(index) = self
+                        .media
+                        .items
+                        .iter()
+                        .position(|m| Some(m.id) == self.viewer_media)
+                {
+                    let target = if next {
+                        (index + 1).min(self.media.items.len() - 1)
+                    } else {
+                        index.saturating_sub(1)
+                    };
+                    if target != index {
+                        task = self.open_media(self.media.items[target].id);
+                    }
+                }
+            }
+            Message::MediaZoom(delta) => {
+                if self.nav.dialog == Some(Dialog::Media) {
+                    self.viewer_zoom = (self.viewer_zoom + delta).clamp(1., 4.);
+                }
+            }
+            Message::MediaPhoto(generation, result) => {
+                if generation == self.viewer_generation && self.nav.dialog == Some(Dialog::Media) {
+                    match result {
+                        Ok(photo) => self.viewer_photo = Some(photo),
+                        Err(error) => {
+                            self.error = format!("Не удалось открыть фото: {error}");
+                            self.nav.dialog = Some(Dialog::Error);
+                        }
+                    }
+                }
+            }
+            Message::MediaBounds(generation, Some(bounds)) => {
+                if generation == self.viewer_generation
+                    && self.nav.dialog == Some(Dialog::Media)
+                    && let Some(path) = self.viewer_path.clone()
+                {
+                    task = Self::on_window(move |parent| {
+                        Message::MediaPlayerResult(
+                            generation,
+                            crate::platform::media_player::sync(parent, generation, &path, bounds),
+                        )
+                    });
+                }
+            }
+            Message::MediaBounds(_, None) => {}
+            Message::MediaPlayerResult(generation, result) => {
+                if generation == self.viewer_generation
+                    && let Err(error) = result
+                {
+                    self.error = error;
+                    self.nav.dialog = Some(Dialog::Error);
+                }
+            }
+            Message::MediaAttach => {
+                if !self.editing || self.nav.saving {
+                    return Task::none();
+                }
+                if self.demo || !matches!(self.loader.state, LoadState::Ready(_)) {
+                    self.error = "Сначала подключите файловую библиотеку".into();
+                    self.nav.dialog = Some(Dialog::Error);
+                } else if self.media.items.len() >= 20 {
+                    self.error = "Достигнут лимит 20 вложений".into();
+                    self.nav.dialog = Some(Dialog::Error);
+                } else {
+                    task = Self::on_window(|_| {
+                        Message::MediaPaths(crate::platform::macos::pick_media(
+                            objc2::MainThreadMarker::new().expect("window thread"),
+                        ))
+                    });
+                }
+            }
+            Message::MediaDropped(path) => {
+                if self.editing && !self.nav.saving && self.nav.dialog.is_none() {
+                    self.dropped_paths.push(path);
+                    self.drop_deadline =
+                        Some(Instant::now() + std::time::Duration::from_millis(120));
+                }
+            }
+            Message::MediaPaths(paths) => {
+                if !self.editing || self.nav.saving || paths.is_empty() {
+                    return Task::none();
+                }
+                if let LoadState::Ready(session) = &self.loader.state {
+                    self.import_generation += 1;
+                    let generation = self.import_generation;
+                    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    self.import_cancel = Some(cancel.clone());
+                    self.focus = Some(Focus::MediaCancel);
+                    self.nav.saving = true;
+                    self.import_status = "Подготовка вложений…".into();
+                    task = super::media_import::run(
+                        session.path.clone(),
+                        self.media.items.len(),
+                        paths,
+                        cancel,
+                    )
+                    .map(move |event| Message::MediaEvent(generation, event));
+                }
+            }
+            Message::MediaCancel => {
+                if let Some(cancel) = &self.import_cancel {
+                    cancel.store(true, std::sync::atomic::Ordering::Release);
+                    self.import_status = "Отмена импорта…".into();
+                }
+            }
+            Message::MediaEvent(generation, event) => {
+                if generation != self.import_generation || self.import_cancel.is_none() {
+                    return Task::none();
+                }
+                match event {
+                    super::media_import::Event::Progress {
+                        name,
+                        index,
+                        total,
+                        bytes,
+                        size,
+                    } => {
+                        self.import_status = format!(
+                            "{index}/{total} · {name} · {}%",
+                            bytes
+                                .saturating_mul(100)
+                                .checked_div(size)
+                                .unwrap_or(0)
+                                .min(100)
+                        )
+                    }
+                    super::media_import::Event::Finished(result) => {
+                        let cancelled = self
+                            .import_cancel
+                            .take()
+                            .is_some_and(|v| v.load(std::sync::atomic::Ordering::Acquire));
+                        self.nav.saving = false;
+                        match result {
+                            Ok(report) if !cancelled => {
+                                let count = report.attachments.len();
+                                let failures = self.media.apply(report);
+                                self.import_status = format!("Добавлено вложений: {count}");
+                                self.update_dirty();
+                                if !failures.is_empty() {
+                                    self.error = format!(
+                                        "Добавлено: {count}. Не удалось импортировать:\n{}",
+                                        failures
+                                            .into_iter()
+                                            .map(|(name, error)| format!("{name}: {error}"))
+                                            .collect::<Vec<_>>()
+                                            .join("\n")
+                                    );
+                                    self.nav.dialog = Some(Dialog::Error);
+                                }
+                            }
+                            Ok(_) => self.import_status = "Импорт отменён".into(),
+                            Err(error) if cancelled => self.import_status = error,
+                            Err(error) => {
+                                self.error = error;
+                                self.nav.dialog = Some(Dialog::Error);
+                            }
+                        }
+                        if let Some(intent) = self.after_import.take() {
+                            let effect = self.nav.request(intent);
+                            task = self.effect(effect);
+                        }
+                    }
+                }
+            }
+            Message::Covers(generation, paths) => {
+                if generation == self.cover_generation {
+                    self.covers = paths
+                        .into_iter()
+                        .map(|(id, path)| (id, iced::widget::image::Handle::from_path(path)))
+                        .collect();
+                }
+            }
+            Message::MediaPosters(generation, paths) => {
+                if generation == self.media_generation {
+                    for (id, path) in paths {
+                        self.media
+                            .posters
+                            .entry(id)
+                            .or_insert_with(|| iced::widget::image::Handle::from_path(path));
+                    }
+                }
+            }
+            Message::MediaRemove(id) => {
+                if self.editing && !self.nav.saving && self.nav.dialog.is_none() {
+                    self.media.remove(id);
+                    self.update_dirty();
+                }
+            }
+            Message::MediaCover(id) => {
+                if self.editing
+                    && !self.nav.saving
+                    && self.nav.dialog.is_none()
+                    && self.media.items.iter().any(|m| m.id == id)
+                {
+                    self.media.cover = Some(id);
+                    self.update_dirty();
+                }
+            }
+            Message::MediaEarlier(id) => {
+                if self.editing
+                    && self.nav.dialog.is_none()
+                    && !self.nav.saving
+                    && let Some(index) = self.media.items.iter().position(|m| m.id == id)
+                    && index > 0
+                {
+                    self.media.items.swap(index, index - 1);
+                    self.update_dirty();
+                }
+            }
             Message::ChooseLibrary(create) => {
                 if self.demo || self.nav.saving {
                     return Task::none();
@@ -859,7 +1333,10 @@ impl Shell {
                 }
             }
             Message::NativeBounds(generation, bounds) => {
-                if generation != self.native_generation || self.nav.dialog.is_some() {
+                if generation != self.native_generation
+                    || self.nav.dialog.is_some()
+                    || !self.description_visible()
+                {
                     return Task::none();
                 }
                 if let Some(bounds) = bounds {
@@ -941,7 +1418,10 @@ impl Shell {
                     self.description = card.description.clone();
                     let date = card.manifest.dream_at;
                     let memberships = card.manifest.tabs.clone();
+                    let media = card.manifest.media.clone();
+                    let cover = card.manifest.cover;
                     self.load_metadata(date, memberships, card.manifest.tags.clone());
+                    task = Task::batch([task, self.load_media(media, cover)]);
                 }
                 self.card_session = None;
                 self.editing = false;
@@ -963,6 +1443,12 @@ impl Shell {
             }
 
             Message::Navigate(intent) => {
+                if let Some(cancel) = &self.import_cancel {
+                    cancel.store(true, std::sync::atomic::Ordering::Release);
+                    self.after_import = Some(intent);
+                    self.import_status = "Отмена импорта перед переходом…".into();
+                    return Task::none();
+                }
                 if matches!(intent, Intent::Open(_)) && self.nav.overlay.is_none() {
                     self.return_focus = Some(match intent {
                         Intent::Open(Overlay::Card(id)) => Focus::Card(id),
@@ -1035,6 +1521,12 @@ impl Shell {
                 }
             }
             Message::Dismiss => {
+                if let Some(cancel) = &self.import_cancel {
+                    cancel.store(true, std::sync::atomic::Ordering::Release);
+                    self.import_status = "Отмена импорта…".into();
+                    return Task::none();
+                }
+
                 let effect = self.nav.escape();
                 task = self.effect(effect);
             }
@@ -1225,6 +1717,10 @@ impl Shell {
                                     draft.tabs.clone(),
                                     draft.tags.clone(),
                                 );
+                                task = Task::batch([
+                                    task,
+                                    self.load_media(draft.media.clone(), draft.cover),
+                                ]);
                                 if let Some(base) = editor.saved()
                                     && let Some(card) =
                                         self.cards.iter_mut().find(|c| c.manifest.id == id)
@@ -1235,7 +1731,7 @@ impl Shell {
                             self.card_session = Some(session);
                             self.editing = true;
                             self.focus = Some(Focus::Description);
-                            task = self.focus_task();
+                            task = Task::batch([task, self.focus_task()]);
                         }
                         Err(error) => {
                             self.error = error;
@@ -1247,6 +1743,7 @@ impl Shell {
             Message::Persisted(result) => match result {
                 Ok((card, notice)) => {
                     let id = card.manifest.id;
+                    self.nav.overlay = Some(Overlay::Card(id));
                     // The committed snapshot may normalize title or resolve tag IDs.
                     self.title = card.manifest.title.clone().unwrap_or_default();
                     self.note = card.note.clone();
@@ -1256,6 +1753,10 @@ impl Shell {
                         card.manifest.tabs.clone(),
                         card.manifest.tags.clone(),
                     );
+                    task = Task::batch([
+                        task,
+                        self.load_media(card.manifest.media.clone(), card.manifest.cover),
+                    ]);
                     if let Some(existing) = self.cards.iter_mut().find(|c| c.manifest.id == id) {
                         *existing = card;
                     } else {
@@ -1273,7 +1774,16 @@ impl Shell {
                     self.card_session = None;
                     self.focus = Some(Focus::Edit);
                     let effect = self.nav.saved(true);
-                    task = self.effect(effect);
+                    task = Task::batch([task, self.effect(effect)]);
+                    if notice.cleanup_pending {
+                        self.error = "Карточка сохранена. Очистка служебных файлов будет повторена при открытии библиотеки.".into();
+                        self.nav.dialog = Some(Dialog::Error);
+                    }
+                    if let Some(error) = notice.media_warning {
+                        self.error =
+                            format!("Карточка сохранена. Не удалось записать превью: {error}");
+                        self.nav.dialog = Some(Dialog::Error);
+                    }
                     if let Some(error) = notice.index_error {
                         self.error =
                             format!("Карточка сохранена. Индекс требует восстановления: {error}");
@@ -1303,6 +1813,13 @@ impl Shell {
                 self.nav.dirty = self.reduce != self.original_reduce;
             }
             Message::Tick(now) => {
+                if self.drop_deadline.is_some_and(|deadline| now >= deadline) {
+                    self.drop_deadline = None;
+                    let paths = std::mem::take(&mut self.dropped_paths);
+                    if self.editing && !self.nav.saving && self.nav.dialog.is_none() {
+                        task = Task::done(Message::MediaPaths(paths));
+                    }
+                }
                 let dt = self
                     .last
                     .map(|last| now.duration_since(last).as_secs_f32())
@@ -1315,10 +1832,15 @@ impl Shell {
                 }
             }
         }
+        if refresh_covers {
+            task = Task::batch([task, self.load_covers()]);
+        }
         if old_page != self.nav.page && self.nav.page == Page::List {
             task = Task::batch([task, self.measure_positions(true)]);
         }
         if old_overlay != self.nav.overlay {
+            self.dropped_paths.clear();
+            self.drop_deadline = None;
             self.card_session = None;
             self.hover = None;
             self.editing = false;
@@ -1335,7 +1857,10 @@ impl Shell {
                         self.description = card.description.clone();
                         let date = card.manifest.dream_at;
                         let memberships = card.manifest.tabs.clone();
+                        let media = card.manifest.media.clone();
+                        let cover = card.manifest.cover;
                         self.load_metadata(date, memberships, card.manifest.tags.clone());
+                        task = Task::batch([task, self.load_media(media, cover)]);
                     }
                     self.focus = Some(Focus::Edit);
                 }
@@ -1349,6 +1874,7 @@ impl Shell {
                         self.nav.list.tab.into_iter().collect(),
                         vec![],
                     );
+                    task = Task::batch([task, self.load_media(vec![], None)]);
                     if !self.demo && self.can_create() {
                         self.card_session = Some(Arc::new(Mutex::new(CardSession::new(
                             chrono::Local::now().fixed_offset(),
@@ -1360,6 +1886,8 @@ impl Shell {
                 }
                 None => {
                     self.link_history.clear();
+                    self.media.load(vec![], None);
+                    self.media_generation += 1;
                     self.focus = self.return_focus.take();
                     task = Task::batch([task, self.measure_positions(true)]);
                 }
@@ -1399,22 +1927,57 @@ impl Shell {
                 Message::Noop
             });
         }
-        if (self.nav.dialog.is_some() || self.nav.saving)
-            && (old_dialog != self.nav.dialog || old_saving != self.nav.saving)
+        if (self.nav.dialog.is_some() || self.nav.saving || !self.description_visible())
+            && (old_dialog != self.nav.dialog
+                || old_saving != self.nav.saving
+                || old_description_visible != self.description_visible())
         {
             native_task = native_task.chain(Self::on_window(|_| {
                 crate::platform::editor_host::hide();
                 Message::Noop
             }));
         } else if self.nav.dialog.is_none()
+            && self.description_visible()
             && !self.nav.saving
             && matches!(self.nav.overlay, Some(Overlay::Card(_) | Overlay::NewCard))
             && (relayout
                 || old_overlay != self.nav.overlay
                 || old_editing != self.editing
-                || old_dialog != self.nav.dialog)
+                || old_dialog != self.nav.dialog
+                || old_saving != self.nav.saving)
         {
             native_task = native_task.chain(self.layout_native());
+        }
+        if old_dialog == Some(Dialog::Media) && self.nav.dialog != Some(Dialog::Media) {
+            super::photo_loader::cancel_pending();
+            self.viewer_generation += 1;
+            self.viewer_media = None;
+            self.viewer_photo = None;
+            self.viewer_path = None;
+            native_task = Task::batch([
+                native_task,
+                Self::on_window(|_| {
+                    crate::platform::media_player::close();
+                    Message::Noop
+                }),
+            ]);
+        } else if relayout
+            && self.nav.dialog == Some(Dialog::Media)
+            && self.viewer_media.is_some_and(|id| {
+                self.media
+                    .items
+                    .iter()
+                    .any(|m| m.id == id && m.kind == crate::domain::model::MediaKind::Video)
+            })
+        {
+            let generation = self.viewer_generation;
+            native_task = Task::batch([
+                native_task,
+                iced::advanced::widget::operate(crate::ui::editor_bounds::EditorBounds::named(
+                    "media-view",
+                ))
+                .map(move |bounds| Message::MediaBounds(generation, bounds)),
+            ]);
         }
         task = Task::batch([task, native_task]);
         let reduce = self.reduce || self.system_reduce;
@@ -1530,6 +2093,15 @@ impl Shell {
         let active = state == Some(true);
         use crate::ui::icons::Icon;
         let icon = match focus {
+            Focus::MediaPrevious => Some(Icon::Earlier),
+            Focus::MediaNext => Some(Icon::Next),
+            Focus::MediaZoomIn => Some(Icon::ZoomIn),
+            Focus::MediaZoomOut => Some(Icon::ZoomOut),
+            Focus::MediaAttach => Some(Icon::Attach),
+            Focus::MediaCancel => Some(Icon::Cancel),
+            Focus::MediaRemove(_) => Some(Icon::Discard),
+            Focus::MediaCover(_) => Some(Icon::Cover),
+            Focus::MediaEarlier(_) => Some(Icon::Earlier),
             Focus::Settings => Some(Icon::Settings),
             Focus::New => Some(Icon::New),
             Focus::Close => Some(Icon::Close),
@@ -1567,7 +2139,7 @@ impl Shell {
         };
         let control = button(content)
             .padding(if icon.is_some() { [8, 8] } else { [8, 12] })
-            .on_press(message)
+            .on_press_maybe((!self.nav.saving || focus == Focus::MediaCancel).then_some(message))
             .style(move |_, status| tokens::control(status, active, focused));
         if icon.is_some() {
             iced::widget::tooltip(
@@ -1784,6 +2356,9 @@ impl Shell {
         if let Some(overlay) = self.nav.overlay {
             layers = layers.push(self.overlay(overlay));
         }
+        if self.nav.dialog == Some(Dialog::Media) {
+            layers = layers.push(self.media_dialog());
+        }
         if self.nav.dialog == Some(Dialog::ConfirmLeave) {
             let dialog = container(
                 column![
@@ -1982,6 +2557,201 @@ impl Shell {
                 .into(),
         )
     }
+    fn media_dialog(&self) -> Element<'_, Message> {
+        let item = self
+            .media
+            .items
+            .iter()
+            .find(|m| Some(m.id) == self.viewer_media);
+        let title = item.map(|m| m.original_name.as_str()).unwrap_or("Медиа");
+        let mut body = column![
+            row![
+                container(text(title).size(16))
+                    .width(Fill)
+                    .height(28)
+                    .clip(true),
+                self.action("Закрыть просмотр", Focus::Close, Message::Dismiss, false)
+            ]
+            .align_y(iced::Alignment::Center)
+        ]
+        .spacing(12);
+        if item.is_some_and(|m| m.kind == crate::domain::model::MediaKind::Video) {
+            body = body.push(
+                container(iced::widget::Space::new().width(Fill).height(Fill))
+                    .id("media-view")
+                    .width(Fill)
+                    .height(Fill),
+            );
+        } else if let Some(photo) = &self.viewer_photo {
+            let width = (self.size.width - 136.).min(960.) * self.viewer_zoom;
+            let height = (self.size.height - 220.).clamp(240., 560.) * self.viewer_zoom;
+            body = body.push(
+                scrollable(container(
+                    iced::widget::image(photo.clone())
+                        .width(width)
+                        .height(height)
+                        .content_fit(iced::ContentFit::Contain),
+                ))
+                .direction(iced::widget::scrollable::Direction::Both {
+                    vertical: iced::widget::scrollable::Scrollbar::new(),
+                    horizontal: iced::widget::scrollable::Scrollbar::new(),
+                })
+                .width(Fill)
+                .height(Fill),
+            );
+        } else {
+            body = body.push(
+                container(text("Загрузка фото…").color(tokens::MUTED))
+                    .width(Fill)
+                    .height(Fill)
+                    .center_x(Fill)
+                    .center_y(Fill),
+            );
+        }
+        let mut controls = row![
+            self.action(
+                "Предыдущее вложение",
+                Focus::MediaPrevious,
+                Message::MediaStep(false),
+                false
+            ),
+            self.action(
+                "Следующее вложение",
+                Focus::MediaNext,
+                Message::MediaStep(true),
+                false
+            ),
+            iced::widget::Space::new().width(Fill)
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+        if item.is_some_and(|m| m.kind == crate::domain::model::MediaKind::Photo) {
+            controls = controls
+                .push(self.action(
+                    "Уменьшить",
+                    Focus::MediaZoomOut,
+                    Message::MediaZoom(-0.5),
+                    false,
+                ))
+                .push(text(format!("{}%", (self.viewer_zoom * 100.).round() as u32)).size(13))
+                .push(self.action(
+                    "Увеличить",
+                    Focus::MediaZoomIn,
+                    Message::MediaZoom(0.5),
+                    false,
+                ));
+        }
+        body = body.push(controls);
+        self.backdrop(
+            container(body)
+                .padding(20)
+                .width((self.size.width - 96.).min(1000.))
+                .height((self.size.height - 96.).clamp(440., 760.))
+                .style(tokens::panel)
+                .into(),
+        )
+    }
+    fn media_strip(&self) -> Element<'_, Message> {
+        let mut controls =
+            row![text(format!("Фото и видео · {}/20", self.media.items.len())).size(13)]
+                .spacing(8)
+                .align_y(iced::Alignment::Center);
+        if self.editing {
+            controls = controls
+                .push(text("Прикрепить").size(13).color(tokens::MUTED))
+                .push(self.action(
+                    "Прикрепить фото или видео",
+                    Focus::MediaAttach,
+                    Message::MediaAttach,
+                    false,
+                ));
+        }
+        if self.import_cancel.is_some() {
+            controls = controls.push(self.action(
+                "Отменить импорт",
+                Focus::MediaCancel,
+                Message::MediaCancel,
+                false,
+            ));
+        }
+        let mut content = column![controls].spacing(6);
+        if !self.import_status.is_empty() {
+            content = content.push(text(&self.import_status).size(12).color(tokens::MUTED));
+        }
+        if !self.media.items.is_empty() && self.description_visible() {
+            let mut strip = row![].spacing(12);
+            for item in &self.media.items {
+                let preview: Element<'_, Message> =
+                    if let Some(handle) = self.media.posters.get(&item.id) {
+                        iced::widget::image(handle.clone())
+                            .width(120)
+                            .height(64)
+                            .content_fit(iced::ContentFit::Contain)
+                            .into()
+                    } else {
+                        container(
+                            text(if item.kind == crate::domain::model::MediaKind::Video {
+                                "Видео"
+                            } else {
+                                "Фото"
+                            })
+                            .size(13),
+                        )
+                        .width(120)
+                        .height(64)
+                        .center_x(Fill)
+                        .center_y(Fill)
+                        .into()
+                    };
+                let preview: Element<'_, Message> = button(preview)
+                    .padding(0)
+                    .on_press(Message::MediaOpen(item.id))
+                    .into();
+                let mut tile = column![
+                    preview,
+                    container(text(&item.original_name).size(12))
+                        .width(120)
+                        .height(18)
+                        .clip(true)
+                ]
+                .spacing(4);
+                if self.editing {
+                    tile = tile.push(
+                        row![
+                            self.action(
+                                "Обложка",
+                                Focus::MediaCover(item.id),
+                                Message::MediaCover(item.id),
+                                self.media.cover == Some(item.id)
+                            ),
+                            self.action(
+                                "Переместить раньше",
+                                Focus::MediaEarlier(item.id),
+                                Message::MediaEarlier(item.id),
+                                false
+                            ),
+                            self.action(
+                                "Убрать вложение",
+                                Focus::MediaRemove(item.id),
+                                Message::MediaRemove(item.id),
+                                false
+                            )
+                        ]
+                        .spacing(2),
+                    );
+                }
+                strip = strip.push(tile);
+            }
+            content = content.push(
+                scrollable(strip)
+                    .direction(iced::widget::scrollable::Direction::Horizontal(
+                        iced::widget::scrollable::Scrollbar::new(),
+                    ))
+                    .height(if self.editing { 130 } else { 92 }),
+            );
+        }
+        content.into()
+    }
     fn card_overlay(&self, overlay: Overlay) -> Element<'_, Message> {
         let caption = match overlay {
             Overlay::Card(id) => self
@@ -2044,9 +2814,14 @@ impl Shell {
                     false,
                 ));
             }
-            body = body.push(toolbar);
+            if self.description_visible() {
+                body = body.push(toolbar);
+            }
         } else {
             body = body.push(container(text(&self.title).size(28)).height(44));
+        }
+        if self.editing || !self.media.items.is_empty() {
+            body = body.push(self.media_strip());
         }
         let description: Element<'_, Message> =
             container(iced::widget::Space::new().width(Fill).height(Fill))
@@ -2221,7 +2996,6 @@ impl Shell {
                     .height(Fill),
             );
         } else {
-            body = body.push(description);
             body = body.push(self.action(
                 if self.details_open {
                     "Скрыть подробности"
@@ -2233,7 +3007,9 @@ impl Shell {
                 self.details_open,
             ));
             if self.details_open {
-                body = body.push(container(side).height(140));
+                body = body.push(container(side).height(Fill));
+            } else {
+                body = body.push(description);
             }
         }
         if self.editing {
@@ -2330,9 +3106,26 @@ impl Shell {
                     .height(34),
             );
         }
-        let tile = container(tile_content.push(details))
-            .id(format!("tile-{id}"))
+        let foreground = container(tile_content.push(details))
             .padding(12)
+            .width(Fill)
+            .height(Fill)
+            .style(|_| container::Style {
+                background: Some(iced::Color::from_rgba(0.02, 0.02, 0.03, 0.62).into()),
+                ..Default::default()
+            });
+        let mut layers = stack![];
+        if let Some(cover) = self.covers.get(&id) {
+            layers = layers.push(
+                iced::widget::image(cover.clone())
+                    .width(Fill)
+                    .height(Fill)
+                    .content_fit(iced::ContentFit::Cover),
+            );
+        }
+        let tile = container(layers.push(foreground))
+            .id(format!("tile-{id}"))
+            .clip(true)
             .width(width)
             .height(height)
             .style(move |_| container::Style {
@@ -2409,6 +3202,7 @@ mod tests {
         let notice = super::super::card_session::SaveNotice {
             cleanup_pending: false,
             index_error: None,
+            media_warning: None,
         };
         let _ = shell.update(Message::Persisted(Ok((saved.clone(), notice))));
         assert!(!shell.editing);
@@ -2561,5 +3355,55 @@ mod tests {
         ));
         assert_eq!(task.units(), 0);
         assert_eq!(shell.description.plain(), "Текущий сон");
+    }
+    #[test]
+    fn media_mutations_respect_view_mode_and_cancel_restores_cover_order() {
+        let mut shell = Shell::with_demo(true);
+        let id = shell.cards[0].manifest.id;
+        let media = |name: &str| {
+            let id = MediaId::new();
+            crate::domain::model::Media {
+                id,
+                path: format!("media/{id}.png"),
+                original_name: name.into(),
+                kind: crate::domain::model::MediaKind::Photo,
+                width: 4,
+                height: 3,
+                duration_ms: None,
+            }
+        };
+        let items = vec![media("a.png"), media("b.png")];
+        shell.cards[0].manifest.media = items.clone();
+        shell.cards[0].manifest.cover = Some(items[0].id);
+        let _ = shell.update(Message::Navigate(Intent::Open(Overlay::Card(id))));
+        let _ = shell.update(Message::MediaRemove(items[0].id));
+        let _ = shell.update(Message::MediaCover(items[1].id));
+        let _ = shell.update(Message::MediaEarlier(items[1].id));
+        assert_eq!(shell.media.items, items);
+        assert_eq!(shell.media.cover, Some(items[0].id));
+        let _ = shell.update(Message::Edit);
+        let _ = shell.update(Message::MediaEarlier(items[1].id));
+        let _ = shell.update(Message::MediaRemove(items[0].id));
+        assert_eq!(shell.media.cover, Some(items[1].id));
+        assert!(shell.nav.dirty);
+        let _ = shell.update(Message::CancelEdit);
+        assert_eq!(shell.media.items, items);
+        assert_eq!(shell.media.cover, Some(items[0].id));
+        assert!(!shell.nav.dirty);
+    }
+    #[test]
+    fn stale_import_and_photo_results_do_not_mutate_new_context() {
+        let mut shell = Shell::with_demo(true);
+        shell.viewer_generation = 4;
+        shell.import_generation = 5;
+        shell.nav.dialog = None;
+        let _ = shell.update(Message::MediaPhoto(3, Err("stale decoder".into())));
+        let _ = shell.update(Message::MediaEvent(
+            4,
+            super::super::media_import::Event::Finished(Err("stale import".into())),
+        ));
+        assert_eq!(shell.nav.dialog, None);
+        assert!(shell.error.is_empty());
+        assert!(shell.media.items.is_empty());
     }
 }

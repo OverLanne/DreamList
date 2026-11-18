@@ -23,6 +23,12 @@ pub enum Icon {
     Clear,
     Bullet,
     Numbered,
+    Attach,
+    Cover,
+    Earlier,
+    Next,
+    ZoomIn,
+    ZoomOut,
 }
 impl Icon {
     pub fn view(self) -> svg::Svg<'static> {
@@ -48,6 +54,16 @@ impl Icon {
             Self::Bold => r#"<path d="M6 3h7a4.5 4.5 0 0 1 0 9H6Zm0 9h8a4.5 4.5 0 0 1 0 9H6Z"/>"#,
             Self::Italic => r#"<path d="M10 3h10M4 21h10M15 3 9 21"/>"#,
             Self::Motion => r#"<path d="M4 8h8M2 12h8M4 16h8M15 5l6 7-6 7"/>"#,
+            Self::Attach => {
+                r#"<path d="m8 13 7-7a3 3 0 0 1 4 4L9 20a5 5 0 0 1-7-7L13 2M5 15l9-9"/>"#
+            }
+            Self::Cover => r#"<path d="m12 3 3 6 7 1-5 5 1 7-6-3-6 3 1-7-5-5 7-1Z"/>"#,
+            Self::Next => r#"<path d="m10 5 7 7-7 7M17 12H3"/>"#,
+            Self::ZoomIn => {
+                r#"<circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M10 6v8M6 10h8"/>"#
+            }
+            Self::ZoomOut => r#"<circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M6 10h8"/>"#,
+            Self::Earlier => r#"<path d="m14 5-7 7 7 7M7 12h14"/>"#,
             Self::Bullet => {
                 r#"<path d="M9 6h12M9 12h12M9 18h12"/><circle cx="3" cy="6" r="1"/><circle cx="3" cy="12" r="1"/><circle cx="3" cy="18" r="1"/>"#
             }

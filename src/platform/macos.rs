@@ -153,3 +153,29 @@ pub fn pick_library_directory(_main: MainThreadMarker, create: bool) -> Option<s
         Some(std::path::PathBuf::from((&*path).to_string()))
     }
 }
+
+pub fn pick_media(_main: MainThreadMarker) -> Vec<std::path::PathBuf> {
+    // SAFETY: native picker runs synchronously on the window thread.
+    unsafe {
+        let panel: *mut AnyObject = msg_send![class!(NSOpenPanel), openPanel];
+        let _: () = msg_send![panel, setCanChooseDirectories: false];
+        let _: () = msg_send![panel, setCanChooseFiles: true];
+        let _: () = msg_send![panel, setAllowsMultipleSelection: true];
+        let _: () = msg_send![panel, setMessage: &*NSString::from_str("Выберите фото JPEG, PNG, WebP или видео MP4. Всего до 20 вложений.")];
+        let response: isize = msg_send![panel, runModal];
+        if response != 1 {
+            return vec![];
+        }
+        let urls: *mut AnyObject = msg_send![panel, URLs];
+        let count: usize = msg_send![urls, count];
+        let mut paths = vec![];
+        for index in 0..count {
+            let url: *mut AnyObject = msg_send![urls, objectAtIndex: index];
+            let path: *mut NSString = msg_send![url, path];
+            if !path.is_null() {
+                paths.push(std::path::PathBuf::from((*path).to_string()));
+            }
+        }
+        paths
+    }
+}

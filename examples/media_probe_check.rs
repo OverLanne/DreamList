@@ -2,13 +2,12 @@
 fn main() {
     let path =
         std::path::PathBuf::from(std::env::args().nth(1).expect("generated MP4 fixture path"));
-    let prepared = dreamlist::app::import_staging::PreparedFile {
-        bytes: std::fs::metadata(&path).unwrap().len(),
-        original_name: "fixture.mp4".into(),
-        path,
-        sha256: String::new(),
-    };
-    let decoded = dreamlist::app::media_decode::decode(&prepared).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut job = dreamlist::app::import_staging::ImportJob::new(root.path(), 0, 1).unwrap();
+    let prepared = job
+        .copy_source(&path, &std::sync::atomic::AtomicBool::new(false), |_, _| {})
+        .unwrap();
+    let decoded = dreamlist::app::media_decode::decode(prepared).unwrap();
     assert_eq!(
         decoded.media.kind,
         dreamlist::domain::model::MediaKind::Video

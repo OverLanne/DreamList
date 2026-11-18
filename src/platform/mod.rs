@@ -9,3 +9,6 @@ pub mod rich_text;
 
 #[cfg(target_os = "macos")]
 pub mod media_probe;
+
+#[cfg(target_os = "macos")]
+pub mod media_player;

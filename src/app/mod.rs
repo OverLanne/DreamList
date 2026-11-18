@@ -11,3 +11,9 @@ pub mod worker;
 pub mod import_staging;
 
 pub mod media_decode;
+
+pub mod media_import;
+
+pub mod media_state;
+
+pub mod photo_loader;
