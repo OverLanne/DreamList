@@ -4,6 +4,9 @@ use iced::widget::svg;
 #[derive(Clone, Copy)]
 pub enum Icon {
     Settings,
+    Sort,
+    Direction,
+    Group,
     New,
     Close,
     Edit,
@@ -33,6 +36,11 @@ pub enum Icon {
 impl Icon {
     pub fn view(self) -> svg::Svg<'static> {
         let path = match self {
+            Self::Sort => r#"<path d="M4 5h16M4 12h11M4 19h6"/>"#,
+            Self::Direction => r#"<path d="M8 3v18m-4-4 4 4 4-4M17 21V3m-4 4 4-4 4 4"/>"#,
+            Self::Group => {
+                r#"<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>"#
+            }
             Self::Settings => {
                 r#"<path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/>"#
             }

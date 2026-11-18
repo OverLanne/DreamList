@@ -11,6 +11,7 @@ use std::{
 pub struct Session {
     pub library: Arc<Mutex<Library>>,
     pub cards: Vec<SavedCard>,
+    pub search_index: super::search_index::SearchIndex,
     pub path: PathBuf,
     pub tags: Vec<Tag>,
     pub tabs: Vec<Tab>,
@@ -77,6 +78,7 @@ impl Session {
             path: library.root().to_path_buf(),
             tags: library.catalog().tags.clone(),
             library: Arc::new(Mutex::new(library)),
+            search_index: super::search_index::SearchIndex::new(&cards),
             cards,
             tabs,
             reduce_motion,

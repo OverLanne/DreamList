@@ -32,6 +32,18 @@ enum Focus {
     Settings,
     New,
     Search,
+    Filters,
+    Sort,
+    Direction,
+    Group,
+    FilterTag(TagId),
+    FilterMode,
+    FilterPhoto,
+    FilterVideo,
+    FilterWithoutTabs,
+    FilterFrom,
+    FilterThrough,
+    FilterReset,
     Tab(usize),
     Card(CardId),
     Close,
@@ -109,6 +121,17 @@ pub enum Message {
     Hover(CardId),
     Leave(CardId),
     Search(String),
+    Filters,
+    Sort,
+    Direction,
+    Group,
+    FilterTag(TagId),
+    FilterMode,
+    FilterPhoto,
+    FilterVideo,
+    FilterWithoutTabs,
+    FilterDate(bool, String),
+    FilterReset,
     Tab(usize),
     Scroll(f32),
     Positions(bool, crate::ui::positions::Positions),
@@ -139,6 +162,15 @@ pub struct Shell {
     create_library: bool,
     demo: bool,
     cards: Vec<SavedCard>,
+    search_index: super::search_index::SearchIndex,
+    search_query: String,
+    filters_open: bool,
+    grouped: bool,
+    grid_top: f32,
+    filter_from: String,
+    filter_through: String,
+    filter_date_error: String,
+    search_deadline: Option<Instant>,
     cover_generation: u64,
     covers: HashMap<CardId, iced::widget::image::Handle>,
     tabs: Vec<crate::domain::model::Tab>,
@@ -235,6 +267,15 @@ impl Shell {
             settings_dir: crate::storage::settings::SettingsStore::application_support_path().ok(),
             create_library: false,
             demo,
+            search_index: super::search_index::SearchIndex::new(&cards),
+            search_query: String::new(),
+            filters_open: false,
+            grouped: false,
+            grid_top: 300.,
+            filter_from: String::new(),
+            filter_through: String::new(),
+            filter_date_error: String::new(),
+            search_deadline: None,
             cards,
             cover_generation: 0,
             covers: HashMap::new(),
@@ -344,7 +385,8 @@ impl Shell {
         )
     }
     fn animating(&self) -> bool {
-        self.drop_deadline.is_some()
+        self.search_deadline.is_some()
+            || self.drop_deadline.is_some()
             || self.density.active()
             || self.motion.values().any(|(a, b)| a.active() || b.active())
     }
@@ -493,7 +535,25 @@ impl Shell {
             targets.extend((0..=self.tabs.len()).map(Focus::Tab));
         }
         if self.nav.page == Page::List {
-            targets.push(Focus::Search);
+            targets.extend([
+                Focus::Search,
+                Focus::Filters,
+                Focus::Sort,
+                Focus::Direction,
+                Focus::Group,
+                Focus::FilterReset,
+            ]);
+            if self.filters_open {
+                targets.extend([
+                    Focus::FilterMode,
+                    Focus::FilterPhoto,
+                    Focus::FilterVideo,
+                    Focus::FilterWithoutTabs,
+                    Focus::FilterFrom,
+                    Focus::FilterThrough,
+                ]);
+                targets.extend(self.tags.iter().map(|tag| Focus::FilterTag(tag.id)));
+            }
             targets.extend((0..=self.tabs.len()).map(Focus::Tab));
         }
         targets.extend(
@@ -514,10 +574,54 @@ impl Shell {
         } else {
             Task::none()
         };
+        let reveal = if let Some(Focus::Card(id)) = self.focus {
+            if self.nav.page == Page::List && self.nav.overlay.is_none() {
+                let padding = if self.size.width < 1100. {
+                    tokens::COMPACT_PADDING
+                } else {
+                    tokens::PAGE_PADDING
+                };
+                let columns =
+                    crate::ui::card_layout::grid(self.size.width - 2. * padding, tokens::GAP).0;
+                let height =
+                    crate::ui::card_layout::CARD_WIDTH * (2.5 - 0.9 * self.density.value());
+                let mut top = self.grid_top;
+                let mut found = None;
+                for (_, label, cards) in self.catalog_groups() {
+                    if !label.is_empty() {
+                        top += 32. + tokens::GAP;
+                    }
+                    if let Some(index) = cards.iter().position(|c| c.manifest.id == id) {
+                        found = Some(top + (index / columns) as f32 * (height + tokens::GAP));
+                        break;
+                    }
+                    top += cards.len().div_ceil(columns) as f32 * (height + tokens::GAP);
+                }
+                match found {
+                    Some(top) if top < self.nav.list.scroll_y => Self::scroll_list(top),
+                    Some(top)
+                        if top + height
+                            > self.nav.list.scroll_y + self.size.height - tokens::HEADER_HEIGHT =>
+                    {
+                        Self::scroll_list(
+                            (top + height - self.size.height + tokens::HEADER_HEIGHT + 24.).max(0.),
+                        )
+                    }
+                    _ => Task::none(),
+                }
+            } else {
+                Task::none()
+            }
+        } else {
+            Task::none()
+        };
         Task::batch([
+            reveal,
             native,
             iced::widget::operation::focus(match self.focus {
                 Some(Focus::Search) => "search",
+                Some(Focus::FilterFrom) => "filter-from",
+                Some(Focus::FilterThrough) => "filter-through",
                 Some(Focus::Title) => "title",
                 Some(Focus::Note) => "note",
                 Some(Focus::Date) => "date",
@@ -534,6 +638,16 @@ impl Shell {
             Some(Focus::New) => Message::Navigate(Intent::Open(Overlay::NewCard)),
             Some(Focus::Card(id)) => Message::Navigate(Intent::Open(Overlay::Card(id))),
             Some(Focus::Tab(tab)) => Message::Tab(tab),
+            Some(Focus::Filters) => Message::Filters,
+            Some(Focus::Sort) => Message::Sort,
+            Some(Focus::Direction) => Message::Direction,
+            Some(Focus::Group) => Message::Group,
+            Some(Focus::FilterTag(id)) => Message::FilterTag(id),
+            Some(Focus::FilterMode) => Message::FilterMode,
+            Some(Focus::FilterPhoto) => Message::FilterPhoto,
+            Some(Focus::FilterVideo) => Message::FilterVideo,
+            Some(Focus::FilterWithoutTabs) => Message::FilterWithoutTabs,
+            Some(Focus::FilterReset) => Message::FilterReset,
             Some(Focus::Close) if self.nav.dialog.is_some() => Message::Dismiss,
             Some(Focus::Close) => Message::Navigate(Intent::Close),
             Some(Focus::Details) => Message::ToggleDetails,
@@ -991,6 +1105,10 @@ impl Shell {
         {
             return self.capture_native(Some(message));
         }
+        let saved_search_id = match &message {
+            Message::Persisted(Ok((card, _))) => Some(card.manifest.id),
+            _ => None,
+        };
         let refresh_covers = matches!(
             &message,
             Message::Loaded(..) | Message::Connected(..) | Message::Persisted(Ok(_))
@@ -1531,18 +1649,128 @@ impl Shell {
                 task = self.effect(effect);
             }
             Message::Key(_) | Message::Noop => {}
-            Message::Resize(size) => self.size = size,
+            Message::Resize(size) => {
+                self.size = size;
+                task = self.measure_positions(false);
+            }
             Message::Hover(id) => self.hover = Some(id),
             Message::Leave(id) => {
                 if self.hover == Some(id) {
                     self.hover = None;
                 }
             }
+            Message::Filters => {
+                self.filters_open = !self.filters_open;
+                task = self.measure_positions(false);
+            }
+            Message::Group => {
+                self.grouped = !self.grouped;
+                self.nav.list.reset_scroll();
+                task = Self::scroll_list(0.);
+            }
+            Message::Sort => {
+                use crate::domain::query::SortBy;
+                self.nav.list.sort = match self.nav.list.sort {
+                    SortBy::DreamDate => SortBy::Number,
+                    SortBy::Number => SortBy::Created,
+                    SortBy::Created => SortBy::Updated,
+                    SortBy::Updated => SortBy::Title,
+                    SortBy::Title => SortBy::DreamDate,
+                };
+                self.nav.list.reset_scroll();
+                task = Self::scroll_list(0.);
+            }
+            Message::Direction => {
+                use crate::domain::query::Direction;
+                self.nav.list.direction = match self.nav.list.direction {
+                    Direction::Ascending => Direction::Descending,
+                    Direction::Descending => Direction::Ascending,
+                };
+                self.nav.list.reset_scroll();
+                task = Self::scroll_list(0.);
+            }
+            Message::FilterTag(id) => {
+                if self.nav.list.filter.tags.contains(&id) {
+                    self.nav.list.filter.tags.retain(|v| *v != id);
+                } else if self.tags.iter().any(|tag| tag.id == id) {
+                    self.nav.list.filter.tags.push(id);
+                }
+                self.nav.list.reset_scroll();
+                task = Self::scroll_list(0.);
+            }
+            Message::FilterMode => {
+                use crate::domain::query::TagMatch;
+                self.nav.list.filter.tag_match = match self.nav.list.filter.tag_match {
+                    TagMatch::Any => TagMatch::All,
+                    TagMatch::All => TagMatch::Any,
+                };
+                self.nav.list.reset_scroll();
+                task = Self::scroll_list(0.);
+            }
+            Message::FilterPhoto | Message::FilterVideo | Message::FilterWithoutTabs => {
+                let filter = &mut self.nav.list.filter;
+                match message {
+                    Message::FilterPhoto => filter.photos = !filter.photos,
+                    Message::FilterVideo => filter.videos = !filter.videos,
+                    _ => filter.without_tabs = !filter.without_tabs,
+                };
+                self.nav.list.reset_scroll();
+                task = Self::scroll_list(0.);
+            }
+            Message::FilterDate(through, value) => {
+                if through {
+                    self.filter_through = value;
+                    self.focus = Some(Focus::FilterThrough);
+                } else {
+                    self.filter_from = value;
+                    self.focus = Some(Focus::FilterFrom);
+                }
+                let parse = |value: &str| {
+                    if value.trim().is_empty() {
+                        Ok(None)
+                    } else {
+                        chrono::NaiveDate::parse_from_str(value.trim(), "%d.%m.%Y")
+                            .map(Some)
+                            .map_err(|_| "Дата: ДД.ММ.ГГГГ".to_string())
+                    }
+                };
+                let result = parse(&self.filter_from)
+                    .and_then(|from| parse(&self.filter_through).map(|through| (from, through)))
+                    .and_then(|(from, through)| {
+                        if from.zip(through).is_some_and(|(a, b)| a > b) {
+                            Err("Начало диапазона позже конца".into())
+                        } else {
+                            Ok((from, through))
+                        }
+                    });
+                match result {
+                    Ok((from, through)) => {
+                        self.nav.list.filter.from = from;
+                        self.nav.list.filter.through = through;
+                        self.filter_date_error.clear();
+                        self.nav.list.reset_scroll();
+                        task = Self::scroll_list(0.);
+                    }
+                    Err(error) => self.filter_date_error = error,
+                }
+            }
+            Message::FilterReset => {
+                self.nav.list.filter = Default::default();
+                self.nav.list.tab = None;
+                self.tab = 0;
+                self.nav.list.search.clear();
+                self.search_query.clear();
+                self.search_deadline = None;
+                self.filter_from.clear();
+                self.filter_through.clear();
+                self.filter_date_error.clear();
+                self.nav.list.reset_scroll();
+                task = Self::scroll_list(0.);
+            }
             Message::Search(value) => {
                 self.focus = Some(Focus::Search);
                 self.nav.list.search = value;
-                self.nav.list.reset_scroll();
-                task = Self::scroll_list(0.);
+                self.search_deadline = Some(Instant::now() + std::time::Duration::from_millis(150));
             }
             Message::Tab(tab) => {
                 self.nav.list.tab = tab
@@ -1554,6 +1782,9 @@ impl Shell {
                 task = Self::scroll_list(0.);
             }
             Message::Positions(restore, positions) => {
+                if let Some(top) = positions.grid_top {
+                    self.grid_top = top;
+                }
                 if self.nav.page == Page::List {
                     if restore {
                         task = Self::scroll_list(self.nav.list.restore_positions(&positions.cards));
@@ -1813,6 +2044,12 @@ impl Shell {
                 self.nav.dirty = self.reduce != self.original_reduce;
             }
             Message::Tick(now) => {
+                if self.search_deadline.is_some_and(|deadline| now >= deadline) {
+                    self.search_deadline = None;
+                    self.search_query.clone_from(&self.nav.list.search);
+                    self.nav.list.reset_scroll();
+                    task = Self::scroll_list(0.);
+                }
                 if self.drop_deadline.is_some_and(|deadline| now >= deadline) {
                     self.drop_deadline = None;
                     let paths = std::mem::take(&mut self.dropped_paths);
@@ -1833,6 +2070,15 @@ impl Shell {
             }
         }
         if refresh_covers {
+            if let Some(id) = saved_search_id {
+                if let Some(card) = self.cards.iter().find(|c| c.manifest.id == id) {
+                    self.search_index.update(card);
+                }
+            } else if let LoadState::Ready(session) = &self.loader.state {
+                self.search_index = session.search_index.clone();
+            } else {
+                self.search_index = Default::default();
+            }
             task = Task::batch([task, self.load_covers()]);
         }
         if old_page != self.nav.page && self.nav.page == Page::List {
@@ -2012,8 +2258,12 @@ impl Shell {
         if self.nav.page != Page::List {
             return Task::none();
         }
-        let positions = crate::ui::positions::Positions::new(
-            self.visible_cards().iter().map(|c| c.manifest.id),
+        let positions = crate::ui::positions::Positions::with_cells(
+            self.catalog_groups()
+                .into_iter()
+                .flat_map(|(group, _, cards)| {
+                    cards.into_iter().map(move |card| (card.manifest.id, group))
+                }),
         );
         iced::advanced::widget::operate(positions).map(move |p| Message::Positions(restore, p))
     }
@@ -2027,7 +2277,7 @@ impl Shell {
         )
     }
     fn visible_cards(&self) -> Vec<&SavedCard> {
-        let query = crate::domain::model::name_key(&self.nav.list.search);
+        let query = super::search_index::Query::parse(&self.search_query);
         let mut cards: Vec<_> = self
             .cards
             .iter()
@@ -2045,18 +2295,7 @@ impl Shell {
                             .tab
                             .is_none_or(|id| c.manifest.tabs.contains(&id))
                         && self.nav.list.filter.matches(&c.manifest)
-                        && (query.is_empty()
-                            || c.manifest
-                                .number
-                                .get()
-                                .to_string()
-                                .contains(query.trim_start_matches('№'))
-                            || crate::domain::model::name_key(
-                                c.manifest.title.as_deref().unwrap_or(""),
-                            )
-                            .contains(&query)
-                            || crate::domain::model::name_key(&c.description.plain())
-                                .contains(&query)))
+                        && self.search_index.matches(c.manifest.id, &query))
             })
             .collect();
         let sort = if self.nav.page == Page::Home {
@@ -2077,9 +2316,52 @@ impl Shell {
         }
         cards
     }
+    fn catalog_groups(&self) -> Vec<(Option<TagId>, String, Vec<&SavedCard>)> {
+        let cards = self.visible_cards();
+        if !self.grouped || self.nav.page != Page::List {
+            return vec![(None, String::new(), cards)];
+        }
+        let mut tags: Vec<_> = self.tags.iter().collect();
+        tags.sort_by(|a, b| a.key.cmp(&b.key).then(a.id.cmp(&b.id)));
+        let mut groups = vec![];
+        for tag in tags {
+            let mut members: Vec<_> = cards
+                .iter()
+                .copied()
+                .filter(|c| c.manifest.tags.contains(&tag.id))
+                .collect();
+            members.sort_by(|a, b| {
+                crate::domain::query::compare(
+                    &a.manifest,
+                    &b.manifest,
+                    crate::domain::query::SortBy::DreamDate,
+                    crate::domain::query::Direction::Descending,
+                )
+            });
+            if !members.is_empty() {
+                groups.push((Some(tag.id), tag.name.clone(), members));
+            }
+        }
+        let mut untagged: Vec<_> = cards
+            .into_iter()
+            .filter(|c| c.manifest.tags.is_empty())
+            .collect();
+        untagged.sort_by(|a, b| {
+            crate::domain::query::compare(
+                &a.manifest,
+                &b.manifest,
+                crate::domain::query::SortBy::DreamDate,
+                crate::domain::query::Direction::Descending,
+            )
+        });
+        if !untagged.is_empty() {
+            groups.push((None, "Без тегов".into(), untagged));
+        }
+        groups
+    }
     fn action<'a>(
         &self,
-        label: &'a str,
+        label: &str,
         focus: Focus,
         message: Message,
         active: bool,
@@ -2102,6 +2384,11 @@ impl Shell {
             Focus::MediaRemove(_) => Some(Icon::Discard),
             Focus::MediaCover(_) => Some(Icon::Cover),
             Focus::MediaEarlier(_) => Some(Icon::Earlier),
+            Focus::Filters => Some(Icon::Settings),
+            Focus::Sort => Some(Icon::Sort),
+            Focus::Direction => Some(Icon::Direction),
+            Focus::Group => Some(Icon::Group),
+            Focus::FilterReset => Some(Icon::Clear),
             Focus::Settings => Some(Icon::Settings),
             Focus::New => Some(Icon::New),
             Focus::Close => Some(Icon::Close),
@@ -2135,7 +2422,7 @@ impl Shell {
                     .into()
             }
             Some(icon) => container(icon.view()).center(24).into(),
-            None => text(label).size(14).into(),
+            None => text(label.to_string()).size(14).into(),
         };
         let control = button(content)
             .padding(if icon.is_some() { [8, 8] } else { [8, 12] })
@@ -2162,6 +2449,166 @@ impl Shell {
         } else {
             control.into()
         }
+    }
+    fn catalog_controls(&self) -> Element<'_, Message> {
+        use crate::domain::query::{Direction, SortBy, TagMatch};
+        let filter = &self.nav.list.filter;
+        let sort = match self.nav.list.sort {
+            SortBy::DreamDate => "Дата сна",
+            SortBy::Number => "Номер",
+            SortBy::Created => "Создано",
+            SortBy::Updated => "Изменено",
+            SortBy::Title => "Название",
+        };
+        let direction = if matches!(self.nav.list.direction, Direction::Descending) {
+            "По убыванию"
+        } else {
+            "По возрастанию"
+        };
+        let mut panel = column![
+            row![
+                self.action(
+                    "Фильтры",
+                    Focus::Filters,
+                    Message::Filters,
+                    self.filters_open
+                ),
+                self.action("Следующая сортировка", Focus::Sort, Message::Sort, false),
+                text(sort).size(13),
+                self.action(
+                    direction,
+                    Focus::Direction,
+                    Message::Direction,
+                    matches!(self.nav.list.direction, Direction::Ascending)
+                ),
+                self.action(
+                    "Группировать по тегам",
+                    Focus::Group,
+                    Message::Group,
+                    self.grouped
+                ),
+                self.action(
+                    "Сбросить поиск и фильтры",
+                    Focus::FilterReset,
+                    Message::FilterReset,
+                    false
+                ),
+                text(format!("Найдено: {}", self.visible_cards().len()))
+                    .size(13)
+                    .color(tokens::MUTED),
+            ]
+            .spacing(10)
+            .align_y(iced::Alignment::Center)
+        ]
+        .spacing(12);
+        let active_tags = self
+            .tags
+            .iter()
+            .filter(|tag| filter.tags.contains(&tag.id))
+            .map(|tag| tag.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut conditions = vec![];
+        if !active_tags.is_empty() {
+            conditions.push(format!(
+                "{}: {active_tags}",
+                if matches!(filter.tag_match, TagMatch::All) {
+                    "Все теги"
+                } else {
+                    "Любой тег"
+                }
+            ));
+        }
+        if filter.photos {
+            conditions.push("Фото".into());
+        }
+        if filter.videos {
+            conditions.push("Видео".into());
+        }
+        if filter.without_tabs {
+            conditions.push("Без вкладок".into());
+        }
+        if let Some(from) = filter.from {
+            conditions.push(format!("С {}", from.format("%d.%m.%Y")));
+        }
+        if let Some(through) = filter.through {
+            conditions.push(format!("По {}", through.format("%d.%m.%Y")));
+        }
+        if !conditions.is_empty() {
+            panel = panel.push(text(conditions.join(" · ")).size(13).color(tokens::MUTED));
+        }
+        if self.filters_open {
+            panel = panel.push(
+                row![
+                    self.action(
+                        if matches!(filter.tag_match, TagMatch::Any) {
+                            "Любой тег"
+                        } else {
+                            "Все выбранные теги"
+                        },
+                        Focus::FilterMode,
+                        Message::FilterMode,
+                        matches!(filter.tag_match, TagMatch::All)
+                    ),
+                    self.action(
+                        "Фото",
+                        Focus::FilterPhoto,
+                        Message::FilterPhoto,
+                        filter.photos
+                    ),
+                    self.action(
+                        "Видео",
+                        Focus::FilterVideo,
+                        Message::FilterVideo,
+                        filter.videos
+                    ),
+                    self.action(
+                        "Без вкладок",
+                        Focus::FilterWithoutTabs,
+                        Message::FilterWithoutTabs,
+                        filter.without_tabs
+                    ),
+                ]
+                .spacing(8),
+            );
+            panel = panel.push(
+                row![
+                    text_input("Дата с · ДД.ММ.ГГГГ", &self.filter_from)
+                        .id("filter-from")
+                        .on_input(|v| Message::FilterDate(false, v))
+                        .padding(10),
+                    text_input("Дата по · ДД.ММ.ГГГГ", &self.filter_through)
+                        .id("filter-through")
+                        .on_input(|v| Message::FilterDate(true, v))
+                        .padding(10),
+                ]
+                .spacing(12),
+            );
+            if !self.filter_date_error.is_empty() {
+                panel = panel.push(text(&self.filter_date_error).size(13).color(tokens::MUTED));
+            }
+            let mut tags = row![].spacing(6);
+            for tag in &self.tags {
+                tags = tags.push(self.action(
+                    &tag.name,
+                    Focus::FilterTag(tag.id),
+                    Message::FilterTag(tag.id),
+                    filter.tags.contains(&tag.id),
+                ));
+            }
+            panel = panel.push(
+                scrollable(tags)
+                    .direction(iced::widget::scrollable::Direction::Horizontal(
+                        iced::widget::scrollable::Scrollbar::new(),
+                    ))
+                    .height(48),
+            );
+        }
+        container(panel)
+            .padding(16)
+            .width(Fill)
+            .style(tokens::panel)
+            .into()
     }
     pub fn view(&self) -> Element<'_, Message> {
         let padding = if self.size.width < 1100. {
@@ -2217,7 +2664,14 @@ impl Shell {
         .spacing(8);
         for (index, tab) in self.tabs.iter().enumerate() {
             tabs = tabs.push(self.action(
-                &tab.name,
+                &format!(
+                        "{} · {}",
+                        tab.name,
+                        self.cards
+                            .iter()
+                            .filter(|c| c.manifest.tabs.contains(&tab.id))
+                            .count()
+                    ),
                 Focus::Tab(index + 1),
                 Message::Tab(index + 1),
                 self.nav.list.tab == Some(tab.id),
@@ -2294,6 +2748,9 @@ impl Shell {
                     .size(16),
             );
         }
+        if self.nav.page == Page::List {
+            content = content.push(self.catalog_controls());
+        }
         if let LoadState::Ready(session) = &self.loader.state {
             for diagnostic in &session.diagnostics {
                 content = content.push(text(diagnostic).color(tokens::MUTED));
@@ -2331,15 +2788,58 @@ impl Shell {
             let (columns, gap) = crate::ui::card_layout::grid(available, tokens::GAP);
             let width = crate::ui::card_layout::CARD_WIDTH;
             let height = width * (2.5 - 0.9 * self.density.value());
-            let mut grid = column![].spacing(tokens::GAP);
-            for cards in cards.chunks(columns) {
-                let mut line = row![].spacing(gap).width(Fill);
-                for card in cards {
-                    line = line.push(self.tile(card, width, height));
+            let mut grid = column![].spacing(0);
+            let mut top = self.grid_top;
+            let stride = height + tokens::GAP;
+            for (group, label, cards) in self.catalog_groups() {
+                if !label.is_empty() {
+                    grid = grid
+                        .push(
+                            container(text(format!("{label} · {}", cards.len())).size(20))
+                                .height(32.),
+                        )
+                        .push(iced::widget::Space::new().height(tokens::GAP));
+                    top += 32. + tokens::GAP;
                 }
-                grid = grid.push(line);
+                let count = cards.len().div_ceil(columns);
+                let rows = if self.nav.page == Page::List {
+                    crate::ui::virtual_rows::visible(
+                        count,
+                        top,
+                        self.nav.list.scroll_y,
+                        self.size.height,
+                        stride,
+                    )
+                } else {
+                    crate::ui::virtual_rows::Rows {
+                        start: 0,
+                        end: count,
+                        before: 0.,
+                        after: 0.,
+                    }
+                };
+                if rows.before > 0. {
+                    grid = grid.push(iced::widget::Space::new().height(rows.before));
+                }
+                for cards in cards
+                    .chunks(columns)
+                    .skip(rows.start)
+                    .take(rows.end - rows.start)
+                {
+                    let mut line = row![].spacing(gap).width(Fill).height(height);
+                    for card in cards {
+                        line = line.push(self.tile(card, group, width, height));
+                    }
+                    grid = grid
+                        .push(line)
+                        .push(iced::widget::Space::new().height(tokens::GAP));
+                }
+                if rows.after > 0. {
+                    grid = grid.push(iced::widget::Space::new().height(rows.after));
+                }
+                top += count as f32 * stride;
             }
-            content = content.push(grid);
+            content = content.push(container(grid).id("catalog-grid"));
         }
         let page = column![
             header,
@@ -3033,7 +3533,13 @@ impl Shell {
                 .into(),
         )
     }
-    fn tile<'a>(&self, card: &'a SavedCard, width: f32, height: f32) -> Element<'a, Message> {
+    fn tile<'a>(
+        &self,
+        card: &'a SavedCard,
+        group: Option<TagId>,
+        width: f32,
+        height: f32,
+    ) -> Element<'a, Message> {
         let id = card.manifest.id;
         let (outer, inner) = self
             .motion
@@ -3076,7 +3582,9 @@ impl Shell {
                 .size(13)
                 .color(tokens::MUTED),
             iced::widget::Space::new().height(Fill),
-            text(card.manifest.title.as_deref().unwrap_or("")).size(22),
+            container(text(card.manifest.title.as_deref().unwrap_or("")).size(22))
+                .max_height(58)
+                .clip(true),
             text(card.manifest.dream_at.format("%d.%m.%Y %H:%M").to_string())
                 .size(13)
                 .color(tokens::MUTED),
@@ -3124,7 +3632,7 @@ impl Shell {
             );
         }
         let tile = container(layers.push(foreground))
-            .id(format!("tile-{id}"))
+            .id(crate::ui::positions::cell_id(id, group))
             .clip(true)
             .width(width)
             .height(height)
@@ -3405,5 +3913,61 @@ mod tests {
         assert_eq!(shell.nav.dialog, None);
         assert!(shell.error.is_empty());
         assert!(shell.media.items.is_empty());
+    }
+    #[test]
+    fn delayed_search_applies_latest_query_and_filter_reset_clears_all_conditions() {
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::List;
+        let _ = shell.update(Message::Search("не существует".into()));
+        let _ = shell.update(Message::Search("№1".into()));
+        assert!(shell.search_query.is_empty());
+        let _ = shell.update(Message::Tick(
+            Instant::now() + std::time::Duration::from_secs(1),
+        ));
+        assert_eq!(shell.visible_cards().len(), 1);
+        assert_eq!(shell.visible_cards()[0].manifest.number.get(), 1);
+        let _ = shell.update(Message::FilterPhoto);
+        assert!(shell.visible_cards().is_empty());
+        let _ = shell.update(Message::FilterDate(false, "18.11.2026".into()));
+        let valid = shell.nav.list.filter.from;
+        let _ = shell.update(Message::FilterDate(false, "31.02.2026".into()));
+        assert_eq!(shell.nav.list.filter.from, valid);
+        assert!(!shell.filter_date_error.is_empty());
+        let _ = shell.update(Message::FilterReset);
+        assert!(shell.filter_date_error.is_empty());
+        assert!(shell.nav.list.filter.from.is_none());
+        assert!(!shell.nav.list.filter.photos);
+        assert!(shell.nav.list.search.is_empty());
+        assert!(shell.search_query.is_empty());
+        assert_eq!(shell.visible_cards().len(), shell.cards.len());
+    }
+    #[test]
+    fn groups_have_distinct_cell_ids_and_unique_total_with_untagged_last() {
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::List;
+        shell.grouped = true;
+        let tag = |name: &str| Tag {
+            id: TagId::new(),
+            name: name.into(),
+            key: crate::domain::model::name_key(name),
+            color: None,
+        };
+        shell.tags = vec![tag("Б"), tag("А")];
+        let id = shell.cards[0].manifest.id;
+        shell.cards[0].manifest.tags = shell.tags.iter().map(|t| t.id).collect();
+        for card in &mut shell.cards[1..] {
+            card.manifest.tags.clear();
+        }
+        let groups = shell.catalog_groups();
+        assert_eq!(groups[0].1, "А");
+        assert_eq!(groups[1].1, "Б");
+        assert_eq!(groups.last().unwrap().1, "Без тегов");
+        assert!(groups[0].2.iter().any(|c| c.manifest.id == id));
+        assert!(groups[1].2.iter().any(|c| c.manifest.id == id));
+        assert_ne!(
+            crate::ui::positions::cell_id(id, groups[0].0),
+            crate::ui::positions::cell_id(id, groups[1].0)
+        );
+        assert_eq!(shell.visible_cards().len(), shell.cards.len());
     }
 }

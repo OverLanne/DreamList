@@ -17,3 +17,5 @@ pub mod media_import;
 pub mod media_state;
 
 pub mod photo_loader;
+
+pub mod search_index;
