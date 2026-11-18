@@ -113,7 +113,7 @@ pub enum Message {
     MediaOpen(MediaId),
     MediaStep(bool),
     MediaZoom(f32),
-    MediaPhoto(u64, Result<iced::widget::image::Handle, String>),
+    MediaLoaded(u64, Result<super::photo_loader::Loaded, String>),
     MediaBounds(u64, Option<iced::Rectangle>),
     MediaPlayerResult(u64, Result<(), String>),
     MediaAttach,
@@ -1014,7 +1014,7 @@ impl Shell {
         super::photo_loader::cancel_pending();
         self.viewer_generation += 1;
         self.viewer_media = Some(id);
-        self.viewer_path = Some(path.clone());
+        self.viewer_path = None;
         self.viewer_photo = None;
         self.viewer_zoom = 1.;
         self.nav.dialog = Some(Dialog::Media);
@@ -1023,16 +1023,16 @@ impl Shell {
             crate::platform::media_player::close();
             Message::Noop
         });
-        if item.kind == crate::domain::model::MediaKind::Video {
-            return close.chain(
-                iced::advanced::widget::operate(crate::ui::editor_bounds::EditorBounds::named(
-                    "media-view",
-                ))
-                .map(move |bounds| Message::MediaBounds(generation, bounds)),
-            );
-        }
-        let load = super::photo_loader::load(path, self.media.jobs.clone())
-            .map(move |result| Message::MediaPhoto(generation, result));
+        let LoadState::Ready(session) = &self.loader.state else {
+            return close;
+        };
+        let load = super::photo_loader::load(
+            session.path.clone(),
+            path,
+            item.kind,
+            self.media.jobs.clone(),
+        )
+        .map(move |result| Message::MediaLoaded(generation, result));
         Task::batch([close, load])
     }
     fn load_media(
@@ -1409,12 +1409,22 @@ impl Shell {
                     self.viewer_zoom = (self.viewer_zoom + delta).clamp(1., 4.);
                 }
             }
-            Message::MediaPhoto(generation, result) => {
+            Message::MediaLoaded(generation, result) => {
                 if generation == self.viewer_generation && self.nav.dialog == Some(Dialog::Media) {
                     match result {
-                        Ok(photo) => self.viewer_photo = Some(photo),
+                        Ok(super::photo_loader::Loaded::Photo { path, handle }) => {
+                            self.viewer_path = Some(path);
+                            self.viewer_photo = Some(handle);
+                        }
+                        Ok(super::photo_loader::Loaded::Video { path }) => {
+                            self.viewer_path = Some(path);
+                            task = iced::advanced::widget::operate(
+                                crate::ui::editor_bounds::EditorBounds::named("media-view"),
+                            )
+                            .map(move |bounds| Message::MediaBounds(generation, bounds));
+                        }
                         Err(error) => {
-                            self.error = format!("Не удалось открыть фото: {error}");
+                            self.error = format!("Не удалось открыть вложение: {error}");
                             self.nav.dialog = Some(Dialog::Error);
                         }
                     }
@@ -1423,6 +1433,12 @@ impl Shell {
             Message::MediaBounds(generation, Some(bounds)) => {
                 if generation == self.viewer_generation
                     && self.nav.dialog == Some(Dialog::Media)
+                    && self.viewer_media.is_some_and(|id| {
+                        self.media
+                            .items
+                            .iter()
+                            .any(|m| m.id == id && m.kind == crate::domain::model::MediaKind::Video)
+                    })
                     && let Some(path) = self.viewer_path.clone()
                 {
                     task = Self::on_window(move |parent| {
@@ -5122,7 +5138,7 @@ mod tests {
         shell.viewer_generation = 4;
         shell.import_generation = 5;
         shell.nav.dialog = None;
-        let _ = shell.update(Message::MediaPhoto(3, Err("stale decoder".into())));
+        let _ = shell.update(Message::MediaLoaded(3, Err("stale decoder".into())));
         let _ = shell.update(Message::MediaEvent(
             4,
             super::super::media_import::Event::Finished(Err("stale import".into())),

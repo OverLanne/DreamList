@@ -19,6 +19,14 @@ impl Drop for Player {
         // SAFETY: this owner is !Send, and all retained objects are main-thread AppKit objects.
         unsafe {
             let _: () = msg_send![&*self.player, pause];
+            let _: () = msg_send![&*self.player, cancelPendingPrerolls];
+            let item: *mut AnyObject = msg_send![&*self.player, currentItem];
+            if !item.is_null() {
+                let asset: *mut AnyObject = msg_send![item, asset];
+                if !asset.is_null() {
+                    let _: () = msg_send![asset, cancelLoading];
+                }
+            }
             let _: () = msg_send![&*self.player, replaceCurrentItemWithPlayerItem: std::ptr::null::<AnyObject>()];
             let _: () = msg_send![&*self.view, setPlayer: std::ptr::null::<AnyObject>()];
             let _: () = msg_send![&*self.view, removeFromSuperview];

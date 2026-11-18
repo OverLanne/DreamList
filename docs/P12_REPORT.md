@@ -38,3 +38,9 @@
 - GUI startup, FPS/latency, память renderer/GPU, холодный кэш и большой документ около 1 МБ.
 
 Автоматические/native проверки дополняют эти сценарии и не заменяют их.
+
+## Ресурсы галереи и негативные проверки
+
+В native probe 50 раз создаётся плеер с MP4 из UUID staging без расширения, проверяются playable asset, отсутствие autoplay, reuse при resize и отсоединение при close. Для закрытия отменяются preroll и загрузка asset, item отсоединяется. После обработки main run loop и autorelease pools weak-ссылки показывают 0 живых AVPlayerView и 0 AVPlayer. Это проверка удержания объектов, а не замер GPU/RSS или аудиосинхронизации. Немедленная проверка без run loop показывала удерживаемую асинхронную работу; она не трактуется как доказанная постоянная утечка.
+
+Фото и предварительная проверка видео теперь используют одну bounded очередь (1 active + 1 replaceable pending). До открытия проверяются принадлежность root, symlink, обычный файл и декодируемость; missing/corrupt/outside/symlink дают ошибку с сохранением формы. Проверяется также root, заменённый ссылкой. Пройдены 126 автоматических тестов (`cargo test --locked --all-targets`), clippy и native TextKit adapter (40 lifecycles, форматирование, списки, clipboard и большая модель). Реальный IME candidate window и UI playback остаются открытыми.

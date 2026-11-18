@@ -183,3 +183,17 @@ fn unknown_files_in_unprepared_or_retired_staging_are_never_cleaned_automaticall
         );
     }
 }
+
+#[test]
+fn replaced_library_root_is_not_followed_through_a_symlink() {
+    let parent = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = parent.path().join("library");
+    std::os::unix::fs::symlink(outside.path(), &root).unwrap();
+    std::fs::write(outside.path().join("note.txt"), b"preserve").unwrap();
+    assert!(dreamlist::storage::transaction::checked_path(&root, "note.txt").is_err());
+    assert_eq!(
+        std::fs::read(outside.path().join("note.txt")).unwrap(),
+        b"preserve"
+    );
+}

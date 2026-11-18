@@ -113,6 +113,10 @@ fn invalid(message: &str) -> Box<dyn std::error::Error + Send + Sync> {
 }
 /// Reject symlinks in every existing component, not merely at the leaf.
 pub fn checked_path(root: &Path, relative: &str) -> Result<PathBuf> {
+    let meta = fs::symlink_metadata(root)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(invalid("Корень библиотеки недоступен или заменён ссылкой"));
+    }
     if relative.is_empty() || relative.contains('\\') {
         return Err(invalid("Некорректный относительный путь"));
     }
