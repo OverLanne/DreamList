@@ -181,6 +181,11 @@ impl RichTextView {
     pub fn editable(&self) -> bool {
         self.editable
     }
+    /// UTF-16 selection used by TextKit, including the caret for an empty range.
+    pub fn selection(&self) -> NSRange {
+        // SAFETY: retained main-thread NSTextView.
+        unsafe { msg_send![&*self.editor, selectedRange] }
+    }
     pub fn select_all(&self) {
         // SAFETY: selection alone is allowed in both editing and read-only modes.
         unsafe {
@@ -527,9 +532,13 @@ impl RichTextView {
                 let mut range = NSRange::new(0, 0);
                 let font: *mut AnyObject =
                     msg_send![storage,attribute:&*key, atIndex:index, effectiveRange:&mut range];
-                if range.length == 0 {
-                    break;
+                let end = range.location.saturating_add(range.length).min(length);
+                if end <= index {
+                    return Err("Некорректный диапазон атрибутов TextKit".into());
                 }
+                // TextKit may return an effective range starting before the queried index.
+                // Export only the unvisited suffix, never repeat preceding characters.
+                range = NSRange::new(index, end - index);
                 let substring: *mut NSString = msg_send![value,substringWithRange:range];
                 let size: f64 = if font.is_null() {
                     20.0

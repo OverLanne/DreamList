@@ -148,6 +148,7 @@ fn main() {
         mixed_view.attach(&*parent);
         mixed_view.select_all();
         let before_format = mixed_view.document().unwrap();
+        let before_selection = mixed_view.selection();
         mixed_view.command(Command::Italic).unwrap();
         let after_format = mixed_view.document().unwrap();
         assert_ne!(before_format, after_format);
@@ -156,6 +157,11 @@ fn main() {
             mixed_view.document().unwrap(),
             before_format,
             "Formatting must be undoable"
+        );
+        assert_eq!(
+            mixed_view.selection(),
+            before_selection,
+            "Formatting undo must preserve selection"
         );
         mixed_view.command(Command::Redo).unwrap();
         assert_eq!(
@@ -179,6 +185,44 @@ fn main() {
         );
         drop(mixed_view);
         let _: () = msg_send![window, release];
+        let large = Document {
+            version: 1,
+            blocks: (0..1000)
+                .map(|i| Block::Paragraph {
+                    spans: vec![span(
+                        &format!("Абзац {i}: {} 🌙", "длинный сон ".repeat(30)),
+                        i % 2 == 0,
+                        i % 3 == 0,
+                    )],
+                })
+                .collect(),
+        };
+        let mut large_view = RichTextView::new(
+            main,
+            NSRect::new(NSPoint::new(0., 0.), NSSize::new(600., 400.)),
+            &large,
+            true,
+        )
+        .unwrap();
+        let actual = large_view.document().unwrap();
+        assert_eq!(actual.blocks.len(), large.blocks.len());
+        for (i, (actual, expected)) in actual.blocks.iter().zip(&large.blocks).enumerate() {
+            assert_eq!(actual, expected, "Block {i}");
+        }
+        large_view.set_frame(NSRect::new(NSPoint::new(0., 0.), NSSize::new(350., 250.)));
+        let actual = large_view.document().unwrap();
+        assert_eq!(actual.blocks.len(), large.blocks.len());
+        for (i, (actual, expected)) in actual.blocks.iter().zip(&large.blocks).enumerate() {
+            assert_eq!(actual, expected, "Block {i}");
+        }
+        large_view.select_all();
+        large_view
+            .insert_plain_text("После большого документа 🌙")
+            .unwrap();
+        assert_eq!(
+            large_view.document().unwrap().plain(),
+            "После большого документа 🌙"
+        );
         let _: () = msg_send![pool, drain];
     }
     println!(
