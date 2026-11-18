@@ -1,0 +1,212 @@
+//! Durable same-volume directory moves. Persisted intent is replayed before any index/read.
+use super::{
+    library::Library,
+    transaction::{self, Result, WriteFile, checked_path, hash},
+};
+use crate::domain::{
+    ids::{CardId, LibraryId},
+    model::{CardManifest, SavedCard},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    path::Path,
+};
+const JOURNAL: &str = ".dreamlist/move.json";
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Trash,
+    Restore,
+    Purge,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Intent {
+    version: u32,
+    library: LibraryId,
+    card: CardId,
+    action: Action,
+    manifest_hash: String,
+}
+#[derive(Debug)]
+pub struct Outcome {
+    pub cleanup_pending: bool,
+    pub index_error: Option<String>,
+}
+fn paths(intent: &Intent) -> (String, String) {
+    let id = intent.card;
+    match intent.action {
+        Action::Trash => (id.to_string(), format!(".dreamlist/trash/{id}")),
+        Action::Restore => (format!(".dreamlist/trash/{id}"), id.to_string()),
+        Action::Purge => (
+            format!(".dreamlist/trash/{id}"),
+            format!(".dreamlist/purge/{id}"),
+        ),
+    }
+}
+fn verify(root: &Path, relative: &str, intent: &Intent) -> Result<CardManifest> {
+    let bytes = fs::read(checked_path(root, &format!("{relative}/card.json"))?)?;
+    let manifest: CardManifest = serde_json::from_slice(&bytes)?;
+    manifest.validate()?;
+    if manifest.id != intent.card || hash(&bytes) != intent.manifest_hash {
+        return Err("Карточка операции корзины изменена извне".into());
+    }
+    Ok(manifest)
+}
+fn restore_conflicts(root: &Path, restored: &CardManifest) -> Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let Ok(id) = entry.file_name().to_string_lossy().parse::<CardId>() else {
+            continue;
+        };
+        let manifest: CardManifest =
+            serde_json::from_slice(&fs::read(checked_path(root, &format!("{id}/card.json"))?)?)?;
+        manifest.validate()?;
+        if manifest.number == restored.number || manifest.id == restored.id {
+            return Err("ID или номер восстанавливаемой карточки уже занят".into());
+        }
+    }
+    Ok(())
+}
+fn replay(root: &Path, intent: &Intent, hook: &mut impl FnMut(&str)) -> Result<()> {
+    let (source, target) = paths(intent);
+    let from = checked_path(root, &source)?;
+    let to = checked_path(root, &target)?;
+    if from.exists() && to.exists() {
+        return Err("Обе папки операции корзины существуют; перезапись запрещена".into());
+    }
+    if from.exists() {
+        let manifest = verify(root, &source, intent)?;
+        if intent.action == Action::Restore {
+            restore_conflicts(root, &manifest)?;
+        }
+        let parent = to.parent().ok_or("Нет папки назначения")?;
+        fs::create_dir_all(parent)?;
+        File::open(parent.parent().ok_or("Нет родительской папки")?)?.sync_all()?;
+        fs::rename(&from, &to)?;
+        File::open(from.parent().ok_or("Нет исходной папки")?)?.sync_all()?;
+        File::open(parent)?.sync_all()?;
+        hook("renamed");
+    } else if !to.exists() && intent.action != Action::Purge {
+        return Err("Обе папки операции корзины отсутствуют".into());
+    }
+    if intent.action == Action::Purge {
+        // The journal identifies this directory even after an interrupted recursive removal.
+        if to.exists() {
+            fs::remove_dir_all(&to)?;
+            File::open(to.parent().ok_or("Нет папки очистки")?)?.sync_all()?;
+        }
+        hook("purged");
+    } else {
+        verify(root, &target, intent)?;
+    }
+    Ok(())
+}
+fn retire(root: &Path) -> Result<()> {
+    fs::remove_file(checked_path(root, JOURNAL)?)?;
+    File::open(checked_path(root, ".dreamlist")?)?.sync_all()?;
+    Ok(())
+}
+pub(super) fn pending(root: &Path) -> Result<bool> {
+    Ok(checked_path(root, JOURNAL)?.exists())
+}
+pub(super) fn recover(root: &Path, library: LibraryId) -> Result<()> {
+    let path = checked_path(root, JOURNAL)?;
+    if !path.exists() {
+        return Ok(());
+    }
+    let intent: Intent = serde_json::from_slice(&fs::read(path)?)?;
+    if intent.version != 1
+        || intent.library != library
+        || intent.manifest_hash.len() != 64
+        || !intent.manifest_hash.bytes().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err("Некорректный журнал корзины".into());
+    }
+    replay(root, &intent, &mut |_| {})?;
+    retire(root)
+}
+impl Library {
+    pub fn trash_cards(&self) -> Result<Vec<SavedCard>> {
+        self.ensure_readable()?;
+        let path = checked_path(self.root(), ".dreamlist/trash")?;
+        if !path.exists() {
+            return Ok(vec![]);
+        }
+        let mut cards = vec![];
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let Ok(id) = entry.file_name().to_string_lossy().parse::<CardId>() else {
+                continue;
+            };
+            cards.push(
+                self.read_card_at(id, &format!(".dreamlist/trash/{id}"))?
+                    .card()
+                    .clone(),
+            );
+        }
+        cards.sort_by_key(|card| std::cmp::Reverse(card.manifest.number));
+        Ok(cards)
+    }
+    pub fn move_card(&mut self, id: CardId, action: Action) -> Result<Outcome> {
+        self.move_card_with_hook(id, action, |_| {})
+    }
+    #[doc(hidden)]
+    pub fn move_card_with_hook(
+        &mut self,
+        id: CardId,
+        action: Action,
+        mut hook: impl FnMut(&str),
+    ) -> Result<Outcome> {
+        transaction::recover(self.root(), |_| {})?;
+        self.ensure_readable()?;
+        let source = if action == Action::Trash {
+            id.to_string()
+        } else {
+            format!(".dreamlist/trash/{id}")
+        };
+        let loaded = self.read_card_at(id, &source)?;
+        let bytes = fs::read(checked_path(self.root(), &format!("{source}/card.json"))?)?;
+        self.check_unchanged_at(&loaded, &source)?;
+        let intent = Intent {
+            version: 1,
+            library: self.manifest().id,
+            card: id,
+            action,
+            manifest_hash: hash(&bytes),
+        };
+        let (_, target) = paths(&intent);
+        if checked_path(self.root(), &target)?.exists() {
+            return Err("Папка назначения уже существует".into());
+        }
+        if action == Action::Restore {
+            restore_conflicts(self.root(), &loaded.card().manifest)?;
+        }
+        transaction::commit_checked(
+            self.root(),
+            vec![WriteFile {
+                path: JOURNAL.into(),
+                bytes: serde_json::to_vec_pretty(&intent)?,
+            }],
+            &HashMap::from([(JOURNAL.into(), None)]),
+            |_| {},
+        )?;
+        transaction::recover(self.root(), |_| {})?;
+        hook("intent");
+        replay(self.root(), &intent, &mut hook)?;
+        let cleanup_pending = retire(self.root()).is_err();
+        hook("retired");
+        let index_error = if cleanup_pending {
+            None
+        } else {
+            self.rebuild_index().err().map(|error| error.to_string())
+        };
+        self.index_error.clone_from(&index_error);
+        Ok(Outcome {
+            cleanup_pending,
+            index_error,
+        })
+    }
+}

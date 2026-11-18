@@ -190,6 +190,7 @@ fn validate_destination(path: &str) -> Result<()> {
     if [
         "library.json",
         ".dreamlist/catalog.json",
+        ".dreamlist/move.json",
         ".dreamlist/reservations.json",
     ]
     .contains(&path)

@@ -91,6 +91,7 @@ impl Library {
         let manifest: LibraryManifest =
             serde_json::from_slice(&fs::read(checked_path(&root, "library.json")?)?)?;
         manifest.validate()?;
+        super::trash::recover(&root, manifest.id)?;
         let catalog: Catalog =
             serde_json::from_slice(&fs::read(checked_path(&root, ".dreamlist/catalog.json")?)?)?;
         catalog.validate()?;

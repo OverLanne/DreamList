@@ -113,6 +113,11 @@ impl Library {
         Ok(())
     }
     pub(super) fn ensure_readable(&self) -> Result<()> {
+        if super::trash::pending(self.root())? {
+            return Err(
+                "Незавершённая операция корзины: откройте библиотеку для восстановления".into(),
+            );
+        }
         let staging = checked_path(self.root(), ".dreamlist/staging")?;
         if staging.exists() {
             for entry in fs::read_dir(staging)? {

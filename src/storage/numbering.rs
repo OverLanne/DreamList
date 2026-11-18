@@ -27,6 +27,7 @@ impl Library {
     pub fn reserve_number_with_hook(&mut self, hook: impl FnMut(&str)) -> Result<CardNumber> {
         // Finish a failed prior operation before computing the next bound.
         transaction::recover(self.root(), |_| {})?;
+        self.ensure_readable()?;
         let manifest_bytes = fs::read(checked_path(self.root(), "library.json")?)?;
         let mut manifest: LibraryManifest = serde_json::from_slice(&manifest_bytes)?;
         manifest.validate()?;

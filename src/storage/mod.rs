@@ -13,3 +13,5 @@ pub mod settings;
 pub mod catalog;
 
 mod media_cleanup;
+
+pub mod trash;
