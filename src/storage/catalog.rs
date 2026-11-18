@@ -14,6 +14,7 @@ impl Library {
     /// tombstone migration in the organization service, not a blind replacement.
     pub fn save_catalog(&mut self, base: &Catalog, mut next: Catalog) -> Result<CatalogOutcome> {
         transaction::recover(self.root(), |_| {})?;
+        self.ensure_readable()?;
         let path = checked_path(self.root(), ".dreamlist/catalog.json")?;
         let bytes = fs::read(path)?;
         let current: Catalog = serde_json::from_slice(&bytes)?;
@@ -76,6 +77,7 @@ impl Library {
         hook: impl FnMut(&str),
     ) -> Result<CatalogOutcome> {
         transaction::recover(self.root(), |_| {})?;
+        self.ensure_readable()?;
         let path = checked_path(self.root(), ".dreamlist/catalog.json")?;
         let bytes = fs::read(path)?;
         let current: Catalog = serde_json::from_slice(&bytes)?;
@@ -164,5 +166,39 @@ impl Library {
             cleanup_pending: outcome.cleanup_pending,
             index_error,
         })
+    }
+}
+
+impl Library {
+    pub fn catalog_assignment_count(&self, entry: CatalogEntry) -> Result<usize> {
+        let mut count = 0;
+        for prefix in ["", ".dreamlist/trash/"] {
+            let folder = if prefix.is_empty() {
+                self.root().to_owned()
+            } else {
+                checked_path(self.root(), ".dreamlist/trash")?
+            };
+            if !folder.exists() {
+                continue;
+            }
+            for item in fs::read_dir(folder)? {
+                let item = item?;
+                let Ok(id) = item
+                    .file_name()
+                    .to_string_lossy()
+                    .parse::<crate::domain::ids::CardId>()
+                else {
+                    continue;
+                };
+                let card = self.read_card_at(id, &format!("{prefix}{id}"))?;
+                if match entry {
+                    CatalogEntry::Tag(id) => card.card().manifest.tags.contains(&id),
+                    CatalogEntry::Tab(id) => card.card().manifest.tabs.contains(&id),
+                } {
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
     }
 }

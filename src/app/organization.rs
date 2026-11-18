@@ -19,6 +19,7 @@ pub enum Command {
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub catalog: Catalog,
+    pub search_index: super::search_index::SearchIndex,
     pub cards: Vec<SavedCard>,
     pub warning: Option<String>,
 }
@@ -104,9 +105,17 @@ pub fn apply(library: &mut Library, command: Command) -> Result<Snapshot, String
         }
         Err(error) => warnings.push(error.to_string()),
     }
+    let search_index = super::search_index::SearchIndex::new(&cards);
     Ok(Snapshot {
+        search_index,
         catalog: library.catalog().clone(),
         cards,
         warning: (!warnings.is_empty()).then(|| warnings.join("\n")),
     })
+}
+
+pub fn affected_count(library: &Library, entry: CatalogEntry) -> Result<usize, String> {
+    library
+        .catalog_assignment_count(entry)
+        .map_err(|e| e.to_string())
 }

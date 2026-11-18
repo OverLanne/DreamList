@@ -75,6 +75,7 @@ pub enum Overlay {
 pub enum Dialog {
     Media,
     LinkPicker,
+    Catalog,
     ConfirmLeave,
     Error,
 }

@@ -5,6 +5,7 @@ use super::{
     loading::{LoadState, Loader},
     session::Session,
 };
+use crate::storage::catalog::CatalogEntry;
 use crate::{
     domain::{
         ids::{CardId, MediaId, TabId, TagId},
@@ -44,6 +45,16 @@ enum Focus {
     FilterFrom,
     FilterThrough,
     FilterReset,
+    ManageTags,
+    ManageTabs,
+    CatalogName,
+    CatalogNew,
+    CatalogSelect(CatalogEntry),
+    CatalogApply,
+    CatalogEarlier,
+    CatalogDelete,
+    CatalogDeleteConfirm,
+    CatalogDeleteCancel,
     Tab(usize),
     Card(CardId),
     Close,
@@ -137,6 +148,16 @@ pub enum Message {
     FilterWithoutTabs,
     FilterDate(bool, String),
     FilterReset,
+    ManageCatalog(bool),
+    CatalogName(String),
+    CatalogSelect(Option<CatalogEntry>),
+    CatalogApply,
+    CatalogEarlier,
+    CatalogDelete,
+    CatalogDeletePreview(Result<(CatalogEntry, usize), String>),
+    CatalogDeleteConfirm,
+    CatalogDeleteCancel,
+    CatalogUpdated(Result<super::organization::Snapshot, String>),
     Tab(usize),
     Scroll(f32),
     Positions(bool, crate::ui::positions::Positions),
@@ -225,6 +246,11 @@ pub struct Shell {
     drop_deadline: Option<Instant>,
     outgoing: Vec<CardId>,
     link_search: String,
+    catalog_tags: bool,
+    catalog_name: String,
+    catalog_selection: Option<CatalogEntry>,
+    catalog_confirm: Option<(CatalogEntry, usize)>,
+    catalog_error: String,
     incoming_links: bool,
     link_history: Vec<CardId>,
     original_reduce: bool,
@@ -333,6 +359,11 @@ impl Shell {
             drop_deadline: None,
             outgoing: vec![],
             link_search: String::new(),
+            catalog_tags: true,
+            catalog_name: String::new(),
+            catalog_selection: None,
+            catalog_confirm: None,
+            catalog_error: String::new(),
             incoming_links: false,
             link_history: vec![],
             original_reduce: false,
@@ -472,6 +503,26 @@ impl Shell {
             );
             return targets;
         }
+        if self.nav.dialog == Some(Dialog::Catalog) {
+            if self.catalog_confirm.is_some() {
+                return vec![Focus::CatalogDeleteCancel, Focus::CatalogDeleteConfirm];
+            }
+            let mut targets = vec![
+                Focus::Close,
+                Focus::CatalogNew,
+                Focus::CatalogName,
+                Focus::CatalogApply,
+            ];
+            if self.catalog_selection.is_some() {
+                targets.extend([Focus::CatalogDelete, Focus::CatalogEarlier]);
+            }
+            targets.extend(
+                self.catalog_entries()
+                    .into_iter()
+                    .map(|(entry, _, _)| Focus::CatalogSelect(entry)),
+            );
+            return targets;
+        }
         if self.nav.dialog.is_some() {
             return vec![Focus::Close];
         }
@@ -482,6 +533,8 @@ impl Shell {
                     Focus::CreateLibrary,
                     Focus::OpenLibrary,
                     Focus::Reduce,
+                    Focus::ManageTags,
+                    Focus::ManageTabs,
                     Focus::Save,
                 ],
                 _ if self.editing => {
@@ -670,6 +723,7 @@ impl Shell {
             reveal,
             native,
             iced::widget::operation::focus(match self.focus {
+                Some(Focus::CatalogName) => "catalog-name",
                 Some(Focus::LinkSearch) => "link-search",
                 Some(Focus::Search) => "search",
                 Some(Focus::FilterFrom) => "filter-from",
@@ -686,6 +740,15 @@ impl Shell {
         let message = match self.focus.clone() {
             Some(Focus::Home) => Message::Navigate(Intent::Page(Page::Home)),
             Some(Focus::List) => Message::Navigate(Intent::Page(Page::List)),
+            Some(Focus::ManageTags) => Message::ManageCatalog(true),
+            Some(Focus::ManageTabs) => Message::ManageCatalog(false),
+            Some(Focus::CatalogNew) => Message::CatalogSelect(None),
+            Some(Focus::CatalogSelect(entry)) => Message::CatalogSelect(Some(entry)),
+            Some(Focus::CatalogApply) => Message::CatalogApply,
+            Some(Focus::CatalogEarlier) => Message::CatalogEarlier,
+            Some(Focus::CatalogDelete) => Message::CatalogDelete,
+            Some(Focus::CatalogDeleteConfirm) => Message::CatalogDeleteConfirm,
+            Some(Focus::CatalogDeleteCancel) => Message::CatalogDeleteCancel,
             Some(Focus::Settings) => Message::Navigate(Intent::Open(Overlay::Settings)),
             Some(Focus::New) => Message::Navigate(Intent::Open(Overlay::NewCard)),
             Some(Focus::Card(id)) => Message::Navigate(Intent::Open(Overlay::Card(id))),
@@ -1730,6 +1793,123 @@ impl Shell {
                     self.hover = None;
                 }
             }
+            Message::ManageCatalog(tags) => {
+                if self.nav.overlay == Some(Overlay::Settings)
+                    && !self.nav.saving
+                    && matches!(self.loader.state, LoadState::Ready(_))
+                {
+                    self.catalog_tags = tags;
+                    self.catalog_name.clear();
+                    self.catalog_selection = None;
+                    self.catalog_confirm = None;
+                    self.catalog_error.clear();
+                    self.nav.dialog = Some(Dialog::Catalog);
+                }
+            }
+            Message::CatalogName(value) => {
+                if self.nav.dialog == Some(Dialog::Catalog) && !self.nav.saving {
+                    self.catalog_name = value;
+                    self.focus = Some(Focus::CatalogName);
+                }
+            }
+            Message::CatalogSelect(entry) => {
+                if self.nav.dialog == Some(Dialog::Catalog) && !self.nav.saving {
+                    self.catalog_selection = entry;
+                    self.catalog_name = self
+                        .catalog_entries()
+                        .into_iter()
+                        .find(|(id, _, _)| Some(*id) == entry)
+                        .map(|(_, name, _)| name.to_owned())
+                        .unwrap_or_default();
+                    self.catalog_error.clear();
+                }
+            }
+            Message::CatalogApply => {
+                task = self.catalog_command(super::organization::Command::Name {
+                    entry: self.catalog_selection,
+                    tags: self.catalog_tags,
+                    name: self.catalog_name.clone(),
+                });
+            }
+            Message::CatalogEarlier => {
+                if let Some(CatalogEntry::Tab(id)) = self.catalog_selection {
+                    task = self.catalog_command(super::organization::Command::Earlier(id));
+                }
+            }
+            Message::CatalogDelete => {
+                if !self.nav.saving
+                    && self.nav.dialog == Some(Dialog::Catalog)
+                    && let Some(entry) = self.catalog_selection
+                    && let LoadState::Ready(session) = &self.loader.state
+                {
+                    let library = session.library.clone();
+                    self.nav.saving = true;
+                    task = super::worker::run(
+                        move || {
+                            let library = library
+                                .lock()
+                                .map_err(|_| "Библиотека недоступна".to_string())?;
+                            super::organization::affected_count(&library, entry)
+                                .map(|count| (entry, count))
+                        },
+                        Message::CatalogDeletePreview,
+                    );
+                }
+            }
+            Message::CatalogDeletePreview(result) => {
+                self.nav.saving = false;
+                match result {
+                    Ok(preview) => self.catalog_confirm = Some(preview),
+                    Err(error) => self.catalog_error = error,
+                }
+            }
+            Message::CatalogDeleteCancel => {
+                if !self.nav.saving {
+                    self.catalog_confirm = None;
+                }
+            }
+            Message::CatalogDeleteConfirm => {
+                if let Some((entry, _)) = self.catalog_confirm {
+                    task = self.catalog_command(super::organization::Command::Delete(entry));
+                }
+            }
+            Message::CatalogUpdated(result) => {
+                self.nav.saving = false;
+                match result {
+                    Ok(snapshot) => {
+                        self.tags = snapshot.catalog.tags.clone();
+                        self.tabs = snapshot.catalog.tabs.clone();
+                        self.cards = snapshot.cards;
+                        self.search_index = snapshot.search_index;
+                        if self
+                            .nav
+                            .list
+                            .tab
+                            .is_some_and(|id| !self.tabs.iter().any(|tab| tab.id == id))
+                        {
+                            self.nav.list.tab = None;
+                            self.tab = 0;
+                        }
+                        self.nav
+                            .list
+                            .filter
+                            .tags
+                            .retain(|id| self.tags.iter().any(|tag| tag.id == *id));
+                        if let LoadState::Ready(session) = &mut self.loader.state {
+                            session.tags = self.tags.clone();
+                            session.tabs = self.tabs.clone();
+                            session.cards = self.cards.clone();
+                            session.search_index = self.search_index.clone();
+                        }
+                        self.catalog_selection = None;
+                        self.catalog_name.clear();
+                        self.catalog_confirm = None;
+                        self.catalog_error = snapshot.warning.unwrap_or_default();
+                        task = self.load_covers();
+                    }
+                    Err(error) => self.catalog_error = error,
+                }
+            }
             Message::Filters => {
                 self.filters_open = !self.filters_open;
                 task = self.measure_positions(false);
@@ -2282,6 +2462,7 @@ impl Shell {
                 self.dialog_focus = self.focus.clone();
             }
             self.focus = match self.nav.dialog {
+                Some(Dialog::Catalog) => Some(Focus::CatalogName),
                 Some(Dialog::LinkPicker) => Some(Focus::LinkSearch),
                 Some(Dialog::ConfirmLeave) => Some(Focus::Cancel),
                 Some(_) => Some(Focus::Close),
@@ -2522,6 +2703,12 @@ impl Shell {
             Focus::MediaRemove(_) => Some(Icon::Discard),
             Focus::MediaCover(_) => Some(Icon::Cover),
             Focus::MediaEarlier(_) => Some(Icon::Earlier),
+            Focus::CatalogNew => Some(Icon::New),
+            Focus::CatalogApply => Some(Icon::Save),
+            Focus::CatalogEarlier => Some(Icon::Earlier),
+            Focus::CatalogDelete => Some(Icon::Discard),
+            Focus::ManageTags => Some(Icon::Tag),
+            Focus::ManageTabs => Some(Icon::Group),
             Focus::LinkPicker => Some(Icon::New),
             Focus::LinkRemove(_) => Some(Icon::Discard),
             Focus::Filters => Some(Icon::Settings),
@@ -2589,6 +2776,188 @@ impl Shell {
         } else {
             control.into()
         }
+    }
+    fn catalog_entries(&self) -> Vec<(CatalogEntry, &str, usize)> {
+        if self.catalog_tags {
+            self.tags
+                .iter()
+                .map(|tag| {
+                    (
+                        CatalogEntry::Tag(tag.id),
+                        tag.name.as_str(),
+                        self.cards
+                            .iter()
+                            .filter(|card| card.manifest.tags.contains(&tag.id))
+                            .count(),
+                    )
+                })
+                .collect()
+        } else {
+            self.tabs
+                .iter()
+                .map(|tab| {
+                    (
+                        CatalogEntry::Tab(tab.id),
+                        tab.name.as_str(),
+                        self.cards
+                            .iter()
+                            .filter(|card| card.manifest.tabs.contains(&tab.id))
+                            .count(),
+                    )
+                })
+                .collect()
+        }
+    }
+    fn catalog_command(&mut self, command: super::organization::Command) -> Task<Message> {
+        if self.nav.dialog != Some(Dialog::Catalog) || self.nav.saving {
+            return Task::none();
+        }
+        let LoadState::Ready(session) = &self.loader.state else {
+            return Task::none();
+        };
+        let library = session.library.clone();
+        self.nav.saving = true;
+        self.catalog_error.clear();
+        super::worker::run(
+            move || {
+                let mut library = library
+                    .lock()
+                    .map_err(|_| "Библиотека недоступна".to_string())?;
+                super::organization::apply(&mut library, command)
+            },
+            Message::CatalogUpdated,
+        )
+    }
+    fn catalog_dialog(&self) -> Element<'_, Message> {
+        let mut panel = column![
+            row![
+                text(if self.catalog_tags {
+                    "Теги"
+                } else {
+                    "Вкладки"
+                })
+                .size(22),
+                iced::widget::Space::new().width(Fill),
+                self.action("Закрыть", Focus::Close, Message::Dismiss, false)
+            ]
+            .align_y(iced::Alignment::Center)
+        ]
+        .spacing(16);
+        if let Some((_, count)) = self.catalog_confirm {
+            panel = panel.push(
+                text(format!(
+                    "Удалить {}?",
+                    if self.catalog_tags {
+                        "тег"
+                    } else {
+                        "вкладку"
+                    }
+                ))
+                .size(20),
+            );
+            panel = panel.push(text(format!("Назначение будет снято с {count} карточек, включая корзину. Карточки и их содержимое сохранятся.")));
+            panel = panel.push(
+                row![
+                    self.action(
+                        "Удалить",
+                        Focus::CatalogDeleteConfirm,
+                        Message::CatalogDeleteConfirm,
+                        true
+                    ),
+                    self.action(
+                        "Отмена",
+                        Focus::CatalogDeleteCancel,
+                        Message::CatalogDeleteCancel,
+                        false
+                    )
+                ]
+                .spacing(10),
+            );
+        } else {
+            let mut entries = column![].spacing(6);
+            for (entry, name, count) in self.catalog_entries() {
+                entries = entries.push(self.action(
+                    &format!("{name} · {count}"),
+                    Focus::CatalogSelect(entry),
+                    Message::CatalogSelect(Some(entry)),
+                    self.catalog_selection == Some(entry),
+                ));
+            }
+            panel = panel.push(scrollable(entries).height(Fill));
+            panel = panel.push(
+                row![
+                    self.action(
+                        "Новое название",
+                        Focus::CatalogNew,
+                        Message::CatalogSelect(None),
+                        false
+                    ),
+                    text_input("Название", &self.catalog_name)
+                        .id("catalog-name")
+                        .on_input_maybe(
+                            (!self.nav.saving)
+                                .then_some(Message::CatalogName as fn(String) -> Message)
+                        )
+                        .padding(12),
+                    self.action(
+                        if self.catalog_selection.is_some() {
+                            "Сохранить название"
+                        } else {
+                            "Создать"
+                        },
+                        Focus::CatalogApply,
+                        Message::CatalogApply,
+                        false
+                    ),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+            );
+            if self.catalog_selection.is_some() {
+                let mut actions = row![self.action(
+                    "Удалить из справочника",
+                    Focus::CatalogDelete,
+                    Message::CatalogDelete,
+                    false
+                )]
+                .spacing(10);
+                if !self.catalog_tags {
+                    actions = actions.push(self.action(
+                        "Переместить раньше",
+                        Focus::CatalogEarlier,
+                        Message::CatalogEarlier,
+                        false,
+                    ));
+                }
+                panel = panel.push(actions);
+            }
+            if let Some((_, name, count)) =
+                self.catalog_entries().into_iter().find(|(_, name, _)| {
+                    crate::domain::model::name_key(name)
+                        == crate::domain::model::name_key(&self.catalog_name)
+                })
+            {
+                panel = panel.push(
+                    text(format!("Уже есть: {name} · карточек в списке: {count}"))
+                        .size(12)
+                        .color(tokens::MUTED),
+                );
+            }
+        }
+        if !self.catalog_error.is_empty() {
+            panel = panel.push(text(&self.catalog_error).size(13).color(tokens::MUTED));
+        }
+        if self.nav.saving {
+            panel = panel.push(text("Обработка…").size(13));
+        }
+        self.backdrop(
+            container(panel)
+                .padding(24)
+                .width((self.size.width - 160.).min(560.))
+                .height((self.size.height * 0.65).min(520.))
+                .style(tokens::panel)
+                .into(),
+        )
     }
     fn catalog_controls(&self) -> Element<'_, Message> {
         use crate::domain::query::{Direction, SortBy, TagMatch};
@@ -2996,6 +3365,9 @@ impl Shell {
         if let Some(overlay) = self.nav.overlay {
             layers = layers.push(self.overlay(overlay));
         }
+        if self.nav.dialog == Some(Dialog::Catalog) {
+            layers = layers.push(self.catalog_dialog());
+        }
         if self.nav.dialog == Some(Dialog::LinkPicker) {
             layers = layers.push(self.link_picker());
         }
@@ -3115,6 +3487,27 @@ impl Shell {
                     ),
                 ]
                 .spacing(8),
+            );
+        }
+        if matches!(self.loader.state, LoadState::Ready(_)) {
+            library = library.push(
+                row![
+                    text("Теги и вкладки").size(14),
+                    self.action(
+                        "Управление тегами",
+                        Focus::ManageTags,
+                        Message::ManageCatalog(true),
+                        false
+                    ),
+                    self.action(
+                        "Управление вкладками",
+                        Focus::ManageTabs,
+                        Message::ManageCatalog(false),
+                        false
+                    )
+                ]
+                .spacing(10)
+                .align_y(iced::Alignment::Center),
             );
         }
         let toggle = iced::widget::toggler(self.reduce)
@@ -4255,5 +4648,40 @@ mod tests {
         assert_eq!(shell.nav.overlay, None);
         assert_eq!(shell.nav.list.filter.tags, vec![tag]);
         assert_eq!(shell.nav.list.tab, None);
+    }
+    #[test]
+    fn catalog_manager_requires_library_and_deleted_active_tab_returns_to_all() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = tempfile::tempdir().unwrap();
+        let session = Session::connect(settings.path(), root.path(), true, false).unwrap();
+        let tab = session.tabs[0].id;
+        let library = session.library.clone();
+        let mut shell = Shell::with_demo(false);
+        let _ = shell.update(Message::ManageCatalog(false));
+        assert_eq!(shell.nav.dialog, None);
+        shell.tabs = session.tabs.clone();
+        shell.loader.state = LoadState::Ready(session);
+        shell.nav.overlay = Some(Overlay::Settings);
+        shell.nav.list.tab = Some(tab);
+        let _ = shell.update(Message::ManageCatalog(false));
+        assert_eq!(shell.nav.dialog, Some(Dialog::Catalog));
+        let _ = shell.update(Message::CatalogSelect(Some(CatalogEntry::Tab(tab))));
+        assert_eq!(shell.catalog_name, shell.tabs[0].name);
+        let _ = shell.update(Message::CatalogDeletePreview(Ok((
+            CatalogEntry::Tab(tab),
+            0,
+        ))));
+        assert!(shell.catalog_confirm.is_some());
+        let _ = shell.update(Message::CatalogDeleteCancel);
+        assert!(shell.catalog_confirm.is_none());
+        let snapshot = super::super::organization::apply(
+            &mut library.lock().unwrap(),
+            super::super::organization::Command::Delete(CatalogEntry::Tab(tab)),
+        )
+        .unwrap();
+        let _ = shell.update(Message::CatalogUpdated(Ok(snapshot)));
+        assert_eq!(shell.nav.list.tab, None);
+        assert!(!shell.tabs.iter().any(|value| value.id == tab));
+        assert_eq!(shell.nav.overlay, Some(Overlay::Settings));
     }
 }

@@ -45,6 +45,12 @@ fn catalog_deletion_is_atomic_with_assignments_in_active_and_trash_cards() {
                 .join("card.json"),
         )
         .unwrap();
+        assert_eq!(
+            library
+                .catalog_assignment_count(CatalogEntry::Tag(tag.id))
+                .unwrap(),
+            3
+        );
         let base = library.catalog().clone();
         let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             library
@@ -112,4 +118,60 @@ fn catalog_deletion_is_atomic_with_assignments_in_active_and_trash_cards() {
         }
         assert!(library.catalog().deleted_tabs.contains(&tab));
     }
+}
+
+#[test]
+fn explicit_catalog_commands_normalize_reject_duplicates_and_keep_identity() {
+    use dreamlist::app::organization::{Command, apply};
+    let root = tempfile::tempdir().unwrap();
+    let mut library = Library::create(root.path()).unwrap();
+    let snapshot = apply(
+        &mut library,
+        Command::Name {
+            entry: None,
+            tags: true,
+            name: "  New   tag  ".into(),
+        },
+    )
+    .unwrap();
+    let tag = snapshot.catalog.tags[0].id;
+    assert_eq!(snapshot.catalog.tags[0].name, "New tag");
+    assert!(
+        apply(
+            &mut library,
+            Command::Name {
+                entry: None,
+                tags: true,
+                name: "new TAG".into()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        apply(
+            &mut library,
+            Command::Name {
+                entry: None,
+                tags: false,
+                name: " ".into()
+            }
+        )
+        .is_err()
+    );
+    let snapshot = apply(
+        &mut library,
+        Command::Name {
+            entry: Some(CatalogEntry::Tag(tag)),
+            tags: true,
+            name: "Renamed".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(snapshot.catalog.tags[0].id, tag);
+    let tab = snapshot.catalog.tabs[1].id;
+    let snapshot = apply(&mut library, Command::Earlier(tab)).unwrap();
+    assert_eq!(snapshot.catalog.tabs[0].id, tab);
+    drop(library);
+    let library = Library::open(root.path()).unwrap();
+    assert_eq!(library.catalog(), &snapshot.catalog);
 }
