@@ -244,6 +244,18 @@ impl RichTextView {
     pub fn editable(&self) -> bool {
         self.editable
     }
+    pub fn copy_selection_to_pasteboard(&self, pasteboard: &AnyObject) -> Result<(), String> {
+        // SAFETY: native selection export is read-only and uses an explicit pasteboard.
+        unsafe {
+            let types: *mut AnyObject = msg_send![&*self.editor, writablePasteboardTypes];
+            let written: bool =
+                msg_send![&*self.editor, writeSelectionToPasteboard: pasteboard, types: types];
+            if !written {
+                return Err("Не удалось скопировать выделение".into());
+            }
+        }
+        Ok(())
+    }
     /// Paste through the same sanitized path used by Cmd+V, without changing the general clipboard.
     pub fn paste_from_pasteboard(&mut self, pasteboard: &AnyObject) -> Result<(), String> {
         paste_into(&self.editor, pasteboard)
@@ -854,7 +866,27 @@ fn paste_into(editor: &AnyObject, pasteboard: &AnyObject) -> Result<(), String> 
         let sanitized: *mut AnyObject = msg_send![storage, copy];
         let sanitized = Retained::from_raw(sanitized).ok_or("Не удалось подготовить вставку")?;
         drop(temporary);
-        let _: () = msg_send![editor, insertText: &*sanitized, replacementRange: NSRange::new(usize::MAX, 0)];
+        let marked: bool = msg_send![editor, hasMarkedText];
+        let range: NSRange = if marked {
+            msg_send![editor, markedRange]
+        } else {
+            msg_send![editor, selectedRange]
+        };
+        let plain: *mut NSString = msg_send![&*sanitized, string];
+        let allowed: bool =
+            msg_send![editor, shouldChangeTextInRange: range, replacementString: plain];
+        if !allowed {
+            return Err("Вставка отклонена редактором".into());
+        }
+        let storage: *mut AnyObject = msg_send![editor, textStorage];
+        let _: () =
+            msg_send![storage, replaceCharactersInRange: range, withAttributedString: &*sanitized];
+        if marked {
+            let _: () = msg_send![editor, unmarkText];
+        }
+        let length: usize = msg_send![&*sanitized, length];
+        let _: () = msg_send![editor, setSelectedRange: NSRange::new(range.location + length, 0)];
+        let _: () = msg_send![editor, didChangeText];
         super::macos::native_edit_shortcuts(main, true);
     }
     Ok(())

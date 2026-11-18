@@ -309,6 +309,38 @@ fn main() {
             "Кириллица 🌙",
             "RTF fields must use plain fallback"
         );
+        let original_readonly = readonly.document().unwrap();
+        readonly.select_all();
+        assert!(
+            readonly.selection().length > 0,
+            "Read-only selection must be nonempty"
+        );
+        readonly.copy_selection_to_pasteboard(&*board).unwrap();
+        assert_eq!(readonly.document().unwrap(), original_readonly);
+        pasted.select_all();
+        pasted.paste_from_pasteboard(&*board).unwrap();
+        assert_eq!(
+            pasted.document().unwrap(),
+            original_readonly,
+            "Read-only rich copy must preserve heading and marks"
+        );
+        let paste_window: *mut AnyObject = msg_send![class!(NSWindow), alloc];
+        let paste_window: *mut AnyObject = msg_send![paste_window, initWithContentRect: NSRect::new(NSPoint::new(0., 0.), NSSize::new(600., 400.)), styleMask: 3usize, backing: 2usize, defer: false];
+        let parent: *mut AnyObject = msg_send![paste_window, contentView];
+        pasted.attach(&*parent);
+        pasted.select_all();
+        let before_paste = pasted.document().unwrap();
+        let _: isize = msg_send![board, clearContents];
+        let _: bool = msg_send![board, setString: &*plain, forType: &*plain_type];
+        pasted.paste_from_pasteboard(&*board).unwrap();
+        pasted.command(Command::Undo).unwrap();
+        assert_eq!(
+            pasted.document().unwrap(),
+            before_paste,
+            "Paste undo must restore prior rich content"
+        );
+        drop(pasted);
+        let _: () = msg_send![paste_window, release];
         let _: () = msg_send![board, releaseGlobally];
         let large = Document {
             version: 1,

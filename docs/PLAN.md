@@ -316,6 +316,8 @@ P05.10: проверен путь неверной даты в Shell с наст
 
 ### P06. Полноценный визуальный редактор
 
+P06.8: проверены rich copy из read-only и undo вставки в прикреплённом NSWindow. Обнаружена потеря H1 при стандартном insertText attributed string; вставка заменена на согласованную с shouldChangeTextInRange замену textStorage с исходными атрибутами, обновлением каретки и didChangeText. Нативная история восстанавливает прежний документ; копирование не изменяет read-only источник.
+
 P06.7: Cmd+V/Paste переопределены в наследнике NSTextView. Принимаются self-contained RTF или plain text; HTML/RTFD/URL не передаются импортёру, RTF с полями/объектами/графикой/бинарными ресурсами использует plain fallback. Вставка пересобирается через Document, удаляя ссылки, цвета, вложения и произвольные шрифты. Native-проверка использует отдельный NSPasteboard: mixed bold/italic, кириллица/emoji, read-only, HTML-only и RTF INCLUDEPICTURE fallback. Общий пользовательский clipboard не изменяется.
 
 P06.6: Backspace в начале пункта снимает list paragraph style без удаления текста; при активном marked text обработчик Enter/Backspace передаёт управление TextKit. Native-проверка проходит обновление композиции «に» → «日本 🌙» → commit без дублирования, а также Backspace для обоих видов списка. Программная IME-проверка не заменяет ручной выбор кандидата системным input method. Rich clipboard и визуальная приёмка маркеров ещё открыты.
