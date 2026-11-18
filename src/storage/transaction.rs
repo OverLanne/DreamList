@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
 };
 use uuid::Uuid;
@@ -29,6 +29,81 @@ struct Journal {
 pub struct WriteFile {
     pub path: String,
     pub bytes: Vec<u8>,
+}
+/// A prepared attachment is copied, never loaded into a batch-sized Vec.
+#[derive(Debug)]
+pub struct SourceFile {
+    pub path: String,
+    pub source: PathBuf,
+    pub expected_hash: String,
+}
+enum Content {
+    Bytes(Vec<u8>),
+    Source(PathBuf, String),
+}
+struct InputFile {
+    path: String,
+    content: Content,
+}
+fn inputs(files: Vec<WriteFile>, sources: Vec<SourceFile>) -> Vec<InputFile> {
+    files
+        .into_iter()
+        .map(|f| InputFile {
+            path: f.path,
+            content: Content::Bytes(f.bytes),
+        })
+        .chain(sources.into_iter().map(|f| InputFile {
+            path: f.path,
+            content: Content::Source(f.source, f.expected_hash),
+        }))
+        .collect()
+}
+fn hash_file(path: &Path) -> Result<String> {
+    let mut input = File::open(path)?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+fn optional_hash(path: &Path) -> Result<Option<String>> {
+    match hash_file(path) {
+        Ok(value) => Ok(Some(value)),
+        Err(e)
+            if e.downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+fn copy_new(source: &Path, target: &Path) -> Result<String> {
+    let mut input = File::open(source)?;
+    if !input.metadata()?.is_file() {
+        return Err(invalid("Источник транзакции не является файлом"));
+    }
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        output.write_all(&buffer[..count])?;
+        digest.update(&buffer[..count]);
+    }
+    output.sync_all()?;
+    Ok(format!("{:x}", digest.finalize()))
 }
 pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -85,7 +160,8 @@ fn ensure_parent(root: &Path, path: &Path) -> Result<()> {
 fn replace(
     root: &Path,
     relative: &str,
-    bytes: &[u8],
+    source: &Path,
+    expected_hash: &str,
     temporary: &Path,
     stage: &str,
     hook: &mut impl FnMut(&str),
@@ -99,7 +175,9 @@ fn replace(
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    write_new(temporary, bytes)?;
+    if copy_new(source, temporary)? != expected_hash {
+        return Err(invalid("Данные журнала изменились перед публикацией"));
+    }
     sync_dir(temporary.parent().unwrap())?;
     hook(&format!("{stage}.ready"));
     fs::rename(temporary, &target)?;
@@ -108,13 +186,6 @@ fn replace(
     sync_dir(temporary.parent().unwrap())
 }
 
-fn optional_read(path: &Path) -> Result<Option<Vec<u8>>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
 fn validate_destination(path: &str) -> Result<()> {
     if [
         "library.json",
@@ -167,7 +238,16 @@ pub fn commit_checked(
     expected: &std::collections::HashMap<String, Option<String>>,
     hook: impl FnMut(&str),
 ) -> Result<CommitOutcome> {
-    commit_inner(root, files, expected, None, hook)
+    commit_with_sources(root, files, vec![], expected, hook)
+}
+pub fn commit_with_sources(
+    root: &Path,
+    files: Vec<WriteFile>,
+    sources: Vec<SourceFile>,
+    expected: &std::collections::HashMap<String, Option<String>>,
+    hook: impl FnMut(&str),
+) -> Result<CommitOutcome> {
+    commit_inner(root, inputs(files, sources), expected, None, hook)
 }
 pub fn commit_new_card(
     root: &Path,
@@ -176,6 +256,17 @@ pub fn commit_new_card(
     expected: &std::collections::HashMap<String, Option<String>>,
     hook: impl FnMut(&str),
 ) -> Result<CommitOutcome> {
+    commit_new_card_with_sources(root, card, files, vec![], expected, hook)
+}
+pub fn commit_new_card_with_sources(
+    root: &Path,
+    card: &str,
+    files: Vec<WriteFile>,
+    sources: Vec<SourceFile>,
+    expected: &std::collections::HashMap<String, Option<String>>,
+    hook: impl FnMut(&str),
+) -> Result<CommitOutcome> {
+    let files = inputs(files, sources);
     let id = Uuid::parse_str(card)?;
     if id.is_nil() || id.to_string() != card || checked_path(root, card)?.exists() {
         return Err(invalid("Папка карточки уже существует или ID некорректен"));
@@ -197,7 +288,7 @@ pub fn commit_new_card(
 }
 fn commit_inner(
     root: &Path,
-    files: Vec<WriteFile>,
+    files: Vec<InputFile>,
     expected: &std::collections::HashMap<String, Option<String>>,
     new_card: Option<String>,
     mut hook: impl FnMut(&str),
@@ -230,20 +321,35 @@ fn commit_inner(
             return Err(invalid("Повторяющийся файл транзакции"));
         }
         let target = checked_path(root, &file.path)?;
-        let old = optional_read(&target)?;
+        let old = optional_hash(&target)?;
         if let Some(fingerprint) = expected.get(&file.path)
-            && old.as_ref().map(|bytes| hash(bytes)) != *fingerprint
+            && old != *fingerprint
         {
             return Err(invalid("Файл изменился после загрузки карточки"));
         }
-        if let Some(bytes) = &old {
-            write_new(&folder.join(format!("old-{index}")), bytes)?;
+        if let Some(expected) = &old
+            && copy_new(&target, &folder.join(format!("old-{index}")))? != *expected
+        {
+            return Err(invalid("Файл изменён во время резервирования"));
         }
-        write_new(&folder.join(format!("new-{index}")), &file.bytes)?;
+        let new_path = folder.join(format!("new-{index}"));
+        let new_hash = match file.content {
+            Content::Bytes(bytes) => {
+                write_new(&new_path, &bytes)?;
+                hash(&bytes)
+            }
+            Content::Source(source, expected) => {
+                let actual = copy_new(&source, &new_path)?;
+                if actual != expected {
+                    return Err(invalid("Подготовленное вложение изменилось"));
+                }
+                actual
+            }
+        };
         journal.entries.push(Entry {
             path: file.path,
-            old_hash: old.as_ref().map(|bytes| hash(bytes)),
-            new_hash: hash(&file.bytes),
+            old_hash: old,
+            new_hash,
         });
         hook(&format!("prepare.{index}"));
     }
@@ -257,7 +363,9 @@ fn commit_inner(
                 }
                 let target = bundle.join(relative);
                 ensure_parent(&bundle, &target)?;
-                write_new(&target, &fs::read(folder.join(format!("new-{index}")))?)?;
+                if copy_new(&folder.join(format!("new-{index}")), &target)? != entry.new_hash {
+                    return Err(invalid("Вложение изменилось при подготовке папки"));
+                }
                 sync_dir(target.parent().unwrap())?;
                 hook(&format!("bundle.{index}"));
             }
@@ -290,15 +398,16 @@ fn commit_inner(
         }
         // Detect external writes since the backup was taken, before replacing.
         let target = checked_path(root, &entry.path)?;
-        let current = optional_read(&target)?;
-        if current.as_ref().map(|v| hash(v)) != entry.old_hash {
+        let current = optional_hash(&target)?;
+        if current != entry.old_hash {
             return Err(invalid("Внешнее изменение во время сохранения"));
         }
-        let bytes = fs::read(folder.join(format!("new-{index}")))?;
+        let source = folder.join(format!("new-{index}"));
         replace(
             root,
             &entry.path,
-            &bytes,
+            &source,
+            &entry.new_hash,
             &folder.join(format!("apply-{index}")),
             &format!("apply.{index}"),
             &mut hook,
@@ -306,8 +415,8 @@ fn commit_inner(
         hook(&format!("apply.{index}"));
     }
     for entry in &journal.entries {
-        let current = optional_read(&checked_path(root, &entry.path)?)?;
-        if current.as_ref().map(|bytes| hash(bytes)).as_deref() != Some(&entry.new_hash) {
+        let current = optional_hash(&checked_path(root, &entry.path)?)?;
+        if current.as_deref() != Some(&entry.new_hash) {
             return Err(invalid("Файл изменён перед фиксацией транзакции"));
         }
     }
@@ -393,8 +502,7 @@ pub fn recover(root: &Path, mut hook: impl FnMut(&str)) -> Result<usize> {
                 return Err(invalid("Дубли в журнале"));
             }
             let target = checked_path(root, &entry.path)?;
-            let current = optional_read(&target)?;
-            let current_hash = current.as_ref().map(|v| hash(v));
+            let current_hash = optional_hash(&target)?;
             if committed {
                 if current_hash.as_deref() != Some(&entry.new_hash) {
                     return Err(invalid("Зафиксированный файл изменён или утрачен"));
@@ -408,11 +516,10 @@ pub fn recover(root: &Path, mut hook: impl FnMut(&str)) -> Result<usize> {
                 let old = if let Some(expected) = &entry.old_hash {
                     let path =
                         checked_path(root, &format!(".dreamlist/staging/{name}/old-{index}"))?;
-                    let bytes = fs::read(path)?;
-                    if hash(&bytes) != *expected {
+                    if hash_file(&path)? != *expected {
                         return Err(invalid("Повреждена резервная копия"));
                     }
-                    Some(bytes)
+                    Some((path, expected.clone()))
                 } else {
                     None
                 };
@@ -421,11 +528,12 @@ pub fn recover(root: &Path, mut hook: impl FnMut(&str)) -> Result<usize> {
         }
         if !committed {
             for (index, (relative, old)) in rollback.into_iter().enumerate() {
-                if let Some(bytes) = old {
+                if let Some((source, expected_hash)) = old {
                     replace(
                         root,
                         relative,
-                        &bytes,
+                        &source,
+                        &expected_hash,
                         &folder.join(format!("rollback-{index}")),
                         &format!("recover.{index}"),
                         &mut hook,
