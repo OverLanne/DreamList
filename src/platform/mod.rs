@@ -6,3 +6,6 @@ pub mod editor_host;
 pub mod macos;
 #[cfg(target_os = "macos")]
 pub mod rich_text;
+
+#[cfg(target_os = "macos")]
+pub mod media_probe;

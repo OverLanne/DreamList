@@ -9,3 +9,5 @@ pub mod session;
 pub mod worker;
 
 pub mod import_staging;
+
+pub mod media_decode;

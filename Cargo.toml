@@ -8,6 +8,7 @@ rust-version = "1.96"
 chrono = { version = "=0.4.45", features = ["serde"] }
 iced = { version = "=0.14.0", features = ["advanced", "image-without-codecs", "svg"] }
 raw-window-handle = "0.6.2"
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 rusqlite = { version = "=0.43.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
