@@ -398,6 +398,13 @@ impl RichTextView {
                     let _: () = msg_send![editor, didChangeText];
                 }
                 Command::Bullet | Command::Numbered => {
+                    let value: *mut NSString = msg_send![editor, string];
+                    let length: usize = msg_send![value, length];
+                    if length == 0 {
+                        return Err(
+                            "Сначала введите текст пункта, затем выберите вид списка".into()
+                        );
+                    }
                     let list: *mut AnyObject = msg_send![class!(NSTextList), alloc];
                     let marker = NSString::from_str(if matches!(command, Command::Bullet) {
                         "{disc}"
@@ -409,6 +416,8 @@ impl RichTextView {
                     let array: *mut AnyObject = msg_send![class!(NSArray),arrayWithObject:list];
                     let style: *mut AnyObject = msg_send![class!(NSMutableParagraphStyle), new];
                     let _: () = msg_send![style,setTextLists:array];
+                    let _: () = msg_send![style, setHeadIndent: 28.0f64];
+                    let _: () = msg_send![style, setFirstLineHeadIndent: 28.0f64];
                     let selected: NSRange = msg_send![editor, selectedRange];
                     let value: *mut NSString = msg_send![editor, string];
                     let range: NSRange = msg_send![value,paragraphRangeForRange:selected];
@@ -422,6 +431,11 @@ impl RichTextView {
                     let key = NSString::from_str("NSParagraphStyle");
                     let _: () = msg_send![storage,addAttribute:&*key, value:style, range:range];
                     let _: () = msg_send![editor, didChangeText];
+                    let typing: *mut AnyObject = msg_send![editor, typingAttributes];
+                    let mutable: *mut AnyObject = msg_send![typing, mutableCopy];
+                    let _: () = msg_send![mutable, setObject: style, forKey: &*key];
+                    let _: () = msg_send![editor, setTypingAttributes: mutable];
+                    let _: () = msg_send![mutable, release];
                     let _: () = msg_send![editor,setNeedsDisplay:true];
                     let _: () = msg_send![style, release];
                     let _: () = msg_send![list, release];
@@ -447,6 +461,7 @@ impl RichTextView {
             let _: () =
                 msg_send![storage,setAttributes:empty_attributes,range:NSRange::new(0,total)];
             let count = document.blocks.len();
+            let mut active_list: Option<(Kind, Retained<AnyObject>)> = None;
             for (block_index, block) in document.blocks.into_iter().enumerate() {
                 let start = offset;
                 let size = match block.kind {
@@ -483,17 +498,29 @@ impl RichTextView {
                     offset += length;
                 }
                 if matches!(block.kind, Kind::Bullet | Kind::Numbered) {
-                    let list: *mut AnyObject = msg_send![class!(NSTextList), alloc];
-                    let marker = NSString::from_str(if block.kind == Kind::Bullet {
-                        "{disc}"
-                    } else {
-                        "{decimal}."
-                    });
-                    let list: *mut AnyObject =
-                        msg_send![list,initWithMarkerFormat:&*marker, options:0usize];
+                    if active_list
+                        .as_ref()
+                        .is_none_or(|(kind, _)| *kind != block.kind)
+                    {
+                        let list: *mut AnyObject = msg_send![class!(NSTextList), alloc];
+                        let marker = NSString::from_str(if block.kind == Kind::Bullet {
+                            "{disc}"
+                        } else {
+                            "{decimal}."
+                        });
+                        let list: *mut AnyObject =
+                            msg_send![list, initWithMarkerFormat: &*marker, options: 0usize];
+                        active_list = Some((
+                            block.kind,
+                            Retained::from_raw(list).ok_or("Не удалось создать список")?,
+                        ));
+                    }
+                    let list = &*active_list.as_ref().expect("list initialized").1;
                     let array: *mut AnyObject = msg_send![class!(NSArray),arrayWithObject:list];
                     let style: *mut AnyObject = msg_send![class!(NSMutableParagraphStyle), new];
                     let _: () = msg_send![style,setTextLists:array];
+                    let _: () = msg_send![style, setHeadIndent: 28.0f64];
+                    let _: () = msg_send![style, setFirstLineHeadIndent: 28.0f64];
                     let _: () = msg_send![storage,addAttribute:&*paragraph_key, value:style, range:NSRange::new(start,attributed_length)];
                     if block_index + 1 == count {
                         let typing: *mut AnyObject = msg_send![editor, typingAttributes];
@@ -503,7 +530,8 @@ impl RichTextView {
                         let _: () = msg_send![mutable, release];
                     }
                     let _: () = msg_send![style, release];
-                    let _: () = msg_send![list, release];
+                } else {
+                    active_list = None;
                 }
                 offset += 1;
             }

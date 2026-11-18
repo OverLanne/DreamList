@@ -185,6 +185,25 @@ fn main() {
         );
         drop(mixed_view);
         let _: () = msg_send![window, release];
+        for command in [Command::Bullet, Command::Numbered] {
+            let mut list_view = RichTextView::new(
+                main,
+                NSRect::new(NSPoint::new(0., 0.), NSSize::new(600., 400.)),
+                &Document::default(),
+                true,
+            )
+            .unwrap();
+            list_view.insert_plain_text("Первый 🌙").unwrap();
+            list_view.select_all();
+            list_view.command(command).unwrap();
+            match &list_view.document().unwrap().blocks[0] {
+                Block::List { ordered, items } => {
+                    assert_eq!(*ordered, matches!(command, Command::Numbered));
+                    assert_eq!(items[0][0].text, "Первый 🌙");
+                }
+                other => panic!("Expected list after typing: {other:?}"),
+            }
+        }
         let large = Document {
             version: 1,
             blocks: (0..1000)

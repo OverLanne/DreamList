@@ -21,6 +21,8 @@ pub enum Icon {
     Motion,
     Discard,
     Clear,
+    Bullet,
+    Numbered,
 }
 impl Icon {
     pub fn view(self) -> svg::Svg<'static> {
@@ -46,6 +48,12 @@ impl Icon {
             Self::Bold => r#"<path d="M6 3h7a4.5 4.5 0 0 1 0 9H6Zm0 9h8a4.5 4.5 0 0 1 0 9H6Z"/>"#,
             Self::Italic => r#"<path d="M10 3h10M4 21h10M15 3 9 21"/>"#,
             Self::Motion => r#"<path d="M4 8h8M2 12h8M4 16h8M15 5l6 7-6 7"/>"#,
+            Self::Bullet => {
+                r#"<path d="M9 6h12M9 12h12M9 18h12"/><circle cx="3" cy="6" r="1"/><circle cx="3" cy="12" r="1"/><circle cx="3" cy="18" r="1"/>"#
+            }
+            Self::Numbered => {
+                r#"<path d="M10 6h11M10 12h11M10 18h11M3 3h1v6M2 13c0-3 4-3 4 0 0 2-4 3-4 6h4"/>"#
+            }
             Self::Clear => r#"<path d="m3 14 10-11 8 8-10 10H9ZM7 10l8 8M11 21h10"/>"#,
             Self::Discard => r#"<path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/>"#,
         };

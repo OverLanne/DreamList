@@ -338,7 +338,7 @@ impl Shell {
                 ],
                 _ if self.editing => {
                     let mut targets = vec![Focus::Close, Focus::Title, Focus::Description];
-                    targets.extend((0..6).map(Focus::Format));
+                    targets.extend((0..8).map(Focus::Format));
                     if self.size.width < 1180. {
                         targets.push(Focus::Details);
                     }
@@ -883,6 +883,8 @@ impl Shell {
                     3 => Command::Bold,
                     4 => Command::Italic,
                     5 => Command::Clear,
+                    6 => Command::Bullet,
+                    7 => Command::Numbered,
                     _ => return Task::none(),
                 };
                 let generation = self.native_generation;
@@ -1511,6 +1513,8 @@ impl Shell {
                 Icon::Bold,
                 Icon::Italic,
                 Icon::Clear,
+                Icon::Bullet,
+                Icon::Numbered,
             ]
             .get(index)
             .copied(),
@@ -1979,6 +1983,8 @@ impl Shell {
                 "Жирный",
                 "Курсив",
                 "Очистить стили абзаца",
+                "Маркированный список",
+                "Нумерованный список",
             ]
             .into_iter()
             .enumerate()
