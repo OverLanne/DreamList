@@ -154,7 +154,7 @@ impl RichTextView {
             let scroll: *mut AnyObject = msg_send![scroll, initWithFrame: frame];
             let scroll =
                 Retained::from_raw(scroll).ok_or("Не удалось создать прокрутку редактора")?;
-            let editor: *mut AnyObject = msg_send![class!(NSTextView), alloc];
+            let editor: *mut AnyObject = msg_send![clipboard_editor_class(), alloc];
             let editor: *mut AnyObject = msg_send![editor, initUsingTextLayoutManager: true];
             let editor = Retained::from_raw(editor).ok_or("Не удалось создать редактор")?;
             let _: () = msg_send![&*editor, setFrame: NSRect::new(Default::default(), frame.size)];
@@ -202,9 +202,9 @@ impl RichTextView {
             let parent: *mut AnyObject = msg_send![&*self.scroll, superview];
             if !window.is_null() && !parent.is_null() {
                 let _: bool = msg_send![window, makeFirstResponder: parent];
+                super::macos::native_edit_shortcuts(self._main, false);
             }
         }
-        super::macos::native_edit_shortcuts(self._main, false);
     }
     pub fn attach(&self, parent: &AnyObject) {
         // SAFETY: self carries a non-Send main-thread marker; parent is a live borrowed NSView.
@@ -243,6 +243,10 @@ impl RichTextView {
     }
     pub fn editable(&self) -> bool {
         self.editable
+    }
+    /// Paste through the same sanitized path used by Cmd+V, without changing the general clipboard.
+    pub fn paste_from_pasteboard(&mut self, pasteboard: &AnyObject) -> Result<(), String> {
+        paste_into(&self.editor, pasteboard)
     }
     /// UTF-16 selection used by TextKit, including the caret for an empty range.
     pub fn selection(&self) -> NSRange {
@@ -761,4 +765,127 @@ impl Drop for RichTextView {
             let _: () = msg_send![&*self.scroll, removeFromSuperview];
         }
     }
+}
+
+/// Restrict rich paste to self-contained RTF and plain text. HTML/RTFD/file URLs
+/// never enter an AppKit importer, so external resources cannot be requested.
+fn paste_into(editor: &AnyObject, pasteboard: &AnyObject) -> Result<(), String> {
+    use crate::domain::rich_text::Block;
+    let main = MainThreadMarker::new().ok_or("Вставка требует главный поток")?;
+    // SAFETY: both objects are borrowed main-thread AppKit instances.
+    unsafe {
+        let editable: bool = msg_send![editor, isEditable];
+        if !editable {
+            return Err("Карточка открыта для просмотра".into());
+        }
+        let rtf_type = NSString::from_str("public.rtf");
+        let data: *mut AnyObject = msg_send![pasteboard, dataForType: &*rtf_type];
+        let self_contained = if data.is_null() {
+            false
+        } else {
+            let length: usize = msg_send![data, length];
+            let bytes: *const std::ffi::c_void = msg_send![data, bytes];
+            // NSData owns this contiguous immutable byte range for the duration of the call.
+            let bytes = if length == 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(bytes.cast::<u8>(), length)
+            };
+            ![
+                b"\\field".as_slice(),
+                b"\\object",
+                b"\\objdata",
+                b"\\file",
+                b"\\pict",
+                b"\\NeXTGraphic",
+                b"\\html",
+                b"\\fromhtml",
+                b"\\bin",
+            ]
+            .iter()
+            .any(|word| {
+                bytes
+                    .windows(word.len())
+                    .any(|part| part.eq_ignore_ascii_case(word))
+            })
+        };
+        let decoded = if !self_contained {
+            None
+        } else {
+            let value: *mut AnyObject = msg_send![class!(NSAttributedString), alloc];
+            let value: *mut AnyObject = msg_send![value, initWithRTF: data, documentAttributes: std::ptr::null_mut::<*mut AnyObject>()];
+            Retained::from_raw(value)
+        };
+        let mut temporary = RichTextView::new(
+            main,
+            NSRect::new(Default::default(), NSSize::new(400., 300.)),
+            &Document::default(),
+            true,
+        )?;
+        let mut document = if let Some(decoded) = decoded {
+            let storage: *mut AnyObject = msg_send![&*temporary.editor, textStorage];
+            let _: () = msg_send![storage, setAttributedString: &*decoded];
+            temporary.document()?
+        } else {
+            let plain_type = NSString::from_str("public.utf8-plain-text");
+            let plain: *mut NSString = msg_send![pasteboard, stringForType: &*plain_type];
+            if plain.is_null() {
+                return Ok(());
+            }
+            Document::from_plain(&(*plain).to_string())
+        };
+        // Attachment placeholder characters are not description content.
+        for block in &mut document.blocks {
+            let paragraphs: Vec<_> = match block {
+                Block::Paragraph { spans } | Block::Heading { spans, .. } => vec![spans],
+                Block::List { items, .. } => items.iter_mut().collect(),
+            };
+            for spans in paragraphs {
+                for span in spans {
+                    span.text = span.text.replace('\u{fffc}', "");
+                }
+            }
+        }
+        document.validate()?;
+        // Rebuild from the allowlisted Rust model; links, colors, attachments,
+        // tables and arbitrary font families are never inserted into the target.
+        temporary.load(&document)?;
+        let storage: *mut AnyObject = msg_send![&*temporary.editor, textStorage];
+        let sanitized: *mut AnyObject = msg_send![storage, copy];
+        let sanitized = Retained::from_raw(sanitized).ok_or("Не удалось подготовить вставку")?;
+        drop(temporary);
+        let _: () = msg_send![editor, insertText: &*sanitized, replacementRange: NSRange::new(usize::MAX, 0)];
+        super::macos::native_edit_shortcuts(main, true);
+    }
+    Ok(())
+}
+fn clipboard_editor_class() -> &'static objc2::runtime::AnyClass {
+    use objc2::runtime::{AnyClass, ClassBuilder, Sel};
+    use std::sync::OnceLock;
+    unsafe extern "C" fn paste(editor: *mut AnyObject, _selector: Sel, _sender: *mut AnyObject) {
+        // Never unwind through AppKit's Objective-C dispatch boundary.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            let board: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
+            if !board.is_null() {
+                let _ = paste_into(&*editor, &*board);
+            }
+        }));
+    }
+    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+    CLASS.get_or_init(|| {
+        let mut builder = ClassBuilder::new(c"DreamListClipboardTextView", class!(NSTextView))
+            .expect("unique editor class");
+        // SAFETY: these overrides match NSTextView action method signatures.
+        unsafe {
+            builder.add_method(
+                sel!(paste:),
+                paste as unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
+            );
+            builder.add_method(
+                sel!(pasteAsRichText:),
+                paste as unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
+            );
+        }
+        builder.register()
+    })
 }

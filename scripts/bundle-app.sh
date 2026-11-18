@@ -2,6 +2,11 @@
 # Local development bundle; --demo uses isolated in-memory fixtures.
 set -eu
 case "${1:-}" in
+  --editor-preview)
+    app_name=DreamListEditorPreview; app_id=local.dreamlist.editorpreview; app_executable=rich_text_preview
+    cargo build --locked --example rich_text_preview
+    app_binary=target/debug/examples/rich_text_preview
+    ;;
   --demo)
     app_name=DreamListDemo; app_id=local.dreamlist.demo; app_executable=shell
     cargo build --locked --example shell
@@ -17,7 +22,7 @@ case "${1:-}" in
     cargo build --locked
     app_binary=target/debug/dreamlist
     ;;
-  *) echo 'Usage: scripts/bundle-app.sh [--demo|--library-test]' >&2; exit 2 ;;
+  *) echo 'Usage: scripts/bundle-app.sh [--demo|--library-test|--editor-preview]' >&2; exit 2 ;;
 esac
 app_bundle="target/$app_name.app"
 mkdir -p "$app_bundle/Contents/MacOS"

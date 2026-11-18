@@ -244,6 +244,72 @@ fn main() {
         composing.insert_plain_text("日本 🌙").unwrap();
         assert!(!composing.has_composition());
         assert_eq!(composing.document().unwrap().plain(), "日本 🌙");
+        let board: *mut AnyObject = msg_send![class!(NSPasteboard), pasteboardWithUniqueName];
+        let _: isize = msg_send![board, clearContents];
+        let rtf = objc2_foundation::NSString::from_str(
+            r"{\rtf1\ansi Plain {\b bold} {\i italic}\par Second}",
+        );
+        let data: *mut AnyObject = msg_send![&*rtf, dataUsingEncoding: 4usize];
+        let rtf_type = objc2_foundation::NSString::from_str("public.rtf");
+        let _: bool = msg_send![board, setData: data, forType: &*rtf_type];
+        let mut pasted = RichTextView::new(
+            main,
+            NSRect::new(NSPoint::new(0., 0.), NSSize::new(600., 400.)),
+            &Document::default(),
+            true,
+        )
+        .unwrap();
+        pasted.paste_from_pasteboard(&*board).unwrap();
+        let imported = pasted.document().unwrap();
+        assert_eq!(imported.plain(), "Plain bold italic\nSecond");
+        match &imported.blocks[0] {
+            Block::Paragraph { spans } => {
+                assert!(
+                    spans
+                        .iter()
+                        .any(|s| s.text.contains("bold") && s.marks.bold)
+                );
+                assert!(
+                    spans
+                        .iter()
+                        .any(|s| s.text.contains("italic") && s.marks.italic)
+                );
+            }
+            other => panic!("Unexpected paste: {other:?}"),
+        }
+        assert!(readonly.paste_from_pasteboard(&*board).is_err());
+        let _: isize = msg_send![board, clearContents];
+        let html =
+            objc2_foundation::NSString::from_str("<img src='https://example.invalid/never-fetch'>");
+        let html_type = objc2_foundation::NSString::from_str("public.html");
+        let _: bool = msg_send![board, setString: &*html, forType: &*html_type];
+        pasted.paste_from_pasteboard(&*board).unwrap();
+        assert_eq!(
+            pasted.document().unwrap(),
+            imported,
+            "HTML-only clipboard must not enter an importer"
+        );
+        let plain = objc2_foundation::NSString::from_str("Кириллица 🌙");
+        let plain_type = objc2_foundation::NSString::from_str("public.utf8-plain-text");
+        let _: bool = msg_send![board, setString: &*plain, forType: &*plain_type];
+        pasted.select_all();
+        pasted.paste_from_pasteboard(&*board).unwrap();
+        assert_eq!(pasted.document().unwrap().plain(), "Кириллица 🌙");
+        let _: isize = msg_send![board, clearContents];
+        let blocked = objc2_foundation::NSString::from_str(
+            r"{\rtf1{\field{\*\fldinst INCLUDEPICTURE https://example.invalid/never-fetch}}}",
+        );
+        let data: *mut AnyObject = msg_send![&*blocked, dataUsingEncoding: 4usize];
+        let _: bool = msg_send![board, setData: data, forType: &*rtf_type];
+        let _: bool = msg_send![board, setString: &*plain, forType: &*plain_type];
+        pasted.select_all();
+        pasted.paste_from_pasteboard(&*board).unwrap();
+        assert_eq!(
+            pasted.document().unwrap().plain(),
+            "Кириллица 🌙",
+            "RTF fields must use plain fallback"
+        );
+        let _: () = msg_send![board, releaseGlobally];
         let large = Document {
             version: 1,
             blocks: (0..1000)
