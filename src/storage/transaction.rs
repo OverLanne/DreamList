@@ -442,7 +442,60 @@ fn commit_inner(
     }
     Ok(CommitOutcome { cleanup_pending })
 }
+fn validate_staging_cleanup(folder: &Path) -> Result<()> {
+    for item in fs::read_dir(folder)? {
+        let item = item?;
+        let name = item
+            .file_name()
+            .into_string()
+            .map_err(|_| invalid("Неизвестное имя в staging; файлы сохранены"))?;
+        if name == "card" && item.file_type()?.is_dir() {
+            fn check_bundle(path: &Path, relative: &str) -> Result<()> {
+                for item in fs::read_dir(path)? {
+                    let item = item?;
+                    let name = item
+                        .file_name()
+                        .into_string()
+                        .map_err(|_| invalid("Неизвестный файл bundle"))?;
+                    let next = if relative.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{relative}/{name}")
+                    };
+                    if item.file_type()?.is_dir()
+                        && relative.is_empty()
+                        && ["media", "previews"].contains(&name.as_str())
+                    {
+                        check_bundle(&item.path(), &next)?;
+                    } else if item.file_type()?.is_file() {
+                        validate_destination(&format!("{}/{next}", Uuid::nil()))?;
+                    } else {
+                        return Err(invalid(
+                            "Неизвестный файл или ссылка в bundle; папка сохранена",
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            check_bundle(&item.path(), "")?;
+        } else {
+            let internal = ["journal.json", "PREPARED", "COMMITTED"].contains(&name.as_str())
+                || ["old-", "new-", "apply-", "rollback-"]
+                    .iter()
+                    .any(|prefix| {
+                        name.strip_prefix(prefix).is_some_and(|number| {
+                            !number.is_empty() && number.bytes().all(|v| v.is_ascii_digit())
+                        })
+                    });
+            if !internal || !item.file_type()?.is_file() {
+                return Err(invalid("Неизвестный файл в staging; папка сохранена"));
+            }
+        }
+    }
+    Ok(())
+}
 fn retire(staging: &Path, folder: &Path, id: Uuid, hook: &mut impl FnMut(&str)) -> Result<()> {
+    validate_staging_cleanup(folder)?;
     let garbage = staging.join(format!("done-{id}"));
     fs::rename(folder, &garbage)?;
     sync_dir(staging)?;
@@ -468,6 +521,7 @@ pub fn recover(root: &Path, mut hook: impl FnMut(&str)) -> Result<usize> {
         }
         if let Some(id) = name.strip_prefix("done-") {
             Uuid::parse_str(id)?;
+            validate_staging_cleanup(&folder)?;
             fs::remove_dir_all(folder)?;
             sync_dir(&staging)?;
             continue;

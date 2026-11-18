@@ -110,6 +110,10 @@ impl Library {
         library
             .diagnostics
             .extend(super::media_cleanup::run_all(library.root()));
+        library.diagnostics.extend(super::import_cleanup::run(
+            library.root(),
+            library.manifest.id,
+        ));
         Ok(library)
     }
     fn lock(root: &Path) -> Result<File> {
@@ -165,5 +169,38 @@ impl Library {
                 }
             }
         }
+    }
+}
+
+impl Library {
+    /// Reuse the existing OS lock after access is restored; never create a replacement library.
+    pub fn retry_access(&mut self) -> Result<super::index::IndexReport> {
+        let before: LibraryManifest =
+            serde_json::from_slice(&fs::read(checked_path(self.root(), "library.json")?)?)?;
+        before.validate()?;
+        if before.id != self.manifest.id {
+            return Err("Библиотека заменена извне".into());
+        }
+        transaction::recover(self.root(), |_| {})?;
+        super::trash::recover(self.root(), self.manifest.id)?;
+        let manifest: LibraryManifest =
+            serde_json::from_slice(&fs::read(checked_path(self.root(), "library.json")?)?)?;
+        manifest.validate()?;
+        if manifest.id != self.manifest.id {
+            return Err("ID библиотеки изменился во время восстановления".into());
+        }
+        let catalog: crate::domain::model::Catalog = serde_json::from_slice(&fs::read(
+            checked_path(self.root(), ".dreamlist/catalog.json")?,
+        )?)?;
+        catalog.validate()?;
+        self.manifest = manifest;
+        self.catalog = catalog;
+        let mut report = self.rebuild_index()?;
+        report
+            .diagnostics
+            .extend(super::import_cleanup::run(self.root(), self.manifest.id));
+        self.diagnostics = report.diagnostics.clone();
+        self.index_error = None;
+        Ok(report)
     }
 }

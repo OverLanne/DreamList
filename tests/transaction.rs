@@ -165,3 +165,21 @@ fn new_file_rollback_removes_partial_content() {
     transaction::recover(dir.path(), |_| {}).unwrap();
     assert!(!dir.path().join(CARD).join("card.json").exists());
 }
+
+#[test]
+fn unknown_files_in_unprepared_or_retired_staging_are_never_cleaned_automatically() {
+    for prefix in ["", "done-"] {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join(format!(
+            ".dreamlist/staging/{prefix}{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("unknown-user-file.txt"), b"preserve").unwrap();
+        assert!(dreamlist::storage::transaction::recover(root.path(), |_| {}).is_err());
+        assert_eq!(
+            std::fs::read(folder.join("unknown-user-file.txt")).unwrap(),
+            b"preserve"
+        );
+    }
+}

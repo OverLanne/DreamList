@@ -4,6 +4,7 @@ use crate::{
 };
 #[derive(Debug, Clone)]
 pub struct Snapshot {
+    pub catalog: crate::domain::model::Catalog,
     pub cards: Vec<SavedCard>,
     pub trash: Vec<SavedCard>,
     pub search_index: super::search_index::SearchIndex,
@@ -43,6 +44,7 @@ pub fn run(library: &mut Library, action: Option<(CardId, Action)>) -> Result<Sn
     };
     let search_index = super::search_index::SearchIndex::new(&cards);
     Ok(Snapshot {
+        catalog: library.catalog().clone(),
         cards,
         trash,
         search_index,

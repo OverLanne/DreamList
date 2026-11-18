@@ -20,6 +20,7 @@ pub struct PreparedFile {
 #[derive(Debug)]
 pub struct ImportJob {
     directory: PathBuf,
+    ownership: Option<crate::storage::import_cleanup::Ownership>,
     reserved: usize,
     prepared: Vec<PreparedFile>,
 }
@@ -40,8 +41,16 @@ impl ImportJob {
         let directory = checked_path(&root, &format!(".dreamlist/imports/{}", Uuid::new_v4()))
             .map_err(|e| e.to_string())?;
         fs::create_dir(&directory).map_err(|e| e.to_string())?;
+        let ownership = match crate::storage::import_cleanup::Ownership::new(&root, &directory) {
+            Ok(owner) => owner,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&directory);
+                return Err(error.to_string());
+            }
+        };
         Ok(Self {
             directory,
+            ownership,
             reserved: requested,
             prepared: vec![],
         })
@@ -58,7 +67,11 @@ impl ImportJob {
         if self.prepared.len() >= self.reserved {
             return Err("Лимит пакета уже занят".into());
         }
-        let destination = self.directory.join(Uuid::new_v4().to_string());
+        let id = Uuid::new_v4();
+        if let Some(owner) = &mut self.ownership {
+            owner.record(id).map_err(|e| e.to_string())?;
+        }
+        let destination = self.directory.join(id.to_string());
         let result = (|| -> Result<PreparedFile, String> {
             let mut input = File::open(source).map_err(|e| e.to_string())?;
             let before = input.metadata().map_err(|e| e.to_string())?;
