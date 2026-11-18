@@ -76,6 +76,7 @@ pub enum Dialog {
     Media,
     LinkPicker,
     Catalog,
+    Trash,
     ConfirmLeave,
     Error,
 }

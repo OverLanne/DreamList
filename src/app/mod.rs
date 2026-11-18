@@ -21,3 +21,5 @@ pub mod photo_loader;
 pub mod search_index;
 
 pub mod organization;
+
+pub mod maintenance;

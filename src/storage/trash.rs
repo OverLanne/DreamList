@@ -70,6 +70,31 @@ fn restore_conflicts(root: &Path, restored: &CardManifest) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(target_os = "macos")]
+fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::{
+        ffi::{CString, c_char},
+        os::unix::ffi::OsStrExt,
+    };
+    unsafe extern "C" {
+        fn renamex_np(from: *const c_char, to: *const c_char, flags: u32) -> i32;
+    }
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // Darwin RENAME_EXCL, verified against the target SDK: no overwrite even in the check/rename gap.
+    if unsafe { renamex_np(from.as_ptr(), to.as_ptr(), 0x00000004) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+#[cfg(not(target_os = "macos"))]
+fn rename_exclusive(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Exclusive directory move requires the macOS backend",
+    ))
+}
 fn replay(root: &Path, intent: &Intent, hook: &mut impl FnMut(&str)) -> Result<()> {
     let (source, target) = paths(intent);
     let from = checked_path(root, &source)?;
@@ -85,7 +110,7 @@ fn replay(root: &Path, intent: &Intent, hook: &mut impl FnMut(&str)) -> Result<(
         let parent = to.parent().ok_or("Нет папки назначения")?;
         fs::create_dir_all(parent)?;
         File::open(parent.parent().ok_or("Нет родительской папки")?)?.sync_all()?;
-        fs::rename(&from, &to)?;
+        rename_exclusive(&from, &to)?;
         File::open(from.parent().ok_or("Нет исходной папки")?)?.sync_all()?;
         File::open(parent)?.sync_all()?;
         hook("renamed");

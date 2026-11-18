@@ -5,7 +5,7 @@ use super::{
     loading::{LoadState, Loader},
     session::Session,
 };
-use crate::storage::catalog::CatalogEntry;
+use crate::storage::{catalog::CatalogEntry, trash::Action as TrashAction};
 use crate::{
     domain::{
         ids::{CardId, MediaId, TabId, TagId},
@@ -45,6 +45,11 @@ enum Focus {
     FilterFrom,
     FilterThrough,
     FilterReset,
+    TrashOpen,
+    DeleteCard,
+    TrashRequest(CardId, TrashAction),
+    TrashConfirm,
+    TrashCancel,
     ManageTags,
     ManageTabs,
     CatalogName,
@@ -148,6 +153,14 @@ pub enum Message {
     FilterWithoutTabs,
     FilterDate(bool, String),
     FilterReset,
+    TrashOpen,
+    TrashRequest(CardId, TrashAction),
+    TrashConfirm,
+    TrashCancel,
+    TrashUpdated(
+        Option<(CardId, TrashAction)>,
+        Result<super::maintenance::Snapshot, String>,
+    ),
     ManageCatalog(bool),
     CatalogName(String),
     CatalogSelect(Option<CatalogEntry>),
@@ -246,6 +259,9 @@ pub struct Shell {
     drop_deadline: Option<Instant>,
     outgoing: Vec<CardId>,
     link_search: String,
+    trash: Vec<SavedCard>,
+    trash_confirm: Option<(CardId, TrashAction)>,
+    trash_error: String,
     catalog_tags: bool,
     catalog_name: String,
     catalog_selection: Option<CatalogEntry>,
@@ -359,6 +375,9 @@ impl Shell {
             drop_deadline: None,
             outgoing: vec![],
             link_search: String::new(),
+            trash: vec![],
+            trash_confirm: None,
+            trash_error: String::new(),
             catalog_tags: true,
             catalog_name: String::new(),
             catalog_selection: None,
@@ -503,6 +522,19 @@ impl Shell {
             );
             return targets;
         }
+        if self.nav.dialog == Some(Dialog::Trash) {
+            if self.trash_confirm.is_some() {
+                return vec![Focus::TrashCancel, Focus::TrashConfirm];
+            }
+            let mut targets = vec![Focus::Close];
+            for card in &self.trash {
+                targets.extend([
+                    Focus::TrashRequest(card.manifest.id, TrashAction::Restore),
+                    Focus::TrashRequest(card.manifest.id, TrashAction::Purge),
+                ]);
+            }
+            return targets;
+        }
         if self.nav.dialog == Some(Dialog::Catalog) {
             if self.catalog_confirm.is_some() {
                 return vec![Focus::CatalogDeleteCancel, Focus::CatalogDeleteConfirm];
@@ -535,6 +567,7 @@ impl Shell {
                     Focus::Reduce,
                     Focus::ManageTags,
                     Focus::ManageTabs,
+                    Focus::TrashOpen,
                     Focus::Save,
                 ],
                 _ if self.editing => {
@@ -601,7 +634,12 @@ impl Shell {
                     targets
                 }
                 _ => {
-                    let mut targets = vec![Focus::Close, Focus::Description, Focus::Edit];
+                    let mut targets = vec![
+                        Focus::Close,
+                        Focus::Description,
+                        Focus::Edit,
+                        Focus::DeleteCard,
+                    ];
                     targets.extend(self.media.items.iter().map(|m| Focus::MediaOpen(m.id)));
                     if self.size.width < 1180. {
                         targets.push(Focus::Details);
@@ -740,6 +778,14 @@ impl Shell {
         let message = match self.focus.clone() {
             Some(Focus::Home) => Message::Navigate(Intent::Page(Page::Home)),
             Some(Focus::List) => Message::Navigate(Intent::Page(Page::List)),
+            Some(Focus::TrashOpen) => Message::TrashOpen,
+            Some(Focus::DeleteCard) => match self.nav.overlay {
+                Some(Overlay::Card(id)) => Message::TrashRequest(id, TrashAction::Trash),
+                _ => Message::Noop,
+            },
+            Some(Focus::TrashRequest(id, action)) => Message::TrashRequest(id, action),
+            Some(Focus::TrashConfirm) => Message::TrashConfirm,
+            Some(Focus::TrashCancel) => Message::TrashCancel,
             Some(Focus::ManageTags) => Message::ManageCatalog(true),
             Some(Focus::ManageTabs) => Message::ManageCatalog(false),
             Some(Focus::CatalogNew) => Message::CatalogSelect(None),
@@ -1793,6 +1839,70 @@ impl Shell {
                     self.hover = None;
                 }
             }
+            Message::TrashOpen => {
+                if self.nav.overlay == Some(Overlay::Settings) && !self.nav.saving {
+                    self.trash_confirm = None;
+                    self.trash_error.clear();
+                    self.nav.dialog = Some(Dialog::Trash);
+                    task = self.trash_operation(None);
+                }
+            }
+            Message::TrashRequest(id, action) => {
+                let valid = if action == TrashAction::Trash {
+                    !self.editing && self.nav.overlay == Some(Overlay::Card(id))
+                } else {
+                    self.nav.dialog == Some(Dialog::Trash)
+                        && self.trash.iter().any(|card| card.manifest.id == id)
+                };
+                if valid && !self.nav.saving && !self.demo {
+                    self.trash_confirm = Some((id, action));
+                    self.trash_error.clear();
+                    self.nav.dialog = Some(Dialog::Trash);
+                }
+            }
+            Message::TrashCancel => {
+                if !self.nav.saving
+                    && self
+                        .trash_confirm
+                        .take()
+                        .is_some_and(|(_, action)| action == TrashAction::Trash)
+                {
+                    self.nav.dialog = None;
+                }
+            }
+            Message::TrashConfirm => {
+                if let Some(action) = self.trash_confirm {
+                    task = self.trash_operation(Some(action));
+                }
+            }
+            Message::TrashUpdated(action, result) => {
+                self.nav.saving = false;
+                match result {
+                    Ok(snapshot) => {
+                        self.cards = snapshot.cards;
+                        self.trash = snapshot.trash;
+                        self.search_index = snapshot.search_index;
+                        self.trash_error = snapshot.warning.unwrap_or_default();
+                        self.trash_confirm = None;
+                        if let LoadState::Ready(session) = &mut self.loader.state {
+                            session.cards = self.cards.clone();
+                            session.search_index = self.search_index.clone();
+                        }
+                        if action.is_some_and(|(_, action)| action == TrashAction::Trash) {
+                            self.nav.overlay = None;
+                            self.nav.dialog = if self.trash_error.is_empty() {
+                                None
+                            } else {
+                                self.error.clone_from(&self.trash_error);
+                                Some(Dialog::Error)
+                            };
+                            self.nav.dirty = false;
+                        }
+                        task = self.load_covers();
+                    }
+                    Err(error) => self.trash_error = error,
+                }
+            }
             Message::ManageCatalog(tags) => {
                 if self.nav.overlay == Some(Overlay::Settings)
                     && !self.nav.saving
@@ -2703,6 +2813,9 @@ impl Shell {
             Focus::MediaRemove(_) => Some(Icon::Discard),
             Focus::MediaCover(_) => Some(Icon::Cover),
             Focus::MediaEarlier(_) => Some(Icon::Earlier),
+            Focus::TrashRequest(_, TrashAction::Restore) => Some(Icon::Earlier),
+            Focus::TrashRequest(_, _) => Some(Icon::Discard),
+            Focus::TrashOpen | Focus::DeleteCard => Some(Icon::Discard),
             Focus::CatalogNew => Some(Icon::New),
             Focus::CatalogApply => Some(Icon::Save),
             Focus::CatalogEarlier => Some(Icon::Earlier),
@@ -2776,6 +2889,129 @@ impl Shell {
         } else {
             control.into()
         }
+    }
+    fn trash_operation(&mut self, action: Option<(CardId, TrashAction)>) -> Task<Message> {
+        if self.nav.saving || self.nav.dialog != Some(Dialog::Trash) {
+            return Task::none();
+        }
+        let LoadState::Ready(session) = &self.loader.state else {
+            return Task::none();
+        };
+        let library = session.library.clone();
+        self.nav.saving = true;
+        super::worker::run(
+            move || {
+                let mut library = library
+                    .lock()
+                    .map_err(|_| "Библиотека недоступна".to_string())?;
+                super::maintenance::run(&mut library, action)
+            },
+            move |result| Message::TrashUpdated(action, result),
+        )
+    }
+    fn trash_dialog(&self) -> Element<'_, Message> {
+        let mut panel = column![
+            row![
+                text("Корзина").size(22),
+                iced::widget::Space::new().width(Fill),
+                self.action("Закрыть", Focus::Close, Message::Dismiss, false)
+            ]
+            .align_y(iced::Alignment::Center)
+        ]
+        .spacing(16);
+        if let Some((id, action)) = self.trash_confirm {
+            let title = match action {
+                TrashAction::Trash => "Переместить карточку в корзину?",
+                TrashAction::Restore => "Восстановить карточку?",
+                TrashAction::Purge => "Удалить карточку навсегда?",
+            };
+            panel = panel.push(text(title).size(20));
+            if let Some(card) = self
+                .cards
+                .iter()
+                .chain(&self.trash)
+                .find(|card| card.manifest.id == id)
+            {
+                panel = panel.push(text(format!(
+                    "№{}{}",
+                    card.manifest.number.get(),
+                    card.manifest
+                        .title
+                        .as_ref()
+                        .map(|title| format!(" · {title}"))
+                        .unwrap_or_default()
+                )));
+            }
+            panel = panel.push(text(match action { TrashAction::Trash => "Папка и медиа сохранятся в корзине библиотеки. Карточку можно восстановить с прежним номером.", TrashAction::Restore => "Вернутся прежние ID, номер и содержимое. Занятые ID или номер не перезаписываются.", TrashAction::Purge => "Исчезнут оригиналы, превью и файлы карточки. Восстановление через приложение станет невозможно; ссылки сохранят недоступную цель." }).size(14));
+            panel = panel.push(
+                row![
+                    self.action(
+                        match action {
+                            TrashAction::Trash => "В корзину",
+                            TrashAction::Restore => "Восстановить",
+                            TrashAction::Purge => "Удалить навсегда",
+                        },
+                        Focus::TrashConfirm,
+                        Message::TrashConfirm,
+                        true
+                    ),
+                    self.action("Отмена", Focus::TrashCancel, Message::TrashCancel, false)
+                ]
+                .spacing(10),
+            );
+        } else {
+            let mut items = column![].spacing(12);
+            if self.trash.is_empty() {
+                items = items.push(text("Корзина пуста").color(tokens::MUTED));
+            }
+            for card in &self.trash {
+                let id = card.manifest.id;
+                items = items.push(
+                    row![
+                        column![
+                            text(format!(
+                                "№{} · {}",
+                                card.manifest.number.get(),
+                                card.manifest.dream_at.format("%d.%m.%Y")
+                            ))
+                            .size(12)
+                            .color(tokens::MUTED),
+                            text(card.manifest.title.as_deref().unwrap_or("")).size(15)
+                        ]
+                        .width(Fill),
+                        self.action(
+                            "Восстановить",
+                            Focus::TrashRequest(id, TrashAction::Restore),
+                            Message::TrashRequest(id, TrashAction::Restore),
+                            false
+                        ),
+                        self.action(
+                            "Удалить навсегда",
+                            Focus::TrashRequest(id, TrashAction::Purge),
+                            Message::TrashRequest(id, TrashAction::Purge),
+                            false
+                        )
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Alignment::Center),
+                );
+            }
+            panel = panel.push(scrollable(items).height(Fill));
+        }
+        if !self.trash_error.is_empty() {
+            panel = panel.push(text(&self.trash_error).size(13).color(tokens::MUTED));
+        }
+        if self.nav.saving {
+            panel = panel.push(text("Обработка…").size(13));
+        }
+        self.backdrop(
+            container(panel)
+                .padding(24)
+                .width((self.size.width - 160.).min(580.))
+                .height((self.size.height * 0.65).min(520.))
+                .style(tokens::panel)
+                .into(),
+        )
     }
     fn catalog_entries(&self) -> Vec<(CatalogEntry, &str, usize)> {
         if self.catalog_tags {
@@ -3365,6 +3601,9 @@ impl Shell {
         if let Some(overlay) = self.nav.overlay {
             layers = layers.push(self.overlay(overlay));
         }
+        if self.nav.dialog == Some(Dialog::Trash) {
+            layers = layers.push(self.trash_dialog());
+        }
         if self.nav.dialog == Some(Dialog::Catalog) {
             layers = layers.push(self.catalog_dialog());
         }
@@ -3499,6 +3738,7 @@ impl Shell {
                         Message::ManageCatalog(true),
                         false
                     ),
+                    self.action("Корзина", Focus::TrashOpen, Message::TrashOpen, false),
                     self.action(
                         "Управление вкладками",
                         Focus::ManageTabs,
@@ -3812,6 +4052,16 @@ impl Shell {
         .align_y(iced::Alignment::Center);
         if !self.editing {
             heading = heading.push(self.action("Редактировать", Focus::Edit, Message::Edit, false));
+            if !self.demo
+                && let Overlay::Card(id) = overlay
+            {
+                heading = heading.push(self.action(
+                    "Переместить в корзину",
+                    Focus::DeleteCard,
+                    Message::TrashRequest(id, TrashAction::Trash),
+                    false,
+                ));
+            }
         }
         heading = heading.push(self.action(
             "Закрыть",
@@ -4683,5 +4933,47 @@ mod tests {
         assert_eq!(shell.nav.list.tab, None);
         assert!(!shell.tabs.iter().any(|value| value.id == tab));
         assert_eq!(shell.nav.overlay, Some(Overlay::Settings));
+    }
+    #[test]
+    fn trash_confirmation_does_not_mutate_disk_and_commit_updates_active_list() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = tempfile::tempdir().unwrap();
+        let session = Session::connect(settings.path(), root.path(), true, false).unwrap();
+        let library = session.library.clone();
+        let mut editor = CardSession::new("2026-11-18T12:00:00+03:00".parse().unwrap(), None);
+        editor.draft_mut().unwrap().note = "Test trash".into();
+        editor
+            .save(&mut library.lock().unwrap(), &HashMap::new())
+            .unwrap();
+        let card = editor.saved().unwrap().clone();
+        let id = card.manifest.id;
+        let mut shell = Shell::with_demo(false);
+        shell.cards = vec![card];
+        shell.loader.state = LoadState::Ready(session);
+        let _ = shell.update(Message::Navigate(Intent::Open(Overlay::Card(id))));
+        shell.editing = true;
+        let _ = shell.update(Message::TrashRequest(id, TrashAction::Trash));
+        assert_eq!(shell.nav.dialog, None);
+        shell.editing = false;
+        let _ = shell.update(Message::TrashRequest(id, TrashAction::Trash));
+        assert_eq!(shell.nav.dialog, Some(Dialog::Trash));
+        assert!(library.lock().unwrap().read_card(id).is_ok());
+        let _ = shell.update(Message::TrashCancel);
+        assert_eq!(shell.nav.dialog, None);
+        assert!(library.lock().unwrap().read_card(id).is_ok());
+        let snapshot = super::super::maintenance::run(
+            &mut library.lock().unwrap(),
+            Some((id, TrashAction::Trash)),
+        )
+        .unwrap();
+        let _ = shell.update(Message::TrashUpdated(
+            Some((id, TrashAction::Trash)),
+            Ok(snapshot),
+        ));
+        assert!(shell.cards.is_empty());
+        assert_eq!(shell.trash.len(), 1);
+        assert_eq!(shell.nav.overlay, None);
+        assert_eq!(shell.nav.dialog, None);
+        assert!(!shell.nav.saving);
     }
 }

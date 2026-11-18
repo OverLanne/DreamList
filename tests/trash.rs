@@ -86,3 +86,31 @@ fn restore_refuses_occupied_target_and_number_without_overwriting_either_card() 
         "Keep A"
     );
 }
+
+#[test]
+fn destination_created_after_intent_is_preserved_and_recovery_requires_conflict_resolution() {
+    let root = tempfile::tempdir().unwrap();
+    let mut library = Library::create(root.path()).unwrap();
+    let id = seed(&mut library, "Original");
+    let destination = root.path().join(format!(".dreamlist/trash/{id}"));
+    assert!(
+        library
+            .move_card_with_hook(id, Action::Trash, |point| {
+                if point == "intent" {
+                    fs::create_dir_all(&destination).unwrap();
+                }
+            })
+            .is_err()
+    );
+    assert!(destination.is_dir());
+    assert!(root.path().join(id.to_string()).is_dir());
+    assert!(
+        library.read_card(id).is_err(),
+        "pending intent blocks stale reads"
+    );
+    drop(library);
+    assert!(Library::open(root.path()).is_err());
+    fs::remove_dir(destination).unwrap(); // owned empty conflict fixture, no user data
+    let library = Library::open(root.path()).unwrap();
+    assert_eq!(library.trash_cards().unwrap()[0].note, "Original");
+}
