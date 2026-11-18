@@ -37,3 +37,27 @@ fn unknown_version_and_corruption_are_not_reset() {
         assert_eq!(std::fs::read(path).unwrap(), before);
     }
 }
+
+#[test]
+fn motion_save_preserves_unavailable_library_and_boot_without_library() {
+    use dreamlist::storage::settings::{Settings, SettingsStore, save_motion};
+    let root = tempfile::tempdir().unwrap();
+    save_motion(root.path(), true).unwrap();
+    let boot = dreamlist::app::session::Session::boot_state(root.path()).unwrap();
+    assert!(boot.reduce_motion && boot.session.unwrap().is_none());
+    let missing = root.path().join("missing-library");
+    SettingsStore::open(root.path())
+        .unwrap()
+        .save(&Settings {
+            library_path: Some(missing.clone()),
+            reduce_motion: true,
+        })
+        .unwrap();
+    save_motion(root.path(), false).unwrap();
+    let state = SettingsStore::open(root.path()).unwrap().load().unwrap();
+    assert_eq!(state.library_path, Some(missing.clone()));
+    assert!(!state.reduce_motion);
+    let boot = dreamlist::app::session::Session::boot_state(root.path()).unwrap();
+    assert!(!boot.reduce_motion && boot.session.is_err());
+    assert!(!missing.exists());
+}

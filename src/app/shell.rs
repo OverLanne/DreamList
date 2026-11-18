@@ -45,6 +45,8 @@ enum Focus {
     FilterFrom,
     FilterThrough,
     FilterReset,
+    Finder,
+    IndexRebuild,
     TrashOpen,
     DeleteCard,
     TrashRequest(CardId, TrashAction),
@@ -132,6 +134,7 @@ pub enum Message {
     Loaded(
         super::navigation::RequestToken,
         Result<Option<Session>, String>,
+        Option<bool>,
     ),
     Editable(CardId, Result<Arc<Mutex<CardSession>>, String>),
     Persisted(Result<(SavedCard, SaveNotice), String>),
@@ -153,6 +156,13 @@ pub enum Message {
     FilterWithoutTabs,
     FilterDate(bool, String),
     FilterReset,
+    Finder,
+    FinderResult(Result<(), String>),
+    RefreshSystemMotion,
+    SystemMotion(bool),
+    SettingsPersisted(Result<bool, String>),
+    IndexRebuild,
+    IndexUpdated(Result<super::maintenance::Snapshot, String>),
     TrashOpen,
     TrashRequest(CardId, TrashAction),
     TrashConfirm,
@@ -443,9 +453,12 @@ impl Shell {
             move || {
                 directory
                     .ok_or_else(|| "Не удалось найти папку настроек".to_string())
-                    .and_then(|path| Session::from_settings(&path))
+                    .and_then(|path| Session::boot_state(&path))
             },
-            move |result| Message::Loaded(token, result),
+            move |result| match result {
+                Ok(state) => Message::Loaded(token, state.session, Some(state.reduce_motion)),
+                Err(error) => Message::Loaded(token, Err(error), None),
+            },
         )
     }
     fn animating(&self) -> bool {
@@ -458,6 +471,9 @@ impl Shell {
         Subscription::batch([
             Subscription::run(crate::platform::editor_events::stream).map(Message::NativeEvent),
             iced::event::listen_with(|event, status, _| {
+                if matches!(&event, iced::Event::Window(iced::window::Event::Focused)) {
+                    return Some(Message::RefreshSystemMotion);
+                }
                 if let iced::Event::Window(iced::window::Event::FileDropped(path)) = &event {
                     return Some(Message::MediaDropped(path.clone()));
                 }
@@ -568,6 +584,8 @@ impl Shell {
                     Focus::ManageTags,
                     Focus::ManageTabs,
                     Focus::TrashOpen,
+                    Focus::IndexRebuild,
+                    Focus::Finder,
                     Focus::Save,
                 ],
                 _ if self.editing => {
@@ -778,6 +796,8 @@ impl Shell {
         let message = match self.focus.clone() {
             Some(Focus::Home) => Message::Navigate(Intent::Page(Page::Home)),
             Some(Focus::List) => Message::Navigate(Intent::Page(Page::List)),
+            Some(Focus::Finder) => Message::Finder,
+            Some(Focus::IndexRebuild) => Message::IndexRebuild,
             Some(Focus::TrashOpen) => Message::TrashOpen,
             Some(Focus::DeleteCard) => match self.nav.overlay {
                 Some(Overlay::Card(id)) => Message::TrashRequest(id, TrashAction::Trash),
@@ -863,6 +883,9 @@ impl Shell {
                     ))
                 })
             }
+            Effect::Save if !self.demo && self.nav.overlay == Some(Overlay::Settings) => {
+                self.save_settings()
+            }
             Effect::Save if !self.demo && self.card_session.is_some() => self.save_card(),
             Effect::Save => {
                 let success = self.save_demo();
@@ -871,6 +894,22 @@ impl Shell {
             }
             _ => Task::none(),
         }
+    }
+    fn save_settings(&mut self) -> Task<Message> {
+        let Some(directory) = self.settings_dir.clone() else {
+            self.error = "Папка настроек недоступна".into();
+            self.nav.saved(false);
+            return Task::none();
+        };
+        let reduce = self.reduce;
+        self.nav.saving = true;
+        super::worker::run(
+            move || {
+                crate::storage::settings::save_motion(&directory, reduce)
+                    .map_err(|error| error.to_string())
+            },
+            Message::SettingsPersisted,
+        )
     }
     fn load_metadata(
         &mut self,
@@ -1564,6 +1603,24 @@ impl Shell {
                         let token = self.loader.switch_library();
                         self.loader.complete(token, Ok(Some(session)));
                         self.nav.list = Default::default();
+                        self.search_query.clear();
+                        self.search_deadline = None;
+                        self.filter_from.clear();
+                        self.filter_through.clear();
+                        self.filter_date_error.clear();
+                        self.media.load(vec![], None);
+                        self.media_generation += 1;
+                        self.import_generation += 1;
+                        self.viewer_generation += 1;
+                        self.viewer_media = None;
+                        self.viewer_path = None;
+                        self.viewer_photo = None;
+                        super::photo_loader::cancel_pending();
+                        task = Self::on_window(|_| {
+                            crate::platform::media_player::close();
+                            crate::platform::editor_host::close();
+                            Message::Noop
+                        });
                         self.tab = 0;
                         self.nav.dirty = false;
                         self.original_reduce = self.reduce;
@@ -1727,8 +1784,11 @@ impl Shell {
                 self.focus = Some(Focus::Edit);
             }
 
-            Message::Loaded(token, result) => {
+            Message::Loaded(token, result, reduce) => {
                 if self.loader.complete(token, result) {
+                    if let Some(reduce) = reduce {
+                        self.reduce = reduce;
+                    }
                     if let LoadState::Ready(session) = &self.loader.state {
                         self.cards = session.cards.clone();
                         self.tabs = session.tabs.clone();
@@ -1839,6 +1899,104 @@ impl Shell {
                     self.hover = None;
                 }
             }
+            Message::RefreshSystemMotion => {
+                task = Self::on_window(|_| {
+                    Message::SystemMotion(crate::platform::macos::reduced_motion(
+                        objc2::MainThreadMarker::new().expect("window thread"),
+                    ))
+                });
+            }
+            Message::SystemMotion(value) => self.system_reduce = value,
+            Message::Finder => {
+                if let LoadState::Ready(session) = &self.loader.state {
+                    let path = session.path.clone();
+                    task = Self::on_window(move |_| {
+                        Message::FinderResult(crate::platform::macos::open_library_in_finder(
+                            objc2::MainThreadMarker::new().expect("window thread"),
+                            &path,
+                        ))
+                    });
+                }
+            }
+            Message::FinderResult(result) => {
+                if let Err(error) = result {
+                    self.error = error;
+                    self.nav.dialog = Some(Dialog::Error);
+                }
+            }
+            Message::SettingsPersisted(result) => {
+                self.nav.saving = false;
+                match result {
+                    Ok(reduce) => {
+                        self.original_reduce = reduce;
+                        if let LoadState::Ready(session) = &mut self.loader.state {
+                            session.reduce_motion = reduce;
+                        }
+                        let effect = self.nav.saved(true);
+                        task = self.effect(effect);
+                    }
+                    Err(error) => {
+                        self.error = error;
+                        self.nav.saved(false);
+                    }
+                }
+            }
+            Message::IndexRebuild => {
+                if self.nav.overlay == Some(Overlay::Settings)
+                    && self.nav.dialog.is_none()
+                    && !self.nav.saving
+                    && let LoadState::Ready(session) = &self.loader.state
+                {
+                    self.nav.saving = true;
+                    let library = session.library.clone();
+                    task = super::worker::run(
+                        move || {
+                            let mut library = library
+                                .lock()
+                                .map_err(|_| "Библиотека недоступна".to_string())?;
+                            let report =
+                                library.retry_access().map_err(|error| error.to_string())?;
+                            let mut snapshot = super::maintenance::run(&mut library, None)?;
+                            snapshot.warning = Some(format!(
+                                "Индекс перестроен. Пропущено карточек: {}.{}{}",
+                                report.diagnostics.len(),
+                                if report.diagnostics.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(
+                                        "\n{}",
+                                        report
+                                            .diagnostics
+                                            .iter()
+                                            .map(|d| format!("{}: {}", d.path, d.reason))
+                                            .collect::<Vec<_>>()
+                                            .join("\n")
+                                    )
+                                },
+                                snapshot
+                                    .warning
+                                    .map(|v| format!("\n{v}"))
+                                    .unwrap_or_default()
+                            ));
+                            Ok(snapshot)
+                        },
+                        Message::IndexUpdated,
+                    );
+                }
+            }
+            Message::IndexUpdated(result) => {
+                self.nav.saving = false;
+                match result {
+                    Ok(mut snapshot) => {
+                        let report = snapshot.warning.take().unwrap_or_default();
+                        task =
+                            self.update_inner(Message::TrashUpdated(None, Ok(snapshot)), captured);
+                        self.error = report;
+                    }
+                    Err(error) => self.error = error,
+                }
+                self.nav.dialog = Some(Dialog::Error);
+            }
             Message::TrashOpen => {
                 if self.nav.overlay == Some(Overlay::Settings) && !self.nav.saving {
                     self.trash_confirm = None;
@@ -1879,12 +2037,30 @@ impl Shell {
                 self.nav.saving = false;
                 match result {
                     Ok(snapshot) => {
+                        self.tags = snapshot.catalog.tags;
+                        self.tabs = snapshot.catalog.tabs;
+                        if self
+                            .nav
+                            .list
+                            .tab
+                            .is_some_and(|id| !self.tabs.iter().any(|tab| tab.id == id))
+                        {
+                            self.nav.list.tab = None;
+                            self.tab = 0;
+                        }
+                        self.nav
+                            .list
+                            .filter
+                            .tags
+                            .retain(|id| self.tags.iter().any(|tag| tag.id == *id));
                         self.cards = snapshot.cards;
                         self.trash = snapshot.trash;
                         self.search_index = snapshot.search_index;
                         self.trash_error = snapshot.warning.unwrap_or_default();
                         self.trash_confirm = None;
                         if let LoadState::Ready(session) = &mut self.loader.state {
+                            session.tags = self.tags.clone();
+                            session.tabs = self.tabs.clone();
                             session.cards = self.cards.clone();
                             session.search_index = self.search_index.clone();
                         }
@@ -2443,7 +2619,9 @@ impl Shell {
                 if self.nav.saving {
                     return Task::none();
                 }
-                if !self.demo && self.card_session.is_some() {
+                if !self.demo && self.nav.overlay == Some(Overlay::Settings) {
+                    task = self.save_settings();
+                } else if !self.demo && self.card_session.is_some() {
                     task = self.save_card();
                 } else if self.nav.overlay.is_some()
                     && (self.editing || self.nav.overlay == Some(Overlay::Settings))
@@ -2453,6 +2631,12 @@ impl Shell {
                 }
             }
             Message::Reduce => {
+                if self.nav.overlay != Some(Overlay::Settings)
+                    || self.nav.dialog.is_some()
+                    || self.nav.saving
+                {
+                    return Task::none();
+                }
                 self.reduce = !self.reduce;
                 self.nav.dirty = self.reduce != self.original_reduce;
             }
@@ -2813,6 +2997,8 @@ impl Shell {
             Focus::MediaRemove(_) => Some(Icon::Discard),
             Focus::MediaCover(_) => Some(Icon::Cover),
             Focus::MediaEarlier(_) => Some(Icon::Earlier),
+            Focus::Finder => Some(Icon::Folder),
+            Focus::IndexRebuild => Some(Icon::Sort),
             Focus::TrashRequest(_, TrashAction::Restore) => Some(Icon::Earlier),
             Focus::TrashRequest(_, _) => Some(Icon::Discard),
             Focus::TrashOpen | Focus::DeleteCard => Some(Icon::Discard),
@@ -3653,7 +3839,8 @@ impl Shell {
                     container(
                         column![
                             text("Сообщение").size(24),
-                            text(&self.error),
+                            container(scrollable(text(&self.error)).height(iced::Length::Shrink))
+                                .max_height(self.size.height * 0.45),
                             self.action("Закрыть", Focus::Close, Message::Dismiss, false)
                         ]
                         .spacing(20),
@@ -3701,7 +3888,21 @@ impl Shell {
         ]
         .spacing(10);
         if let LoadState::Ready(session) = &self.loader.state {
-            library = library.push(text(session.path.display().to_string()).size(13));
+            library = library.push(
+                row![
+                    text(session.path.display().to_string())
+                        .size(13)
+                        .width(Fill),
+                    self.action(
+                        "Открыть папку в Finder",
+                        Focus::Finder,
+                        Message::Finder,
+                        false
+                    )
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+            );
         } else if !self.demo {
             library = library.push(
                 text("Выберите папку для хранения ваших снов.")
@@ -3739,6 +3940,12 @@ impl Shell {
                         false
                     ),
                     self.action("Корзина", Focus::TrashOpen, Message::TrashOpen, false),
+                    self.action(
+                        "Проверить доступ и перестроить индекс",
+                        Focus::IndexRebuild,
+                        Message::IndexRebuild,
+                        false
+                    ),
                     self.action(
                         "Управление вкладками",
                         Focus::ManageTabs,
@@ -4975,5 +5182,48 @@ mod tests {
         assert_eq!(shell.nav.overlay, None);
         assert_eq!(shell.nav.dialog, None);
         assert!(!shell.nav.saving);
+    }
+    #[test]
+    fn motion_settings_use_system_limit_and_failed_save_keeps_pending_navigation() {
+        let mut shell = Shell::with_demo(false);
+        shell.nav.overlay = Some(Overlay::Settings);
+        let _ = shell.update(Message::SystemMotion(true));
+        let _ = shell.update(Message::Reduce);
+        assert!(shell.reduce && shell.system_reduce);
+        let _ = shell.update(Message::Reduce);
+        assert!(!shell.reduce && shell.system_reduce);
+        assert!(!shell.density.active());
+        let _ = shell.update(Message::Reduce);
+        let _ = shell.nav.request(Intent::Page(Page::List));
+        assert_eq!(shell.nav.resolve(LeaveChoice::Save), Effect::Save);
+        let _ = shell.update(Message::SettingsPersisted(Err(
+            "Settings unavailable".into()
+        )));
+        assert!(shell.nav.dirty && shell.reduce);
+        assert_eq!(shell.nav.dialog, Some(Dialog::Error));
+        let _ = shell.update(Message::Dismiss);
+        assert_eq!(shell.nav.dialog, Some(Dialog::ConfirmLeave));
+        assert_eq!(shell.nav.resolve(LeaveChoice::Save), Effect::Save);
+        let _ = shell.update(Message::SettingsPersisted(Ok(true)));
+        assert_eq!(shell.nav.page, Page::List);
+        assert_eq!(shell.nav.overlay, None);
+        assert!(!shell.nav.dirty);
+    }
+    #[test]
+    fn switching_library_clears_old_search_and_media_context() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = tempfile::tempdir().unwrap();
+        let session = Session::connect(settings.path(), root.path(), true, false).unwrap();
+        let mut shell = Shell::with_demo(false);
+        shell.nav.overlay = Some(Overlay::Settings);
+        shell.search_query = "old query".into();
+        shell.nav.list.search = "old query".into();
+        shell.filter_from = "old date".into();
+        let old_generation = shell.media_generation;
+        let _ = shell.update(Message::Connected(Ok(session)));
+        assert!(shell.search_query.is_empty() && shell.nav.list.search.is_empty());
+        assert!(shell.filter_from.is_empty());
+        assert!(shell.media.items.is_empty());
+        assert!(shell.media_generation > old_generation);
     }
 }

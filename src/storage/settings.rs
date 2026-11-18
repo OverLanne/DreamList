@@ -78,3 +78,12 @@ impl SettingsStore {
         Ok(())
     }
 }
+
+/// Change the preference while retaining even an unavailable configured library path.
+pub fn save_motion(directory: &Path, reduce_motion: bool) -> Result<bool> {
+    let mut store = SettingsStore::open(directory)?;
+    let mut settings = store.load()?;
+    settings.reduce_motion = reduce_motion;
+    store.save(&settings)?;
+    Ok(reduce_motion)
+}

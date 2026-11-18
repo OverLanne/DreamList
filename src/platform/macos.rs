@@ -179,3 +179,22 @@ pub fn pick_media(_main: MainThreadMarker) -> Vec<std::path::PathBuf> {
         paths
     }
 }
+
+pub fn open_library_in_finder(
+    _main: MainThreadMarker,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    // SAFETY: NSWorkspace and its local file URL are used on AppKit's main thread.
+    unsafe {
+        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let name = NSString::from_str(&path.to_string_lossy());
+        let url: *mut AnyObject =
+            msg_send![class!(NSURL), fileURLWithPath: &*name, isDirectory: true];
+        let opened: bool = msg_send![workspace, openURL: url];
+        if opened {
+            Ok(())
+        } else {
+            Err("Не удалось открыть папку библиотеки в Finder".into())
+        }
+    }
+}

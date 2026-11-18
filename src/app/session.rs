@@ -25,15 +25,29 @@ impl std::fmt::Debug for Session {
             .finish_non_exhaustive()
     }
 }
+#[derive(Debug, Clone)]
+pub struct BootState {
+    pub reduce_motion: bool,
+    pub session: Result<Option<Session>, String>,
+}
 impl Session {
     pub fn from_settings(directory: &Path) -> Result<Option<Self>, String> {
+        Self::boot_state(directory)?.session
+    }
+    pub fn boot_state(directory: &Path) -> Result<BootState, String> {
         let store = SettingsStore::open(directory).map_err(|e| e.to_string())?;
         let settings = store.load().map_err(|e| e.to_string())?;
-        let Some(path) = settings.library_path else {
-            return Ok(None);
+        let session = match settings.library_path {
+            None => Ok(None),
+            Some(path) => Library::open(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|library| Self::from_library(library, settings.reduce_motion))
+                .map(Some),
         };
-        let library = Library::open(&path).map_err(|e| e.to_string())?;
-        Self::from_library(library, settings.reduce_motion).map(Some)
+        Ok(BootState {
+            reduce_motion: settings.reduce_motion,
+            session,
+        })
     }
     pub fn connect(
         settings_dir: &Path,
