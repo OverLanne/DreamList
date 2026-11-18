@@ -67,11 +67,17 @@ impl Library {
     pub(super) fn read_card_at(&self, id: CardId, folder: &str) -> Result<LoadedCard> {
         self.ensure_readable()?;
         let bytes = self.card_bytes_at(folder)?;
-        let card = SavedCard {
+        let mut card = SavedCard {
             manifest: serde_json::from_slice(&bytes[0])?,
             description: serde_json::from_slice(&bytes[1])?,
             note: String::from_utf8(bytes[3].clone())?,
         };
+        card.manifest
+            .tags
+            .retain(|id| !self.catalog().deleted_tags.contains(id));
+        card.manifest
+            .tabs
+            .retain(|id| !self.catalog().deleted_tabs.contains(id));
         card.validate()?;
         if card.manifest.id != id {
             return Err("ID карточки не совпадает с именем папки".into());
@@ -93,11 +99,14 @@ impl Library {
     /// Must be repeated immediately before committing an edit. All four files
     /// matter: an external note/TXT edit does not necessarily change revision.
     pub fn check_unchanged(&self, base: &LoadedCard) -> Result<()> {
+        self.check_unchanged_at(base, &base.card.manifest.id.to_string())
+    }
+    pub(super) fn check_unchanged_at(&self, base: &LoadedCard, folder: &str) -> Result<()> {
         self.ensure_readable()?;
         if base.library != self.manifest().id {
             return Err("Снимок принадлежит другой библиотеке".into());
         }
-        let current = self.card_bytes(base.card.manifest.id)?;
+        let current = self.card_bytes_at(folder)?;
         if current.each_ref().map(|b| hash(b)) != base.fingerprints {
             return Err("Карточка изменена извне; сохранение поверх новых данных запрещено".into());
         }
@@ -115,9 +124,6 @@ impl Library {
             }
         }
         Ok(())
-    }
-    fn card_bytes(&self, id: CardId) -> Result<[Vec<u8>; 4]> {
-        self.card_bytes_at(&id.to_string())
     }
     fn card_bytes_at(&self, folder: &str) -> Result<[Vec<u8>; 4]> {
         let mut bytes: [Vec<u8>; 4] = Default::default();

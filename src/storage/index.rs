@@ -88,13 +88,19 @@ impl Library {
                 let result = (|| -> Result<CardManifest> {
                     let id: CardId = name.parse()?;
                     let path = checked_path(self.root(), &format!("{relative}/card.json"))?;
-                    let manifest: CardManifest = serde_json::from_slice(&fs::read(path)?)?;
+                    let mut manifest: CardManifest = serde_json::from_slice(&fs::read(path)?)?;
                     *ids.entry(manifest.id).or_insert(0) += 1;
                     *numbers.entry(manifest.number).or_insert(0) += 1;
                     manifest.validate()?;
                     if manifest.id != id {
                         return Err("ID не совпадает с именем папки".into());
                     }
+                    manifest
+                        .tags
+                        .retain(|id| !self.catalog().deleted_tags.contains(id));
+                    manifest
+                        .tabs
+                        .retain(|id| !self.catalog().deleted_tabs.contains(id));
                     manifest.validate_assignments(self.catalog())?;
                     self.read_card_at(id, &relative)?;
                     Ok(manifest)

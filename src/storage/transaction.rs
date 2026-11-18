@@ -196,6 +196,15 @@ fn validate_destination(path: &str) -> Result<()> {
     {
         return Ok(());
     }
+    if let Some(relative) = path.strip_prefix(".dreamlist/trash/") {
+        let parts: Vec<_> = relative.split('/').collect();
+        if parts.len() == 2 && Uuid::parse_str(parts[0]).is_ok() && parts[1] == "card.json" {
+            return Ok(());
+        }
+        return Err(invalid(
+            "В корзине допускается только служебное изменение manifest",
+        ));
+    }
     let parts: Vec<_> = path.split('/').collect();
     if parts.len() < 2 || Uuid::parse_str(parts[0]).is_err() {
         return Err(invalid("Неизвестное назначение журнала"));
