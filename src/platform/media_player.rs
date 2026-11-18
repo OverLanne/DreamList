@@ -1,6 +1,6 @@
 //! One main-thread-owned AVPlayerView; closing a gallery stops playback and releases the item.
 use objc2::{MainThreadMarker, class, msg_send, rc::Retained, runtime::AnyObject};
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSPoint, NSRect, NSSize};
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
@@ -56,20 +56,31 @@ pub fn sync(
         );
         PLAYER.with(|slot| {
             let mut slot = slot.borrow_mut();
-            if slot.as_ref().is_none_or(|player| player.generation != generation || player.path != path) {
+            if slot
+                .as_ref()
+                .is_none_or(|player| player.generation != generation || player.path != path)
+            {
                 slot.take();
                 let view: *mut AnyObject = msg_send![class!(AVPlayerView), alloc];
                 let view: *mut AnyObject = msg_send![view, initWithFrame: frame];
                 let view = Retained::from_raw(view).ok_or("Не удалось открыть видеоплеер")?;
-                let url: *mut AnyObject = msg_send![class!(NSURL), fileURLWithPath: &*NSString::from_str(&path.to_string_lossy())];
+                let asset = super::media_probe::mp4_asset(path);
+                let item: *mut AnyObject =
+                    msg_send![class!(AVPlayerItem), playerItemWithAsset: asset];
                 let player: *mut AnyObject = msg_send![class!(AVPlayer), alloc];
-                let player: *mut AnyObject = msg_send![player, initWithURL: url];
+                let player: *mut AnyObject = msg_send![player, initWithPlayerItem: item];
                 let player = Retained::from_raw(player).ok_or("Не удалось загрузить видео")?;
                 let _: () = msg_send![&*view, setPlayer: &*player];
                 let _: () = msg_send![&*view, setControlsStyle: 1isize];
                 let _: () = msg_send![&*view, setShowsFullScreenToggleButton: false];
                 let _: () = msg_send![parent, addSubview: &*view];
-                *slot = Some(Player { view, player, path: path.to_owned(), generation, _main: main });
+                *slot = Some(Player {
+                    view,
+                    player,
+                    path: path.to_owned(),
+                    generation,
+                    _main: main,
+                });
             }
             let view = &*slot.as_ref().expect("mounted player").view;
             let _: () = msg_send![view, setFrame: frame];

@@ -3,7 +3,9 @@ use objc2::{Encode, Encoding, RefEncode, class, msg_send, rc::Retained, runtime:
 use objc2_foundation::NSString;
 use std::{ffi::c_void, path::Path};
 #[link(name = "AVFoundation", kind = "framework")]
-unsafe extern "C" {}
+unsafe extern "C" {
+    static AVURLAssetOutOfBandMIMETypeKey: *const NSString;
+}
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFRelease(value: *const c_void);
@@ -67,14 +69,22 @@ pub struct VideoInfo {
     pub duration_ms: u64,
     pub poster: Option<Vec<u8>>,
 }
+/// Content has already passed the MP4 signature check; staging names have no suffix.
+/// Caller supplies an autorelease pool and retains the asset if it escapes that pool.
+pub(super) unsafe fn mp4_asset(path: &Path) -> *mut AnyObject {
+    unsafe {
+        let name = NSString::from_str(&path.to_string_lossy());
+        let url: *mut AnyObject = msg_send![class!(NSURL), fileURLWithPath: &*name];
+        let options: *mut AnyObject = msg_send![class!(NSDictionary), dictionaryWithObject: &*NSString::from_str("video/mp4"), forKey: AVURLAssetOutOfBandMIMETypeKey];
+        msg_send![class!(AVURLAsset), URLAssetWithURL: url, options: options]
+    }
+}
 pub fn video(path: &Path) -> Result<VideoInfo, String> {
     // SAFETY: worker owns its autorelease pool; AVFoundation decoding is off the UI thread.
     unsafe {
         let pool: *mut AnyObject = msg_send![class!(NSAutoreleasePool), new];
         let result = (|| -> Result<VideoInfo, String> {
-            let name = NSString::from_str(&path.to_string_lossy());
-            let url: *mut AnyObject = msg_send![class!(NSURL), fileURLWithPath: &*name];
-            let asset: *mut AnyObject = msg_send![class!(AVURLAsset), URLAssetWithURL: url, options: std::ptr::null::<AnyObject>()];
+            let asset = mp4_asset(path);
             let playable: bool = msg_send![asset, isPlayable];
             let tracks: *mut AnyObject =
                 msg_send![asset, tracksWithMediaType: &*NSString::from_str("vide")];

@@ -3,6 +3,12 @@ use objc2::{class, msg_send, runtime::AnyObject};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 fn main() {
     let path = std::path::PathBuf::from(std::env::args().nth(1).expect("MP4 fixture"));
+    let root = tempfile::tempdir().unwrap();
+    let mut job = dreamlist::app::import_staging::ImportJob::new(root.path(), 0, 1).unwrap();
+    let prepared = job
+        .copy_source(&path, &std::sync::atomic::AtomicBool::new(false), |_, _| {})
+        .unwrap();
+    let path = prepared.path.clone();
     unsafe {
         let pool: *mut AnyObject = msg_send![class!(NSAutoreleasePool), new];
         let _: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
@@ -23,6 +29,10 @@ fn main() {
             assert_eq!(count, 1);
             let view: *mut AnyObject = msg_send![views, objectAtIndex: 0usize];
             let player: *mut AnyObject = msg_send![view, player];
+            let item: *mut AnyObject = msg_send![player, currentItem];
+            let asset: *mut AnyObject = msg_send![item, asset];
+            let playable: bool = msg_send![asset, isPlayable];
+            assert!(playable, "staged MP4 without suffix is playable");
             let rate: f32 = msg_send![player, rate];
             assert_eq!(rate, 0., "no autoplay");
             dreamlist::platform::media_player::sync(
