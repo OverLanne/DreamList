@@ -181,6 +181,14 @@ impl RichTextView {
     pub fn editable(&self) -> bool {
         self.editable
     }
+    pub fn select_all(&self) {
+        // SAFETY: selection alone is allowed in both editing and read-only modes.
+        unsafe {
+            let storage: *mut AnyObject = msg_send![&*self.editor, textStorage];
+            let length: usize = msg_send![storage, length];
+            let _: () = msg_send![&*self.editor, setSelectedRange: NSRange::new(0, length)];
+        }
+    }
     /// Insert plain text through TextKit, preserving active typing attributes and undo.
     pub fn insert_plain_text(&mut self, text: &str) -> Result<(), String> {
         if !self.editable {
@@ -275,14 +283,29 @@ impl RichTextView {
                     } else {
                         1usize
                     };
-                    let mut effective = NSRange::new(0, 0);
-                    let first: *mut AnyObject = msg_send![storage,attribute:&*key, atIndex:selection.location, effectiveRange:&mut effective];
-                    let first_traits: usize = if first.is_null() {
-                        0
-                    } else {
-                        msg_send![manager,traitsOfFont:first]
-                    };
-                    let remove = first_traits & trait_mask != 0;
+                    // Mixed selection turns the style on; only a fully styled selection toggles off.
+                    let end = selection.location + selection.length;
+                    let mut probe = selection.location;
+                    let mut remove = true;
+                    while probe < end {
+                        let mut effective = NSRange::new(0, 0);
+                        let font: *mut AnyObject = msg_send![storage, attribute: &*key, atIndex: probe, effectiveRange: &mut effective];
+                        let traits: usize = if font.is_null() {
+                            0
+                        } else {
+                            msg_send![manager, traitsOfFont: font]
+                        };
+                        if traits & trait_mask == 0 {
+                            remove = false;
+                            break;
+                        }
+                        let next = (effective.location + effective.length).min(end);
+                        if next <= probe {
+                            remove = false;
+                            break;
+                        }
+                        probe = next;
+                    }
                     let mut index = selection.location;
                     let end = selection.location + selection.length;
                     while index < end {

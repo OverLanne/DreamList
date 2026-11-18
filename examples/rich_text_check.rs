@@ -115,6 +115,70 @@ fn main() {
         .unwrap();
         assert!(readonly.insert_plain_text("forbidden").is_err());
         assert_eq!(readonly.document().unwrap(), typed);
+        let mixed = Document {
+            version: 1,
+            blocks: vec![Block::Paragraph {
+                spans: vec![
+                    span("Жирный ", true, false),
+                    span("обычный 🌙", false, false),
+                ],
+            }],
+        };
+        let mut mixed_view = RichTextView::new(
+            main,
+            NSRect::new(NSPoint::new(0., 0.), NSSize::new(600., 400.)),
+            &mixed,
+            true,
+        )
+        .unwrap();
+        mixed_view.select_all();
+        mixed_view.command(Command::Bold).unwrap();
+        match &mixed_view.document().unwrap().blocks[0] {
+            Block::Paragraph { spans } => assert!(spans.iter().all(|span| span.marks.bold)),
+            _ => panic!("Expected paragraph"),
+        }
+        mixed_view.command(Command::Bold).unwrap();
+        match &mixed_view.document().unwrap().blocks[0] {
+            Block::Paragraph { spans } => assert!(spans.iter().all(|span| !span.marks.bold)),
+            _ => panic!("Expected paragraph"),
+        }
+        let window: *mut AnyObject = msg_send![class!(NSWindow), alloc];
+        let window: *mut AnyObject = msg_send![window, initWithContentRect: NSRect::new(NSPoint::new(0., 0.), NSSize::new(600., 400.)), styleMask: 3usize, backing: 2usize, defer: false];
+        let parent: *mut AnyObject = msg_send![window, contentView];
+        mixed_view.attach(&*parent);
+        mixed_view.select_all();
+        let before_format = mixed_view.document().unwrap();
+        mixed_view.command(Command::Italic).unwrap();
+        let after_format = mixed_view.document().unwrap();
+        assert_ne!(before_format, after_format);
+        mixed_view.command(Command::Undo).unwrap();
+        assert_eq!(
+            mixed_view.document().unwrap(),
+            before_format,
+            "Formatting must be undoable"
+        );
+        mixed_view.command(Command::Redo).unwrap();
+        assert_eq!(
+            mixed_view.document().unwrap(),
+            after_format,
+            "Formatting must be redoable"
+        );
+        mixed_view.insert_plain_text("Замена 🌙").unwrap();
+        let after_text = mixed_view.document().unwrap();
+        mixed_view.command(Command::Undo).unwrap();
+        assert_eq!(
+            mixed_view.document().unwrap(),
+            after_format,
+            "Text undo must retain prior formatting"
+        );
+        mixed_view.command(Command::Redo).unwrap();
+        assert_eq!(
+            mixed_view.document().unwrap(),
+            after_text,
+            "Text redo must preserve unicode and style"
+        );
+        drop(mixed_view);
+        let _: () = msg_send![window, release];
         let _: () = msg_send![pool, drain];
     }
     println!(
