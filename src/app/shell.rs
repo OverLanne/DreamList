@@ -17,8 +17,7 @@ use crate::{
 use iced::{
     Element, Fill, Size, Subscription, Task,
     widget::{
-        button, column, container, float, mouse_area, opaque, row, scrollable, stack, text,
-        text_input,
+        button, column, container, mouse_area, opaque, row, scrollable, stack, text, text_input,
     },
 };
 use std::{
@@ -142,6 +141,7 @@ pub enum Message {
     Key(iced::keyboard::Event),
     Resize(Size),
     Tick(Instant),
+    TilePressed(CardId),
     Hover(CardId),
     Leave(CardId),
     Search(String),
@@ -235,6 +235,7 @@ pub struct Shell {
     tabs: Vec<crate::domain::model::Tab>,
     size: Size,
     focus: Option<Focus>,
+    keyboard_focus: bool,
     return_focus: Option<Focus>,
     dialog_focus: Option<Focus>,
     hover: Option<CardId>,
@@ -355,6 +356,7 @@ impl Shell {
             tabs,
             size: Size::new(1280., 850.),
             focus: None,
+            keyboard_focus: false,
             return_focus: None,
             dialog_focus: None,
             hover: None,
@@ -702,20 +704,13 @@ impl Shell {
         if self.can_create() {
             targets.push(Focus::New);
         }
-        if self.nav.page == Page::Home {
-            targets.extend((0..=self.tabs.len()).map(Focus::Tab));
-        }
         if self.nav.page == Page::List {
-            targets.extend([
-                Focus::Search,
-                Focus::Filters,
-                Focus::Sort,
-                Focus::Direction,
-                Focus::Group,
-                Focus::FilterReset,
-            ]);
+            targets.extend([Focus::Search, Focus::Filters, Focus::FilterReset]);
             if self.filters_open {
                 targets.extend([
+                    Focus::Sort,
+                    Focus::Direction,
+                    Focus::Group,
                     Focus::FilterMode,
                     Focus::FilterPhoto,
                     Focus::FilterVideo,
@@ -734,11 +729,13 @@ impl Shell {
             }
             targets.extend((0..=self.tabs.len()).map(Focus::Tab));
         }
-        targets.extend(
-            self.visible_cards()
-                .iter()
-                .map(|c| Focus::Card(c.manifest.id)),
-        );
+        if self.nav.page == Page::List {
+            targets.extend(
+                self.visible_cards()
+                    .iter()
+                    .map(|c| Focus::Card(c.manifest.id)),
+            );
+        }
         targets
     }
     fn focus_task(&self) -> Task<Message> {
@@ -1544,6 +1541,7 @@ impl Shell {
                             .take()
                             .is_some_and(|v| v.load(std::sync::atomic::Ordering::Acquire));
                         self.nav.saving = false;
+                        self.focus = Some(Focus::MediaAttach);
                         match result {
                             Ok(report) if !cancelled => {
                                 let count = report.attachments.len();
@@ -1897,6 +1895,7 @@ impl Shell {
                 use iced::keyboard::{Key, key::Named};
                 match key {
                     Key::Named(Named::Tab) => {
+                        self.keyboard_focus = true;
                         let targets = self.targets();
                         let index = self
                             .focus
@@ -1970,7 +1969,15 @@ impl Shell {
                 self.size = size;
                 task = self.measure_positions(false);
             }
-            Message::Hover(id) => self.hover = Some(id),
+            Message::TilePressed(id) => {
+                self.keyboard_focus = false;
+                return self.update(Message::Navigate(Intent::Open(Overlay::Card(id))));
+            }
+            Message::Hover(id) if self.nav.overlay.is_none() && self.nav.dialog.is_none() => {
+                self.hover = Some(id);
+            }
+            Message::Hover(_) => {}
+
             Message::Leave(id) => {
                 if self.hover == Some(id) {
                     self.hover = None;
@@ -2808,6 +2815,8 @@ impl Shell {
             self.editing = false;
             match self.nav.overlay {
                 Some(Overlay::Settings) => {
+                    self.media.load(vec![], None);
+                    self.media_generation += 1;
                     self.link_history.clear();
                     self.original_reduce = self.reduce;
                     self.focus = Some(Focus::Reduce);
@@ -2968,19 +2977,23 @@ impl Shell {
             tokens::CARD_SECONDS,
             reduce,
         );
-        for card in &self.cards {
-            let target = if self.nav.overlay.is_none()
-                && (self.hover == Some(card.manifest.id)
-                    || self.focus == Some(Focus::Card(card.manifest.id)))
-            {
-                1.
-            } else {
-                0.
-            };
-            let (a, b) = self.motion.entry(card.manifest.id).or_default();
-            a.target(target, tokens::CARD_SECONDS, reduce);
-            b.target(target, tokens::COVER_SECONDS, reduce);
+        let keyboard_card = match self.focus {
+            Some(Focus::Card(id)) if self.keyboard_focus => Some(id),
+            _ => None,
+        };
+        let interactive = self.nav.overlay.is_none() && self.nav.dialog.is_none();
+        let hover = self.hover.filter(|_| interactive);
+        let keyboard_card = keyboard_card.filter(|_| interactive);
+        for id in hover.into_iter().chain(keyboard_card) {
+            self.motion.entry(id).or_default();
         }
+        self.motion.retain(|id, (outer, inner)| {
+            let emphasized = hover == Some(*id) || keyboard_card == Some(*id);
+            let target = if emphasized { 1. } else { 0. };
+            outer.target(target, tokens::CARD_SECONDS, reduce);
+            inner.target(target, tokens::COVER_SECONDS, reduce);
+            emphasized || outer.active() || inner.active()
+        });
         if !was_animating {
             self.last = None;
         }
@@ -3657,24 +3670,6 @@ impl Shell {
                     self.filters_open
                 ),
                 self.action(
-                    &format!("Сортировка: {sort}. Переключить"),
-                    Focus::Sort,
-                    Message::Sort,
-                    false
-                ),
-                self.action(
-                    direction,
-                    Focus::Direction,
-                    Message::Direction,
-                    matches!(self.nav.list.direction, Direction::Ascending)
-                ),
-                self.action(
-                    "Группировать по тегам",
-                    Focus::Group,
-                    Message::Group,
-                    self.grouped
-                ),
-                self.action(
                     "Сбросить поиск и фильтры",
                     Focus::FilterReset,
                     Message::FilterReset,
@@ -3739,6 +3734,29 @@ impl Shell {
             panel = panel.push(text(conditions.join(" · ")).size(13).color(tokens::MUTED));
         }
         if self.filters_open {
+            panel = panel.push(
+                row![
+                    self.action(
+                        &format!("Сортировка: {sort}. Переключить"),
+                        Focus::Sort,
+                        Message::Sort,
+                        false
+                    ),
+                    self.action(
+                        direction,
+                        Focus::Direction,
+                        Message::Direction,
+                        matches!(self.nav.list.direction, Direction::Ascending)
+                    ),
+                    self.action(
+                        "Группировать по тегам",
+                        Focus::Group,
+                        Message::Group,
+                        self.grouped
+                    ),
+                ]
+                .spacing(8),
+            );
             panel = panel.push(
                 row![
                     self.action(
@@ -3819,13 +3837,13 @@ impl Shell {
                 "Главная",
                 Focus::Home,
                 Message::Navigate(Intent::Page(Page::Home)),
-                self.nav.page == Page::Home
+                self.nav.page == Page::Home && self.nav.overlay != Some(Overlay::Settings)
             ),
             self.action(
                 "Список",
                 Focus::List,
                 Message::Navigate(Intent::Page(Page::List)),
-                self.nav.page == Page::List
+                self.nav.page == Page::List && self.nav.overlay != Some(Overlay::Settings)
             )
         ]
         .spacing(4)
@@ -3838,7 +3856,7 @@ impl Shell {
                     "Настройки",
                     Focus::Settings,
                     Message::Navigate(Intent::Open(Overlay::Settings)),
-                    false
+                    self.nav.overlay == Some(Overlay::Settings)
                 ))
                 .width(Fill)
                 .align_right(Fill)
@@ -3875,17 +3893,23 @@ impl Shell {
                 self.nav.list.tab == Some(tab.id),
             ));
         }
+        let collection_controls: Element<'_, Message> = if self.nav.page == Page::List {
+            scrollable(tabs)
+                .direction(iced::widget::scrollable::Direction::Horizontal(
+                    iced::widget::scrollable::Scrollbar::new(),
+                ))
+                .width(Fill)
+                .into()
+        } else {
+            iced::widget::Space::new().width(Fill).into()
+        };
         let mut controls = row![
             text(title).size(if self.size.width < 1100. {
                 24.
             } else {
                 tokens::TITLE_SIZE
             }),
-            scrollable(tabs)
-                .direction(iced::widget::scrollable::Direction::Horizontal(
-                    iced::widget::scrollable::Scrollbar::new()
-                ))
-                .width(Fill)
+            collection_controls,
         ]
         .spacing(24)
         .align_y(iced::Alignment::Center);
@@ -3906,32 +3930,67 @@ impl Shell {
             );
         }
         if self.nav.page == Page::Home {
-            content = content.push(
-                container(
-                    column![
-                        text(format!("{} карточек", self.cards.len())).size(30),
-                        text(format!(
-                            "Тегов: {} · Последняя запись: {}",
-                            self.tags.len(),
-                            self.cards
-                                .iter()
-                                .map(|c| c.manifest.created_at)
-                                .max()
-                                .map(|date| date
-                                    .with_timezone(&chrono::Local)
-                                    .format("%d.%m.%Y %H:%M")
-                                    .to_string())
-                                .unwrap_or_else(|| "пока нет".into())
-                        ))
-                        .size(14)
-                        .color(tokens::MUTED)
-                    ]
-                    .spacing(12),
-                )
-                .width(Fill)
-                .padding(24)
-                .style(tokens::panel),
-            );
+            let latest = self
+                .cards
+                .iter()
+                .map(|card| card.manifest.created_at)
+                .max()
+                .map(|date| {
+                    date.with_timezone(&chrono::Local)
+                        .format("%d.%m.%Y %H:%M")
+                        .to_string()
+                })
+                .unwrap_or_else(|| "Пока нет".into());
+            let without_collection = self
+                .cards
+                .iter()
+                .filter(|card| card.manifest.tabs.is_empty())
+                .count();
+            let (photos, videos) = self
+                .cards
+                .iter()
+                .flat_map(|card| &card.manifest.media)
+                .fold((0, 0), |(photos, videos), item| match item.kind {
+                    crate::domain::model::MediaKind::Photo => (photos + 1, videos),
+                    crate::domain::model::MediaKind::Video => (photos, videos + 1),
+                });
+            let groups = [
+                (
+                    "Записи",
+                    self.cards.len().to_string(),
+                    format!("Последняя запись · {latest}"),
+                ),
+                (
+                    "Организация",
+                    format!("{} коллекций", self.tabs.len()),
+                    format!(
+                        "Тегов · {}    Без коллекций · {without_collection}",
+                        self.tags.len()
+                    ),
+                ),
+                (
+                    "Медиа",
+                    format!("{photos} фото"),
+                    format!("Видео · {videos}"),
+                ),
+            ];
+            let mut summary = row![].spacing(tokens::GAP).width(Fill);
+            for (heading, value, detail) in groups {
+                summary = summary.push(
+                    container(
+                        column![
+                            text(heading).size(14).color(tokens::MUTED),
+                            text(value).size(27),
+                            text(detail).size(13).color(tokens::MUTED),
+                        ]
+                        .spacing(8),
+                    )
+                    .padding(20)
+                    .width(Fill)
+                    .style(tokens::panel),
+                );
+            }
+            content = content.push(summary);
         }
         if self.nav.page == Page::List {
             content = content.push(self.catalog_controls());
@@ -3961,8 +4020,12 @@ impl Shell {
                 content = content.push(text(diagnostic).color(tokens::MUTED));
             }
         }
-        let cards = self.visible_cards();
-        if cards.is_empty() {
+        let cards = if self.nav.page == Page::List {
+            self.visible_cards()
+        } else {
+            vec![]
+        };
+        if cards.is_empty() && (self.nav.page == Page::List || self.cards.is_empty()) {
             let (heading, detail) = match &self.loader.state {
                 LoadState::Loading if !self.demo => {
                     ("Загрузка библиотеки…", "Проверяем файлы и индекс")
@@ -3988,7 +4051,7 @@ impl Shell {
                 .padding(32)
                 .style(tokens::panel),
             );
-        } else {
+        } else if self.nav.page == Page::List {
             let available = self.size.width - 2. * padding;
             let (columns, gap) = crate::ui::card_layout::grid(available, tokens::GAP);
             let width = crate::ui::card_layout::CARD_WIDTH;
@@ -4046,8 +4109,16 @@ impl Shell {
             }
             content = content.push(container(grid).id("catalog-grid"));
         }
-        let page = column![
-            header,
+        let body: Element<'_, Message> = if self.nav.overlay == Some(Overlay::Settings) {
+            scrollable(
+                container(self.settings_content())
+                    .padding(padding)
+                    .width(Fill),
+            )
+            .id("settings-page")
+            .height(Fill)
+            .into()
+        } else {
             scrollable(container(content).padding(padding).width(Fill))
                 .id(if self.nav.page == Page::List {
                     "list"
@@ -4056,10 +4127,11 @@ impl Shell {
                 })
                 .on_scroll(|v| Message::Scroll(v.absolute_offset().y))
                 .height(Fill)
-        ];
-        let mut layers = stack![page];
-        if let Some(overlay) = self.nav.overlay {
-            layers = layers.push(self.overlay(overlay));
+                .into()
+        };
+        let mut layers = stack![column![header, body]];
+        if let Some(overlay @ (Overlay::Card(_) | Overlay::NewCard)) = self.nav.overlay {
+            layers = layers.push(self.card_overlay(overlay));
         }
         if self.nav.dialog == Some(Dialog::Trash) {
             layers = layers.push(self.trash_dialog());
@@ -4145,10 +4217,7 @@ impl Shell {
         ]
         .into()
     }
-    fn overlay(&self, overlay: Overlay) -> Element<'_, Message> {
-        if matches!(overlay, Overlay::Card(_) | Overlay::NewCard) {
-            return self.card_overlay(overlay);
-        }
+    fn settings_content(&self) -> Element<'_, Message> {
         let library_state = if self.demo {
             "Демонстрационная библиотека"
         } else if matches!(self.loader.state, LoadState::Ready(_)) {
@@ -4203,33 +4272,36 @@ impl Shell {
                 .spacing(8),
             );
         }
+        let mut management = column![].spacing(16);
         if matches!(self.loader.state, LoadState::Ready(_)) {
-            library = library.push(
-                row![
-                    text("Теги и вкладки").size(14),
-                    self.action(
-                        "Управление тегами",
-                        Focus::ManageTags,
-                        Message::ManageCatalog(true),
-                        false
-                    ),
-                    self.action("Корзина", Focus::TrashOpen, Message::TrashOpen, false),
-                    self.action(
-                        "Проверить доступ и перестроить индекс",
-                        Focus::IndexRebuild,
-                        Message::IndexRebuild,
-                        false
-                    ),
-                    self.action(
-                        "Управление вкладками",
-                        Focus::ManageTabs,
-                        Message::ManageCatalog(false),
-                        false
+            for (label, focus, message) in [
+                ("Теги", Focus::ManageTags, Message::ManageCatalog(true)),
+                (
+                    "Коллекции",
+                    Focus::ManageTabs,
+                    Message::ManageCatalog(false),
+                ),
+                (
+                    "Обслуживание · перестроить индекс",
+                    Focus::IndexRebuild,
+                    Message::IndexRebuild,
+                ),
+                ("Корзина", Focus::TrashOpen, Message::TrashOpen),
+            ] {
+                management = management.push(
+                    container(
+                        row![
+                            text(label).size(18),
+                            iced::widget::Space::new().width(Fill),
+                            self.action(label, focus, message, false),
+                        ]
+                        .align_y(iced::Alignment::Center),
                     )
-                ]
-                .spacing(10)
-                .align_y(iced::Alignment::Center),
-            );
+                    .padding(16)
+                    .width(Fill)
+                    .style(tokens::panel),
+                );
+            }
         }
         let toggle = iced::widget::toggler(self.reduce)
             .label("Уменьшить анимации")
@@ -4289,6 +4361,7 @@ impl Shell {
                 .width(Fill)
                 .style(tokens::panel),
             motion,
+            management,
             row![
                 text(if self.nav.saving {
                     "Сохранение…"
@@ -4305,15 +4378,9 @@ impl Shell {
             .align_y(iced::Alignment::Center)
         ]
         .spacing(16);
-        self.backdrop(
-            container(scrollable(body).height(iced::Length::Shrink))
-                .max_height((self.size.height - 120.).max(320.))
-                .padding(20)
-                .width((self.size.width - 96.).min(560.))
-                .style(tokens::panel)
-                .into(),
-        )
+        container(body).max_width(1000).width(Fill).into()
     }
+
     fn media_dialog(&self) -> Element<'_, Message> {
         let item = self
             .media
@@ -4965,18 +5032,9 @@ impl Shell {
             .get(&id)
             .map(|(a, b)| (a.value(), b.value()))
             .unwrap_or_default();
-        let focused = self.focus == Some(Focus::Card(id));
+        let focused = self.keyboard_focus && self.focus == Some(Focus::Card(id));
         let details = container(
             column![
-                text(
-                    self.tabs
-                        .iter()
-                        .filter(|t| card.manifest.tabs.contains(&t.id))
-                        .map(|t| t.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" · ")
-                )
-                .size(13),
                 text(
                     card.description
                         .plain()
@@ -4997,9 +5055,22 @@ impl Shell {
         .height(100. * inner)
         .clip(true);
         let mut tile_content = column![
-            text(format!("№{}", card.manifest.number.get()))
-                .size(13)
-                .color(tokens::MUTED),
+            {
+                let number = card.manifest.number.get().to_string();
+                let size = if number.len() > 8 { 16. } else { 33. };
+                container(
+                    row![
+                        text("№").size(11).color(tokens::MUTED),
+                        text(number).size(size).font(iced::Font {
+                            weight: iced::font::Weight::Bold,
+                            ..crate::ui::fonts::FAMILY
+                        }),
+                    ]
+                    .spacing(4)
+                    .align_y(iced::Alignment::Center),
+                )
+                .center_x(Fill)
+            },
             iced::widget::Space::new().height(Fill),
             container(text(card.manifest.title.as_deref().unwrap_or("")).size(22))
                 .max_height(58)
@@ -5009,6 +5080,30 @@ impl Shell {
                 .color(tokens::MUTED),
         ]
         .spacing(12);
+        let mut collections = row![].spacing(6);
+        let mut has_collection = false;
+        for tab in self
+            .tabs
+            .iter()
+            .filter(|tab| card.manifest.tabs.contains(&tab.id))
+        {
+            has_collection = true;
+            collections = collections.push(
+                container(text(tab.name.clone()).size(13).color(tokens::PRIMARY))
+                    .padding([4, 8])
+                    .style(tokens::chip_surface),
+            );
+        }
+        if has_collection {
+            tile_content = tile_content.push(
+                scrollable(collections)
+                    .direction(iced::widget::scrollable::Direction::Horizontal(
+                        iced::widget::scrollable::Scrollbar::hidden(),
+                    ))
+                    .width(Fill)
+                    .height(28),
+            );
+        }
         if !card.manifest.tags.is_empty() {
             let mut tags = row![].spacing(6);
             for id in &card.manifest.tags {
@@ -5027,7 +5122,7 @@ impl Shell {
             tile_content = tile_content.push(
                 scrollable(tags)
                     .direction(iced::widget::scrollable::Direction::Horizontal(
-                        iced::widget::scrollable::Scrollbar::new(),
+                        iced::widget::scrollable::Scrollbar::hidden(),
                     ))
                     .width(Fill)
                     .height(34),
@@ -5073,21 +5168,40 @@ impl Shell {
                 },
                 ..Default::default()
             });
-        mouse_area(float(tile).scale(if self.reduce || self.system_reduce {
-            1.
-        } else {
-            1. + 0.025 * outer
-        }))
-        .on_enter(Message::Hover(id))
-        .on_exit(Message::Leave(id))
-        .on_press(Message::Navigate(Intent::Open(Overlay::Card(id))))
-        .into()
+        if self.nav.overlay.is_some() || self.nav.dialog.is_some() {
+            return tile.into();
+        }
+        mouse_area(tile)
+            .on_enter(Message::Hover(id))
+            .on_exit(Message::Leave(id))
+            .on_press(Message::TilePressed(id))
+            .into()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mouse_open_and_close_does_not_turn_return_focus_into_hover() {
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::List;
+        shell.reduce = true;
+        let id = shell.cards[0].manifest.id;
+        let _ = shell.update(Message::Hover(id));
+        assert_eq!(shell.motion[&id].0.value(), 1.);
+        let _ = shell.update(Message::TilePressed(id));
+        let _ = shell.update(Message::Hover(id));
+        assert_eq!(shell.hover, None);
+        let _ = shell.update(Message::Navigate(Intent::Close));
+        assert_eq!(shell.focus, Some(Focus::Card(id)));
+        assert!(!shell.motion.contains_key(&id));
+        let _ = shell.update(Message::Hover(id));
+        assert_eq!(shell.motion[&id].0.value(), 1.);
+        let _ = shell.update(Message::Leave(id));
+        assert!(!shell.motion.contains_key(&id));
+    }
+
     #[test]
     fn related_navigation_opens_view_and_returns_without_losing_list_context() {
         let mut shell = Shell::with_demo(true);
