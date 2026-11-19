@@ -220,10 +220,23 @@ fn render_visual_fixtures() {
             },
         );
         let fade = hovered.0["tile-preview-fade"];
-        assert_eq!(fade.width, crate::ui::card_layout::CARD_WIDTH);
+        assert_eq!(fade.width, crate::ui::card_layout::CARD_WIDTH - 2.);
         assert_eq!(fade.height, 92.);
         shell.motion.remove(&covered);
     }
+    shell.covers.remove(&covered);
+    shell.light_theme = false;
+    shell
+        .motion
+        .entry(covered)
+        .or_default()
+        .target(1., 0., true);
+    let uncovered = render(&shell, "tile-hover-no-cover");
+    assert_eq!(
+        uncovered.0["tile-preview-fade"].width,
+        crate::ui::card_layout::CARD_WIDTH - 2.
+    );
+    shell.motion.remove(&covered);
     shell.light_theme = false;
     resize(&mut shell, 900., 640.);
     shell.focus = Some(Focus::Search);

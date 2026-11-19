@@ -6035,6 +6035,7 @@ impl Shell {
                     }),
             );
         }
+        let frame_width = if focused { 2. } else { 1. };
         if preview_height > 0. {
             let fade = container(iced::widget::Space::new())
                 .id("tile-preview-fade")
@@ -6054,23 +6055,27 @@ impl Shell {
                                 .into(),
                         )),
                         border: iced::Border::default().rounded(iced::border::Radius {
-                            bottom_left: tokens::RADIUS,
-                            bottom_right: tokens::RADIUS,
+                            bottom_left: tokens::RADIUS - frame_width,
+                            bottom_right: tokens::RADIUS - frame_width,
                             ..Default::default()
                         }),
                         ..Default::default()
                     }
                 });
-            // Measure from the outer frame; the foreground keeps its text padding.
-            layers = layers.push(container(fade).width(Fill).height(Fill).align_bottom(Fill));
+            layers = layers.push(container(fade).width(Fill).align_bottom(Fill).padding(
+                iced::Padding {
+                    top: 0.,
+                    right: frame_width,
+                    bottom: frame_width,
+                    left: frame_width,
+                },
+            ));
         }
-        let tile = container(layers.push(foreground))
-            .id(crate::ui::positions::cell_id(id, group))
-            .clip(true)
-            .width(width)
-            .height(height)
-            .style(move |theme| container::Style {
-                background: Some(tokens::surface(theme).into()),
+        // Draw the frame above the cover and fade while keeping the same hit area.
+        let frame = container(iced::widget::Space::new())
+            .width(Fill)
+            .height(Fill)
+            .style(move |theme: &iced::Theme| container::Style {
                 border: iced::Border {
                     color: if focused || outer > 0. {
                         let mut accent = theme.palette().primary;
@@ -6079,9 +6084,18 @@ impl Shell {
                     } else {
                         tokens::panel(theme).border.color
                     },
-                    width: if focused { 2. } else { 1. },
+                    width: frame_width,
                     radius: tokens::RADIUS.into(),
                 },
+                ..Default::default()
+            });
+        let tile = container(layers.push(foreground).push(frame))
+            .id(crate::ui::positions::cell_id(id, group))
+            .clip(true)
+            .width(width)
+            .height(height)
+            .style(|theme| container::Style {
+                background: Some(tokens::surface(theme).into()),
                 ..Default::default()
             });
         if self.nav.overlay.is_some() || self.nav.dialog.is_some() {
