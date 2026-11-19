@@ -66,10 +66,7 @@ impl Document {
         }
         Ok(())
     }
-    pub fn plain(&self) -> String {
-        self.plain_preview(usize::MAX)
-    }
-    pub fn plain_preview(&self, limit: usize) -> String {
+    fn plain_lines(&self) -> impl Iterator<Item = &[Span]> {
         self.blocks
             .iter()
             .flat_map(|block| match block {
@@ -78,6 +75,22 @@ impl Document {
                 }
                 Block::List { items, .. } => items,
             })
+            .map(Vec::as_slice)
+    }
+    pub fn plain(&self) -> String {
+        let mut value = String::new();
+        for (index, spans) in self.plain_lines().enumerate() {
+            if index > 0 {
+                value.push('\n');
+            }
+            for span in spans {
+                value.push_str(&span.text);
+            }
+        }
+        value
+    }
+    pub fn plain_preview(&self, limit: usize) -> String {
+        self.plain_lines()
             .enumerate()
             .flat_map(|(index, spans)| {
                 (index > 0)
