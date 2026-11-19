@@ -17,6 +17,7 @@ impl iced::advanced::widget::Operation for Bounds {
             "card-gallery",
             "card-panel",
             "card-sections",
+            "card-timestamp",
             "tile-preview-fade",
         ] {
             if id == Some(&iced::advanced::widget::Id::new(key)) {
@@ -148,6 +149,14 @@ fn render(shell: &Shell, name: &str) -> Bounds {
             (panel.center_x() - sections.center_x()).abs() <= 1.,
             "{name}"
         );
+    }
+    if let (Some(description), Some(timestamp)) = (
+        measured.0.get("description-frame"),
+        measured.0.get("card-timestamp"),
+    ) {
+        assert!(timestamp.y >= description.y + description.height);
+        assert_eq!(timestamp.x, description.x);
+        assert_eq!(timestamp.width, description.width);
     }
     if let Some(gallery) = measured.0.get("card-gallery") {
         assert!(gallery.width <= shell.size.width - 24. + 0.1);
@@ -291,6 +300,9 @@ fn render_visual_fixtures() {
     let id = shell.cards.last().unwrap().manifest.id;
     let _ = shell.update(Message::Navigate(Intent::Open(Overlay::Card(id))));
     render(&shell, "card-view");
+    let _ = shell.update(Message::CardTimestampHover(true));
+    render(&shell, "card-created-hover");
+    let _ = shell.update(Message::CardTimestampHover(false));
     shell.light_theme = true;
     render(&shell, "card-view-light");
     shell.light_theme = false;

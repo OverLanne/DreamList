@@ -120,6 +120,7 @@ pub enum Message {
     NotesSaved(CardId, Result<crate::storage::notes::Notes, String>),
     CardSection(u8),
     GalleryFront(bool),
+    CardTimestampHover(bool),
 
     ThemeLoaded(Result<bool, String>),
     ThemeRequested(bool),
@@ -258,6 +259,7 @@ pub struct Shell {
     note_editor: Option<(Option<uuid::Uuid>, Document)>,
     note_notice: Option<Instant>,
     card_section: u8,
+    card_timestamp_hover: bool,
     gallery_front: bool,
     gallery_motion: Transition,
     card_expansion: Transition,
@@ -390,6 +392,7 @@ impl Shell {
             note_editor: None,
             note_notice: None,
             card_section: 0,
+            card_timestamp_hover: false,
             gallery_front: false,
             gallery_motion: Transition::default(),
             card_expansion: Transition::default(),
@@ -2537,10 +2540,14 @@ impl Shell {
                     self.gallery_front = front;
                 }
             }
+            Message::CardTimestampHover(hovered) => {
+                self.card_timestamp_hover = hovered;
+            }
             Message::CardSection(section) => {
                 if !self.editing && section < 3 {
                     self.focus = Some(Focus::CardSection(section));
                     self.card_section = section;
+                    self.card_timestamp_hover = false;
                 }
             }
             Message::NotesLoaded(id, result) if self.nav.overlay == Some(Overlay::Card(id)) => {
@@ -3266,6 +3273,7 @@ impl Shell {
             self.focus = old_note_editor.map(Focus::NoteOpen);
         }
         if old_overlay != self.nav.overlay || old_editing != self.editing || note_changed {
+            self.card_timestamp_hover = false;
             self.native_generation = self
                 .native_generation
                 .checked_add(1)
@@ -5398,26 +5406,6 @@ impl Shell {
             };
             body = body.push(title);
         }
-        if !self.editing
-            && let Some(card) = saved
-        {
-            let manifest = &card.manifest;
-            body = body.push(
-                text(format!(
-                    "Создано {}  ·  Изменено {}",
-                    manifest
-                        .created_at
-                        .with_timezone(&chrono::Local)
-                        .format("%d.%m.%Y %H:%M"),
-                    manifest
-                        .updated_at
-                        .with_timezone(&chrono::Local)
-                        .format("%d.%m.%Y %H:%M"),
-                ))
-                .size(12)
-                .color(tokens::muted(self.light_theme)),
-            );
-        }
         let description: Element<'_, Message> = container(
             container(iced::widget::Space::new().width(Fill).height(Fill))
                 .id("description")
@@ -5502,6 +5490,35 @@ impl Shell {
                     .into(),
                 _ => description,
             });
+            if self.card_section == 0
+                && let Some(card) = saved
+            {
+                let manifest = &card.manifest;
+                let (label, date, style) = if self.card_timestamp_hover {
+                    ("Создано", manifest.created_at, iced::font::Style::Normal)
+                } else {
+                    ("Изменено", manifest.updated_at, iced::font::Style::Italic)
+                };
+                let date = date.with_timezone(&chrono::Local).format("%d.%m.%Y %H:%M");
+                body = body.push(
+                    mouse_area(
+                        container(
+                            text(format!("{label} {date}"))
+                                .size(12)
+                                .font(iced::Font {
+                                    style,
+                                    ..crate::ui::fonts::FAMILY
+                                })
+                                .color(tokens::muted(self.light_theme)),
+                        )
+                        .id("card-timestamp")
+                        .align_right(Fill)
+                        .center_y(20),
+                    )
+                    .on_enter(Message::CardTimestampHover(true))
+                    .on_exit(Message::CardTimestampHover(false)),
+                );
+            }
         } else if self.size.width >= 1180. {
             body = body.push(
                 row![description, container(side).width(300).height(Fill)]
