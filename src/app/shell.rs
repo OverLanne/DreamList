@@ -5280,38 +5280,22 @@ impl Shell {
                 }
             },
         );
-        let mut heading = row![text(caption).size(16)]
-            .spacing(6)
-            .align_y(iced::Alignment::Center);
-        if !self.editing {
-            for (index, label) in ["Описание", "Связи", "Настройки карточки"]
-                .into_iter()
-                .enumerate()
-            {
-                let section = index as u8;
-                heading = heading.push(self.action(
-                    label,
-                    Focus::CardSection(section),
-                    Message::CardSection(section),
-                    self.card_section == section,
-                ));
-            }
-        }
-        heading = heading.push(iced::widget::Space::new().width(Fill));
+        let mut controls = row![].spacing(4).align_y(iced::Alignment::Center);
         if !self.editing {
             if self.notes.is_some() {
-                heading = heading.push(self.action(
+                controls = controls.push(self.action(
                     "Добавить заметку",
                     Focus::NoteOpen(None),
                     Message::NoteOpen(None),
                     false,
                 ));
             }
-            heading = heading.push(self.action("Редактировать", Focus::Edit, Message::Edit, false));
+            controls =
+                controls.push(self.action("Редактировать", Focus::Edit, Message::Edit, false));
             if !self.demo
                 && let Overlay::Card(id) = overlay
             {
-                heading = heading.push(self.action(
+                controls = controls.push(self.action(
                     "Переместить в корзину",
                     Focus::DeleteCard,
                     Message::TrashRequest(id, TrashAction::Trash),
@@ -5320,7 +5304,7 @@ impl Shell {
             }
         }
         if self.editing {
-            heading = heading
+            controls = controls
                 .push(self.action(
                     "Отменить изменения",
                     Focus::CancelEdit,
@@ -5329,13 +5313,38 @@ impl Shell {
                 ))
                 .push(self.action("Сохранить карточку", Focus::Save, Message::Save, true));
         } else {
-            heading = heading.push(self.action(
+            controls = controls.push(self.action(
                 "Закрыть",
                 Focus::Close,
                 Message::Navigate(Intent::Close),
                 false,
             ));
         }
+        let heading = if self.editing {
+            row![
+                text(caption).size(16),
+                iced::widget::Space::new().width(Fill),
+                controls
+            ]
+        } else {
+            let mut sections = row![].spacing(4).align_y(iced::Alignment::Center);
+            for (index, label) in ["Описание", "Связи", "Настройки"].into_iter().enumerate()
+            {
+                let section = index as u8;
+                sections = sections.push(self.action(
+                    label,
+                    Focus::CardSection(section),
+                    Message::CardSection(section),
+                    self.card_section == section,
+                ));
+            }
+            row![
+                container(text(caption).size(16)).width(Fill),
+                container(sections).id("card-sections"),
+                container(controls).align_right(Fill),
+            ]
+        }
+        .align_y(iced::Alignment::Center);
         let mut body = column![heading].spacing(12);
         if self.editing {
             body = body.push(

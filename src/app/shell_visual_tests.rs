@@ -16,6 +16,7 @@ impl iced::advanced::widget::Operation for Bounds {
             "note-document",
             "card-gallery",
             "card-panel",
+            "card-sections",
             "tile-preview-fade",
         ] {
             if id == Some(&iced::advanced::widget::Id::new(key)) {
@@ -136,6 +137,15 @@ fn render(shell: &Shell, name: &str) -> Bounds {
     {
         assert!(
             (panel.center_x() - shell.size.width / 2.).abs() <= 1.,
+            "{name}"
+        );
+    }
+    if let (Some(panel), Some(sections)) = (
+        measured.0.get("card-panel"),
+        measured.0.get("card-sections"),
+    ) {
+        assert!(
+            (panel.center_x() - sections.center_x()).abs() <= 1.,
             "{name}"
         );
     }
