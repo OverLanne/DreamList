@@ -13,6 +13,11 @@ macro_rules! identifier {
     )+};
 }
 identifier!(LibraryId, CardId, MediaId, TagId, TabId);
+impl TagId {
+    pub(crate) fn color_seed(self) -> u8 {
+        self.0.as_bytes().iter().copied().fold(0, u8::wrapping_add)
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct CardNumber(NonZeroU64);

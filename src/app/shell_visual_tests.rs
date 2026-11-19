@@ -8,14 +8,20 @@ impl iced::advanced::widget::Operation for Bounds {
         operate(self);
     }
     fn container(&mut self, id: Option<&iced::advanced::widget::Id>, bounds: iced::Rectangle) {
-        for key in ["description", "card-title-view", "media-view"] {
+        for key in [
+            "description",
+            "card-title-view",
+            "media-view",
+            "note-document",
+            "card-gallery",
+        ] {
             if id == Some(&iced::advanced::widget::Id::new(key)) {
                 self.0.insert(key, bounds);
             }
         }
     }
 }
-fn render(shell: &Shell, name: &str) {
+fn render(shell: &Shell, name: &str) -> Bounds {
     for font in [
         crate::ui::fonts::REGULAR,
         crate::ui::fonts::BOLD,
@@ -96,6 +102,18 @@ fn render(shell: &Shell, name: &str) {
             shell.size.width as u32, shell.size.height as u32
         )))
         .unwrap();
+    if let Some(gallery) = measured.0.get("card-gallery") {
+        assert!(gallery.width <= shell.size.width - 24. + 0.1);
+        assert!((gallery.center_x() - shell.size.width / 2.).abs() <= 1.);
+        assert!(gallery.height >= 160.);
+    }
+    if shell.note_editor.is_some() {
+        let note = measured
+            .0
+            .get("note-document")
+            .expect("native note editor frame");
+        assert!(note.height >= 160.);
+    }
     if let Some(title) = measured.0.get("card-title-view") {
         assert!(
             title.height <= 90.1,
@@ -116,6 +134,7 @@ fn render(shell: &Shell, name: &str) {
             "{name}: editor outside window"
         );
     }
+    measured
 }
 fn resize(shell: &mut Shell, width: f32, height: f32) {
     shell.size = Size::new(width, height);
@@ -225,6 +244,20 @@ fn render_visual_fixtures() {
     shell.light_theme = true;
     render(&shell, "card-view-light");
     shell.light_theme = false;
+    shell.card_section = 1;
+    render(&shell, "card-links");
+    shell.card_section = 0;
+    shell.note_editor = Some((None, Document::from_plain("Заметка")));
+    render(&shell, "note-editor");
+    shell.note_editor = None;
+    let back = render(&shell, "card-gallery-back").0["card-gallery"];
+    shell.gallery_motion.target(0.5, 0., true);
+    let swap = render(&shell, "card-gallery-swap").0["card-gallery"];
+    shell.gallery_motion.target(1., 0., true);
+    let front = render(&shell, "card-gallery-front").0["card-gallery"];
+    assert!((back.y - swap.y - 24.).abs() < 0.1);
+    assert_eq!(front, back);
+    shell.gallery_motion.target(0., 0., true);
     resize(&mut shell, 900., 640.);
     shell.viewer_media = Some(shell.media.items[1].id);
     shell.viewer_photo = Some(handle);

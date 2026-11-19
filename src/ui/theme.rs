@@ -242,3 +242,29 @@ pub fn chip_surface(theme: &Theme) -> container::Style {
         ..Default::default()
     }
 }
+
+/// Tag identity keeps its hue when renamed or shown in another view.
+pub fn tag_color(theme: &Theme, id: crate::domain::ids::TagId) -> Color {
+    let palette = if light(theme) {
+        [
+            (4, 120, 87),
+            (29, 78, 216),
+            (126, 34, 206),
+            (157, 23, 77),
+            (154, 52, 18),
+            (15, 118, 110),
+        ]
+    } else {
+        [
+            (110, 231, 183),
+            (147, 197, 253),
+            (196, 181, 253),
+            (249, 168, 212),
+            (253, 186, 116),
+            (94, 234, 212),
+        ]
+    };
+    let hash = id.color_seed();
+    let (r, g, b) = palette[usize::from(hash) % palette.len()];
+    Color::from_rgb8(r, g, b)
+}

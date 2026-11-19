@@ -67,20 +67,26 @@ impl Document {
         Ok(())
     }
     pub fn plain(&self) -> String {
-        let mut lines: Vec<String> = vec![];
-        for block in &self.blocks {
-            match block {
+        self.plain_preview(usize::MAX)
+    }
+    pub fn plain_preview(&self, limit: usize) -> String {
+        self.blocks
+            .iter()
+            .flat_map(|block| match block {
                 Block::Paragraph { spans } | Block::Heading { spans, .. } => {
-                    lines.push(spans.iter().map(|s| s.text.as_str()).collect())
+                    std::slice::from_ref(spans)
                 }
-                Block::List { items, .. } => {
-                    for spans in items {
-                        lines.push(spans.iter().map(|s| s.text.as_str()).collect())
-                    }
-                }
-            }
-        }
-        lines.join("\n")
+                Block::List { items, .. } => items,
+            })
+            .enumerate()
+            .flat_map(|(index, spans)| {
+                (index > 0)
+                    .then_some('\n')
+                    .into_iter()
+                    .chain(spans.iter().flat_map(|span| span.text.chars()))
+            })
+            .take(limit)
+            .collect()
     }
     pub fn from_plain(value: &str) -> Self {
         Self::from_editor(&BlockDocument::from_plain(value))
