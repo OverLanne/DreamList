@@ -14,6 +14,7 @@ impl iced::advanced::widget::Operation for Bounds {
             "media-view",
             "note-document",
             "card-gallery",
+            "card-panel",
         ] {
             if id == Some(&iced::advanced::widget::Id::new(key)) {
                 self.0.insert(key, bounds);
@@ -102,6 +103,18 @@ fn render(shell: &Shell, name: &str) -> Bounds {
             shell.size.width as u32, shell.size.height as u32
         )))
         .unwrap();
+    if !shell.editing
+        && shell
+            .notes
+            .as_ref()
+            .is_none_or(|notes| notes.items.is_empty())
+        && let Some(panel) = measured.0.get("card-panel")
+    {
+        assert!(
+            (panel.center_x() - shell.size.width / 2.).abs() <= 1.,
+            "{name}"
+        );
+    }
     if let Some(gallery) = measured.0.get("card-gallery") {
         assert!(gallery.width <= shell.size.width - 24. + 0.1);
         assert!((gallery.center_x() - shell.size.width / 2.).abs() <= 1.);

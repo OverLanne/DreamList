@@ -82,6 +82,7 @@ enum Focus {
     LinkRemove(CardId),
     TagFilter(TagId),
     Membership(TabId),
+    NoMembership,
     Tag(TagId),
     TagInput,
     AddTag,
@@ -215,6 +216,7 @@ pub enum Message {
     LinkRemove(CardId),
     TagFilter(TagId),
     ToggleTab(TabId),
+    ClearMembership,
     ToggleTag(TagId),
     TagInput(String),
     AddTag,
@@ -266,7 +268,7 @@ pub struct Shell {
     return_focus: Option<Focus>,
     dialog_focus: Option<Focus>,
     hover: Option<CardId>,
-    motion: HashMap<CardId, (Transition, Transition)>,
+    motion: HashMap<CardId, Transition>,
     density: Transition,
     last: Option<Instant>,
     reduce: bool,
@@ -345,7 +347,7 @@ impl Shell {
                 manifest.number = crate::domain::ids::CardNumber::new(index as u64 + 1).unwrap();
                 manifest.title = title.map(str::to_owned);
                 manifest.tabs = if index % 3 == 0 {
-                    tabs.iter().map(|t| t.id).collect()
+                    vec![]
                 } else {
                     vec![tabs[index % 2].id]
                 };
@@ -545,7 +547,7 @@ impl Shell {
             || self.search_deadline.is_some()
             || self.drop_deadline.is_some()
             || self.density.active()
-            || self.motion.values().any(|(a, b)| a.active() || b.active())
+            || self.motion.values().any(Transition::active)
     }
     pub fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
@@ -618,13 +620,21 @@ impl Shell {
             return targets;
         }
         if self.nav.dialog == Some(Dialog::LinkPicker) {
-            let mut targets = vec![Focus::Close, Focus::LinkSearch];
-            targets.extend(
-                self.link_candidates()
-                    .into_iter()
-                    .take(100)
-                    .map(|c| Focus::LinkAdd(c.manifest.id)),
-            );
+            let mut targets = vec![
+                Focus::Close,
+                Focus::LinkDirection(false),
+                Focus::LinkDirection(true),
+            ];
+            if !self.incoming_links {
+                targets.extend(self.outgoing.iter().copied().map(Focus::LinkRemove));
+                targets.push(Focus::LinkSearch);
+                targets.extend(
+                    self.link_candidates()
+                        .into_iter()
+                        .take(100)
+                        .map(|c| Focus::LinkAdd(c.manifest.id)),
+                );
+            }
             return targets;
         }
         if self.nav.dialog == Some(Dialog::Trash) {
@@ -685,45 +695,25 @@ impl Shell {
                     Focus::Save,
                 ],
                 _ if self.editing => {
-                    let mut targets = vec![Focus::Close, Focus::Title];
+                    let mut targets = vec![
+                        Focus::CancelEdit,
+                        Focus::Save,
+                        Focus::Title,
+                        Focus::LinkPicker,
+                    ];
+                    targets.extend([Focus::TagInput, Focus::AddTag]);
+                    targets.extend(self.selected_tags.iter().copied().map(Focus::Tag));
+                    targets.extend(self.matching_edit_tags().map(|tag| Focus::Tag(tag.id)));
                     if self.description_visible() {
-                        targets.push(Focus::Description);
                         targets.extend((0..8).map(Focus::Format));
+                        targets.push(Focus::Description);
                     }
                     if self.size.width < 1180. {
                         targets.push(Focus::Details);
                     }
-                    targets.extend(
-                        self.tags
-                            .iter()
-                            .chain(&self.pending_tags)
-                            .map(|t| Focus::Tag(t.id)),
-                    );
-                    targets.extend([Focus::TagInput, Focus::AddTag]);
                     if self.size.width >= 1180. || self.details_open {
-                        targets.push(Focus::Date);
+                        targets.extend([Focus::Date, Focus::NoMembership]);
                         targets.extend(self.tabs.iter().map(|t| Focus::Membership(t.id)));
-                        targets.extend([Focus::LinkDirection(false), Focus::LinkDirection(true)]);
-                        if !self.incoming_links {
-                            targets.push(Focus::LinkPicker);
-                            targets.extend(self.outgoing.iter().copied().map(Focus::LinkRemove));
-                        }
-                        let current = match overlay {
-                            Overlay::Card(id) => Some(id),
-                            _ => None,
-                        };
-                        targets.extend(
-                            self.cards
-                                .iter()
-                                .filter(|c| {
-                                    if self.incoming_links {
-                                        current.is_some_and(|id| c.manifest.outgoing.contains(&id))
-                                    } else {
-                                        self.outgoing.contains(&c.manifest.id)
-                                    }
-                                })
-                                .map(|c| Focus::Related(c.manifest.id)),
-                        );
                     }
                     targets.push(Focus::MediaAttach);
                     targets.extend(self.media.items.iter().map(|m| Focus::MediaOpen(m.id)));
@@ -739,7 +729,6 @@ impl Shell {
                             Focus::MediaRemove(item.id),
                         ]);
                     }
-                    targets.extend([Focus::Save, Focus::CancelEdit]);
                     targets
                 }
                 _ => {
@@ -942,6 +931,7 @@ impl Shell {
             Some(Focus::LinkRemove(id)) => Message::LinkRemove(id),
             Some(Focus::TagFilter(id)) => Message::TagFilter(id),
             Some(Focus::Membership(id)) => Message::ToggleTab(id),
+            Some(Focus::NoMembership) => Message::ClearMembership,
             Some(Focus::Tag(id)) => Message::ToggleTag(id),
             Some(Focus::AddTag) => Message::AddTag,
             Some(Focus::MediaOpen(id)) => Message::MediaOpen(id),
@@ -1200,6 +1190,11 @@ impl Shell {
         };
     }
     fn save_card(&mut self) -> Task<Message> {
+        if self.memberships.len() > 1 {
+            self.error = "Выберите одну коллекцию или «Без коллекции»".into();
+            self.nav.saved(false);
+            return Task::none();
+        }
         let (Some(editor), LoadState::Ready(session)) = (&self.card_session, &self.loader.state)
         else {
             self.error = "Библиотека недоступна".into();
@@ -1270,6 +1265,10 @@ impl Shell {
         )
     }
     fn save_demo(&mut self) -> bool {
+        if self.nav.overlay != Some(Overlay::Settings) && self.memberships.len() > 1 {
+            self.error = "Выберите одну коллекцию или «Без коллекции»".into();
+            return false;
+        }
         let dream_at = if self.nav.overlay != Some(Overlay::Settings) {
             match super::card_fields::parse_date(&self.date_input, self.original_date) {
                 Ok(date) => date,
@@ -1417,6 +1416,7 @@ impl Shell {
                     | Message::NoteAction(_)
                     | Message::Date(_)
                     | Message::ToggleTab(_)
+                    | Message::ClearMembership
                     | Message::ToggleTag(_)
                     | Message::TagInput(_)
                     | Message::AddTag
@@ -2795,6 +2795,7 @@ impl Shell {
             Message::LinkPicker => {
                 if self.editing && !self.nav.saving {
                     self.link_search.clear();
+                    self.incoming_links = false;
                     self.nav.dialog = Some(Dialog::LinkPicker);
                 }
             }
@@ -2813,14 +2814,13 @@ impl Shell {
                     && self.cards.iter().any(|c| c.manifest.id == id)
                 {
                     self.outgoing.push(id);
-                    self.nav.dialog = None;
                     self.update_dirty();
                 }
             }
             Message::LinkRemove(id) => {
                 if self.editing
                     && !self.nav.saving
-                    && self.nav.dialog.is_none()
+                    && self.nav.dialog == Some(Dialog::LinkPicker)
                     && !self.incoming_links
                 {
                     self.outgoing.retain(|v| *v != id);
@@ -2843,7 +2843,10 @@ impl Shell {
                     task = self.effect(effect);
                 }
             }
-            Message::LinkDirection(incoming) => self.incoming_links = incoming,
+            Message::LinkDirection(incoming) => {
+                self.incoming_links = incoming;
+                self.focus = Some(Focus::LinkDirection(incoming));
+            }
             Message::Related(id) => {
                 if self.nav.saving || !self.cards.iter().any(|c| c.manifest.id == id) {
                     return Task::none();
@@ -2866,14 +2869,18 @@ impl Shell {
                 }
             }
             Message::ToggleTab(id) => {
-                if self.editing && !self.nav.saving {
-                    if self.memberships.contains(&id) {
-                        self.memberships.retain(|v| *v != id);
-                    } else {
+                if self.tabs.iter().any(|tab| tab.id == id) {
+                    let deselect = self.memberships.as_slice() == [id];
+                    self.memberships.clear();
+                    if !deselect {
                         self.memberships.push(id);
                     }
                     self.update_dirty();
                 }
+            }
+            Message::ClearMembership => {
+                self.memberships.clear();
+                self.update_dirty();
             }
             Message::Note(value) => {
                 self.focus = Some(Focus::Note);
@@ -3058,9 +3065,8 @@ impl Shell {
                 self.density.tick(dt);
                 self.gallery_motion.tick(dt);
                 self.card_expansion.tick(dt);
-                for (a, b) in self.motion.values_mut() {
-                    a.tick(dt);
-                    b.tick(dt);
+                for transition in self.motion.values_mut() {
+                    transition.tick(dt);
                 }
             }
         }
@@ -3301,12 +3307,11 @@ impl Shell {
         for id in hover.into_iter().chain(keyboard_card) {
             self.motion.entry(id).or_default();
         }
-        self.motion.retain(|id, (outer, inner)| {
+        self.motion.retain(|id, outer| {
             let emphasized = hover == Some(*id) || keyboard_card == Some(*id);
             let target = if emphasized { 1. } else { 0. };
             outer.target(target, tokens::CARD_SECONDS, reduce);
-            inner.target(target, tokens::COVER_SECONDS, reduce);
-            emphasized || outer.active() || inner.active()
+            emphasized || outer.active()
         });
         if !was_animating {
             self.last = None;
@@ -3371,13 +3376,13 @@ impl Shell {
                         .nav
                         .list
                         .tab
-                        .is_none_or(|id| c.manifest.tabs.contains(&id)))
+                        .is_none_or(|id| c.manifest.tabs.first() == Some(&id)))
                     || (self.nav.page == Page::List
                         && self
                             .nav
                             .list
                             .tab
-                            .is_none_or(|id| c.manifest.tabs.contains(&id))
+                            .is_none_or(|id| c.manifest.tabs.first() == Some(&id))
                         && self.nav.list.filter.matches(&c.manifest)
                         && self.search_index.matches(c.manifest.id, &query))
             })
@@ -3488,7 +3493,6 @@ impl Shell {
             Focus::CatalogDelete => Some(Icon::Discard),
             Focus::ManageTags => Some(Icon::Tag),
             Focus::ManageTabs => Some(Icon::Group),
-            Focus::LinkPicker => Some(Icon::New),
             Focus::LinkRemove(_) => Some(Icon::Discard),
             Focus::Filters => Some(Icon::Settings),
             Focus::Sort => Some(Icon::Sort),
@@ -3716,7 +3720,7 @@ impl Shell {
                         tab.name.as_str(),
                         self.cards
                             .iter()
-                            .filter(|card| card.manifest.tabs.contains(&tab.id))
+                            .filter(|card| card.manifest.tabs.first() == Some(&tab.id))
                             .count(),
                     )
                 })
@@ -4269,7 +4273,7 @@ impl Shell {
                         tab.name,
                         self.cards
                             .iter()
-                            .filter(|c| c.manifest.tabs.contains(&tab.id))
+                            .filter(|c| c.manifest.tabs.first() == Some(&tab.id))
                             .count()
                     ),
                 Focus::Tab(index + 1),
@@ -5047,6 +5051,77 @@ impl Shell {
         }
         toolbar
     }
+    fn matching_edit_tags(&self) -> impl Iterator<Item = &Tag> {
+        let query = crate::domain::model::name_key(&self.tag_input);
+        self.tags.iter().filter(move |tag| {
+            !query.is_empty() && tag.key.contains(&query) && !self.selected_tags.contains(&tag.id)
+        })
+    }
+    fn edit_tag_panel(&self) -> Element<'_, Message> {
+        let mut selected = row![].spacing(6);
+        for tag in self
+            .tags
+            .iter()
+            .chain(&self.pending_tags)
+            .filter(|tag| self.selected_tags.contains(&tag.id))
+        {
+            selected = selected.push(self.tag_chip(
+                &tag.name,
+                Focus::Tag(tag.id),
+                Message::ToggleTag(tag.id),
+                true,
+                true,
+            ));
+        }
+        let mut panel = column![
+            row![
+                text_input("Найти или создать тег", &self.tag_input)
+                    .id("tag-input")
+                    .style(tokens::input)
+                    .padding(8)
+                    .width(184)
+                    .on_input_maybe(
+                        (!self.nav.saving).then_some(Message::TagInput as fn(String) -> Message)
+                    ),
+                self.action("Создать тег", Focus::AddTag, Message::AddTag, false),
+                scrollable(selected)
+                    .direction(iced::widget::scrollable::Direction::Horizontal(
+                        iced::widget::scrollable::Scrollbar::hidden(),
+                    ))
+                    .width(Fill)
+                    .height(34),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center)
+        ]
+        .spacing(6);
+        let mut matches = self.matching_edit_tags().peekable();
+        if matches.peek().is_some() {
+            let mut suggestions = row![].spacing(6);
+            for tag in matches {
+                suggestions = suggestions.push(self.tag_chip(
+                    &tag.name,
+                    Focus::Tag(tag.id),
+                    Message::ToggleTag(tag.id),
+                    false,
+                    false,
+                ));
+            }
+            panel = panel.push(
+                scrollable(suggestions)
+                    .direction(iced::widget::scrollable::Direction::Horizontal(
+                        iced::widget::scrollable::Scrollbar::hidden(),
+                    ))
+                    .width(Fill)
+                    .height(34),
+            );
+        }
+        container(panel)
+            .padding(8)
+            .width(Fill)
+            .style(tokens::panel)
+            .into()
+    }
     fn card_overlay(&self, overlay: Overlay) -> Element<'_, Message> {
         let caption = match overlay {
             Overlay::Card(id) => self
@@ -5090,23 +5165,47 @@ impl Shell {
                 ));
             }
         }
-        heading = heading.push(self.action(
-            "Закрыть",
-            Focus::Close,
-            Message::Navigate(Intent::Close),
-            false,
-        ));
+        if self.editing {
+            heading = heading
+                .push(self.action(
+                    "Отменить изменения",
+                    Focus::CancelEdit,
+                    Message::CancelEdit,
+                    false,
+                ))
+                .push(self.action("Сохранить карточку", Focus::Save, Message::Save, true));
+        } else {
+            heading = heading.push(self.action(
+                "Закрыть",
+                Focus::Close,
+                Message::Navigate(Intent::Close),
+                false,
+            ));
+        }
         let mut body = column![heading].spacing(12);
         if self.editing {
             body = body.push(
-                text_input("Название (необязательно)", &self.title)
-                    .id("title")
-                    .style(tokens::input)
-                    .padding(10)
-                    .on_input_maybe(
-                        (!self.nav.saving).then_some(Message::Title as fn(String) -> Message),
+                row![
+                    text_input("Название (необязательно)", &self.title)
+                        .id("title")
+                        .style(tokens::input)
+                        .padding(10)
+                        .width((self.size.width * 0.43).min(420.))
+                        .on_input_maybe(
+                            (!self.nav.saving).then_some(Message::Title as fn(String) -> Message)
+                        ),
+                    iced::widget::Space::new().width(Fill),
+                    self.action(
+                        "Настроить связи",
+                        Focus::LinkPicker,
+                        Message::LinkPicker,
+                        false
                     ),
+                ]
+                .spacing(10)
+                .align_y(iced::Alignment::Center),
             );
+            body = body.push(self.edit_tag_panel());
             let mut toolbar = self.format_toolbar();
             if self.description_visible() {
                 if self.size.width < 1180. {
@@ -5114,7 +5213,7 @@ impl Shell {
                         toolbar
                             .push(iced::widget::Space::new().width(Fill))
                             .push(self.action(
-                                "Дата, вкладки, теги и замечание",
+                                "Дата и коллекция",
                                 Focus::Details,
                                 Message::ToggleDetails,
                                 false,
@@ -5155,52 +5254,28 @@ impl Shell {
                         (!self.nav.saving).then_some(Message::Date as fn(String) -> Message),
                     ),
             );
-            side = side.push(text("Вкладки").size(13));
-            let mut memberships = row![].spacing(8).width(Fill);
+            side = side.push(text("Коллекция").size(13));
+            if self.memberships.len() > 1 {
+                side = side.push(text("Выберите одну коллекцию для этой карточки.").size(13));
+            }
+            let mut memberships = row![self.action(
+                "Без коллекции",
+                Focus::NoMembership,
+                Message::ClearMembership,
+                self.memberships.is_empty()
+            )]
+            .spacing(8)
+            .width(Fill);
             for tab in &self.tabs {
                 memberships = memberships.push(self.action(
                     &tab.name,
                     Focus::Membership(tab.id),
                     Message::ToggleTab(tab.id),
-                    self.memberships.contains(&tab.id),
+                    self.memberships.as_slice() == [tab.id],
                 ));
             }
             side = side.push(memberships.wrap().vertical_spacing(8));
-            let mut tags = row![].spacing(8).width(Fill);
-            for tag in self.tags.iter().chain(&self.pending_tags) {
-                tags = tags.push(self.tag_chip(
-                    &tag.name,
-                    Focus::Tag(tag.id),
-                    Message::ToggleTag(tag.id),
-                    self.selected_tags.contains(&tag.id),
-                    true,
-                ));
-            }
-            body = body.push(
-                row![
-                    scrollable(tags)
-                        .direction(iced::widget::scrollable::Direction::Horizontal(
-                            iced::widget::scrollable::Scrollbar::hidden(),
-                        ))
-                        .width(Fill)
-                        .height(34),
-                    text_input("Новый тег", &self.tag_input)
-                        .id("tag-input")
-                        .style(tokens::input)
-                        .padding(8)
-                        .size(14)
-                        .width(150)
-                        .on_input_maybe(
-                            (!self.nav.saving)
-                                .then_some(Message::TagInput as fn(String) -> Message)
-                        ),
-                    self.action("Добавить тег", Focus::AddTag, Message::AddTag, false)
-                ]
-                .spacing(8)
-                .align_y(iced::Alignment::Center),
-            );
         }
-        side = side.push(self.links_panel(overlay));
         let side: Element<'_, Message> = container(scrollable(side))
             .padding(16)
             .style(tokens::panel)
@@ -5265,7 +5340,7 @@ impl Shell {
                     if self.details_open {
                         "Скрыть подробности"
                     } else {
-                        "Дата, вкладки, теги и замечание"
+                        "Дата и коллекция"
                     },
                     Focus::Details,
                     Message::ToggleDetails,
@@ -5278,15 +5353,6 @@ impl Shell {
                 body = body.push(description);
             }
         }
-        if self.editing {
-            body = body.push(
-                row![
-                    self.action("Сохранить", Focus::Save, Message::Save, true),
-                    self.action("Отменить", Focus::CancelEdit, Message::CancelEdit, false)
-                ]
-                .spacing(8),
-            );
-        }
         if self.nav.saving {
             body = body.push(text("Сохранение…").size(13));
         }
@@ -5294,14 +5360,20 @@ impl Shell {
         let window_width = (self.size.width - 24.).max(1.);
         let note_gap = 16.;
         let note_width = (window_width * 0.23).clamp(120., 200.);
-        let base_width = (window_width - note_width - note_gap - 16.).clamp(1., 690.);
-        let composite_width = base_width + note_gap + note_width;
+        let has_notes = self
+            .notes
+            .as_ref()
+            .is_some_and(|notes| !notes.items.is_empty());
+        let note_column = if has_notes { note_gap + note_width } else { 0. };
+        let base_width = (window_width - note_column - 16.).clamp(1., 690.);
+        let composite_width = base_width + note_column;
         let gallery_width = (composite_width + 100.).min(window_width);
-        let width = base_width + (note_width + note_gap) * expansion;
+        let width = (base_width + (note_width + note_gap) * expansion).min(window_width);
         let height = self.size.height * (0.68 + 0.14 * expansion);
         let panel = container(body.height(Fill))
             .height(height)
             .width(width)
+            .id("card-panel")
             .padding(20)
             .style(tokens::panel);
         if self.editing {
@@ -5330,13 +5402,14 @@ impl Shell {
                 );
             }
         }
-        let composite = row![
-            panel,
-            container(scrollable(notes))
-                .width(note_width)
-                .height(height)
-        ]
-        .spacing(note_gap);
+        let mut composite = row![panel].spacing(note_gap);
+        if has_notes {
+            composite = composite.push(
+                container(scrollable(notes))
+                    .width(note_width)
+                    .height(height),
+            );
+        }
         let frame: Element<'_, Message> = if self.media.items.is_empty() {
             composite.into()
         } else {
@@ -5514,14 +5587,6 @@ impl Shell {
                 .style(tokens::panel)
         ]
         .spacing(10);
-        if self.editing && !self.incoming_links {
-            panel = panel.push(self.action(
-                "Добавить исходящую связь",
-                Focus::LinkPicker,
-                Message::LinkPicker,
-                false,
-            ));
-        }
         let links = if self.incoming_links {
             &incoming
         } else {
@@ -5554,7 +5619,7 @@ impl Shell {
                     button(caption)
                         .padding(10)
                         .width(Fill)
-                        .on_press(Message::Related(*id))
+                        .on_press_maybe((!self.editing).then_some(Message::Related(*id)))
                         .style(move |theme, status| tokens::control(theme, status, false, focused)),
                 );
             } else {
@@ -5574,7 +5639,7 @@ impl Shell {
             }
             panel = panel.push(container(line).width(Fill).padding(4).style(tokens::panel));
         }
-        if !self.link_history.is_empty() {
+        if !self.editing && !self.link_history.is_empty() {
             panel = panel.push(self.action(
                 "Вернуться к предыдущей карточке",
                 Focus::LinkBack,
@@ -5609,35 +5674,45 @@ impl Shell {
                 false,
             ));
         }
-        self.backdrop(
-            container(
-                column![
-                    row![
-                        text("Связать с карточкой").size(22),
-                        iced::widget::Space::new().width(Fill),
-                        self.action("Закрыть", Focus::Close, Message::Dismiss, false)
-                    ]
-                    .align_y(iced::Alignment::Center),
+        let mut body = column![
+            row![
+                text("Связи карточки").size(22),
+                iced::widget::Space::new().width(Fill),
+                self.action("Закрыть", Focus::Close, Message::Dismiss, false)
+            ]
+            .align_y(iced::Alignment::Center),
+        ]
+        .spacing(12);
+        if let Some(overlay) = self.nav.overlay {
+            body = body.push(scrollable(self.links_panel(overlay)).height(
+                if self.incoming_links {
+                    Fill
+                } else {
+                    iced::Length::Fixed(126.)
+                },
+            ));
+        }
+        if !self.incoming_links {
+            body = body
+                .push(
                     text_input(
-                        "Название, описание или №123 · все вкладки",
-                        &self.link_search
+                        "Найти карточку по названию, описанию или №",
+                        &self.link_search,
                     )
                     .id("link-search")
                     .style(tokens::input)
                     .on_input(Message::LinkSearch)
                     .padding(12),
-                    text("До 100 результатов. Уточните запрос, чтобы найти нужную карточку.")
-                        .size(12)
-                        .color(tokens::muted(self.light_theme)),
-                    scrollable(results).height(Fill),
-                ]
-                .spacing(16),
-            )
-            .padding(24)
-            .width((self.size.width - 160.).min(620.))
-            .height((self.size.height * 0.65).min(520.))
-            .style(tokens::panel)
-            .into(),
+                )
+                .push(scrollable(results).height(Fill));
+        }
+        self.backdrop(
+            container(body)
+                .padding(24)
+                .width((self.size.width - 80.).min(700.))
+                .height((self.size.height * 0.74).min(570.))
+                .style(tokens::panel)
+                .into(),
         )
     }
     fn tile<'a>(
@@ -5648,54 +5723,9 @@ impl Shell {
         height: f32,
     ) -> Element<'a, Message> {
         let id = card.manifest.id;
-        let (outer, inner) = self
-            .motion
-            .get(&id)
-            .map(|(a, b)| (a.value(), b.value()))
-            .unwrap_or_default();
+        let outer = self.motion.get(&id).map_or(0., Transition::value);
         let focused = self.keyboard_focus && self.focus == Some(Focus::Card(id));
         let has_cover = self.covers.contains_key(&id);
-        let mut details = column![].spacing(6);
-        if inner > 0. {
-            let mut preview = card.description.plain_preview(145);
-            if preview.chars().count() == 145 {
-                preview.pop();
-                preview.push('…');
-            }
-            let description = container(text(preview).size(13))
-                .height(52)
-                .width(Fill)
-                .clip(true);
-            let fade = container(iced::widget::Space::new().width(Fill).height(Fill)).style(
-                move |theme| container::Style {
-                    background: Some(iced::Background::Gradient(
-                        iced::gradient::Linear::new(0.)
-                            .add_stop(
-                                0.,
-                                if has_cover {
-                                    iced::Color::BLACK
-                                } else {
-                                    tokens::surface(theme)
-                                },
-                            )
-                            .add_stop(0.28, iced::Color::TRANSPARENT)
-                            .add_stop(1., iced::Color::TRANSPARENT)
-                            .into(),
-                    )),
-                    ..Default::default()
-                },
-            );
-            details = details.push(stack![description, fade]);
-            details = details.push(
-                text(format!(
-                    "Медиа: {} · Связи: {}",
-                    card.manifest.media.len(),
-                    card.manifest.outgoing.len()
-                ))
-                .size(13),
-            );
-        }
-        let details = container(details).height(82. * inner).clip(true);
         let mut tile_content = column![
             {
                 let number = card.manifest.number.get().to_string();
@@ -5727,7 +5757,7 @@ impl Shell {
         for tab in self
             .tabs
             .iter()
-            .filter(|tab| card.manifest.tabs.contains(&tab.id))
+            .filter(|tab| card.manifest.tabs.first() == Some(&tab.id))
         {
             has_collection = true;
             collections = collections.push(
@@ -5785,7 +5815,7 @@ impl Shell {
             );
         }
         let light = self.light_theme;
-        let foreground = container(tile_content.push(details))
+        let foreground = container(tile_content)
             .padding(12)
             .width(Fill)
             .height(Fill)
@@ -5841,13 +5871,40 @@ impl Shell {
 mod tests {
     use super::*;
     #[test]
+    fn collection_replaces_previous_assignment_and_preserves_legacy_until_saved() {
+        let mut shell = Shell::with_demo(true);
+        let a = shell.tabs[0].id;
+        let b = shell.tabs[1].id;
+        let id = shell.cards[0].manifest.id;
+        shell.cards[0].manifest.tabs = vec![a, b];
+        shell.nav.page = Page::List;
+        shell.nav.list.tab = Some(b);
+        assert!(
+            !shell
+                .visible_cards()
+                .iter()
+                .any(|card| card.manifest.id == id)
+        );
+        let _ = shell.update(Message::Navigate(Intent::Open(Overlay::Card(id))));
+        let _ = shell.update(Message::Edit);
+        assert_eq!(shell.memberships, [a, b]);
+        let _ = shell.update(Message::ToggleTab(b));
+        assert_eq!(shell.memberships, [b]);
+        assert_eq!(shell.cards[0].manifest.tabs, [a, b]);
+        let _ = shell.update(Message::ClearMembership);
+        assert!(shell.memberships.is_empty());
+        let _ = shell.update(Message::Save);
+        assert!(shell.cards[0].manifest.tabs.is_empty());
+    }
+
+    #[test]
     fn mouse_open_and_close_does_not_turn_return_focus_into_hover() {
         let mut shell = Shell::with_demo(true);
         shell.nav.page = Page::List;
         shell.reduce = true;
         let id = shell.cards[0].manifest.id;
         let _ = shell.update(Message::Hover(id));
-        assert_eq!(shell.motion[&id].0.value(), 1.);
+        assert_eq!(shell.motion[&id].value(), 1.);
         let _ = shell.update(Message::TilePressed(id));
         let _ = shell.update(Message::Hover(id));
         assert_eq!(shell.hover, None);
@@ -5855,7 +5912,7 @@ mod tests {
         assert_eq!(shell.focus, Some(Focus::Card(id)));
         assert!(!shell.motion.contains_key(&id));
         let _ = shell.update(Message::Hover(id));
-        assert_eq!(shell.motion[&id].0.value(), 1.);
+        assert_eq!(shell.motion[&id].value(), 1.);
         let _ = shell.update(Message::Leave(id));
         assert!(!shell.motion.contains_key(&id));
     }
