@@ -5553,12 +5553,13 @@ impl Shell {
         } else {
             let progress = self.gallery_motion.value();
             let excursion = 1. - (2. * progress - 1.).abs();
+            let gallery_raise = 16.;
             let card = container(column![
-                iced::widget::Space::new().height(66. + 38. * excursion),
+                iced::widget::Space::new().height(66. + gallery_raise + 38. * excursion),
                 opaque(composite)
             ])
             .center_x(gallery_width)
-            .height(height + 104.);
+            .height(height + 104. + 2. * gallery_raise);
             let mut posters = row![].spacing(12);
             let poster_height = (self.size.height * 0.43).clamp(160., 420.);
             let poster_width = if self.media.items.len() == 1 {

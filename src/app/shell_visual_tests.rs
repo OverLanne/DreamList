@@ -296,7 +296,9 @@ fn render_visual_fixtures() {
     shell.note_editor = Some((None, Document::from_plain("Заметка")));
     render(&shell, "note-editor");
     shell.note_editor = None;
-    let back = render(&shell, "card-gallery-back").0["card-gallery"];
+    let resting = render(&shell, "card-gallery-back");
+    let back = resting.0["card-gallery"];
+    assert!((resting.0["card-panel"].y - back.y - 58.).abs() < 0.1);
     shell.gallery_motion.target(0.5, 0., true);
     let swap = render(&shell, "card-gallery-swap").0["card-gallery"];
     shell.gallery_motion.target(1., 0., true);
