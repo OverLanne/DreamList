@@ -10,6 +10,7 @@ impl iced::advanced::widget::Operation for Bounds {
     fn container(&mut self, id: Option<&iced::advanced::widget::Id>, bounds: iced::Rectangle) {
         for key in [
             "description",
+            "description-frame",
             "card-title-view",
             "media-view",
             "note-document",
@@ -67,6 +68,28 @@ fn render(shell: &Shell, name: &str) -> Bounds {
         .operate(&mut tree, Layout::new(&node), &renderer, &mut measured);
     let bounds = iced::Rectangle::with_size(shell.size);
     assert_eq!(node.size(), shell.size);
+    if name == "card-view" {
+        let panel = measured.0["card-panel"];
+        for (point, closes) in [(iced::Point::new(4., 4.), true), (panel.center(), false)] {
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                &mut tree,
+                &iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+                Layout::new(&node),
+                iced::mouse::Cursor::Available(point),
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut iced::advanced::Shell::new(&mut messages),
+                &bounds,
+            );
+            assert_eq!(
+                messages
+                    .iter()
+                    .any(|message| matches!(message, Message::Navigate(Intent::Close))),
+                closes
+            );
+        }
+    }
     let theme = shell.theme();
     element.as_widget().draw(
         &tree,
@@ -127,6 +150,13 @@ fn render(shell: &Shell, name: &str) -> Bounds {
             .get("note-document")
             .expect("native note editor frame");
         assert!(note.height >= 160.);
+    }
+    if let (Some(slot), Some(frame)) = (
+        measured.0.get("description"),
+        measured.0.get("description-frame"),
+    ) {
+        assert_eq!(slot.x - frame.x, 4.);
+        assert_eq!(slot.y - frame.y, 4.);
     }
     if let Some(title) = measured.0.get("card-title-view") {
         assert!(

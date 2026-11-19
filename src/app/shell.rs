@@ -4697,6 +4697,13 @@ impl Shell {
         layers.into()
     }
     fn backdrop<'a>(&self, panel: Element<'a, Message>) -> Element<'a, Message> {
+        self.backdrop_with(panel, Message::Noop)
+    }
+    fn backdrop_with<'a>(
+        &self,
+        panel: Element<'a, Message>,
+        on_background: Message,
+    ) -> Element<'a, Message> {
         let shade = mouse_area(
             container(iced::widget::Space::new())
                 .width(Fill)
@@ -4706,7 +4713,7 @@ impl Shell {
                     ..Default::default()
                 }),
         )
-        .on_press(Message::Noop);
+        .on_press(on_background);
         stack![
             opaque(shade),
             container(opaque(panel)).center_x(Fill).center_y(Fill)
@@ -5255,27 +5262,42 @@ impl Shell {
             .into()
     }
     fn card_overlay(&self, overlay: Overlay) -> Element<'_, Message> {
-        let caption = match overlay {
-            Overlay::Card(id) => self
-                .cards
-                .iter()
-                .find(|c| c.manifest.id == id)
-                .map(|c| {
-                    format!(
-                        "№{} · {}",
-                        c.manifest.number.get(),
-                        c.manifest.dream_at.format("%d.%m.%Y %H:%M")
-                    )
-                })
-                .unwrap_or_default(),
-            _ => "Новая карточка".into(),
+        let saved = match overlay {
+            Overlay::Card(id) => self.cards.iter().find(|card| card.manifest.id == id),
+            _ => None,
         };
-        let mut heading = row![
-            text(caption).size(16),
-            iced::widget::Space::new().width(Fill)
-        ]
-        .spacing(12)
-        .align_y(iced::Alignment::Center);
+        let caption = saved.map_or_else(
+            || "Новая карточка".into(),
+            |card| {
+                let number = card.manifest.number.get();
+                if self.editing {
+                    format!(
+                        "№{number} · {}",
+                        card.manifest.dream_at.format("%d.%m.%Y %H:%M")
+                    )
+                } else {
+                    format!("№{number}")
+                }
+            },
+        );
+        let mut heading = row![text(caption).size(16)]
+            .spacing(6)
+            .align_y(iced::Alignment::Center);
+        if !self.editing {
+            for (index, label) in ["Описание", "Связи", "Настройки карточки"]
+                .into_iter()
+                .enumerate()
+            {
+                let section = index as u8;
+                heading = heading.push(self.action(
+                    label,
+                    Focus::CardSection(section),
+                    Message::CardSection(section),
+                    self.card_section == section,
+                ));
+            }
+        }
+        heading = heading.push(iced::widget::Space::new().width(Fill));
         if !self.editing {
             if self.notes.is_some() {
                 heading = heading.push(self.action(
@@ -5367,13 +5389,38 @@ impl Shell {
             };
             body = body.push(title);
         }
-        let description: Element<'_, Message> =
+        if !self.editing
+            && let Some(card) = saved
+        {
+            let manifest = &card.manifest;
+            body = body.push(
+                text(format!(
+                    "Создано {}  ·  Изменено {}",
+                    manifest
+                        .created_at
+                        .with_timezone(&chrono::Local)
+                        .format("%d.%m.%Y %H:%M"),
+                    manifest
+                        .updated_at
+                        .with_timezone(&chrono::Local)
+                        .format("%d.%m.%Y %H:%M"),
+                ))
+                .size(12)
+                .color(tokens::muted(self.light_theme)),
+            );
+        }
+        let description: Element<'_, Message> = container(
             container(iced::widget::Space::new().width(Fill).height(Fill))
                 .id("description")
-                .height(Fill)
                 .width(Fill)
-                .style(tokens::panel)
-                .into();
+                .height(Fill),
+        )
+        .id("description-frame")
+        .height(Fill)
+        .width(Fill)
+        .padding(4)
+        .style(tokens::panel)
+        .into();
         let mut side = column![].spacing(12);
         if self.editing {
             side = side.push(text("Дата и время сна").size(13)).push(
@@ -5436,21 +5483,7 @@ impl Shell {
                         .height(32),
                 );
             }
-            let mut sections = row![].spacing(8);
-            for (index, label) in ["Описание", "Связи", "Настройки карточки"]
-                .into_iter()
-                .enumerate()
-            {
-                let section = index as u8;
-                let selected = self.card_section == section;
-                sections = sections.push(self.action(
-                    label,
-                    Focus::CardSection(section),
-                    Message::CardSection(section),
-                    selected,
-                ));
-            }
-            body = body.push(sections).push(match self.card_section {
+            body = body.push(match self.card_section {
                 1 => container(scrollable(self.links_panel(overlay)))
                     .height(Fill)
                     .into(),
@@ -5638,7 +5671,7 @@ impl Shell {
                 stack![card].push_under(gallery).into()
             }
         };
-        let mut layers = stack![self.backdrop(frame)];
+        let mut layers = stack![self.backdrop_with(frame, Message::Navigate(Intent::Close))];
 
         if self.note_editor.is_some() {
             self.accessible.borrow_mut().clear();
@@ -6096,6 +6129,7 @@ impl Shell {
             .height(height)
             .style(|theme| container::Style {
                 background: Some(tokens::surface(theme).into()),
+                border: iced::Border::default().rounded(tokens::RADIUS),
                 ..Default::default()
             });
         if self.nav.overlay.is_some() || self.nav.dialog.is_some() {
