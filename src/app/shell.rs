@@ -4957,6 +4957,7 @@ impl Shell {
                         iced::widget::image(handle.clone())
                             .width(120)
                             .height(preview_height)
+                            .border_radius(tokens::RADIUS)
                             .content_fit(iced::ContentFit::Contain)
                             .into()
                     } else {
@@ -4974,9 +4975,17 @@ impl Shell {
                         .center_y(Fill)
                         .into()
                     };
+                let focused = self.keyboard_focus && self.focus == Some(Focus::MediaOpen(item.id));
                 let preview: Element<'_, Message> = button(preview)
                     .padding(0)
                     .on_press(Message::MediaOpen(item.id))
+                    .style(move |theme, status| {
+                        let mut style = tokens::note_card(theme, status);
+                        if focused {
+                            style.border.color = theme.palette().primary;
+                        }
+                        style
+                    })
                     .into();
                 let mut tile = column![
                     preview,
@@ -5075,7 +5084,7 @@ impl Shell {
         }
         let mut panel = column![
             row![
-                text_input("Найти или создать тег", &self.tag_input)
+                text_input("Найти тег", &self.tag_input)
                     .id("tag-input")
                     .style(tokens::input)
                     .padding(8)
@@ -5206,6 +5215,9 @@ impl Shell {
                 .align_y(iced::Alignment::Center),
             );
             body = body.push(self.edit_tag_panel());
+            if self.card_expansion.value() >= 0.8 {
+                body = body.push(self.media_strip());
+            }
             let mut toolbar = self.format_toolbar();
             if self.description_visible() {
                 if self.size.width < 1180. {
@@ -5231,9 +5243,6 @@ impl Shell {
                     .into()
             };
             body = body.push(title);
-        }
-        if self.editing && self.card_expansion.value() >= 0.8 {
-            body = body.push(self.media_strip());
         }
         let description: Element<'_, Message> =
             container(iced::widget::Space::new().width(Fill).height(Fill))
