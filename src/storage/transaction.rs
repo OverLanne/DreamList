@@ -221,6 +221,7 @@ fn validate_destination(path: &str) -> Result<()> {
             "description.txt",
             "note.txt",
             "media_cleanup.json",
+            "notes.json",
         ]
         .contains(&parts[1])
     } else {

@@ -104,6 +104,18 @@ enum Focus {
 }
 #[derive(Debug, Clone)]
 pub enum Message {
+    NotesLoaded(CardId, Result<crate::storage::notes::Notes, String>),
+    NoteOpen(Option<uuid::Uuid>),
+    NoteDraft(iced::widget::text_editor::Action),
+    NoteCommit,
+    NotesSaved(CardId, Result<crate::storage::notes::Notes, String>),
+    CardSection(u8),
+    GalleryFront(bool),
+
+    ThemeLoaded(Result<bool, String>),
+    ThemeRequested(bool),
+    ThemeSaved(Result<bool, String>),
+    FilterTagSearch(String),
     NativeEvent(crate::platform::editor_events::Event),
     NativeBounds(u64, Option<iced::Rectangle>),
     NativeSnapshot(u64, Option<Box<Message>>, Result<Document, String>),
@@ -224,6 +236,17 @@ pub struct Shell {
     catalog_scan_error: String,
     search_query: String,
     filters_open: bool,
+    filter_tag_search: String,
+    light_theme: bool,
+    notes: Option<crate::storage::notes::Notes>,
+    note_editor: Option<(Option<uuid::Uuid>, iced::widget::text_editor::Content)>,
+    note_notice: Option<Instant>,
+    card_section: u8,
+    gallery_front: bool,
+    gallery_motion: Transition,
+    card_expansion: Transition,
+
+    theme_pending: bool,
     grouped: bool,
     grid_top: f32,
     filter_from: String,
@@ -344,6 +367,17 @@ impl Shell {
             search_index: super::search_index::SearchIndex::new(&cards),
             search_query: String::new(),
             filters_open: false,
+            filter_tag_search: String::new(),
+            light_theme: false,
+            notes: None,
+            note_editor: None,
+            note_notice: None,
+            card_section: 0,
+            gallery_front: false,
+            gallery_motion: Transition::default(),
+            card_expansion: Transition::default(),
+
+            theme_pending: false,
             grouped: false,
             grid_top: 300.,
             filter_from: String::new(),
@@ -445,14 +479,40 @@ impl Shell {
         } else {
             shell.load_library()
         };
-        (shell, Task::batch([task, load]))
+        let appearance = shell.load_theme();
+        (shell, Task::batch([task, load, appearance]))
     }
     /// Isolated settings location used by the integration harness.
     pub fn boot_with_settings(path: std::path::PathBuf) -> (Self, Task<Message>) {
         let mut shell = Self::with_demo(false);
         shell.settings_dir = Some(path);
-        let task = Task::batch([Self::window_setup(), shell.load_library()]);
+        let task = Task::batch([
+            Self::window_setup(),
+            shell.load_library(),
+            shell.load_theme(),
+        ]);
         (shell, task)
+    }
+    pub fn theme(&self) -> iced::Theme {
+        tokens::palette(self.light_theme)
+    }
+    fn load_theme(&mut self) -> Task<Message> {
+        let Some(path) = self.settings_dir.clone().filter(|_| !self.demo) else {
+            return Task::none();
+        };
+        self.theme_pending = true;
+        super::worker::run(
+            move || {
+                crate::storage::settings::SettingsStore::open(&path)
+                    .and_then(|store| store.light_theme())
+                    .map_err(|e| e.to_string())
+            },
+            Message::ThemeLoaded,
+        )
+    }
+    fn matching_filter_tags(&self) -> impl Iterator<Item = &Tag> {
+        let query = crate::domain::model::name_key(&self.filter_tag_search);
+        self.tags.iter().filter(move |tag| tag.key.contains(&query))
     }
     fn can_create(&self) -> bool {
         self.demo || matches!(self.loader.state, LoadState::Ready(_))
@@ -475,7 +535,10 @@ impl Shell {
         )
     }
     fn animating(&self) -> bool {
-        self.search_deadline.is_some()
+        self.gallery_motion.active()
+            || self.card_expansion.active()
+            || self.note_notice.is_some()
+            || self.search_deadline.is_some()
             || self.drop_deadline.is_some()
             || self.density.active()
             || self.motion.values().any(|(a, b)| a.active() || b.active())
@@ -520,7 +583,11 @@ impl Shell {
         ])
     }
     fn description_visible(&self) -> bool {
-        self.size.width >= 1180. || !self.details_open
+        if self.editing {
+            self.size.width >= 1180. || !self.details_open
+        } else {
+            self.card_section == 0 && self.note_editor.is_none()
+        }
     }
     fn targets(&self) -> Vec<Focus> {
         if self.import_cancel.is_some() {
@@ -718,7 +785,10 @@ impl Shell {
                     Focus::FilterFrom,
                     Focus::FilterThrough,
                 ]);
-                targets.extend(self.tags.iter().map(|tag| Focus::FilterTag(tag.id)));
+                targets.extend(
+                    self.matching_filter_tags()
+                        .map(|tag| Focus::FilterTag(tag.id)),
+                );
             } else {
                 targets.extend(
                     self.tags
@@ -1370,7 +1440,12 @@ impl Shell {
         let old_saving = self.nav.saving;
         let relayout = matches!(
             message,
-            Message::Resize(_)
+            Message::GalleryFront(_)
+                | Message::CardSection(_)
+                | Message::NoteCommit
+                | Message::NotesSaved(..)
+                | Message::Tick(_)
+                | Message::Resize(_)
                 | Message::ToggleDetails
                 | Message::Edit
                 | Message::Editable(..)
@@ -1754,12 +1829,18 @@ impl Shell {
                     let document = self.description.clone();
                     let editable = self.editing && !self.nav.saving;
                     let focus = !self.native_ready && self.editing;
+                    let light = self.light_theme;
                     self.native_ready = true;
                     return Self::on_window(move |parent| {
                         Message::NativeResult(
                             generation,
                             crate::platform::editor_host::sync(
-                                parent, generation, &document, bounds, editable, focus,
+                                parent,
+                                generation,
+                                &document,
+                                bounds,
+                                editable,
+                                (focus, light),
                             ),
                         )
                     });
@@ -1865,6 +1946,9 @@ impl Shell {
             }
 
             Message::Navigate(intent) => {
+                if self.note_editor.is_some() {
+                    return self.update(Message::NoteCommit);
+                }
                 if let Some(cancel) = &self.import_cancel {
                     cancel.store(true, std::sync::atomic::Ordering::Release);
                     self.after_import = Some(intent);
@@ -1955,6 +2039,9 @@ impl Shell {
                 }
             }
             Message::Dismiss => {
+                if self.note_editor.is_some() && self.nav.dialog.is_none() {
+                    return self.update(Message::NoteCommit);
+                }
                 if let Some(cancel) = &self.import_cancel {
                     cancel.store(true, std::sync::atomic::Ordering::Release);
                     self.import_status = "Отмена импорта…".into();
@@ -2320,6 +2407,143 @@ impl Shell {
                         task = self.load_covers();
                     }
                     Err(error) => self.catalog_error = error,
+                }
+            }
+            Message::FilterTagSearch(query) => self.filter_tag_search = query,
+            Message::ThemeLoaded(result) | Message::ThemeSaved(result) => {
+                self.theme_pending = false;
+                if let Ok(light) = result {
+                    self.light_theme = light;
+                } else if let Err(error) = result {
+                    self.error = error;
+                    self.nav.dialog = Some(Dialog::Error);
+                }
+            }
+            Message::ThemeRequested(light) => {
+                if self.theme_pending {
+                    return Task::none();
+                }
+                if self.demo {
+                    self.light_theme = light;
+                } else if let Some(path) = self.settings_dir.clone() {
+                    self.theme_pending = true;
+                    task = super::worker::run(
+                        move || {
+                            crate::storage::settings::SettingsStore::open(&path)
+                                .and_then(|mut store| store.save_light_theme(light))
+                                .map(|()| light)
+                                .map_err(|error| error.to_string())
+                        },
+                        Message::ThemeSaved,
+                    );
+                }
+            }
+            Message::GalleryFront(front) => {
+                if !self.editing
+                    && self.nav.dialog.is_none()
+                    && self.note_editor.is_none()
+                    && !self.gallery_motion.active()
+                {
+                    self.gallery_front = front;
+                }
+            }
+            Message::CardSection(section) => {
+                if !self.editing {
+                    self.card_section = section;
+                }
+            }
+            Message::NotesLoaded(id, result) if self.nav.overlay == Some(Overlay::Card(id)) => {
+                match result {
+                    Ok(notes) => self.notes = Some(notes),
+                    Err(error) => {
+                        self.error = error;
+                        self.nav.dialog = Some(Dialog::Error);
+                    }
+                }
+            }
+            Message::NotesLoaded(..) => {}
+            Message::NoteOpen(id) => {
+                if !self.editing
+                    && !self.nav.saving
+                    && let Some(notes) = &self.notes
+                {
+                    let plain = id
+                        .and_then(|id| notes.items.iter().find(|note| note.id == id))
+                        .map(|note| note.document.plain())
+                        .unwrap_or_default();
+                    self.note_editor =
+                        Some((id, iced::widget::text_editor::Content::with_text(&plain)));
+                }
+            }
+            Message::NoteDraft(action) => {
+                if !self.nav.saving
+                    && let Some((_, draft)) = &mut self.note_editor
+                {
+                    draft.perform(action);
+                }
+            }
+            Message::NoteCommit => {
+                if !self.nav.saving
+                    && let Some((existing, draft)) = &self.note_editor
+                    && let Some(mut notes) = self.notes.clone()
+                    && let Some(Overlay::Card(id)) = self.nav.overlay
+                    && let LoadState::Ready(session) = &self.loader.state
+                {
+                    let plain = draft.text();
+                    if existing.is_none() && plain.trim().is_empty() {
+                        self.note_editor = None;
+                    } else if let Some(note) = notes
+                        .items
+                        .iter_mut()
+                        .find(|note| Some(note.id) == *existing)
+                        && note.document.plain().trim_end_matches('\n')
+                            == plain.trim_end_matches('\n')
+                    {
+                        self.note_editor = None;
+                    } else {
+                        let document = Document::from_plain(&plain);
+                        if let Some(note) = notes
+                            .items
+                            .iter_mut()
+                            .find(|note| Some(note.id) == *existing)
+                        {
+                            note.document = document;
+                        } else {
+                            notes.items.push(crate::storage::notes::Note {
+                                id: uuid::Uuid::new_v4(),
+                                document,
+                            });
+                        }
+                        let library = session.library.clone();
+                        self.nav.saving = true;
+                        task = super::worker::run(
+                            move || {
+                                library
+                                    .lock()
+                                    .map_err(|e| e.to_string())?
+                                    .save_notes(id, notes)
+                                    .map_err(|e| e.to_string())
+                            },
+                            move |result| Message::NotesSaved(id, result),
+                        );
+                    }
+                }
+            }
+            Message::NotesSaved(id, result) => {
+                self.nav.saving = false;
+                if self.nav.overlay == Some(Overlay::Card(id)) {
+                    match result {
+                        Ok(notes) => {
+                            self.notes = Some(notes);
+                            self.note_editor = None;
+                            self.note_notice =
+                                Some(Instant::now() + std::time::Duration::from_secs(3));
+                        }
+                        Err(error) => {
+                            self.error = error;
+                            self.nav.dialog = Some(Dialog::Error);
+                        }
+                    }
                 }
             }
             Message::Filters => {
@@ -2765,8 +2989,17 @@ impl Shell {
                 }
                 self.reduce = !self.reduce;
                 self.nav.dirty = self.reduce != self.original_reduce;
+                if self.demo {
+                    self.original_reduce = self.reduce;
+                    self.nav.dirty = false;
+                } else {
+                    task = self.save_settings();
+                }
             }
             Message::Tick(now) => {
+                if self.note_notice.is_some_and(|deadline| now >= deadline) {
+                    self.note_notice = None;
+                }
                 if self.search_deadline.is_some_and(|deadline| now >= deadline) {
                     self.search_deadline = None;
                     self.search_query.clone_from(&self.nav.list.search);
@@ -2786,6 +3019,8 @@ impl Shell {
                     .unwrap_or(0.);
                 self.last = Some(now);
                 self.density.tick(dt);
+                self.gallery_motion.tick(dt);
+                self.card_expansion.tick(dt);
                 for (a, b) in self.motion.values_mut() {
                     a.tick(dt);
                     b.tick(dt);
@@ -2808,6 +3043,13 @@ impl Shell {
             task = Task::batch([task, self.measure_positions(true)]);
         }
         if old_overlay != self.nav.overlay {
+            self.notes = None;
+            self.note_editor = None;
+            self.note_notice = None;
+            self.card_section = 0;
+            self.gallery_front = false;
+            self.gallery_motion = Transition::default();
+            self.card_expansion = Transition::default();
             self.dropped_paths.clear();
             self.drop_deadline = None;
             self.card_session = None;
@@ -2822,6 +3064,23 @@ impl Shell {
                     self.focus = Some(Focus::Reduce);
                 }
                 Some(Overlay::Card(id)) => {
+                    if let LoadState::Ready(session) = &self.loader.state {
+                        let library = session.library.clone();
+                        task = Task::batch([
+                            task,
+                            super::worker::run(
+                                move || {
+                                    library
+                                        .lock()
+                                        .map_err(|e| e.to_string())?
+                                        .read_notes(id)
+                                        .map_err(|e| e.to_string())
+                                },
+                                move |result| Message::NotesLoaded(id, result),
+                            ),
+                        ]);
+                    }
+
                     if let Some(card) = self.cards.iter().find(|c| c.manifest.id == id) {
                         self.title = card.manifest.title.clone().unwrap_or_default();
                         self.note = card.note.clone();
@@ -2968,6 +3227,17 @@ impl Shell {
         }
         task = Task::batch([task, native_task]);
         let reduce = self.reduce || self.system_reduce;
+        self.gallery_motion.target(
+            if self.gallery_front && !self.editing {
+                1.
+            } else {
+                0.
+            },
+            0.38,
+            reduce,
+        );
+        self.card_expansion
+            .target(if self.editing { 1. } else { 0. }, 0.28, reduce);
         self.density.target(
             if Density::for_window(self.size.width, self.size.height) == Density::Compact {
                 1.
@@ -3093,13 +3363,17 @@ impl Shell {
         }
         let mut tags: Vec<_> = self.tags.iter().collect();
         tags.sort_by(|a, b| a.key.cmp(&b.key).then(a.id.cmp(&b.id)));
+        let mut memberships = HashMap::<TagId, Vec<&SavedCard>>::new();
+        for &card in &cards {
+            for &tag in &card.manifest.tags {
+                memberships.entry(tag).or_default().push(card);
+            }
+        }
         let mut groups = vec![];
         for tag in tags {
-            let mut members: Vec<_> = cards
-                .iter()
-                .copied()
-                .filter(|c| c.manifest.tags.contains(&tag.id))
-                .collect();
+            let Some(mut members) = memberships.remove(&tag.id) else {
+                continue;
+            };
             members.sort_by(|a, b| {
                 crate::domain::query::compare(
                     &a.manifest,
@@ -3210,7 +3484,7 @@ impl Shell {
         let control = button(content)
             .padding(if icon.is_some() { [8, 8] } else { [8, 12] })
             .on_press_maybe((!self.nav.saving || focus == Focus::MediaCancel).then_some(message))
-            .style(move |_, status| tokens::control(status, active, focused));
+            .style(move |theme, status| tokens::control(theme, status, active, focused));
         if icon.is_some() {
             iced::widget::tooltip(
                 control,
@@ -3311,7 +3585,7 @@ impl Shell {
         } else {
             let mut items = column![].spacing(12);
             if self.trash.is_empty() {
-                items = items.push(text("Корзина пуста").color(tokens::MUTED));
+                items = items.push(text("Корзина пуста").color(tokens::muted(self.light_theme)));
             }
             for card in &self.trash {
                 let id = card.manifest.id;
@@ -3324,7 +3598,7 @@ impl Shell {
                                 card.manifest.dream_at.format("%d.%m.%Y")
                             ))
                             .size(12)
-                            .color(tokens::MUTED),
+                            .color(tokens::muted(self.light_theme)),
                             text(card.manifest.title.as_deref().unwrap_or("")).size(15)
                         ]
                         .width(Fill),
@@ -3348,7 +3622,11 @@ impl Shell {
             panel = panel.push(scrollable(items).height(Fill));
         }
         if !self.trash_error.is_empty() {
-            panel = panel.push(text(&self.trash_error).size(13).color(tokens::MUTED));
+            panel = panel.push(
+                text(&self.trash_error)
+                    .size(13)
+                    .color(tokens::muted(self.light_theme)),
+            );
         }
         if self.nav.saving {
             panel = panel.push(text("Обработка…").size(13));
@@ -3553,12 +3831,16 @@ impl Shell {
                 panel = panel.push(
                     text(format!("Уже есть: {name} · карточек в списке: {count}"))
                         .size(12)
-                        .color(tokens::MUTED),
+                        .color(tokens::muted(self.light_theme)),
                 );
             }
         }
         if !self.catalog_error.is_empty() {
-            panel = panel.push(text(&self.catalog_error).size(13).color(tokens::MUTED));
+            panel = panel.push(
+                text(&self.catalog_error)
+                    .size(13)
+                    .color(tokens::muted(self.light_theme)),
+            );
         }
         if self.nav.saving {
             panel = panel.push(text("Обработка…").size(13));
@@ -3623,7 +3905,7 @@ impl Shell {
         let chip = button(content)
             .padding([5, 10])
             .on_press_maybe((!self.nav.saving).then_some(message))
-            .style(move |_, status| tokens::chip(status, selected, focused));
+            .style(move |theme, status| tokens::chip(theme, status, selected, focused));
         iced::widget::tooltip(
             chip,
             container(text(hint).size(13))
@@ -3681,11 +3963,11 @@ impl Shell {
             row![
                 text(format!("{sort} · {direction}"))
                     .size(12)
-                    .color(tokens::MUTED),
+                    .color(tokens::muted(self.light_theme)),
                 iced::widget::Space::new().width(Fill),
                 text(format!("Найдено: {}", self.visible_cards().len()))
                     .size(12)
-                    .color(tokens::MUTED)
+                    .color(tokens::muted(self.light_theme))
             ]
             .align_y(iced::Alignment::Center),
         ]
@@ -3698,7 +3980,7 @@ impl Shell {
                     "Любой тег"
                 })
                 .size(12)
-                .color(tokens::MUTED)
+                .color(tokens::muted(self.light_theme))
             ]
             .spacing(8)
             .width(Fill)
@@ -3731,7 +4013,11 @@ impl Shell {
             conditions.push(format!("По {}", through.format("%d.%m.%Y")));
         }
         if !conditions.is_empty() {
-            panel = panel.push(text(conditions.join(" · ")).size(13).color(tokens::MUTED));
+            panel = panel.push(
+                text(conditions.join(" · "))
+                    .size(13)
+                    .color(tokens::muted(self.light_theme)),
+            );
         }
         if self.filters_open {
             panel = panel.push(
@@ -3796,20 +4082,32 @@ impl Shell {
                         .id("filter-from")
                         .style(tokens::input)
                         .on_input(|v| Message::FilterDate(false, v))
+                        .width(166)
                         .padding(10),
                     text_input("Дата по · ДД.ММ.ГГГГ", &self.filter_through)
                         .id("filter-through")
                         .style(tokens::input)
                         .on_input(|v| Message::FilterDate(true, v))
+                        .width(166)
                         .padding(10),
                 ]
                 .spacing(12),
             );
             if !self.filter_date_error.is_empty() {
-                panel = panel.push(text(&self.filter_date_error).size(13).color(tokens::MUTED));
+                panel = panel.push(
+                    text(&self.filter_date_error)
+                        .size(13)
+                        .color(tokens::muted(self.light_theme)),
+                );
             }
+            panel = panel.push(
+                text_input("Найти тег", &self.filter_tag_search)
+                    .style(tokens::input)
+                    .on_input(Message::FilterTagSearch)
+                    .padding(10),
+            );
             let mut tags = row![].spacing(8).width(Fill);
-            for tag in &self.tags {
+            for tag in self.matching_filter_tags() {
                 tags = tags.push(self.tag_chip(
                     &tag.name,
                     Focus::FilterTag(tag.id),
@@ -3818,7 +4116,7 @@ impl Shell {
                     true,
                 ));
             }
-            panel = panel.push(tags.wrap().vertical_spacing(8));
+            panel = panel.push(scrollable(tags.wrap().vertical_spacing(8)).height(144));
         }
         container(panel)
             .padding(16)
@@ -3926,7 +4224,7 @@ impl Shell {
             content = content.push(
                 text("Демонстрационная библиотека · изменения не записываются на диск")
                     .size(13)
-                    .color(tokens::MUTED),
+                    .color(tokens::muted(self.light_theme)),
             );
         }
         if self.nav.page == Page::Home {
@@ -3979,9 +4277,11 @@ impl Shell {
                 summary = summary.push(
                     container(
                         column![
-                            text(heading).size(14).color(tokens::MUTED),
+                            text(heading)
+                                .size(14)
+                                .color(tokens::muted(self.light_theme)),
                             text(value).size(27),
-                            text(detail).size(13).color(tokens::MUTED),
+                            text(detail).size(13).color(tokens::muted(self.light_theme)),
                         ]
                         .spacing(8),
                     )
@@ -4009,15 +4309,18 @@ impl Shell {
                         }
                     ))
                     .size(13)
-                    .color(tokens::MUTED),
+                    .color(tokens::muted(self.light_theme)),
                 );
                 if !self.catalog_scan_error.is_empty() {
-                    content =
-                        content.push(text(&self.catalog_scan_error).size(13).color(tokens::MUTED));
+                    content = content.push(
+                        text(&self.catalog_scan_error)
+                            .size(13)
+                            .color(tokens::muted(self.light_theme)),
+                    );
                 }
             }
             for diagnostic in &session.diagnostics {
-                content = content.push(text(diagnostic).color(tokens::MUTED));
+                content = content.push(text(diagnostic).color(tokens::muted(self.light_theme)));
             }
         }
         let cards = if self.nav.page == Page::List {
@@ -4045,7 +4348,11 @@ impl Shell {
             };
             content = content.push(
                 container(
-                    column![text(heading).size(20), text(detail).color(tokens::MUTED)].spacing(12),
+                    column![
+                        text(heading).size(20),
+                        text(detail).color(tokens::muted(self.light_theme))
+                    ]
+                    .spacing(12),
                 )
                 .width(Fill)
                 .padding(32)
@@ -4149,7 +4456,7 @@ impl Shell {
             let dialog = container(
                 column![
                     text("Сохранить изменения?").size(24),
-                    text("Изменения ещё не сохранены.").color(tokens::MUTED),
+                    text("Изменения ещё не сохранены.").color(tokens::muted(self.light_theme)),
                     row![
                         self.action(
                             "Сохранить",
@@ -4227,7 +4534,9 @@ impl Shell {
         };
         let mut library = column![
             text("Библиотека").size(18),
-            text(library_state).size(13).color(tokens::MUTED)
+            text(library_state)
+                .size(13)
+                .color(tokens::muted(self.light_theme))
         ]
         .spacing(10);
         if let LoadState::Ready(session) = &self.loader.state {
@@ -4250,7 +4559,7 @@ impl Shell {
             library = library.push(
                 text("Выберите папку для хранения ваших снов.")
                     .size(13)
-                    .color(tokens::MUTED),
+                    .color(tokens::muted(self.light_theme)),
             );
         }
         if !self.demo {
@@ -4334,11 +4643,11 @@ impl Shell {
                 "Плавные переходы и эффекты наведения включены."
             })
             .size(13)
-            .color(tokens::MUTED)
+            .color(tokens::muted(self.light_theme))
         ]
         .spacing(12);
-        let motion = container(motion).padding(16).style(move |_| {
-            let mut style = tokens::panel(&iced::Theme::Dark);
+        let motion = container(motion).padding(16).style(move |theme| {
+            let mut style = tokens::panel(theme);
             if self.focus == Some(Focus::Reduce) {
                 style.border.color = tokens::PRIMARY;
             }
@@ -4360,6 +4669,18 @@ impl Shell {
                 .padding(16)
                 .width(Fill)
                 .style(tokens::panel),
+            container(
+                column![
+                    text("Оформление").size(18),
+                    iced::widget::toggler(self.light_theme)
+                        .label("Светлая тема")
+                        .on_toggle_maybe((!self.theme_pending).then_some(Message::ThemeRequested)),
+                ]
+                .spacing(12)
+            )
+            .padding(16)
+            .width(Fill)
+            .style(tokens::panel),
             motion,
             management,
             row![
@@ -4371,14 +4692,20 @@ impl Shell {
                     "Изменений нет"
                 })
                 .size(12)
-                .color(tokens::MUTED),
+                .color(tokens::muted(self.light_theme)),
                 iced::widget::Space::new().width(Fill),
-                self.action("Применить настройки", Focus::Save, Message::Save, true)
+                if self.nav.dirty && !self.nav.saving {
+                    self.action("Повторить сохранение", Focus::Save, Message::Save, true)
+                } else {
+                    iced::widget::Space::new().into()
+                }
             ]
             .align_y(iced::Alignment::Center)
         ]
         .spacing(16);
-        container(body).max_width(1000).width(Fill).into()
+        container(container(body).max_width(1000).width(Fill))
+            .center_x(Fill)
+            .into()
     }
 
     fn media_dialog(&self) -> Element<'_, Message> {
@@ -4407,7 +4734,7 @@ impl Shell {
                     } else {
                         ""
                     })
-                    .color(tokens::MUTED),
+                    .color(tokens::muted(self.light_theme)),
                 )
                 .id("media-view")
                 .center_x(Fill)
@@ -4436,7 +4763,7 @@ impl Shell {
             );
         } else {
             body = body.push(
-                container(text("Загрузка фото…").color(tokens::MUTED))
+                container(text("Загрузка фото…").color(tokens::muted(self.light_theme)))
                     .width(Fill)
                     .height(Fill)
                     .center_x(Fill)
@@ -4493,7 +4820,11 @@ impl Shell {
                 .align_y(iced::Alignment::Center);
         if self.editing {
             controls = controls
-                .push(text("Прикрепить").size(13).color(tokens::MUTED))
+                .push(
+                    text("Прикрепить")
+                        .size(13)
+                        .color(tokens::muted(self.light_theme)),
+                )
                 .push(self.action(
                     "Прикрепить фото или видео",
                     Focus::MediaAttach,
@@ -4511,7 +4842,11 @@ impl Shell {
         }
         let mut content = column![controls].spacing(6);
         if !self.import_status.is_empty() {
-            content = content.push(text(&self.import_status).size(12).color(tokens::MUTED));
+            content = content.push(
+                text(&self.import_status)
+                    .size(12)
+                    .color(tokens::muted(self.light_theme)),
+            );
         }
         if !self.media.items.is_empty() && self.description_visible() {
             let mut strip = row![].spacing(12);
@@ -4692,7 +5027,7 @@ impl Shell {
             };
             body = body.push(title);
         }
-        if self.editing || !self.media.items.is_empty() {
+        if self.editing && self.card_expansion.value() >= 0.8 {
             body = body.push(self.media_strip());
         }
         let description: Element<'_, Message> =
@@ -4754,71 +5089,55 @@ impl Shell {
                 .spacing(8)
                 .align_y(iced::Alignment::Center),
             );
-            side = side.push(text("Замечание").size(13));
-            let note = iced::widget::text_editor(&self.note_content)
-                .id("note")
-                .style(tokens::note_input)
-                .height(140)
-                .padding(10)
-                .size(14);
-            side = side.push(if self.nav.saving {
-                note
-            } else {
-                note.on_action(Message::NoteAction)
-            });
-        } else {
-            let memberships = self
-                .tabs
-                .iter()
-                .filter(|t| self.memberships.contains(&t.id))
-                .map(|t| t.name.as_str())
-                .collect::<Vec<_>>()
-                .join(" · ");
-            let tags = self
-                .tags
-                .iter()
-                .filter(|t| self.selected_tags.contains(&t.id))
-                .map(|t| t.name.as_str())
-                .collect::<Vec<_>>()
-                .join(" · ");
-            if !memberships.is_empty() {
-                side = side
-                    .push(text("Вкладки").size(13))
-                    .push(text(memberships).size(14));
-            }
-            if !tags.is_empty() {
-                side = side.push(text("Теги").size(13));
-                let mut chips = row![].spacing(8).width(Fill);
-                for tag in self
-                    .tags
-                    .iter()
-                    .filter(|tag| self.selected_tags.contains(&tag.id))
-                {
-                    chips = chips.push(self.tag_chip(
-                        &tag.name,
-                        Focus::TagFilter(tag.id),
-                        Message::TagFilter(tag.id),
-                        false,
-                        false,
-                    ));
-                }
-                side = side.push(chips.wrap().vertical_spacing(8));
-            }
-            side = side.push(text("Замечание").size(18)).push(
-                text(if self.note.is_empty() {
-                    "Замечаний пока нет"
-                } else {
-                    &self.note
-                })
-                .size(14),
-            );
         }
         side = side.push(self.links_panel(overlay));
         let side: Element<'_, Message> = container(scrollable(side))
             .padding(16)
             .style(tokens::panel)
             .into();
-        if self.size.width >= 1180. {
+        if !self.editing {
+            let mut tags = row![].spacing(6);
+            for tag in self
+                .tags
+                .iter()
+                .filter(|tag| self.selected_tags.contains(&tag.id))
+            {
+                tags = tags.push(self.tag_chip(
+                    &tag.name,
+                    Focus::TagFilter(tag.id),
+                    Message::TagFilter(tag.id),
+                    false,
+                    false,
+                ));
+            }
+            if !self.selected_tags.is_empty() {
+                body = body.push(
+                    scrollable(tags)
+                        .direction(iced::widget::scrollable::Direction::Horizontal(
+                            iced::widget::scrollable::Scrollbar::hidden(),
+                        ))
+                        .height(32),
+                );
+            }
+            let mut sections = row![].spacing(8);
+            for (index, label) in ["Описание", "Связи", "Настройки карточки"]
+                .into_iter()
+                .enumerate()
+            {
+                sections =
+                    sections.push(button(text(label)).on_press(Message::CardSection(index as u8)));
+            }
+            body = body.push(sections).push(match self.card_section {
+                1 => container(scrollable(self.links_panel(overlay)))
+                    .height(Fill)
+                    .into(),
+                2 => container(text(&self.date_input))
+                    .padding(16)
+                    .height(Fill)
+                    .into(),
+                _ => description,
+            });
+        } else if self.size.width >= 1180. {
             body = body.push(
                 row![description, container(side).width(300).height(Fill)]
                     .spacing(24)
@@ -4855,14 +5174,144 @@ impl Shell {
         if self.nav.saving {
             body = body.push(text("Сохранение…").size(13));
         }
-        self.backdrop(
-            container(body.height(Fill))
-                .height((self.size.height * 0.82).clamp(440., 700.))
-                .width((self.size.width - 112.).min(980.))
-                .padding(24)
-                .style(tokens::panel)
-                .into(),
-        )
+        let expansion = self.card_expansion.value();
+        let width = (self.size.width - 260.).clamp(560., 690.) + 216. * expansion;
+        let height = self.size.height * (0.68 + 0.14 * expansion);
+        let panel = container(body.height(Fill))
+            .height(height)
+            .width(width)
+            .padding(20)
+            .style(tokens::panel);
+        if self.editing {
+            return self.backdrop(panel.into());
+        }
+        let mut notes = column![].spacing(8);
+        if let Some(entries) = &self.notes {
+            notes = notes.push(button(text("Добавить заметку")).on_press(Message::NoteOpen(None)));
+            for note in &entries.items {
+                notes = notes.push(
+                    button(
+                        container(text(note.document.plain()).size(13))
+                            .height(54)
+                            .clip(true),
+                    )
+                    .width(Fill)
+                    .on_press(Message::NoteOpen(Some(note.id)))
+                    .style(tokens::note_card),
+                );
+            }
+        }
+        let composite = row![
+            panel,
+            container(scrollable(notes)).width(200).height(height)
+        ]
+        .spacing(16);
+        let frame: Element<'_, Message> = if self.media.items.is_empty() {
+            composite.into()
+        } else {
+            let progress = self.gallery_motion.value();
+            let down = (1. - (2. * progress - 1.).abs()) * 44.;
+            let card = container(column![
+                iced::widget::Space::new().height(44. + down),
+                opaque(composite)
+            ])
+            .width(Fill)
+            .align_x(iced::alignment::Horizontal::Center);
+            let mut posters = row![].spacing(10);
+            for item in &self.media.items {
+                let image: Element<'_, Message> =
+                    if let Some(handle) = self.media.posters.get(&item.id) {
+                        iced::widget::image(handle.clone())
+                            .width(196)
+                            .height(116)
+                            .border_radius(tokens::RADIUS)
+                            .content_fit(iced::ContentFit::Cover)
+                            .into()
+                    } else {
+                        container(text(&item.original_name).size(12))
+                            .center_x(196)
+                            .center_y(116)
+                            .clip(true)
+                            .into()
+                    };
+                posters = posters.push(
+                    button(image)
+                        .padding(0)
+                        .on_press(Message::MediaOpen(item.id))
+                        .style(|theme, _| button::Style {
+                            background: Some(tokens::surface(theme).into()),
+                            border: iced::Border::default().rounded(tokens::RADIUS),
+                            text_color: theme.palette().text,
+                            ..Default::default()
+                        }),
+                );
+            }
+            let gallery = mouse_area(
+                container(scrollable(posters).direction(
+                    iced::widget::scrollable::Direction::Horizontal(
+                        iced::widget::scrollable::Scrollbar::hidden(),
+                    ),
+                ))
+                .width(Fill)
+                .height(if progress >= 0.5 { 116. } else { 84. })
+                .clip(true),
+            )
+            .on_enter(Message::GalleryFront(true))
+            .on_exit(Message::GalleryFront(false));
+            let gallery = container(gallery)
+                .width((self.size.width - 80.).min(1030.))
+                .padding([0, 12]);
+            if progress >= 0.5 {
+                stack![card, gallery].into()
+            } else {
+                stack![card].push_under(gallery).into()
+            }
+        };
+        let mut layers = stack![self.backdrop(frame)];
+
+        if let Some((_, draft)) = &self.note_editor {
+            let shade = mouse_area(
+                container(iced::widget::Space::new())
+                    .width(Fill)
+                    .height(Fill)
+                    .style(|_| container::Style {
+                        background: Some(iced::Color::from_rgba(0., 0., 0., 0.66).into()),
+                        ..Default::default()
+                    }),
+            )
+            .on_press(Message::NoteCommit);
+            let editor = container(
+                column![
+                    text("Заметка").size(20),
+                    iced::widget::text_editor(draft)
+                        .on_action(Message::NoteDraft)
+                        .style(tokens::note_input)
+                        .height(200),
+                    button(text("Сохранить")).on_press(Message::NoteCommit),
+                ]
+                .spacing(12),
+            )
+            .width(480)
+            .padding(20)
+            .style(tokens::panel);
+            layers = layers.push(stack![
+                opaque(shade),
+                container(opaque(editor)).center_x(Fill).center_y(Fill)
+            ]);
+        }
+        if self.note_notice.is_some() {
+            layers = layers.push(
+                container(
+                    container(text("Заметка сохранена"))
+                        .padding(12)
+                        .style(tokens::panel),
+                )
+                .width(Fill)
+                .align_right(Fill)
+                .padding(20),
+            );
+        }
+        layers.into()
     }
     fn link_candidates(&self) -> Vec<&SavedCard> {
         let query = super::search_index::Query::parse(&self.link_search);
@@ -4912,7 +5361,11 @@ impl Shell {
             &self.outgoing
         };
         if links.is_empty() {
-            panel = panel.push(text("Связей пока нет").size(14).color(tokens::MUTED));
+            panel = panel.push(
+                text("Связей пока нет")
+                    .size(14)
+                    .color(tokens::muted(self.light_theme)),
+            );
         }
         for id in links {
             let mut line = row![].spacing(6);
@@ -4935,13 +5388,13 @@ impl Shell {
                         .padding(10)
                         .width(Fill)
                         .on_press(Message::Related(*id))
-                        .style(move |_, status| tokens::control(status, false, focused)),
+                        .style(move |theme, status| tokens::control(theme, status, false, focused)),
                 );
             } else {
                 line = line.push(
                     text("Связанная карточка недоступна")
                         .size(13)
-                        .color(tokens::MUTED),
+                        .color(tokens::muted(self.light_theme)),
                 );
             }
             if self.editing && !self.incoming_links {
@@ -4968,7 +5421,8 @@ impl Shell {
         let mut results = column![].spacing(8);
         let candidates = self.link_candidates();
         if candidates.is_empty() {
-            results = results.push(text("Подходящих карточек нет").color(tokens::MUTED));
+            results = results
+                .push(text("Подходящих карточек нет").color(tokens::muted(self.light_theme)));
         }
         for card in candidates.into_iter().take(100) {
             let id = card.manifest.id;
@@ -5007,7 +5461,7 @@ impl Shell {
                     .padding(12),
                     text("До 100 результатов. Уточните запрос, чтобы найти нужную карточку.")
                         .size(12)
-                        .color(tokens::MUTED),
+                        .color(tokens::muted(self.light_theme)),
                     scrollable(results).height(Fill),
                 ]
                 .spacing(16),
@@ -5060,7 +5514,7 @@ impl Shell {
                 let size = if number.len() > 8 { 16. } else { 33. };
                 container(
                     row![
-                        text("№").size(11).color(tokens::MUTED),
+                        text("№").size(11).color(tokens::muted(self.light_theme)),
                         text(number).size(size).font(iced::Font {
                             weight: iced::font::Weight::Bold,
                             ..crate::ui::fonts::FAMILY
@@ -5077,7 +5531,7 @@ impl Shell {
                 .clip(true),
             text(card.manifest.dream_at.format("%d.%m.%Y %H:%M").to_string())
                 .size(13)
-                .color(tokens::MUTED),
+                .color(tokens::muted(self.light_theme)),
         ]
         .spacing(12);
         let mut collections = row![].spacing(6);
@@ -5128,18 +5582,24 @@ impl Shell {
                     .height(34),
             );
         }
+        let has_cover = self.covers.contains_key(&id);
+        let light = self.light_theme;
         let foreground = container(tile_content.push(details))
             .padding(12)
             .width(Fill)
             .height(Fill)
-            .style(|_| container::Style {
-                background: Some(iced::Color::from_rgba(0.02, 0.02, 0.03, 0.62).into()),
+            .style(move |_| container::Style {
+                background: has_cover.then(|| {
+                    iced::Color::from_rgba(0.02, 0.02, 0.03, if light { 0.15 } else { 0.62 }).into()
+                }),
+                border: iced::Border::default().rounded(tokens::RADIUS),
                 ..Default::default()
             });
         let mut layers = stack![];
         if let Some(cover) = self.covers.get(&id) {
             layers = layers.push(
                 iced::widget::image(cover.clone())
+                    .border_radius(tokens::RADIUS)
                     .width(Fill)
                     .height(Fill)
                     .content_fit(iced::ContentFit::Cover),
@@ -5150,18 +5610,15 @@ impl Shell {
             .clip(true)
             .width(width)
             .height(height)
-            .style(move |_| container::Style {
-                background: Some(
-                    iced::gradient::Linear::new(iced::Radians(std::f32::consts::PI))
-                        .add_stop(0., iced::Color::from_rgb8(25, 23, 31))
-                        .add_stop(1., tokens::PANEL)
-                        .into(),
-                ),
+            .style(move |theme| container::Style {
+                background: Some(tokens::surface(theme).into()),
                 border: iced::Border {
-                    color: if focused {
-                        tokens::PRIMARY
+                    color: if focused || outer > 0. {
+                        let mut accent = theme.palette().primary;
+                        accent.a = if focused { 1. } else { outer * 0.65 };
+                        accent
                     } else {
-                        iced::Color::from_rgba(1., 1., 1., 0.05 + outer * 0.15)
+                        tokens::panel(theme).border.color
                     },
                     width: if focused { 2. } else { 1. },
                     radius: tokens::RADIUS.into(),
@@ -5634,20 +6091,18 @@ mod tests {
         let mut shell = Shell::with_demo(false);
         shell.nav.overlay = Some(Overlay::Settings);
         let _ = shell.update(Message::SystemMotion(true));
+        let directory = tempfile::tempdir().unwrap();
+        shell.settings_dir = Some(directory.path().to_owned());
         let _ = shell.update(Message::Reduce);
-        assert!(shell.reduce && shell.system_reduce);
-        let _ = shell.update(Message::Reduce);
-        assert!(!shell.reduce && shell.system_reduce);
+        assert!(shell.reduce && shell.system_reduce && shell.nav.saving);
         assert!(!shell.density.active());
-        let _ = shell.update(Message::Reduce);
-        let _ = shell.nav.request(Intent::Page(Page::List));
-        assert_eq!(shell.nav.resolve(LeaveChoice::Save), Effect::Save);
         let _ = shell.update(Message::SettingsPersisted(Err(
             "Settings unavailable".into()
         )));
         assert!(shell.nav.dirty && shell.reduce);
         assert_eq!(shell.nav.dialog, Some(Dialog::Error));
         let _ = shell.update(Message::Dismiss);
+        let _ = shell.update(Message::Navigate(Intent::Page(Page::List)));
         assert_eq!(shell.nav.dialog, Some(Dialog::ConfirmLeave));
         assert_eq!(shell.nav.resolve(LeaveChoice::Save), Effect::Save);
         let _ = shell.update(Message::SettingsPersisted(Ok(true)));

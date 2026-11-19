@@ -30,6 +30,38 @@ fn main() {
         sources.join("video.mp4"),
     )
     .unwrap();
+    card.begin_edit();
+    card.draft_mut().unwrap().note = "Temporary note for the gallery and autosave check".into();
+    let mut job = dreamlist::app::import_staging::ImportJob::new(&root, 0, 2).unwrap();
+    let mut payloads = std::collections::HashMap::new();
+    let mut posters = std::collections::HashMap::new();
+    for file in ["photo.png", "video.mp4"] {
+        let source = job
+            .copy_source(
+                &sources.join(file),
+                &std::sync::atomic::AtomicBool::new(false),
+                |_, _| {},
+            )
+            .unwrap()
+            .clone();
+        let decoded = dreamlist::app::media_decode::decode(&source).unwrap();
+        let id = decoded.media.id;
+        if let Some(poster) = decoded.poster {
+            posters.insert(id, poster);
+        }
+        card.draft_mut().unwrap().media.push(decoded.media);
+        payloads.insert(
+            id,
+            dreamlist::storage::card::MediaPayload::File {
+                source: source.path,
+                sha256: source.sha256,
+                bytes: source.bytes,
+            },
+        );
+    }
+    card.save_payloads(&mut library, &payloads).unwrap();
+    dreamlist::app::media_state::cache_posters(&root, card.saved().unwrap().manifest.id, &posters)
+        .unwrap();
     let mut settings = SettingsStore::open(
         &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/media-test-settings"),
     )

@@ -206,6 +206,16 @@ impl RichTextView {
             Ok(view)
         }
     }
+    pub fn set_light_theme(&self, light: bool) {
+        // SAFETY: the view and its colors belong to the AppKit main thread.
+        unsafe {
+            let background: *mut AnyObject = msg_send![class!(NSColor), colorWithCalibratedWhite: if light {1.0f64} else {0.04f64}, alpha: 1.0f64];
+            let foreground: *mut AnyObject = msg_send![class!(NSColor), colorWithCalibratedWhite: if light {0.10f64} else {0.95f64}, alpha: 1.0f64];
+            let _: () = msg_send![&*self.editor, setBackgroundColor: background];
+            let _: () = msg_send![&*self.editor, setTextColor: foreground];
+            let _: () = msg_send![&*self.editor, setInsertionPointColor: foreground];
+        }
+    }
     pub fn set_generation(&self, generation: u64) {
         self.observer.ivars().generation.set(generation);
     }

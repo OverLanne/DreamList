@@ -7,7 +7,7 @@ pub const BACKGROUND: Color = Color::from_rgb(6. / 255., 6. / 255., 7. / 255.);
 pub const PANEL: Color = Color::from_rgb(10. / 255., 10. / 255., 10. / 255.);
 pub const TEXT: Color = Color::from_rgb(242. / 255., 242. / 255., 242. / 255.);
 pub const MUTED: Color = Color::from_rgb(135. / 255., 135. / 255., 146. / 255.);
-pub const PRIMARY: Color = Color::from_rgb(128. / 255., 51. / 255., 204. / 255.);
+pub const PRIMARY: Color = Color::from_rgb8(52, 211, 153);
 pub const BORDER: Color = Color::from_rgb(43. / 255., 43. / 255., 49. / 255.);
 pub const HEADER_HEIGHT: f32 = 64.;
 pub const PAGE_PADDING: f32 = 24.;
@@ -22,46 +22,101 @@ pub const SMALL_SIZE: f32 = 13.;
 pub const CARD_SECONDS: f32 = 0.3;
 pub const COVER_SECONDS: f32 = 0.5;
 pub fn theme() -> Theme {
+    palette(false)
+}
+pub fn palette(light: bool) -> Theme {
     Theme::custom(
-        "DreamList",
+        if light {
+            "DreamList Light"
+        } else {
+            "DreamList"
+        },
         iced::theme::Palette {
-            background: BACKGROUND,
-            text: TEXT,
-            primary: PRIMARY,
+            background: if light {
+                Color::from_rgb8(244, 244, 245)
+            } else {
+                BACKGROUND
+            },
+            text: if light {
+                Color::from_rgb8(24, 24, 27)
+            } else {
+                TEXT
+            },
+            primary: if light {
+                Color::from_rgb8(4, 120, 87)
+            } else {
+                PRIMARY
+            },
             success: Color::from_rgb8(90, 150, 110),
             warning: Color::from_rgb8(180, 145, 70),
             danger: Color::from_rgb8(230, 65, 65),
         },
     )
 }
-pub fn panel(_: &Theme) -> container::Style {
+pub fn muted(light: bool) -> Color {
+    if light {
+        Color::from_rgb8(98, 98, 109)
+    } else {
+        MUTED
+    }
+}
+fn light(theme: &Theme) -> bool {
+    theme.palette().background.r > 0.5
+}
+pub fn surface(theme: &Theme) -> Color {
+    if light(theme) { Color::WHITE } else { PANEL }
+}
+fn soft(theme: &Theme) -> Color {
+    if light(theme) {
+        Color::from_rgb8(237, 237, 240)
+    } else {
+        Color::from_rgb8(28, 28, 32)
+    }
+}
+fn border(theme: &Theme) -> Color {
+    if light(theme) {
+        Color::from_rgb8(213, 213, 220)
+    } else {
+        BORDER
+    }
+}
+pub fn panel(theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(PANEL.into()),
+        background: Some(surface(theme).into()),
         border: Border {
-            color: Color::from_rgba(1., 1., 1., 0.07),
+            color: border(theme),
             width: 1.,
             radius: RADIUS.into(),
         },
-        text_color: Some(TEXT),
+        text_color: Some(theme.palette().text),
         ..Default::default()
     }
 }
-pub fn control(status: button::Status, active: bool, focus: bool) -> button::Style {
+pub fn note_card(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = control(theme, status, false, false);
+    style.border.radius = RADIUS.into();
+    if status == button::Status::Active {
+        style.border.color = border(theme);
+    }
+    style
+}
+
+pub fn control(theme: &Theme, status: button::Status, active: bool, focus: bool) -> button::Style {
     let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
     button::Style {
         background: Some(Background::Color(if active || hover {
-            Color::from_rgb8(28, 28, 32)
+            soft(theme)
         } else {
-            PANEL
+            surface(theme)
         })),
         text_color: if active || hover || focus {
-            TEXT
+            theme.palette().text
         } else {
-            MUTED
+            muted(light(theme))
         },
         border: Border {
             color: if focus {
-                PRIMARY
+                theme.palette().primary
             } else if hover {
                 Color::from_rgba(1., 1., 1., 0.2)
             } else {
@@ -75,29 +130,34 @@ pub fn control(status: button::Status, active: bool, focus: bool) -> button::Sty
 }
 
 pub fn input(
-    _: &Theme,
+    theme: &Theme,
     status: iced::widget::text_input::Status,
 ) -> iced::widget::text_input::Style {
     use iced::widget::text_input::Status;
     let focused = matches!(status, Status::Focused { .. });
     let disabled = matches!(status, Status::Disabled);
     iced::widget::text_input::Style {
-        background: Color::from_rgb8(17, 16, 21).into(),
+        background: soft(theme).into(),
         border: Border {
-            color: if focused {
-                PRIMARY
-            } else if matches!(status, Status::Hovered) {
-                Color::from_rgb8(79, 65, 96)
+            color: if focused || matches!(status, Status::Hovered) {
+                theme.palette().primary
             } else {
-                BORDER
+                border(theme)
             },
             width: if focused { 2. } else { 1. },
             radius: 12.into(),
         },
-        icon: MUTED,
-        placeholder: MUTED,
-        value: if disabled { MUTED } else { TEXT },
-        selection: Color::from_rgba(0.50, 0.20, 0.80, 0.40),
+        icon: muted(light(theme)),
+        placeholder: muted(light(theme)),
+        value: if disabled {
+            muted(light(theme))
+        } else {
+            theme.palette().text
+        },
+        selection: Color {
+            a: 0.4,
+            ..theme.palette().primary
+        },
     }
 }
 pub fn note_input(
@@ -120,31 +180,32 @@ pub fn note_input(
         selection: input.selection,
     }
 }
-pub fn chip(status: button::Status, selected: bool, focus: bool) -> button::Style {
+pub fn chip(theme: &Theme, status: button::Status, selected: bool, focus: bool) -> button::Style {
     let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
     button::Style {
         background: Some(
             if selected {
-                Color::from_rgba(0.50, 0.20, 0.80, 0.20)
+                Color {
+                    a: 0.2,
+                    ..theme.palette().primary
+                }
             } else if hover {
-                Color::from_rgb8(39, 34, 47)
+                surface(theme)
             } else {
-                Color::from_rgb8(26, 24, 31)
+                soft(theme)
             }
             .into(),
         ),
         text_color: if matches!(status, button::Status::Disabled) {
-            MUTED
+            muted(light(theme))
         } else {
-            TEXT
+            theme.palette().text
         },
         border: Border {
-            color: if focus || selected {
-                PRIMARY
-            } else if hover {
-                Color::from_rgb8(91, 71, 111)
+            color: if focus || selected || hover {
+                theme.palette().primary
             } else {
-                Color::from_rgb8(51, 45, 60)
+                border(theme)
             },
             width: if focus { 2. } else { 1. },
             radius: 100.into(),
@@ -152,12 +213,12 @@ pub fn chip(status: button::Status, selected: bool, focus: bool) -> button::Styl
         ..Default::default()
     }
 }
-pub fn chip_surface(_: &Theme) -> container::Style {
+pub fn chip_surface(theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Color::from_rgb8(26, 24, 31).into()),
-        text_color: Some(TEXT),
+        background: Some(soft(theme).into()),
+        text_color: Some(theme.palette().text),
         border: Border {
-            color: Color::from_rgb8(51, 45, 60),
+            color: border(theme),
             width: 1.,
             radius: 100.into(),
         },

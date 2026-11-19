@@ -17,3 +17,5 @@ mod media_cleanup;
 pub mod trash;
 
 pub(crate) mod import_cleanup;
+
+pub mod notes;

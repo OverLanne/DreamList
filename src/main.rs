@@ -1,7 +1,4 @@
-use dreamlist::{
-    app::shell::Shell,
-    ui::{fonts, theme},
-};
+use dreamlist::{app::shell::Shell, ui::fonts};
 fn main() -> iced::Result {
     iced::application(Shell::boot, Shell::update, Shell::view)
         .font(fonts::REGULAR)
@@ -10,7 +7,7 @@ fn main() -> iced::Result {
         .font(fonts::BOLD_ITALIC)
         .default_font(fonts::FAMILY)
         .title("DreamList")
-        .theme(theme::theme())
+        .theme(Shell::theme)
         .subscription(Shell::subscription)
         .window(iced::window::Settings {
             size: iced::Size::new(1280., 850.),

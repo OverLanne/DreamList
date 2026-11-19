@@ -180,6 +180,7 @@ fn render_visual_fixtures() {
     render(&shell, "card-view-details");
     shell.details_open = false;
     shell.editing = true;
+    shell.card_expansion.target(1., 0., true);
     render(&shell, "card-edit");
     let handle = iced::widget::image::Handle::from_rgba(32, 24, vec![90u8; 32 * 24 * 4]);
     for index in 0..20 {
@@ -215,6 +216,7 @@ fn render_visual_fixtures() {
     render(&shell, "card-edit");
     render(&shell, "card-edit-20-media");
     shell.editing = false;
+    shell.card_expansion.target(0., 0., true);
     render(&shell, "card-view");
     resize(&mut shell, 900., 640.);
     shell.viewer_media = Some(shell.media.items[1].id);

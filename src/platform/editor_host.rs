@@ -11,8 +11,9 @@ pub fn sync(
     document: &Document,
     rect: iced::Rectangle,
     editable: bool,
-    focus: bool,
+    focus_and_theme: (bool, bool),
 ) -> Result<(), String> {
+    let (focus, light) = focus_and_theme;
     let main = MainThreadMarker::new().expect("window thread");
     // SAFETY: parent is the live winit NSView, borrowed by window::run.
     let frame = unsafe {
@@ -36,6 +37,7 @@ pub fn sync(
         {
             host.take();
             let view = RichTextView::new(main, frame, document, editable)?;
+            view.set_light_theme(light);
             view.set_generation(generation);
             view.attach(parent);
             *host = Some((generation, view));

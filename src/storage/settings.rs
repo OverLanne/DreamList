@@ -24,10 +24,11 @@ impl SettingsStore {
         let path = checked_path(&root, "settings.sqlite")?;
         let mut db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(2))?;
-        let version: u32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version: u32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
             0 => {
-                let objects: u32 = db.query_row(
+                let objects: u32 = tx.query_row(
                     "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
                     [],
                     |r| r.get(0),
@@ -37,14 +38,35 @@ impl SettingsStore {
                         "Неизвестная структура настроек; файл сохранён без изменений".into(),
                     );
                 }
-                let tx = db.transaction()?;
                 tx.execute_batch("CREATE TABLE settings(singleton INTEGER PRIMARY KEY CHECK(singleton=1), library_path TEXT, reduce_motion INTEGER NOT NULL CHECK(reduce_motion IN (0,1))); INSERT INTO settings VALUES(1,NULL,0); PRAGMA user_version=1;")?;
-                tx.commit()?;
             }
             1 => {}
             _ => return Err("Настройки созданы более новой версией приложения".into()),
         }
+        tx.commit()?;
         Ok(Self { db })
+    }
+    pub fn light_theme(&self) -> Result<bool> {
+        let exists: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='appearance')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(false);
+        }
+        Ok(self
+            .db
+            .query_row("SELECT light FROM appearance WHERE singleton=1", [], |r| {
+                r.get(0)
+            })?)
+    }
+    pub fn save_light_theme(&mut self, light: bool) -> Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS appearance(singleton INTEGER PRIMARY KEY CHECK(singleton=1), light INTEGER NOT NULL CHECK(light IN (0,1)));")?;
+        tx.execute("INSERT INTO appearance VALUES (1,?1) ON CONFLICT(singleton) DO UPDATE SET light=excluded.light", [light])?;
+        tx.commit()?;
+        Ok(())
     }
     pub fn load(&self) -> Result<Settings> {
         Ok(self.db.query_row(
@@ -81,9 +103,10 @@ impl SettingsStore {
 
 /// Change the preference while retaining even an unavailable configured library path.
 pub fn save_motion(directory: &Path, reduce_motion: bool) -> Result<bool> {
-    let mut store = SettingsStore::open(directory)?;
-    let mut settings = store.load()?;
-    settings.reduce_motion = reduce_motion;
-    store.save(&settings)?;
+    let store = SettingsStore::open(directory)?;
+    store.db.execute(
+        "UPDATE settings SET reduce_motion=?1 WHERE singleton=1",
+        [reduce_motion],
+    )?;
     Ok(reduce_motion)
 }
