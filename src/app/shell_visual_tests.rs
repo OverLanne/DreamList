@@ -301,8 +301,10 @@ fn render_visual_fixtures() {
     let _ = shell.update(Message::Navigate(Intent::Open(Overlay::Card(id))));
     render(&shell, "card-view");
     let _ = shell.update(Message::CardTimestampHover(true));
+    shell.card_timestamp_motion.tick(0.22);
     render(&shell, "card-created-hover");
     let _ = shell.update(Message::CardTimestampHover(false));
+    shell.card_timestamp_motion.tick(0.22);
     shell.light_theme = true;
     render(&shell, "card-view-light");
     shell.light_theme = false;

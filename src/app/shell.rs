@@ -260,6 +260,7 @@ pub struct Shell {
     note_notice: Option<Instant>,
     card_section: u8,
     card_timestamp_hover: bool,
+    card_timestamp_motion: Transition,
     gallery_front: bool,
     gallery_motion: Transition,
     card_expansion: Transition,
@@ -393,6 +394,7 @@ impl Shell {
             note_notice: None,
             card_section: 0,
             card_timestamp_hover: false,
+            card_timestamp_motion: Transition::default(),
             gallery_front: false,
             gallery_motion: Transition::default(),
             card_expansion: Transition::default(),
@@ -557,6 +559,7 @@ impl Shell {
     fn animating(&self) -> bool {
         self.gallery_motion.active()
             || self.card_expansion.active()
+            || self.card_timestamp_motion.active()
             || self.note_notice.is_some()
             || self.search_deadline.is_some()
             || self.drop_deadline.is_some()
@@ -1440,6 +1443,7 @@ impl Shell {
             Message::Tick(_)
                 | Message::Hover(_)
                 | Message::Leave(_)
+                | Message::CardTimestampHover(_)
                 | Message::Noop
                 | Message::NativeResult(..)
                 | Message::NativeFormatting(..)
@@ -2548,6 +2552,7 @@ impl Shell {
                     self.focus = Some(Focus::CardSection(section));
                     self.card_section = section;
                     self.card_timestamp_hover = false;
+                    self.card_timestamp_motion = Transition::default();
                 }
             }
             Message::NotesLoaded(id, result) if self.nav.overlay == Some(Overlay::Card(id)) => {
@@ -3127,6 +3132,7 @@ impl Shell {
                 self.last = Some(now);
                 self.density.tick(dt);
                 self.gallery_motion.tick(dt);
+                self.card_timestamp_motion.tick(dt);
                 self.card_expansion.tick(dt);
                 for transition in self.motion.values_mut() {
                     transition.tick(dt);
@@ -3274,6 +3280,7 @@ impl Shell {
         }
         if old_overlay != self.nav.overlay || old_editing != self.editing || note_changed {
             self.card_timestamp_hover = false;
+            self.card_timestamp_motion = Transition::default();
             self.native_generation = self
                 .native_generation
                 .checked_add(1)
@@ -3341,6 +3348,11 @@ impl Shell {
         }
         task = Task::batch([task, native_task]);
         let reduce = self.reduce || self.system_reduce;
+        self.card_timestamp_motion.target(
+            if self.card_timestamp_hover { 1. } else { 0. },
+            0.22,
+            reduce,
+        );
         self.gallery_motion.target(
             if self.gallery_front && !self.editing {
                 1.
@@ -4737,9 +4749,9 @@ impl Shell {
         let focused = self.keyboard_focus && self.focus.as_ref() == Some(&focus);
         container(
             row![
-                control,
-                iced::widget::Space::new().width(Fill),
                 text(label).size(15),
+                iced::widget::Space::new().width(Fill),
+                control,
             ]
             .spacing(10)
             .align_y(iced::Alignment::Center),
@@ -5494,7 +5506,9 @@ impl Shell {
                 && let Some(card) = saved
             {
                 let manifest = &card.manifest;
-                let (label, date, style) = if self.card_timestamp_hover {
+                let progress = self.card_timestamp_motion.value();
+                let opacity = (2. * progress - 1.).abs();
+                let (label, date, style) = if progress >= 0.5 {
                     ("Создано", manifest.created_at, iced::font::Style::Normal)
                 } else {
                     ("Изменено", manifest.updated_at, iced::font::Style::Italic)
@@ -5509,7 +5523,7 @@ impl Shell {
                                     style,
                                     ..crate::ui::fonts::FAMILY
                                 })
-                                .color(tokens::muted(self.light_theme)),
+                                .color(tokens::muted(self.light_theme).scale_alpha(opacity)),
                         )
                         .id("card-timestamp")
                         .align_right(Fill)
@@ -6182,6 +6196,28 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timestamp_fade_reverses_and_obeys_reduced_motion() {
+        let mut shell = Shell::with_demo(true);
+        shell.reduce = false;
+        shell.system_reduce = false;
+        let _ = shell.update(Message::CardTimestampHover(true));
+        assert!(shell.card_timestamp_motion.active());
+        shell.card_timestamp_motion.tick(0.06);
+        let progress = shell.card_timestamp_motion.value();
+        assert!(progress > 0. && progress < 1.);
+
+        let _ = shell.update(Message::CardTimestampHover(false));
+        assert_eq!(shell.card_timestamp_motion.value(), progress);
+        shell.card_timestamp_motion.tick(0.22);
+        assert_eq!(shell.card_timestamp_motion.value(), 0.);
+
+        shell.reduce = true;
+        let _ = shell.update(Message::CardTimestampHover(true));
+        assert_eq!(shell.card_timestamp_motion.value(), 1.);
+        assert!(!shell.card_timestamp_motion.active());
+    }
+
     #[test]
     fn collection_replaces_previous_assignment_and_preserves_legacy_until_saved() {
         let mut shell = Shell::with_demo(true);
