@@ -1,4 +1,41 @@
-use dreamlist::{app::shell::Shell, ui::fonts};
+use dreamlist::{
+    app::shell::{Message, Shell},
+    ui::fonts,
+};
+use std::{cell::Cell, time::Instant};
+
+thread_local! {
+    static PREVIOUS_FRAME: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+fn update(shell: &mut Shell, message: Message) -> iced::Task<Message> {
+    let profiling = std::env::var_os("DREAMLIST_QA_PROFILE").is_some();
+    if profiling && let Message::Tick(frame) = &message {
+        PREVIOUS_FRAME.with(|previous| {
+            if let Some(last) = previous.replace(Some(*frame)) {
+                let interval = frame.saturating_duration_since(last);
+                if interval.as_millis() < 120 {
+                    eprintln!("frame_ms={:.3}", interval.as_secs_f64() * 1000.);
+                }
+            }
+        });
+    }
+    let start = Instant::now();
+    let task = shell.update(message);
+    if profiling {
+        eprintln!("update_ms={:.3}", start.elapsed().as_secs_f64() * 1000.);
+    }
+    task
+}
+
+fn view(shell: &Shell) -> iced::Element<'_, Message> {
+    let start = Instant::now();
+    let view = shell.view();
+    if std::env::var_os("DREAMLIST_QA_PROFILE").is_some() {
+        eprintln!("view_ms={:.3}", start.elapsed().as_secs_f64() * 1000.);
+    }
+    view
+}
 fn main() -> iced::Result {
     iced::application(
         || {
@@ -7,8 +44,8 @@ fn main() -> iced::Result {
                     .join("target/media-test-settings"),
             )
         },
-        Shell::update,
-        Shell::view,
+        update,
+        view,
     )
     .font(fonts::REGULAR)
     .font(fonts::BOLD)
