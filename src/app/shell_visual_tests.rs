@@ -15,6 +15,7 @@ impl iced::advanced::widget::Operation for Bounds {
             "note-document",
             "card-gallery",
             "card-panel",
+            "tile-preview-fade",
         ] {
             if id == Some(&iced::advanced::widget::Id::new(key)) {
                 self.0.insert(key, bounds);
@@ -192,6 +193,38 @@ fn render_visual_fixtures() {
         resize(&mut shell, width, height);
         render(&shell, "list");
     }
+    resize(&mut shell, 1280., 850.);
+    let covered = shell.cards.last().unwrap().manifest.id;
+    shell.covers.insert(
+        covered,
+        iced::widget::image::Handle::from_rgba(88, 220, [80, 60, 150, 255].repeat(88 * 220)),
+    );
+    for light in [false, true] {
+        shell.light_theme = light;
+        assert!(
+            !render(&shell, if light { "tile-light" } else { "tile-dark" })
+                .0
+                .contains_key("tile-preview-fade")
+        );
+        shell
+            .motion
+            .entry(covered)
+            .or_default()
+            .target(1., 0., true);
+        let hovered = render(
+            &shell,
+            if light {
+                "tile-hover-light"
+            } else {
+                "tile-hover-dark"
+            },
+        );
+        let fade = hovered.0["tile-preview-fade"];
+        assert_eq!(fade.width, crate::ui::card_layout::CARD_WIDTH);
+        assert_eq!(fade.height, 92.);
+        shell.motion.remove(&covered);
+    }
+    shell.light_theme = false;
     resize(&mut shell, 900., 640.);
     shell.focus = Some(Focus::Search);
     render(&shell, "search-focus");

@@ -21,6 +21,7 @@ use iced::{
     },
 };
 use std::{
+    cell::RefCell,
     collections::HashMap,
     sync::{Arc, Mutex},
     time::Instant,
@@ -110,6 +111,9 @@ enum Focus {
 }
 #[derive(Debug, Clone)]
 pub enum Message {
+    AxRefresh,
+    AxLayout(Vec<crate::platform::accessible::Node>),
+    AxPress(String),
     NotesLoaded(CardId, Result<crate::storage::notes::Notes, String>),
     NoteOpen(Option<uuid::Uuid>),
     NoteCommit,
@@ -227,7 +231,13 @@ pub enum Message {
     Noop,
     Dismiss,
 }
+struct AccessibleControl {
+    control: crate::ui::accessible::Control,
+    action: Message,
+}
+
 pub struct Shell {
+    accessible: RefCell<HashMap<iced::advanced::widget::Id, AccessibleControl>>,
     nav: Navigation,
     loader: Loader<Session>,
     card_session: Option<Arc<Mutex<CardSession>>>,
@@ -360,6 +370,7 @@ impl Shell {
         #[cfg(not(target_os = "macos"))]
         let system_reduce = false;
         Self {
+            accessible: RefCell::new(HashMap::new()),
             nav: Navigation::default(),
             loader: Loader::default(),
             card_session: None,
@@ -472,7 +483,7 @@ impl Shell {
                         view,
                     );
                 }
-                Message::Noop
+                Message::AxRefresh
             }),
             None => Task::none(),
         })
@@ -551,6 +562,7 @@ impl Shell {
     }
     pub fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
+            Subscription::run(crate::platform::accessible::stream).map(Message::AxPress),
             Subscription::run(crate::platform::editor_events::stream).map(Message::NativeEvent),
             iced::event::listen_with(|event, status, _| {
                 if matches!(&event, iced::Event::Window(iced::window::Event::Focused)) {
@@ -1389,6 +1401,49 @@ impl Shell {
         self.update_inner(message, false)
     }
     fn update_inner(&mut self, mut message: Message, captured: bool) -> Task<Message> {
+        match message {
+            Message::AxRefresh => {
+                let controls = self
+                    .accessible
+                    .borrow()
+                    .iter()
+                    .map(|(id, entry)| (id.clone(), entry.control.clone()))
+                    .collect();
+                return iced::advanced::widget::operate(crate::ui::accessible::Bounds::new(
+                    controls,
+                    iced::Rectangle::with_size(self.size),
+                ))
+                .map(Message::AxLayout);
+            }
+            Message::AxLayout(nodes) => {
+                return Self::on_window(move |parent| {
+                    crate::platform::accessible::sync(parent, nodes);
+                    Message::Noop
+                });
+            }
+            Message::AxPress(id) => {
+                let action = self
+                    .accessible
+                    .borrow()
+                    .values()
+                    .find(|entry| entry.control.enabled && entry.control.id == id)
+                    .map(|entry| entry.action.clone());
+                return action.map_or_else(Task::none, |action| self.update(action));
+            }
+            _ => {}
+        }
+        let refresh_accessibility = !matches!(
+            message,
+            Message::Tick(_)
+                | Message::Hover(_)
+                | Message::Leave(_)
+                | Message::Noop
+                | Message::NativeResult(..)
+                | Message::NativeFormatting(..)
+                | Message::NativeBounds(..)
+                | Message::NativeEvent(..)
+        );
+
         if let Message::Key(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) = &message {
             use iced::keyboard::{Key, key::Named};
             if *key == Key::Named(Named::Escape) {
@@ -2089,7 +2144,8 @@ impl Shell {
                 let effect = self.nav.escape();
                 task = self.effect(effect);
             }
-            Message::Key(_) | Message::Noop => {}
+            Message::Key(_) | Message::Noop | Message::AxRefresh => {}
+            Message::AxLayout(_) | Message::AxPress(_) => unreachable!("handled before update"),
             Message::Resize(size) => {
                 self.size = size;
                 task = self.measure_positions(false);
@@ -3316,6 +3372,11 @@ impl Shell {
         if !was_animating {
             self.last = None;
         }
+        if (refresh_accessibility && !self.accessible.borrow().is_empty())
+            || (was_animating && !self.animating())
+        {
+            task = Task::batch([task, Task::done(Message::AxRefresh)]);
+        }
         task
     }
     fn measure_positions(&self, restore: bool) -> Task<Message> {
@@ -3457,6 +3518,28 @@ impl Shell {
         }
         groups
     }
+    fn accessible_control<'a>(
+        &self,
+        id: String,
+        label: &str,
+        enabled: bool,
+        action: Message,
+        content: impl Into<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
+        let widget_id = iced::advanced::widget::Id::from(id.clone());
+        self.accessible.borrow_mut().insert(
+            widget_id.clone(),
+            AccessibleControl {
+                control: crate::ui::accessible::Control {
+                    id,
+                    label: label.into(),
+                    enabled,
+                },
+                action,
+            },
+        );
+        container(content).id(widget_id).into()
+    }
     fn action<'a>(
         &self,
         label: &str,
@@ -3537,11 +3620,14 @@ impl Shell {
             Some(icon) => container(icon.view()).center(24).into(),
             None => text(label.to_string()).size(14).into(),
         };
+        let accessible_id = format!("button:{focus:?}:{label}");
+        let enabled = !self.nav.saving || focus == Focus::MediaCancel;
+        let action = message.clone();
         let control = button(content)
             .padding(if icon.is_some() { [8, 8] } else { [8, 12] })
             .on_press_maybe((!self.nav.saving || focus == Focus::MediaCancel).then_some(message))
             .style(move |theme, status| tokens::control(theme, status, active, focused));
-        if icon.is_some() {
+        let control: Element<'a, Message> = if icon.is_some() {
             iced::widget::tooltip(
                 control,
                 container(
@@ -3561,7 +3647,8 @@ impl Shell {
             .into()
         } else {
             control.into()
-        }
+        };
+        self.accessible_control(accessible_id, label, enabled, action, control)
     }
     fn trash_operation(&mut self, action: Option<(CardId, TrashAction)>) -> Task<Message> {
         if self.nav.saving || self.nav.dialog != Some(Dialog::Trash) {
@@ -3962,6 +4049,7 @@ impl Shell {
         if selected && removable {
             content = content.push(crate::ui::icons::Icon::Close.view().width(12).height(12));
         }
+        let action = message.clone();
         let chip = button(content)
             .padding([5, 10])
             .on_press_maybe((!self.nav.saving).then_some(message))
@@ -3975,15 +4063,21 @@ impl Shell {
                 }
                 style
             });
-        iced::widget::tooltip(
+        let widget = iced::widget::tooltip(
             chip,
-            container(text(hint).size(13))
+            container(text(hint.clone()).size(13))
                 .padding([6, 10])
                 .style(tokens::panel),
             iced::widget::tooltip::Position::Top,
         )
-        .delay(std::time::Duration::from_millis(350))
-        .into()
+        .delay(std::time::Duration::from_millis(350));
+        self.accessible_control(
+            format!("tag:{focus:?}"),
+            &hint,
+            !self.nav.saving,
+            action,
+            widget,
+        )
     }
     fn catalog_controls(&self, results: usize) -> Element<'_, Message> {
         use crate::domain::query::{Direction, SortBy, TagMatch};
@@ -4215,6 +4309,7 @@ impl Shell {
             .into()
     }
     pub fn view(&self) -> Element<'_, Message> {
+        self.accessible.borrow_mut().clear();
         let padding = if self.size.width < 1100. {
             tokens::COMPACT_PADDING
         } else {
@@ -4528,7 +4623,11 @@ impl Shell {
         };
         let mut layers = stack![column![header, body]];
         if let Some(overlay @ (Overlay::Card(_) | Overlay::NewCard)) = self.nav.overlay {
+            self.accessible.borrow_mut().clear();
             layers = layers.push(self.card_overlay(overlay));
+        }
+        if self.nav.dialog.is_some() {
+            self.accessible.borrow_mut().clear();
         }
         if self.nav.dialog == Some(Dialog::Trash) {
             layers = layers.push(self.trash_dialog());
@@ -4702,18 +4801,36 @@ impl Shell {
         let theme = self.setting_cell(
             "Светлая тема",
             Focus::Theme,
-            iced::widget::toggler(self.light_theme)
-                .style(tokens::switch)
-                .on_toggle_maybe((!self.theme_pending).then_some(Message::ThemeRequested))
-                .into(),
+            self.accessible_control(
+                "theme-toggle".into(),
+                if self.light_theme {
+                    "Светлая тема включена"
+                } else {
+                    "Светлая тема выключена"
+                },
+                !self.theme_pending,
+                Message::ThemeRequested(!self.light_theme),
+                iced::widget::toggler(self.light_theme)
+                    .style(tokens::switch)
+                    .on_toggle_maybe((!self.theme_pending).then_some(Message::ThemeRequested)),
+            ),
         );
         let motion = self.setting_cell(
             "Уменьшить анимации",
             Focus::Reduce,
-            iced::widget::toggler(self.reduce)
-                .style(tokens::switch)
-                .on_toggle_maybe((!self.nav.saving).then_some(|_| Message::Reduce))
-                .into(),
+            self.accessible_control(
+                "motion-toggle".into(),
+                if self.reduce {
+                    "Уменьшение анимаций включено"
+                } else {
+                    "Уменьшение анимаций выключено"
+                },
+                !self.nav.saving,
+                Message::Reduce,
+                iced::widget::toggler(self.reduce)
+                    .style(tokens::switch)
+                    .on_toggle_maybe((!self.nav.saving).then_some(|_| Message::Reduce)),
+            ),
         );
         let mut left = column![theme].spacing(10).width(Fill);
         let mut right = column![motion].spacing(10).width(Fill);
@@ -4976,7 +5093,7 @@ impl Shell {
                         .into()
                     };
                 let focused = self.keyboard_focus && self.focus == Some(Focus::MediaOpen(item.id));
-                let preview: Element<'_, Message> = button(preview)
+                let preview = button(preview)
                     .padding(0)
                     .on_press(Message::MediaOpen(item.id))
                     .style(move |theme, status| {
@@ -4985,8 +5102,14 @@ impl Shell {
                             style.border.color = theme.palette().primary;
                         }
                         style
-                    })
-                    .into();
+                    });
+                let preview = self.accessible_control(
+                    format!("attachment:{}", item.id),
+                    &format!("Открыть {}", item.original_name),
+                    true,
+                    Message::MediaOpen(item.id),
+                    preview,
+                );
                 let mut tile = column![
                     preview,
                     container(text(&item.original_name).size(12))
@@ -5394,20 +5517,26 @@ impl Shell {
                 let focus = Focus::NoteOpen(Some(note.id));
                 let focused = self.keyboard_focus && self.focus.as_ref() == Some(&focus);
                 notes = notes.push(
-                    button(
-                        container(text(note.document.plain_preview(120)).size(13))
-                            .height(54)
-                            .clip(true),
-                    )
-                    .width(Fill)
-                    .on_press(Message::NoteOpen(Some(note.id)))
-                    .style(move |theme, status| {
-                        let mut style = tokens::note_card(theme, status);
-                        if focused {
-                            style.border.color = theme.palette().primary;
-                        }
-                        style
-                    }),
+                    self.accessible_control(
+                        format!("note:{}", note.id),
+                        &format!("Заметка: {}", note.document.plain_preview(80)),
+                        !self.nav.saving,
+                        Message::NoteOpen(Some(note.id)),
+                        button(
+                            container(text(note.document.plain_preview(120)).size(13))
+                                .height(54)
+                                .clip(true),
+                        )
+                        .width(Fill)
+                        .on_press(Message::NoteOpen(Some(note.id)))
+                        .style(move |theme, status| {
+                            let mut style = tokens::note_card(theme, status);
+                            if focused {
+                                style.border.color = theme.palette().primary;
+                            }
+                            style
+                        }),
+                    ),
                 );
             }
         }
@@ -5455,22 +5584,28 @@ impl Shell {
                     };
                 let focused = self.keyboard_focus && self.focus == Some(Focus::MediaOpen(item.id));
                 posters = posters.push(
-                    button(image)
-                        .padding(0)
-                        .on_press(Message::MediaOpen(item.id))
-                        .style(move |theme, _| {
-                            let panel = tokens::panel(theme);
-                            button::Style {
-                                background: panel.background,
-                                border: if focused {
-                                    panel.border.color(theme.palette().primary).width(2)
-                                } else {
-                                    panel.border
-                                },
-                                text_color: theme.palette().text,
-                                ..Default::default()
-                            }
-                        }),
+                    self.accessible_control(
+                        format!("gallery:{}", item.id),
+                        &format!("Открыть {}", item.original_name),
+                        true,
+                        Message::MediaOpen(item.id),
+                        button(image)
+                            .padding(0)
+                            .on_press(Message::MediaOpen(item.id))
+                            .style(move |theme, _| {
+                                let panel = tokens::panel(theme);
+                                button::Style {
+                                    background: panel.background,
+                                    border: if focused {
+                                        panel.border.color(theme.palette().primary).width(2)
+                                    } else {
+                                        panel.border
+                                    },
+                                    text_color: theme.palette().text,
+                                    ..Default::default()
+                                }
+                            }),
+                    ),
                 );
             }
             let posters_width = self.media.items.len() as f32 * (poster_width + 12.) - 12.;
@@ -5505,6 +5640,7 @@ impl Shell {
         let mut layers = stack![self.backdrop(frame)];
 
         if self.note_editor.is_some() {
+            self.accessible.borrow_mut().clear();
             let shade = mouse_area(
                 container(iced::widget::Space::new())
                     .width(Fill)
@@ -5625,11 +5761,23 @@ impl Shell {
                 }
                 let focused = self.focus == Some(Focus::Related(*id));
                 line = line.push(
-                    button(caption)
-                        .padding(10)
-                        .width(Fill)
-                        .on_press_maybe((!self.editing).then_some(Message::Related(*id)))
-                        .style(move |theme, status| tokens::control(theme, status, false, focused)),
+                    self.accessible_control(
+                        format!("related:{id}"),
+                        &format!(
+                            "Связанная карточка №{} {}",
+                            card.manifest.number.get(),
+                            card.manifest.title.as_deref().unwrap_or("")
+                        ),
+                        !self.editing,
+                        Message::Related(*id),
+                        button(caption)
+                            .padding(10)
+                            .width(Fill)
+                            .on_press_maybe((!self.editing).then_some(Message::Related(*id)))
+                            .style(move |theme, status| {
+                                tokens::control(theme, status, false, focused)
+                            }),
+                    ),
                 );
             } else {
                 line = line.push(
@@ -5735,13 +5883,18 @@ impl Shell {
         let outer = self.motion.get(&id).map_or(0., Transition::value);
         let focused = self.keyboard_focus && self.focus == Some(Focus::Card(id));
         let has_cover = self.covers.contains_key(&id);
+        let metadata_color = if has_cover {
+            iced::Color::from_rgb8(224, 224, 229)
+        } else {
+            tokens::muted(self.light_theme)
+        };
         let mut tile_content = column![
             {
                 let number = card.manifest.number.get().to_string();
                 let size = if number.len() > 8 { 16. } else { 33. };
                 container(
                     row![
-                        text("№").size(11).color(tokens::muted(self.light_theme)),
+                        text("№").size(11).color(metadata_color),
                         text(number).size(size).font(iced::Font {
                             weight: iced::font::Weight::Bold,
                             ..crate::ui::fonts::FAMILY
@@ -5758,7 +5911,7 @@ impl Shell {
                 .clip(true),
             text(card.manifest.dream_at.format("%d.%m.%Y %H:%M").to_string())
                 .size(13)
-                .color(tokens::muted(self.light_theme)),
+                .color(metadata_color),
         ]
         .spacing(12);
         let mut collections = row![].spacing(6);
@@ -5805,6 +5958,9 @@ impl Shell {
                             move |theme| {
                                 let mut style = tokens::chip_surface(theme);
                                 let mut color = tokens::tag_color(theme, id);
+                                if has_cover {
+                                    style.text_color = Some(iced::Color::WHITE);
+                                }
                                 style.border.color = color;
                                 color.a = 0.16;
                                 style.background = Some(color.into());
@@ -5823,19 +5979,34 @@ impl Shell {
                     .height(34),
             );
         }
+        let mut preview_height = 0.;
+        if outer > 0. {
+            let preview = card.description.plain_preview(144);
+            if !preview.trim().is_empty() {
+                preview_height = 68. * outer;
+                let preview_text = text(preview).size(13);
+                tile_content = tile_content.push(
+                    container(if has_cover {
+                        preview_text.color(iced::Color::WHITE)
+                    } else {
+                        preview_text
+                    })
+                    .width(Fill)
+                    .height(preview_height)
+                    .clip(true),
+                );
+            }
+        }
         let light = self.light_theme;
         let foreground = container(tile_content)
             .padding(12)
             .width(Fill)
             .height(Fill)
             .style(move |_| container::Style {
-                background: has_cover.then(|| {
-                    iced::Color::from_rgba(0.02, 0.02, 0.03, if light { 0.15 } else { 0.62 }).into()
-                }),
-                border: iced::Border::default().rounded(tokens::RADIUS),
+                text_color: has_cover.then_some(iced::Color::WHITE),
                 ..Default::default()
             });
-        let mut layers = stack![];
+        let mut layers = stack![iced::widget::Space::new().width(Fill).height(Fill)];
         if let Some(cover) = self.covers.get(&id) {
             layers = layers.push(
                 iced::widget::image(cover.clone())
@@ -5844,6 +6015,53 @@ impl Shell {
                     .height(Fill)
                     .content_fit(iced::ContentFit::Cover),
             );
+            layers = layers.push(
+                container(iced::widget::Space::new())
+                    .width(Fill)
+                    .height(Fill)
+                    .style(move |_| container::Style {
+                        background: Some(
+                            iced::Color::from_rgba(
+                                0.02,
+                                0.02,
+                                0.03,
+                                if light { 0.55 } else { 0.62 },
+                            )
+                            .into(),
+                        ),
+                        border: iced::Border::default().rounded(tokens::RADIUS),
+                        ..Default::default()
+                    }),
+            );
+        }
+        if preview_height > 0. {
+            let fade = container(iced::widget::Space::new())
+                .id("tile-preview-fade")
+                .width(Fill)
+                .height(preview_height + 24.)
+                .style(move |theme| {
+                    let base = if has_cover || !light {
+                        iced::Color::BLACK
+                    } else {
+                        tokens::surface(theme)
+                    };
+                    container::Style {
+                        background: Some(iced::Background::Gradient(
+                            iced::gradient::Linear::new(0.)
+                                .add_stop(0., iced::Color { a: outer, ..base })
+                                .add_stop(1., iced::Color { a: 0., ..base })
+                                .into(),
+                        )),
+                        border: iced::Border::default().rounded(iced::border::Radius {
+                            bottom_left: tokens::RADIUS,
+                            bottom_right: tokens::RADIUS,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }
+                });
+            // Measure from the outer frame; the foreground keeps its text padding.
+            layers = layers.push(container(fade).width(Fill).height(Fill).align_bottom(Fill));
         }
         let tile = container(layers.push(foreground))
             .id(crate::ui::positions::cell_id(id, group))
@@ -5868,11 +6086,21 @@ impl Shell {
         if self.nav.overlay.is_some() || self.nav.dialog.is_some() {
             return tile.into();
         }
-        mouse_area(tile)
-            .on_enter(Message::Hover(id))
-            .on_exit(Message::Leave(id))
-            .on_press(Message::TilePressed(id))
-            .into()
+        let number = card.manifest.number.get();
+        let label = card.manifest.title.as_ref().map_or_else(
+            || format!("Карточка №{number}"),
+            |title| format!("Карточка №{number}, {title}"),
+        );
+        self.accessible_control(
+            format!("card:{id}:{group:?}"),
+            &label,
+            true,
+            Message::TilePressed(id),
+            mouse_area(tile)
+                .on_enter(Message::Hover(id))
+                .on_exit(Message::Leave(id))
+                .on_press(Message::TilePressed(id)),
+        )
     }
 }
 

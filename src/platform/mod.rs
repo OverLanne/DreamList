@@ -1,4 +1,6 @@
 #[cfg(target_os = "macos")]
+pub mod accessible;
+#[cfg(target_os = "macos")]
 pub mod editor_events;
 #[cfg(target_os = "macos")]
 pub mod editor_host;
