@@ -31,7 +31,6 @@ fn main() {
     )
     .unwrap();
     card.begin_edit();
-    card.draft_mut().unwrap().note = "Temporary note for the gallery and autosave check".into();
     let mut job = dreamlist::app::import_staging::ImportJob::new(&root, 0, 2).unwrap();
     let mut payloads = std::collections::HashMap::new();
     let mut posters = std::collections::HashMap::new();
@@ -62,10 +61,11 @@ fn main() {
     card.save_payloads(&mut library, &payloads).unwrap();
     dreamlist::app::media_state::cache_posters(&root, card.saved().unwrap().manifest.id, &posters)
         .unwrap();
-    let mut settings = SettingsStore::open(
-        &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/media-test-settings"),
-    )
-    .unwrap();
+    let settings_path = std::env::var_os("DREAMLIST_QA_SETTINGS").map_or_else(
+        || std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/media-test-settings"),
+        std::path::PathBuf::from,
+    );
+    let mut settings = SettingsStore::open(&settings_path).unwrap();
     settings
         .save(&Settings {
             library_path: Some(root.clone()),

@@ -1,4 +1,4 @@
-//! P12 data-path benchmark on disposable fixtures. Does not open a window or touch user settings.
+//! P12 data-path benchmark on disposable fixtures. An optional test executable can reuse the fixture.
 use dreamlist::{
     app::{
         search_index::{Query, SearchIndex},
@@ -26,11 +26,13 @@ fn main() {
     let mut library = Library::create(root.path()).unwrap();
     let base = library.catalog().clone();
     let mut catalog = base.clone();
-    for name in ["Лес", "Луна", "Море"] {
+    for index in 0..500 {
+        let name = format!("Тег {index:03}");
+
         catalog.tags.push(Tag {
             id: TagId::new(),
-            name: name.into(),
-            key: name_key(name),
+            key: name_key(&name),
+            name,
             color: None,
         });
     }
@@ -56,9 +58,11 @@ fn main() {
         manifest.id = CardId::new();
         manifest.number = CardNumber::new(i as u64).unwrap();
         manifest.title = (i % 3 != 0).then(|| format!("Тестовая карточка {i}"));
-        manifest.tags = vec![catalog.tags[i % 3].id];
+        manifest.tags = vec![catalog.tags[i % catalog.tags.len()].id];
         if i % 5 == 0 {
-            manifest.tags.push(catalog.tags[(i + 1) % 3].id);
+            manifest
+                .tags
+                .push(catalog.tags[(i + 1) % catalog.tags.len()].id);
         }
         manifest.tabs = if i % 7 == 0 {
             vec![]
@@ -156,4 +160,15 @@ fn main() {
         plain.len(),
         count.min(1000)
     );
+    drop(complete);
+    if let Some(executable) = std::env::args_os().nth(2) {
+        assert!(
+            std::process::Command::new(executable)
+                .env("DREAMLIST_QA_SETTINGS", settings.path())
+                .env("DREAMLIST_QA_PROFILE", "1")
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
 }

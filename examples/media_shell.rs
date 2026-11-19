@@ -39,10 +39,13 @@ fn view(shell: &Shell) -> iced::Element<'_, Message> {
 fn main() -> iced::Result {
     iced::application(
         || {
-            Shell::boot_with_settings(
-                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("target/media-test-settings"),
-            )
+            Shell::boot_with_settings(std::env::var_os("DREAMLIST_QA_SETTINGS").map_or_else(
+                || {
+                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("target/media-test-settings")
+                },
+                std::path::PathBuf::from,
+            ))
         },
         update,
         view,
