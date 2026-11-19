@@ -1,7 +1,7 @@
 //! Shared visual tokens from SPEC §3 (logical pixels).
 use iced::{
     Background, Border, Color, Theme,
-    widget::{button, container},
+    widget::{button, container, toggler},
 };
 pub const BACKGROUND: Color = Color::from_rgb(6. / 255., 6. / 255., 7. / 255.);
 pub const PANEL: Color = Color::from_rgb(10. / 255., 10. / 255., 10. / 255.);
@@ -42,16 +42,19 @@ pub fn palette(light: bool) -> Theme {
             } else {
                 TEXT
             },
-            primary: if light {
-                Color::from_rgb8(4, 120, 87)
-            } else {
-                PRIMARY
-            },
+            primary: accent(light),
             success: Color::from_rgb8(90, 150, 110),
             warning: Color::from_rgb8(180, 145, 70),
             danger: Color::from_rgb8(230, 65, 65),
         },
     )
+}
+pub fn accent(light: bool) -> Color {
+    if light {
+        Color::from_rgb8(4, 120, 87)
+    } else {
+        PRIMARY
+    }
 }
 pub fn muted(light: bool) -> Color {
     if light {
@@ -92,6 +95,20 @@ pub fn panel(theme: &Theme) -> container::Style {
         ..Default::default()
     }
 }
+pub fn switch(theme: &Theme, status: toggler::Status) -> toggler::Style {
+    let mut style = toggler::default(theme, status);
+    let enabled = matches!(
+        status,
+        toggler::Status::Active { is_toggled: true }
+            | toggler::Status::Hovered { is_toggled: true }
+    );
+    if enabled {
+        style.background = theme.palette().primary.into();
+        style.foreground = surface(theme).into();
+    }
+    style
+}
+
 pub fn note_card(theme: &Theme, status: button::Status) -> button::Style {
     let mut style = control(theme, status, false, false);
     style.border.radius = RADIUS.into();

@@ -59,12 +59,13 @@ fn render(shell: &Shell, name: &str) {
         .operate(&mut tree, Layout::new(&node), &renderer, &mut measured);
     let bounds = iced::Rectangle::with_size(shell.size);
     assert_eq!(node.size(), shell.size);
+    let theme = shell.theme();
     element.as_widget().draw(
         &tree,
         &mut renderer,
-        &tokens::theme(),
+        &theme,
         &iced::advanced::renderer::Style {
-            text_color: tokens::TEXT,
+            text_color: theme.palette().text,
         },
         Layout::new(&node),
         iced::mouse::Cursor::Unavailable,
@@ -85,7 +86,7 @@ fn render(shell: &Shell, name: &str) {
         &mut mask,
         &viewport,
         &[bounds],
-        tokens::BACKGROUND,
+        theme.palette().background,
     );
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/p12-visual");
     std::fs::create_dir_all(&folder).unwrap();
@@ -172,6 +173,9 @@ fn render_visual_fixtures() {
     let id = shell.cards.last().unwrap().manifest.id;
     let _ = shell.update(Message::Navigate(Intent::Open(Overlay::Card(id))));
     render(&shell, "card-view");
+    shell.light_theme = true;
+    render(&shell, "card-view-light");
+    shell.light_theme = false;
     let title = shell.title.clone();
     shell.title = "Очень длинное название ".repeat(200);
     render(&shell, "card-view-long-title");
@@ -218,6 +222,9 @@ fn render_visual_fixtures() {
     shell.editing = false;
     shell.card_expansion.target(0., 0., true);
     render(&shell, "card-view");
+    shell.light_theme = true;
+    render(&shell, "card-view-light");
+    shell.light_theme = false;
     resize(&mut shell, 900., 640.);
     shell.viewer_media = Some(shell.media.items[1].id);
     shell.viewer_photo = Some(handle);
@@ -238,6 +245,9 @@ fn render_visual_fixtures() {
     for (width, height) in [(900., 640.), (1280., 850.)] {
         resize(&mut shell, width, height);
         render(&shell, "settings");
+        shell.light_theme = true;
+        render(&shell, "settings-light");
+        shell.light_theme = false;
     }
     resize(&mut shell, 900., 640.);
     shell.nav.dialog = Some(Dialog::Catalog);

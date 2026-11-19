@@ -3473,11 +3473,12 @@ impl Shell {
             _ => None,
         };
         let content: Element<'a, Message> = match icon {
-            Some(icon) if state.is_none() => {
-                row![icon.view(), text("·").size(16).color(tokens::PRIMARY)]
-                    .spacing(2)
-                    .into()
-            }
+            Some(icon) if state.is_none() => row![
+                icon.view(),
+                text("·").size(16).color(tokens::accent(self.light_theme))
+            ]
+            .spacing(2)
+            .into(),
             Some(icon) => container(icon.view()).center(24).into(),
             None => text(label.to_string()).size(14).into(),
         };
@@ -4613,6 +4614,7 @@ impl Shell {
             }
         }
         let toggle = iced::widget::toggler(self.reduce)
+            .style(tokens::switch)
             .label("Уменьшить анимации")
             .size(22)
             .on_toggle(|_| Message::Reduce);
@@ -4628,9 +4630,9 @@ impl Shell {
                 })
                 .size(13)
                 .color(if self.reduce {
-                    tokens::PRIMARY
+                    tokens::accent(self.light_theme)
                 } else {
-                    tokens::MUTED
+                    tokens::muted(self.light_theme)
                 })
             ]
             .align_y(iced::Alignment::Center)
@@ -4649,7 +4651,7 @@ impl Shell {
         let motion = container(motion).padding(16).style(move |theme| {
             let mut style = tokens::panel(theme);
             if self.focus == Some(Focus::Reduce) {
-                style.border.color = tokens::PRIMARY;
+                style.border.color = theme.palette().primary;
             }
             style
         });
@@ -4673,6 +4675,7 @@ impl Shell {
                 column![
                     text("Оформление").size(18),
                     iced::widget::toggler(self.light_theme)
+                        .style(tokens::switch)
                         .label("Светлая тема")
                         .on_toggle_maybe((!self.theme_pending).then_some(Message::ThemeRequested)),
                 ]
@@ -5124,8 +5127,14 @@ impl Shell {
                 .into_iter()
                 .enumerate()
             {
-                sections =
-                    sections.push(button(text(label)).on_press(Message::CardSection(index as u8)));
+                let section = index as u8;
+                let selected = self.card_section == section;
+                sections = sections.push(
+                    button(text(label).size(14))
+                        .padding([8, 12])
+                        .style(move |theme, status| tokens::control(theme, status, selected, false))
+                        .on_press(Message::CardSection(section)),
+                );
             }
             body = body.push(sections).push(match self.card_section {
                 1 => container(scrollable(self.links_panel(overlay)))
@@ -5543,9 +5552,13 @@ impl Shell {
         {
             has_collection = true;
             collections = collections.push(
-                container(text(tab.name.clone()).size(13).color(tokens::PRIMARY))
-                    .padding([4, 8])
-                    .style(tokens::chip_surface),
+                container(
+                    text(tab.name.clone())
+                        .size(13)
+                        .color(tokens::accent(self.light_theme)),
+                )
+                .padding([4, 8])
+                .style(tokens::chip_surface),
             );
         }
         if has_collection {

@@ -87,5 +87,8 @@ impl Icon {
         svg(svg::Handle::from_memory(data.into_bytes()))
             .width(20)
             .height(20)
+            .style(|theme: &iced::Theme, _| svg::Style {
+                color: Some(theme.palette().text),
+            })
     }
 }
