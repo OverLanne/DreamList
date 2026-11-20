@@ -16,9 +16,7 @@ use crate::{
 };
 use iced::{
     Element, Fill, Size, Subscription, Task,
-    widget::{
-        button, column, container, mouse_area, opaque, row, scrollable, stack, text, text_input,
-    },
+    widget::{button, column, container, mouse_area, opaque, row, stack, text, text_input},
 };
 use std::{
     cell::RefCell,
@@ -26,6 +24,50 @@ use std::{
     sync::{Arc, Mutex},
     time::Instant,
 };
+fn scrollable<'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> iced::widget::Scrollable<'a, Message> {
+    use iced::widget::scrollable::{Direction, Scrollbar, Status};
+    iced::widget::scrollable(content)
+        .direction(Direction::Vertical(
+            Scrollbar::new().width(6).scroller_width(4),
+        ))
+        .style(|theme, status| {
+            let mut style = iced::widget::scrollable::default(theme, status);
+            let (vertical, horizontal) = match status {
+                Status::Active { .. } => (0.20, 0.20),
+                Status::Hovered {
+                    is_vertical_scrollbar_hovered,
+                    is_horizontal_scrollbar_hovered,
+                    ..
+                } => (
+                    if is_vertical_scrollbar_hovered {
+                        0.62
+                    } else {
+                        0.26
+                    },
+                    if is_horizontal_scrollbar_hovered {
+                        0.62
+                    } else {
+                        0.26
+                    },
+                ),
+                Status::Dragged { .. } => (0.75, 0.75),
+            };
+            for (rail, opacity) in [
+                (&mut style.vertical_rail, vertical),
+                (&mut style.horizontal_rail, horizontal),
+            ] {
+                rail.background = None;
+                rail.border = iced::Border::default();
+                rail.scroller.background = theme.palette().text.scale_alpha(opacity).into();
+                rail.scroller.border = iced::Border::default().rounded(4);
+            }
+            style.gap = None;
+            style
+        })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Focus {
     Home,
@@ -626,7 +668,13 @@ impl Shell {
             return vec![Focus::ConfirmSave, Focus::Discard, Focus::Cancel];
         }
         if self.nav.dialog == Some(Dialog::Media) {
-            let mut targets = vec![Focus::Close, Focus::MediaPrevious, Focus::MediaNext];
+            let mut targets = vec![Focus::Close];
+            if self.adjacent_media(false).is_some() {
+                targets.push(Focus::MediaPrevious);
+            }
+            if self.adjacent_media(true).is_some() {
+                targets.push(Focus::MediaNext);
+            }
             if self.viewer_media.is_some_and(|id| {
                 self.media
                     .items
@@ -764,7 +812,7 @@ impl Shell {
                         );
                     }
                     targets.extend(self.selected_tags.iter().copied().map(Focus::TagFilter));
-                    targets.extend((0..3).map(Focus::CardSection));
+                    targets.extend((0..2).map(Focus::CardSection));
                     if self.description_visible() {
                         targets.push(Focus::Description);
                     }
@@ -1455,6 +1503,20 @@ impl Shell {
             use iced::keyboard::{Key, key::Named};
             if *key == Key::Named(Named::Escape) {
                 message = Message::Dismiss;
+            } else if self.nav.dialog == Some(Dialog::Media)
+                && matches!(key, Key::Named(Named::ArrowLeft | Named::ArrowRight))
+            {
+                let next = *key == Key::Named(Named::ArrowRight);
+                if self.viewer_zoom > 1. && self.viewer_photo.is_some() {
+                    return iced::widget::operation::scroll_by(
+                        "photo-viewport",
+                        iced::widget::scrollable::AbsoluteOffset {
+                            x: if next { 60. } else { -60. },
+                            y: 0.,
+                        },
+                    );
+                }
+                message = Message::MediaStep(next);
             } else if let Key::Character(value) = key
                 && modifiers.command()
             {
@@ -1556,20 +1618,9 @@ impl Shell {
             }
             Message::MediaStep(next) => {
                 if self.nav.dialog == Some(Dialog::Media)
-                    && let Some(index) = self
-                        .media
-                        .items
-                        .iter()
-                        .position(|m| Some(m.id) == self.viewer_media)
+                    && let Some(id) = self.adjacent_media(next)
                 {
-                    let target = if next {
-                        (index + 1).min(self.media.items.len() - 1)
-                    } else {
-                        index.saturating_sub(1)
-                    };
-                    if target != index {
-                        task = self.open_media(self.media.items[target].id);
-                    }
+                    task = self.open_media(id);
                 }
             }
             Message::MediaZoom(delta) => {
@@ -2548,7 +2599,7 @@ impl Shell {
                 self.card_timestamp_hover = hovered;
             }
             Message::CardSection(section) => {
-                if !self.editing && section < 3 {
+                if !self.editing && section < 2 {
                     self.focus = Some(Focus::CardSection(section));
                     self.card_section = section;
                     self.card_timestamp_hover = false;
@@ -3446,8 +3497,33 @@ impl Shell {
             },
         )
     }
+    fn collection_numbers(&self) -> HashMap<CardId, u64> {
+        let Some(tab) = self.nav.list.tab.filter(|_| self.nav.page == Page::List) else {
+            return HashMap::new();
+        };
+        if matches!(&self.loader.state, LoadState::Ready(session) if session.partial) {
+            return HashMap::new();
+        }
+        let mut members: Vec<_> = self
+            .cards
+            .iter()
+            .filter(|card| card.manifest.tabs.first() == Some(&tab))
+            .collect();
+        members.sort_unstable_by_key(|card| (card.manifest.number.get(), card.manifest.id));
+        members
+            .into_iter()
+            .enumerate()
+            .map(|(index, card)| (card.manifest.id, index as u64 + 1))
+            .collect()
+    }
     fn visible_cards(&self) -> Vec<&SavedCard> {
-        let query = super::search_index::Query::parse(&self.search_query);
+        use super::search_index::Query;
+        let query = Query::parse(&self.search_query);
+        let numbers = if matches!(query, Query::Number(_)) {
+            self.collection_numbers()
+        } else {
+            HashMap::new()
+        };
         let mut cards: Vec<_> = self
             .cards
             .iter()
@@ -3465,7 +3541,14 @@ impl Shell {
                             .tab
                             .is_none_or(|id| c.manifest.tabs.first() == Some(&id))
                         && self.nav.list.filter.matches(&c.manifest)
-                        && self.search_index.matches(c.manifest.id, &query))
+                        && match query {
+                            Query::Number(expected)
+                                if let Some(&number) = numbers.get(&c.manifest.id) =>
+                            {
+                                expected == Some(number)
+                            }
+                            _ => self.search_index.matches(c.manifest.id, &query),
+                        })
             })
             .collect();
         let sort = if self.nav.page == Page::Home {
@@ -3641,11 +3724,16 @@ impl Shell {
             None => text(label.to_string()).size(14).into(),
         };
         let accessible_id = format!("button:{focus:?}:{label}");
-        let enabled = !self.nav.saving || focus == Focus::MediaCancel;
+        let enabled = (!self.nav.saving || focus == Focus::MediaCancel)
+            && match focus {
+                Focus::MediaPrevious => self.adjacent_media(false).is_some(),
+                Focus::MediaNext => self.adjacent_media(true).is_some(),
+                _ => true,
+            };
         let action = message.clone();
         let control = button(content)
             .padding(if icon.is_some() { [8, 8] } else { [8, 12] })
-            .on_press_maybe((!self.nav.saving || focus == Focus::MediaCancel).then_some(message))
+            .on_press_maybe(enabled.then_some(message))
             .style(move |theme, status| tokens::control(theme, status, active, focused));
         let control: Element<'a, Message> = if icon.is_some() {
             iced::widget::tooltip(
@@ -4571,6 +4659,7 @@ impl Shell {
             let mut grid = column![].spacing(0);
             let mut top = self.grid_top;
             let stride = height + tokens::GAP;
+            let numbers = self.collection_numbers();
             for (group, label, cards) in self.group_catalog_cards(cards) {
                 if !label.is_empty() {
                     grid = grid
@@ -4608,7 +4697,13 @@ impl Shell {
                 {
                     let mut line = row![].spacing(gap).width(Fill).height(height);
                     for card in cards {
-                        line = line.push(self.tile(card, group, width, height));
+                        line = line.push(self.tile(
+                            card,
+                            group,
+                            width,
+                            height,
+                            numbers.get(&card.manifest.id).copied(),
+                        ));
                     }
                     grid = grid
                         .push(line)
@@ -4950,6 +5045,19 @@ impl Shell {
             .into()
     }
 
+    fn adjacent_media(&self, next: bool) -> Option<MediaId> {
+        let index = self
+            .media
+            .items
+            .iter()
+            .position(|item| Some(item.id) == self.viewer_media)?;
+        let target = if next {
+            index.checked_add(1)
+        } else {
+            index.checked_sub(1)
+        }?;
+        self.media.items.get(target).map(|item| item.id)
+    }
     fn media_dialog(&self) -> Element<'_, Message> {
         let item = self
             .media
@@ -5289,7 +5397,14 @@ impl Shell {
         let caption = saved.map_or_else(
             || "Новая карточка".into(),
             |card| {
-                let number = card.manifest.number.get();
+                let number = if self.editing {
+                    card.manifest.number.get()
+                } else {
+                    self.collection_numbers()
+                        .get(&card.manifest.id)
+                        .copied()
+                        .unwrap_or_else(|| card.manifest.number.get())
+                };
                 if self.editing {
                     format!(
                         "№{number} · {}",
@@ -5348,8 +5463,7 @@ impl Shell {
             ]
         } else {
             let mut sections = row![].spacing(4).align_y(iced::Alignment::Center);
-            for (index, label) in ["Описание", "Связи", "Настройки"].into_iter().enumerate()
-            {
+            for (index, label) in ["Описание", "Связи"].into_iter().enumerate() {
                 let section = index as u8;
                 sections = sections.push(self.action(
                     label,
@@ -5407,7 +5521,7 @@ impl Shell {
                 }
                 body = body.push(toolbar);
             }
-        } else {
+        } else if self.card_section == 0 {
             let title: Element<'_, Message> = if self.title.is_empty() {
                 iced::widget::Space::new().height(44).into()
             } else {
@@ -5469,35 +5583,38 @@ impl Shell {
             .style(tokens::panel)
             .into();
         if !self.editing {
-            let mut tags = row![].spacing(6);
-            for tag in self
-                .tags
-                .iter()
-                .filter(|tag| self.selected_tags.contains(&tag.id))
-            {
-                tags = tags.push(self.tag_chip(
-                    &tag.name,
-                    Focus::TagFilter(tag.id),
-                    Message::TagFilter(tag.id),
-                    false,
-                    false,
-                ));
-            }
-            if !self.selected_tags.is_empty() {
+            if self.card_section == 0 {
+                let mut tags = row![].spacing(6);
+                for tag in self
+                    .tags
+                    .iter()
+                    .filter(|tag| self.selected_tags.contains(&tag.id))
+                {
+                    tags = tags.push(self.tag_chip(
+                        &tag.name,
+                        Focus::TagFilter(tag.id),
+                        Message::TagFilter(tag.id),
+                        false,
+                        false,
+                    ));
+                }
+                if !self.selected_tags.is_empty() {
+                    body = body.push(
+                        scrollable(tags)
+                            .direction(iced::widget::scrollable::Direction::Horizontal(
+                                iced::widget::scrollable::Scrollbar::hidden(),
+                            ))
+                            .height(32),
+                    );
+                }
                 body = body.push(
-                    scrollable(tags)
-                        .direction(iced::widget::scrollable::Direction::Horizontal(
-                            iced::widget::scrollable::Scrollbar::hidden(),
-                        ))
-                        .height(32),
+                    text(format!("Сон · {}", self.date_input))
+                        .size(12)
+                        .color(tokens::muted(self.light_theme)),
                 );
             }
             body = body.push(match self.card_section {
                 1 => container(scrollable(self.links_panel(overlay)))
-                    .height(Fill)
-                    .into(),
-                2 => container(text(&self.date_input))
-                    .padding(16)
                     .height(Fill)
                     .into(),
                 _ => description,
@@ -5952,8 +6069,10 @@ impl Shell {
         group: Option<TagId>,
         width: f32,
         height: f32,
+        collection_number: Option<u64>,
     ) -> Element<'a, Message> {
         let id = card.manifest.id;
+        let number = collection_number.unwrap_or_else(|| card.manifest.number.get());
         let outer = self.motion.get(&id).map_or(0., Transition::value);
         let focused = self.keyboard_focus && self.focus == Some(Focus::Card(id));
         let has_cover = self.covers.contains_key(&id);
@@ -5964,7 +6083,7 @@ impl Shell {
         };
         let mut tile_content = column![
             {
-                let number = card.manifest.number.get().to_string();
+                let number = number.to_string();
                 let size = if number.len() > 8 { 16. } else { 33. };
                 container(
                     row![
@@ -6108,6 +6227,7 @@ impl Shell {
                     }),
             );
         }
+        layers = layers.push(foreground);
         let frame_width = if focused { 2. } else { 1. };
         if preview_height > 0. {
             let fade = container(iced::widget::Space::new())
@@ -6162,7 +6282,7 @@ impl Shell {
                 },
                 ..Default::default()
             });
-        let tile = container(layers.push(foreground).push(frame))
+        let tile = container(layers.push(frame))
             .id(crate::ui::positions::cell_id(id, group))
             .clip(true)
             .width(width)
@@ -6175,7 +6295,6 @@ impl Shell {
         if self.nav.overlay.is_some() || self.nav.dialog.is_some() {
             return tile.into();
         }
-        let number = card.manifest.number.get();
         let label = card.manifest.title.as_ref().map_or_else(
             || format!("Карточка №{number}"),
             |title| format!("Карточка №{number}, {title}"),
