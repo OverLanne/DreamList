@@ -301,6 +301,7 @@ pub struct Shell {
     catalog_search: String,
     catalog_deadline: Option<Instant>,
     catalog_close: bool,
+    catalog_deferred_selection: Option<Option<CatalogEntry>>,
     settings_notice: Option<(String, Instant)>,
     trash_all: bool,
     trash_dates: HashMap<CardId, chrono::DateTime<chrono::Utc>>,
@@ -471,6 +472,7 @@ impl Shell {
             catalog_search: String::new(),
             catalog_deadline: None,
             catalog_close: false,
+            catalog_deferred_selection: None,
             settings_notice: None,
             trash_all: false,
             trash_dates: HashMap::new(),
@@ -2601,6 +2603,7 @@ impl Shell {
                     self.catalog_search.clear();
                     self.catalog_deadline = None;
                     self.catalog_close = false;
+                    self.catalog_deferred_selection = None;
                     self.catalog_name.clear();
                     self.catalog_selection = None;
                     self.catalog_confirm = None;
@@ -2619,17 +2622,12 @@ impl Shell {
             }
             Message::CatalogSearch(value) => self.catalog_search = value,
             Message::CatalogSelect(entry) => {
-                if self.catalog_rename_pending() {
-                    return self.update(Message::CatalogApply);
-                }
                 if self.nav.dialog == Some(Dialog::Catalog) && !self.nav.saving {
-                    self.catalog_selection = entry;
-                    self.catalog_name = self
-                        .catalog_entries()
-                        .into_iter()
-                        .find(|(id, _, _)| Some(*id) == entry)
-                        .map(|(_, name, _)| name.to_owned())
-                        .unwrap_or_default();
+                    if self.catalog_rename_pending() {
+                        self.catalog_deferred_selection = Some(entry);
+                        return self.update(Message::CatalogApply);
+                    }
+                    self.select_catalog_entry(entry);
                     self.catalog_error.clear();
                 }
             }
@@ -2729,11 +2727,15 @@ impl Shell {
                         });
                         if std::mem::take(&mut self.catalog_close) {
                             self.nav.dialog = None;
+                            self.catalog_deferred_selection = None;
+                        } else if let Some(entry) = self.catalog_deferred_selection.take() {
+                            self.select_catalog_entry(entry);
                         }
                         task = self.load_covers();
                     }
                     Err(error) => {
                         self.catalog_close = false;
+                        self.catalog_deferred_selection = None;
                         self.settings_toast(error.clone());
                         self.catalog_error = error;
                     }
@@ -4045,6 +4047,12 @@ impl Shell {
             None => text(label.to_string()).size(14).into(),
         };
         let accessible_id = format!("button:{focus:?}:{label}");
+        let help = Self::settings_help(&focus);
+        let accessible_label = if self.nav.overlay == Some(Overlay::Settings) && !help.is_empty() {
+            format!("{label}. {help}")
+        } else {
+            label.to_owned()
+        };
         let enabled = (!self.nav.saving || focus == Focus::MediaCancel)
             && match focus {
                 Focus::MediaPrevious => self.adjacent_media(false).is_some(),
@@ -4092,19 +4100,42 @@ impl Shell {
         } else {
             control.into()
         };
-        self.accessible_control(accessible_id, label, enabled, action, control)
+        self.accessible_control(accessible_id, &accessible_label, enabled, action, control)
     }
     fn settings_toast(&mut self, message: String) {
         self.settings_notice = Some((message, Instant::now() + std::time::Duration::from_secs(4)));
+    }
+
+    fn catalog_entry_name(&self, entry: CatalogEntry) -> Option<&str> {
+        match entry {
+            CatalogEntry::Tag(id) => self
+                .tags
+                .iter()
+                .find(|tag| tag.id == id)
+                .map(|tag| tag.name.as_str()),
+            CatalogEntry::Tab(id) => self
+                .tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .map(|tab| tab.name.as_str()),
+        }
+    }
+
+    fn select_catalog_entry(&mut self, entry: Option<CatalogEntry>) {
+        self.catalog_selection = entry;
+        self.catalog_name = entry
+            .and_then(|entry| self.catalog_entry_name(entry))
+            .unwrap_or_default()
+            .to_owned();
     }
 
     fn catalog_rename_pending(&self) -> bool {
         let name = crate::domain::model::normalized_name(&self.catalog_name);
         !name.is_empty()
             && self
-                .catalog_entries()
-                .into_iter()
-                .any(|(entry, current, _)| self.catalog_selection == Some(entry) && current != name)
+                .catalog_selection
+                .and_then(|entry| self.catalog_entry_name(entry))
+                .is_some_and(|current| current != name)
     }
 
     fn load_trash_dates(&self) -> Task<Message> {
@@ -4303,30 +4334,40 @@ impl Shell {
     }
     fn catalog_entries(&self) -> Vec<(CatalogEntry, &str, usize)> {
         if self.catalog_tags {
+            let mut counts = HashMap::new();
+            for card in &self.cards {
+                for &id in &card.manifest.tags {
+                    *counts.entry(id).or_insert(0) += 1;
+                }
+            }
             self.tags
                 .iter()
                 .map(|tag| {
+                    let entry = CatalogEntry::Tag(tag.id);
                     (
-                        CatalogEntry::Tag(tag.id),
+                        entry,
                         tag.name.as_str(),
-                        self.cards
-                            .iter()
-                            .filter(|card| card.manifest.tags.contains(&tag.id))
-                            .count(),
+                        counts.get(&tag.id).copied().unwrap_or(0),
                     )
                 })
                 .collect()
         } else {
+            let mut counts = HashMap::new();
+            for id in self
+                .cards
+                .iter()
+                .filter_map(|card| card.manifest.tabs.first())
+            {
+                *counts.entry(*id).or_insert(0) += 1;
+            }
             self.tabs
                 .iter()
                 .map(|tab| {
+                    let entry = CatalogEntry::Tab(tab.id);
                     (
-                        CatalogEntry::Tab(tab.id),
+                        entry,
                         tab.name.as_str(),
-                        self.cards
-                            .iter()
-                            .filter(|card| card.manifest.tabs.first() == Some(&tab.id))
-                            .count(),
+                        counts.get(&tab.id).copied().unwrap_or(0),
                     )
                 })
                 .collect()
@@ -5434,14 +5475,8 @@ impl Shell {
         ]
         .into()
     }
-    fn setting_cell<'a>(
-        &self,
-        label: &'static str,
-        focus: Focus,
-        control: Element<'a, Message>,
-    ) -> iced::widget::Container<'a, Message> {
-        let focused = self.keyboard_focus && self.focus.as_ref() == Some(&focus);
-        let help = match focus {
+    fn settings_help(focus: &Focus) -> &'static str {
+        match focus {
             Focus::Theme => "Переключает светлую и тёмную палитры.",
             Focus::Reduce => "Сокращает переходы и эффекты наведения.",
             Focus::ManageTags => "Теги помогают находить и группировать сны.",
@@ -5451,7 +5486,16 @@ impl Shell {
             }
             Focus::TrashOpen => "Удалённые карточки можно восстановить или удалить навсегда.",
             _ => "",
-        };
+        }
+    }
+    fn setting_cell<'a>(
+        &self,
+        label: &'static str,
+        focus: Focus,
+        control: Element<'a, Message>,
+    ) -> iced::widget::Container<'a, Message> {
+        let focused = self.keyboard_focus && self.focus.as_ref() == Some(&focus);
+        let help = Self::settings_help(&focus);
         container(
             row![
                 text(label).size(15),
@@ -5551,9 +5595,9 @@ impl Shell {
             self.accessible_control(
                 "theme-toggle".into(),
                 if self.light_theme {
-                    "Светлая тема включена"
+                    "Светлая тема включена. Переключает светлую и тёмную палитры."
                 } else {
-                    "Светлая тема выключена"
+                    "Светлая тема выключена. Переключает светлую и тёмную палитры."
                 },
                 !self.theme_pending,
                 Message::ThemeRequested(!self.light_theme),
@@ -5568,9 +5612,9 @@ impl Shell {
             self.accessible_control(
                 "motion-toggle".into(),
                 if self.reduce {
-                    "Уменьшение анимаций включено"
+                    "Уменьшение анимаций включено. Сокращает переходы и эффекты наведения."
                 } else {
-                    "Уменьшение анимаций выключено"
+                    "Уменьшение анимаций выключено. Сокращает переходы и эффекты наведения."
                 },
                 !self.nav.saving,
                 Message::Reduce,
@@ -6847,11 +6891,16 @@ impl Shell {
         let mut layers = stack![iced::widget::Space::new().width(Fill).height(Fill)];
         if let Some(cover) = self.covers.get(&id) {
             layers = layers.push(
-                iced::widget::image(cover.clone())
-                    .border_radius(tokens::RADIUS)
-                    .width(Fill)
-                    .height(Fill)
-                    .content_fit(iced::ContentFit::Cover),
+                container(
+                    iced::widget::image(cover.clone())
+                        .border_radius(tokens::RADIUS)
+                        .width(Fill)
+                        .height(Fill)
+                        .content_fit(iced::ContentFit::Cover),
+                )
+                .padding(1)
+                .width(Fill)
+                .height(Fill),
             );
             layers = layers.push(
                 container(iced::widget::Space::new())
