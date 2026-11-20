@@ -6709,6 +6709,7 @@ impl Shell {
         }
         for id in links {
             let mut line = row![].spacing(6);
+            let content_padding = 10;
             if let Some(card) = self.cards.iter().find(|c| c.manifest.id == *id) {
                 let mut caption = column![
                     text(format!(
@@ -6734,7 +6735,7 @@ impl Shell {
                         !self.editing,
                         Message::Related(*id),
                         button(caption)
-                            .padding(10)
+                            .padding(content_padding)
                             .width(Fill)
                             .on_press_maybe((!self.editing).then_some(Message::Related(*id)))
                             .style(move |theme, status| {
@@ -6745,15 +6746,23 @@ impl Shell {
             } else if let Some(card) = self.trashed_links.iter().find(|card| card.id == *id) {
                 let title = card.title.as_deref().unwrap_or("");
                 line = line.push(
-                    text(format!("№{} {title} · В корзине", card.number.get()))
-                        .size(13)
-                        .color(tokens::muted(self.light_theme)),
+                    container(
+                        text(format!("№{} {title} · В корзине", card.number.get()))
+                            .size(13)
+                            .color(tokens::muted(self.light_theme)),
+                    )
+                    .padding(content_padding)
+                    .width(Fill),
                 );
             } else {
                 line = line.push(
-                    text("Связанная карточка недоступна")
-                        .size(13)
-                        .color(tokens::muted(self.light_theme)),
+                    container(
+                        text("Связанная карточка недоступна")
+                            .size(13)
+                            .color(tokens::muted(self.light_theme)),
+                    )
+                    .padding(content_padding)
+                    .width(Fill),
                 );
             }
             if self.editing && !self.incoming_links {
