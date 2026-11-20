@@ -29,6 +29,8 @@ struct Intent {
     card: CardId,
     action: Action,
     manifest_hash: String,
+    #[serde(default)]
+    deleted_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 #[derive(Debug)]
 pub struct Outcome {
@@ -126,6 +128,13 @@ fn replay(root: &Path, intent: &Intent, hook: &mut impl FnMut(&str)) -> Result<(
         hook("purged");
     } else {
         verify(root, &target, intent)?;
+        if let (Action::Trash, Some(date)) = (intent.action, intent.deleted_at) {
+            let timestamp = checked_path(root, &format!("{target}/deleted-at.txt"))?;
+            let mut file = File::create(timestamp)?;
+            std::io::Write::write_all(&mut file, date.to_rfc3339().as_bytes())?;
+            file.sync_all()?;
+            File::open(&to)?.sync_all()?;
+        }
     }
     Ok(())
 }
@@ -183,6 +192,40 @@ impl Library {
         &mut self,
         id: CardId,
         action: Action,
+        hook: impl FnMut(&str),
+    ) -> Result<Outcome> {
+        self.move_card_inner(id, action, true, hook)
+    }
+
+    pub fn purge_cards(&mut self, ids: &[CardId]) -> Option<String> {
+        let mut warning = None;
+        for &id in ids {
+            match self.move_card_inner(id, Action::Purge, false, |_| {}) {
+                Ok(outcome) if !outcome.cleanup_pending => {}
+                Ok(_) => {
+                    warning = Some("Требуется восстановление журнала корзины".to_string());
+                    break;
+                }
+                Err(error) => {
+                    warning = Some(error.to_string());
+                    break;
+                }
+            }
+        }
+        if let Err(error) = self.retry_access() {
+            return Some(match warning {
+                Some(warning) => format!("{warning}\nИндекс: {error}"),
+                None => format!("Индекс: {error}"),
+            });
+        }
+        warning
+    }
+
+    fn move_card_inner(
+        &mut self,
+        id: CardId,
+        action: Action,
+        rebuild: bool,
         mut hook: impl FnMut(&str),
     ) -> Result<Outcome> {
         transaction::recover(self.root(), |_| {})?;
@@ -201,6 +244,7 @@ impl Library {
             card: id,
             action,
             manifest_hash: hash(&bytes),
+            deleted_at: (action == Action::Trash).then(chrono::Utc::now),
         };
         let (_, target) = paths(&intent);
         if checked_path(self.root(), &target)?.exists() {
@@ -223,15 +267,25 @@ impl Library {
         replay(self.root(), &intent, &mut hook)?;
         let cleanup_pending = retire(self.root()).is_err();
         hook("retired");
-        let index_error = if cleanup_pending {
+        let index_error = if cleanup_pending || !rebuild {
             None
         } else {
             self.rebuild_index().err().map(|error| error.to_string())
         };
-        self.index_error.clone_from(&index_error);
+        if rebuild {
+            self.index_error.clone_from(&index_error);
+        }
         Ok(Outcome {
             cleanup_pending,
             index_error,
         })
     }
+}
+
+pub fn deleted_at(root: &Path, id: CardId) -> Option<chrono::DateTime<chrono::Utc>> {
+    let path = checked_path(root, &format!(".dreamlist/trash/{id}/deleted-at.txt")).ok()?;
+    let value = fs::read_to_string(path).ok()?;
+    chrono::DateTime::parse_from_rfc3339(value.trim())
+        .ok()
+        .map(|date| date.to_utc())
 }

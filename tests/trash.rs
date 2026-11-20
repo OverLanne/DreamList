@@ -45,6 +45,7 @@ fn moves_recover_and_purge_never_reuses_numbers_or_changes_links() {
             match action {
                 Action::Trash => {
                     assert!(library.read_card(b).is_err());
+                    assert!(dreamlist::storage::trash::deleted_at(root.path(), b).is_some());
                     assert_eq!(library.trash_cards().unwrap(), vec![before.clone()]);
                 }
                 Action::Restore => {
@@ -113,4 +114,22 @@ fn destination_created_after_intent_is_preserved_and_recovery_requires_conflict_
     fs::remove_dir(destination).unwrap(); // owned empty conflict fixture, no user data
     let library = Library::open(root.path()).unwrap();
     assert_eq!(library.trash_cards().unwrap()[0].note, "Original");
+}
+
+#[test]
+fn bulk_purge_preserves_active_cards_and_reports_partial_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let mut library = Library::create(root.path()).unwrap();
+    let active = seed(&mut library, "Active");
+    let first = seed(&mut library, "First");
+    let last = seed(&mut library, "Last");
+    for id in [first, last] {
+        library.move_card(id, Action::Trash).unwrap();
+    }
+    assert!(library.purge_cards(&[first, CardId::new(), last]).is_some());
+    assert_eq!(library.trash_cards().unwrap()[0].manifest.id, last);
+    assert_eq!(library.indexed_card_ids().unwrap(), vec![active]);
+    assert!(library.purge_cards(&[last]).is_none());
+    assert!(library.trash_cards().unwrap().is_empty());
+    assert_eq!(library.read_card(active).unwrap().card().note, "Active");
 }

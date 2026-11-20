@@ -6,6 +6,7 @@ pub enum Icon {
     Settings,
     Sort,
     Direction,
+    DirectionReverse,
     Group,
     New,
     Close,
@@ -37,6 +38,7 @@ impl Icon {
     pub fn view(self) -> svg::Svg<'static> {
         let path = match self {
             Self::Sort => r#"<path d="M4 5h16M4 12h11M4 19h6"/>"#,
+            Self::DirectionReverse => r#"<path d="M8 21V3m-4 4 4-4 4 4M17 3v18m-4-4 4 4 4-4"/>"#,
             Self::Direction => r#"<path d="M8 3v18m-4-4 4 4 4-4M17 21V3m-4 4 4-4 4 4"/>"#,
             Self::Group => {
                 r#"<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>"#
