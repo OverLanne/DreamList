@@ -96,7 +96,6 @@ enum Focus {
     ManageTags,
     ManageTabs,
     CatalogName,
-    CatalogSearch,
     TrashAll,
     CatalogNew,
     CatalogSelect(CatalogEntry),
@@ -244,7 +243,6 @@ pub enum Message {
     ),
     ManageCatalog(bool),
     CatalogName(String),
-    CatalogSearch(String),
     TrashAll,
     TrashDates(HashMap<CardId, chrono::DateTime<chrono::Utc>>),
     CatalogSelect(Option<CatalogEntry>),
@@ -298,7 +296,6 @@ pub struct Shell {
     demo: bool,
     cards: Vec<SavedCard>,
     featured: Option<CardId>,
-    catalog_search: String,
     catalog_deadline: Option<Instant>,
     catalog_close: bool,
     catalog_deferred_selection: Option<Option<CatalogEntry>>,
@@ -469,7 +466,6 @@ impl Shell {
             search_deadline: None,
             cards,
             featured: None,
-            catalog_search: String::new(),
             catalog_deadline: None,
             catalog_close: false,
             catalog_deferred_selection: None,
@@ -756,14 +752,9 @@ impl Shell {
             if self.catalog_confirm.is_some() {
                 return vec![Focus::CatalogDeleteCancel, Focus::CatalogDeleteConfirm];
             }
-            let mut targets = vec![
-                Focus::Close,
-                Focus::CatalogNew,
-                Focus::CatalogName,
-                Focus::CatalogSearch,
-            ];
+            let mut targets = vec![Focus::Close, Focus::CatalogName];
             if self.catalog_selection.is_some() {
-                targets.push(Focus::CatalogDelete);
+                targets.extend([Focus::CatalogNew, Focus::CatalogDelete]);
                 if !self.catalog_tags {
                     targets.push(Focus::CatalogEarlier);
                 }
@@ -771,12 +762,8 @@ impl Shell {
                 targets.push(Focus::CatalogApply);
             }
             targets.extend(
-                self.catalog_entries()
+                self.filtered_catalog_entries()
                     .into_iter()
-                    .filter(|(_, name, _)| {
-                        crate::domain::model::name_key(name)
-                            .contains(&crate::domain::model::name_key(&self.catalog_search))
-                    })
                     .map(|(entry, _, _)| Focus::CatalogSelect(entry)),
             );
             return targets;
@@ -995,7 +982,6 @@ impl Shell {
             native,
             iced::widget::operation::focus(match self.focus {
                 Some(Focus::CatalogName) => "catalog-name",
-                Some(Focus::CatalogSearch) => "catalog-search",
                 Some(Focus::LinkSearch) => "link-search",
                 Some(Focus::Search) => "search",
                 Some(Focus::FilterFrom) => "filter-from",
@@ -2224,7 +2210,6 @@ impl Shell {
                                     | Focus::Note
                                     | Focus::Date
                                     | Focus::FilterTagSearch
-                                    | Focus::CatalogSearch
                                     | Focus::CatalogName
                                     | Focus::Description
                             )
@@ -2600,7 +2585,6 @@ impl Shell {
                     && matches!(self.loader.state, LoadState::Ready(_))
                 {
                     self.catalog_tags = tags;
-                    self.catalog_search.clear();
                     self.catalog_deadline = None;
                     self.catalog_close = false;
                     self.catalog_deferred_selection = None;
@@ -2620,7 +2604,6 @@ impl Shell {
                     self.focus = Some(Focus::CatalogName);
                 }
             }
-            Message::CatalogSearch(value) => self.catalog_search = value,
             Message::CatalogSelect(entry) => {
                 if self.nav.dialog == Some(Dialog::Catalog) && !self.nav.saving {
                     if self.catalog_rename_pending() {
@@ -4014,6 +3997,20 @@ impl Shell {
             )
             .center(24)
             .into(),
+            Some(Icon::Sort) if focus == Focus::Sort => row![
+                Icon::Sort.view(),
+                text(match self.nav.list.sort {
+                    crate::domain::query::SortBy::DreamDate => "Дата сна",
+                    crate::domain::query::SortBy::Number => "Номер",
+                    crate::domain::query::SortBy::Created => "Создано",
+                    crate::domain::query::SortBy::Updated => "Изменено",
+                    crate::domain::query::SortBy::Title => "Название",
+                })
+                .size(13)
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center)
+            .into(),
             Some(Icon::Direction) => container(
                 if matches!(
                     self.nav.list.direction,
@@ -4373,6 +4370,18 @@ impl Shell {
                 .collect()
         }
     }
+    fn filtered_catalog_entries(&self) -> Vec<(CatalogEntry, &str, usize)> {
+        let query = if self.catalog_selection.is_some() {
+            String::new()
+        } else {
+            crate::domain::model::name_key(&self.catalog_name)
+        };
+        self.catalog_entries()
+            .into_iter()
+            .filter(|(_, name, _)| crate::domain::model::name_key(name).contains(&query))
+            .collect()
+    }
+
     fn catalog_command(&mut self, command: super::organization::Command) -> Task<Message> {
         if self.nav.dialog != Some(Dialog::Catalog) || self.nav.saving {
             return Task::none();
@@ -4449,32 +4458,10 @@ impl Shell {
                 .spacing(10),
             );
         } else {
-            panel = panel.push(
-                row![
-                    text_input("Найти по названию", &self.catalog_search)
-                        .id("catalog-search")
-                        .style(tokens::input)
-                        .padding(10)
-                        .on_input(Message::CatalogSearch)
-                        .width(Fill),
-                    self.action(
-                        "Новая запись",
-                        Focus::CatalogNew,
-                        Message::CatalogSelect(None),
-                        false
-                    ),
-                ]
-                .spacing(8),
-            );
             let mut entries = column![].spacing(6);
-            let entries_data = self.catalog_entries();
-            let query = crate::domain::model::name_key(&self.catalog_search);
-            let mut found = false;
-            for (entry, name, count) in entries_data
-                .into_iter()
-                .filter(|(_, name, _)| crate::domain::model::name_key(name).contains(&query))
-            {
-                found = true;
+            let matches = self.filtered_catalog_entries();
+            let found = !matches.is_empty();
+            for (entry, name, count) in matches {
                 entries = entries.push(self.tag_chip(
                     &format!("{name} · {count}"),
                     Focus::CatalogSelect(entry),
@@ -4487,7 +4474,14 @@ impl Shell {
                 entries = entries.push(text("Записей нет").size(13));
             }
             let list = container(
-                column![text("Записи").size(14), scrollable(entries).height(Fill)].spacing(10),
+                column![
+                    text("Записи").size(14),
+                    scrollable(entries)
+                        .id("catalog-entries")
+                        .width(Fill)
+                        .height(Fill)
+                ]
+                .spacing(10),
             )
             .padding(12)
             .width(Fill)
@@ -4495,6 +4489,12 @@ impl Shell {
             .style(tokens::panel);
             let mut actions = row![].spacing(8);
             if self.catalog_selection.is_some() {
+                actions = actions.push(self.action(
+                    "Новая запись",
+                    Focus::CatalogNew,
+                    Message::CatalogSelect(None),
+                    false,
+                ));
                 if !self.catalog_tags {
                     actions = actions.push(self.action(
                         "Переместить раньше",
@@ -4525,14 +4525,20 @@ impl Shell {
                         "Новая запись"
                     })
                     .size(14),
-                    text_input("Название", &self.catalog_name)
-                        .id("catalog-name")
-                        .style(tokens::input)
-                        .padding(10)
-                        .on_input_maybe(
-                            (!self.nav.saving)
-                                .then_some(Message::CatalogName as fn(String) -> Message)
-                        ),
+                    text_input(
+                        if self.catalog_selection.is_some() {
+                            "Название"
+                        } else {
+                            "Найти или создать"
+                        },
+                        &self.catalog_name
+                    )
+                    .id("catalog-name")
+                    .style(tokens::input)
+                    .padding(10)
+                    .on_input_maybe(
+                        (!self.nav.saving).then_some(Message::CatalogName as fn(String) -> Message)
+                    ),
                     actions
                 ]
                 .spacing(10),
@@ -4602,8 +4608,13 @@ impl Shell {
         let sidebar = self.size.width >= 1180.
             && self.nav.dialog.is_none()
             && matches!(self.nav.overlay, Some(Overlay::Card(_) | Overlay::NewCard));
-        let label_width =
-            if sidebar { 220. } else { 300. } - if selected && removable { 18. } else { 0. };
+        let label_width = if matches!(focus, Focus::CatalogSelect(_)) {
+            190.
+        } else if sidebar {
+            220.
+        } else {
+            300.
+        } - if selected && removable { 18. } else { 0. };
         let mut content = row![
             container(
                 text(label.to_owned())
@@ -4634,11 +4645,17 @@ impl Shell {
             });
         let widget = iced::widget::tooltip(
             chip,
-            container(text(hint.clone()).size(13))
-                .padding([6, 10])
-                .style(tokens::panel),
+            container(
+                text(hint.clone())
+                    .size(13)
+                    .wrapping(iced::widget::text::Wrapping::Glyph),
+            )
+            .max_width((self.size.width - 48.).min(440.))
+            .padding([6, 10])
+            .style(tokens::panel),
             iced::widget::tooltip::Position::Top,
         )
+        .snap_within_viewport(true)
         .delay(std::time::Duration::from_millis(350));
         self.accessible_control(
             format!("tag:{focus:?}"),
@@ -4765,14 +4782,18 @@ impl Shell {
                         crate::domain::query::Direction::Ascending
                     )
                 ),
-                self.action(
-                    "Группировать по тегам",
-                    Focus::Group,
-                    Message::Group,
-                    self.grouped
-                ),
             ]
-            .spacing(6);
+            .spacing(6)
+            .align_y(iced::Alignment::Center);
+            let grouping = self.accessible_control(
+                "group-by-tags".into(),
+                "Группировать по тегам",
+                true,
+                Message::Group,
+                iced::widget::toggler(self.grouped)
+                    .style(tokens::switch)
+                    .on_toggle(|_| Message::Group),
+            );
             let types = row![
                 self.action(
                     "Фото",
@@ -4804,14 +4825,37 @@ impl Shell {
             ]
             .spacing(6);
             let mut options = column![
-                text("Порядок").size(13),
-                ordering,
-                text("Медиа").size(13),
-                types.wrap().vertical_spacing(6),
-                text("Дата сна").size(13),
-                dates.wrap().vertical_spacing(6),
+                row![
+                    text("Сортировка").size(13),
+                    iced::widget::Space::new().width(Fill),
+                    ordering
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+                row![
+                    text("Группировать по тегам").size(13),
+                    iced::widget::Space::new().width(Fill),
+                    grouping
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+                iced::widget::rule::horizontal(1),
+                row![
+                    text("Медиа").size(13),
+                    iced::widget::Space::new().width(Fill),
+                    types
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+                row![
+                    text("Дата сна").size(13),
+                    iced::widget::Space::new().width(Fill),
+                    dates
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
             ]
-            .spacing(6)
+            .spacing(10)
             .width(Fill);
             if !self.filter_date_error.is_empty() {
                 options = options.push(text(&self.filter_date_error).size(12));
@@ -6890,15 +6934,18 @@ impl Shell {
             });
         let mut layers = stack![iced::widget::Space::new().width(Fill).height(Fill)];
         if let Some(cover) = self.covers.get(&id) {
+            // The software renderer ignores raster corner radii. Keep the image
+            // within the card's quarter-circle even before applying the corner masks.
+            let cover_inset = 5.;
             layers = layers.push(
                 container(
                     iced::widget::image(cover.clone())
-                        .border_radius(tokens::RADIUS)
+                        .border_radius(tokens::RADIUS - cover_inset)
                         .width(Fill)
                         .height(Fill)
                         .content_fit(iced::ContentFit::Cover),
                 )
-                .padding(1)
+                .padding(cover_inset)
                 .width(Fill)
                 .height(Fill),
             );
@@ -7035,6 +7082,36 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn new_catalog_name_filters_matches_without_selecting_them() {
+        let mut shell = Shell::with_demo(true);
+        shell.nav.dialog = Some(Dialog::Catalog);
+        shell.catalog_tags = true;
+        shell.tags = ["Тестовая", "Море"]
+            .into_iter()
+            .map(|name| Tag {
+                id: TagId::new(),
+                name: name.into(),
+                key: crate::domain::model::name_key(name),
+                color: None,
+            })
+            .collect();
+        let _ = shell.update(Message::CatalogName("  ТЕСТ ".into()));
+        assert_eq!(
+            shell
+                .filtered_catalog_entries()
+                .iter()
+                .map(|(_, name, _)| *name)
+                .collect::<Vec<_>>(),
+            ["Тестовая"]
+        );
+        assert!(shell.catalog_selection.is_none());
+        assert!(shell.catalog_deadline.is_none());
+        let _ = shell.update(Message::CatalogName("Новый тег".into()));
+        assert!(shell.filtered_catalog_entries().is_empty());
+        assert_eq!(shell.catalog_name, "Новый тег");
+    }
+
     #[test]
     fn collection_ordinals_are_independent_and_search_uses_the_selected_scope() {
         let mut shell = Shell::with_demo(true);

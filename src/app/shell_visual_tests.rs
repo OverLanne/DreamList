@@ -7,6 +7,19 @@ impl iced::advanced::widget::Operation for Bounds {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
         operate(self);
     }
+    fn scrollable(
+        &mut self,
+        id: Option<&iced::advanced::widget::Id>,
+        bounds: iced::Rectangle,
+        content_bounds: iced::Rectangle,
+        _translation: iced::Vector,
+        _state: &mut dyn iced::advanced::widget::operation::Scrollable,
+    ) {
+        if id == Some(&iced::advanced::widget::Id::new("catalog-entries")) {
+            self.0.insert("catalog-entries", bounds);
+            self.0.insert("catalog-entries-content", content_bounds);
+        }
+    }
     fn container(&mut self, id: Option<&iced::advanced::widget::Id>, bounds: iced::Rectangle) {
         for key in [
             "description",
@@ -402,6 +415,21 @@ fn render_visual_fixtures() {
     shell.catalog_tags = true;
     shell.focus = Some(Focus::CatalogName);
     render(&shell, "tag-manager");
+    let original_tag_count = shell.tags.len();
+    shell.tags.extend((0..35).map(|index| {
+        let name = format!("Тестовая запись {index:02}");
+        Tag {
+            id: TagId::new(),
+            key: crate::domain::model::name_key(&name),
+            name,
+            color: None,
+        }
+    }));
+    shell.catalog_name = "тестовая".into();
+    let manager = render(&shell, "tag-manager-scroll");
+    assert!(manager.0["catalog-entries"].height < manager.0["catalog-entries-content"].height);
+    shell.catalog_name.clear();
+    shell.tags.truncate(original_tag_count);
     shell.catalog_confirm = Some((CatalogEntry::Tag(shell.tags[0].id), 234));
     render(&shell, "tag-delete");
     shell.catalog_confirm = None;
