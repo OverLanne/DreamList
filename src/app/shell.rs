@@ -24,14 +24,18 @@ use std::{
     sync::{Arc, Mutex},
     time::Instant,
 };
+fn scrollbar() -> iced::widget::scrollable::Scrollbar {
+    iced::widget::scrollable::Scrollbar::new()
+        .width(6)
+        .scroller_width(4)
+}
+
 fn scrollable<'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> iced::widget::Scrollable<'a, Message> {
-    use iced::widget::scrollable::{Direction, Scrollbar, Status};
+    use iced::widget::scrollable::{Direction, Status};
     iced::widget::scrollable(content)
-        .direction(Direction::Vertical(
-            Scrollbar::new().width(6).scroller_width(4),
-        ))
+        .direction(Direction::Vertical(scrollbar()))
         .style(|theme, status| {
             let mut style = iced::widget::scrollable::default(theme, status);
             let (vertical, horizontal) = match status {
@@ -943,8 +947,7 @@ impl Shell {
                 } else {
                     tokens::PAGE_PADDING
                 };
-                let columns =
-                    crate::ui::card_layout::grid(self.size.width - 2. * padding, tokens::GAP).0;
+                let columns = self.catalog_grid(padding).0;
                 let height =
                     crate::ui::card_layout::CARD_WIDTH * (2.5 - 0.9 * self.density.value());
                 let mut top = self.grid_top;
@@ -3721,7 +3724,7 @@ impl Shell {
         } else {
             tokens::PAGE_PADDING
         };
-        let columns = crate::ui::card_layout::grid(self.size.width - 2. * padding, tokens::GAP).0;
+        let columns = self.catalog_grid(padding).0;
         let height = crate::ui::card_layout::CARD_WIDTH * (2.5 - 0.9 * self.density.value());
         let stride = height + tokens::GAP;
         let mut top = self.grid_top;
@@ -4188,6 +4191,7 @@ impl Shell {
                 },
                 self.action("Закрыть", Focus::Close, Message::Dismiss, false)
             ]
+            .spacing(tokens::ACTION_GAP)
             .align_y(iced::Alignment::Center)
         ]
         .spacing(16);
@@ -4210,7 +4214,7 @@ impl Shell {
                         ),
                         self.action("Отмена", Focus::TrashCancel, Message::TrashCancel, false),
                     ]
-                    .spacing(8),
+                    .spacing(tokens::ACTION_GAP),
                 );
         } else if let Some((id, action)) = self.trash_confirm {
             let title = match action {
@@ -4300,7 +4304,7 @@ impl Shell {
                                 false
                             )
                         ]
-                        .spacing(8)
+                        .spacing(tokens::ACTION_GAP)
                         .align_y(iced::Alignment::Center),
                     )
                     .padding(10)
@@ -4414,6 +4418,7 @@ impl Shell {
                 iced::widget::Space::new().width(Fill),
                 self.action("Закрыть", Focus::Close, Message::Dismiss, false)
             ]
+            .spacing(tokens::ACTION_GAP)
             .align_y(iced::Alignment::Center)
         ]
         .spacing(16);
@@ -4487,7 +4492,7 @@ impl Shell {
             .width(Fill)
             .height(Fill)
             .style(tokens::panel);
-            let mut actions = row![].spacing(8);
+            let mut actions = row![].spacing(tokens::ACTION_GAP);
             if self.catalog_selection.is_some() {
                 actions = actions.push(self.action(
                     "Новая запись",
@@ -4871,7 +4876,6 @@ impl Shell {
                 ));
             }
             let tag_picker = column![
-                text("Теги").size(13),
                 stack![
                     text_input("Найти тег", &self.filter_tag_search)
                         .id("filter-tag-search")
@@ -4897,26 +4901,31 @@ impl Shell {
                     .align_right(Fill),
                 ],
                 scrollable(tags.wrap().vertical_spacing(6))
+                    .id("filter-tag-results")
                     .height(Fill)
                     .width(Fill),
             ]
-            .spacing(6)
+            .spacing(16)
             .width(Fill);
-            let options = container(scrollable(options))
-                .height(228)
+            let options = container(options)
+                .id("filter-options")
                 .padding(12)
                 .width(Fill)
                 .style(tokens::panel);
             let tag_picker = container(tag_picker)
-                .height(228)
+                .id("filter-tags")
+                .height(Fill)
                 .padding(12)
                 .width(Fill)
                 .style(tokens::panel);
-            panel = panel.push(if self.size.width >= 790. {
-                Element::from(row![options, tag_picker].spacing(10))
-            } else {
-                Element::from(column![options, tag_picker].spacing(10))
-            });
+            // Only the options determine the height. The second layer receives
+            // those bounds, so extra tags scroll without enlarging either panel.
+            panel = panel.push(stack![
+                row![options, iced::widget::Space::new().width(Fill)].spacing(10),
+                row![iced::widget::Space::new().width(Fill), tag_picker]
+                    .spacing(10)
+                    .height(Fill),
+            ]);
         }
         container(panel)
             .padding(16)
@@ -5007,6 +5016,11 @@ impl Shell {
         }
     }
 
+    fn catalog_grid(&self, padding: f32) -> (usize, f32) {
+        let gutter = if self.grouped { 56. } else { 0. };
+        crate::ui::card_layout::grid(self.size.width - 2. * padding - gutter, tokens::GAP)
+    }
+
     fn group_letters(&self) -> Vec<(char, f32)> {
         if !self.grouped || self.nav.page != Page::List || self.nav.overlay.is_some() {
             return vec![];
@@ -5016,8 +5030,7 @@ impl Shell {
         } else {
             tokens::PAGE_PADDING
         };
-        let (columns, _) =
-            crate::ui::card_layout::grid(self.size.width - 2. * padding, tokens::GAP);
+        let (columns, _) = self.catalog_grid(padding);
         let stride =
             crate::ui::card_layout::CARD_WIDTH * (2.5 - 0.9 * self.density.value()) + tokens::GAP;
         let mut top = self.grid_top;
@@ -5115,9 +5128,7 @@ impl Shell {
             }
             let collection_controls: Element<'_, Message> = if self.nav.page == Page::List {
                 scrollable(tabs)
-                    .direction(iced::widget::scrollable::Direction::Horizontal(
-                        iced::widget::scrollable::Scrollbar::new(),
-                    ))
+                    .direction(iced::widget::scrollable::Direction::Horizontal(scrollbar()))
                     .width(Fill)
                     .into()
             } else {
@@ -5281,8 +5292,7 @@ impl Shell {
                     .style(tokens::panel),
                 );
             } else if self.nav.page == Page::List {
-                let available = self.size.width - 2. * padding;
-                let (columns, gap) = crate::ui::card_layout::grid(available, tokens::GAP);
+                let (columns, gap) = self.catalog_grid(padding);
                 let width = crate::ui::card_layout::CARD_WIDTH;
                 let height = width * (2.5 - 0.9 * self.density.value());
                 let mut grid = column![].spacing(0);
@@ -5363,11 +5373,12 @@ impl Shell {
         } else {
             let mut shortcuts = column![].spacing(3);
             for (letter, offset) in letters {
-                let size = 12.
-                    + 5. * self
-                        .letter_motion
-                        .get(&letter)
-                        .map_or(0., Transition::value);
+                let progress = self
+                    .letter_motion
+                    .get(&letter)
+                    .map_or(0., Transition::value);
+                let size = 13. + 10. * progress;
+                let highlight_size = 22. + 14. * progress;
                 let message = Message::GroupJump(offset);
                 let focused = self.keyboard_focus && self.focus == Some(Focus::GroupLetter(letter));
                 shortcuts = shortcuts.push(
@@ -5377,12 +5388,22 @@ impl Shell {
                         true,
                         message.clone(),
                         mouse_area(
-                            button(container(text(letter).size(size)).center_x(22).center_y(24))
-                                .padding(0)
-                                .on_press(message)
-                                .style(move |theme, status| {
-                                    tokens::control(theme, status, false, focused)
-                                }),
+                            container(
+                                button(container(text(letter).size(size)).center(highlight_size))
+                                    .padding(0)
+                                    .on_press(message)
+                                    .style(move |theme, status| {
+                                        let mut style =
+                                            tokens::control(theme, status, false, focused);
+                                        let accent = theme.palette().primary;
+                                        style.background =
+                                            Some(accent.scale_alpha(0.18 * progress).into());
+                                        style.border.radius = (7. + 3. * progress).into();
+                                        style
+                                    }),
+                            )
+                            .center_x(40)
+                            .center_y(38),
                         )
                         .on_enter(Message::LetterHover(letter, true))
                         .on_exit(Message::LetterHover(letter, false)),
@@ -5397,6 +5418,10 @@ impl Shell {
                 )
                 .align_right(Fill)
                 .center_y(Fill)
+                .padding(iced::Padding {
+                    right: 16.,
+                    ..iced::Padding::ZERO
+                })
             ]
             .into()
         };
@@ -5768,6 +5793,7 @@ impl Shell {
                     .clip(true),
                 self.action("Закрыть просмотр", Focus::Close, Message::Dismiss, false)
             ]
+            .spacing(tokens::ACTION_GAP)
             .align_y(iced::Alignment::Center)
         ]
         .spacing(12);
@@ -5800,8 +5826,8 @@ impl Shell {
                 )
                 .id("photo-viewport")
                 .direction(iced::widget::scrollable::Direction::Both {
-                    vertical: iced::widget::scrollable::Scrollbar::new(),
-                    horizontal: iced::widget::scrollable::Scrollbar::new(),
+                    vertical: scrollbar(),
+                    horizontal: scrollbar(),
                 })
                 .width(Fill)
                 .height(Fill),
@@ -5830,7 +5856,7 @@ impl Shell {
             ),
             iced::widget::Space::new().width(Fill)
         ]
-        .spacing(8)
+        .spacing(tokens::ACTION_GAP)
         .align_y(iced::Alignment::Center);
         if item.is_some_and(|m| m.kind == crate::domain::model::MediaKind::Photo) {
             controls = controls
@@ -5977,9 +6003,7 @@ impl Shell {
             }
             content = content.push(
                 scrollable(strip)
-                    .direction(iced::widget::scrollable::Direction::Horizontal(
-                        iced::widget::scrollable::Scrollbar::new(),
-                    ))
+                    .direction(iced::widget::scrollable::Direction::Horizontal(scrollbar()))
                     .height(if self.editing {
                         if compact { 114 } else { 130 }
                     } else {
@@ -5990,7 +6014,7 @@ impl Shell {
         content.into()
     }
     fn format_toolbar(&self) -> iced::widget::Row<'_, Message> {
-        let mut toolbar = row![].spacing(4);
+        let mut toolbar = row![].spacing(tokens::COMPACT_ACTION_GAP);
         for (index, label) in [
             "Абзац",
             "H1",
@@ -6110,7 +6134,9 @@ impl Shell {
                 }
             },
         );
-        let mut controls = row![].spacing(4).align_y(iced::Alignment::Center);
+        let mut controls = row![]
+            .spacing(tokens::ACTION_GAP)
+            .align_y(iced::Alignment::Center);
         if !self.editing {
             if self.notes.is_some() {
                 controls = controls.push(self.action(
@@ -6157,7 +6183,9 @@ impl Shell {
                 controls
             ]
         } else {
-            let mut sections = row![].spacing(4).align_y(iced::Alignment::Center);
+            let mut sections = row![]
+                .spacing(tokens::COMPACT_ACTION_GAP)
+                .align_y(iced::Alignment::Center);
             for (index, label) in ["Описание", "Связи"].into_iter().enumerate() {
                 let section = index as u8;
                 sections = sections.push(self.action(
@@ -6599,7 +6627,7 @@ impl Shell {
             .filter(|card| current.is_some_and(|id| card.manifest.outgoing.contains(&id)))
             .map(|card| card.manifest.id)
             .collect();
-        let mut directions = row![].spacing(6);
+        let mut directions = row![].spacing(tokens::ACTION_GAP);
         for (direction, label, count) in [
             (false, "Из этой карточки", self.outgoing.len()),
             (true, "На эту карточку", incoming.len()),
@@ -7005,25 +7033,31 @@ impl Shell {
                 },
             ));
         }
-        // Draw the frame above the cover and fade while keeping the same hit area.
-        let frame = container(iced::widget::Space::new())
-            .width(Fill)
-            .height(Fill)
-            .style(move |theme: &iced::Theme| container::Style {
-                border: iced::Border {
-                    color: if focused || outer > 0. {
-                        let mut accent = theme.palette().primary;
-                        accent.a = if focused { 1. } else { outer * 0.65 };
-                        accent
-                    } else {
-                        tokens::panel(theme).border.color
+        let frame = |accent| {
+            container(iced::widget::Space::new())
+                .width(Fill)
+                .height(Fill)
+                .style(move |theme: &iced::Theme| container::Style {
+                    border: iced::Border {
+                        color: if accent {
+                            theme.palette().primary.scale_alpha(if focused {
+                                1.
+                            } else {
+                                outer * 0.65
+                            })
+                        } else {
+                            tokens::panel(theme).border.color
+                        },
+                        width: if accent { frame_width } else { 1. },
+                        radius: tokens::RADIUS.into(),
                     },
-                    width: frame_width,
-                    radius: tokens::RADIUS.into(),
-                },
-                ..Default::default()
-            });
-        layers = layers.push(frame);
+                    ..Default::default()
+                })
+        };
+        layers = layers.push(frame(false));
+        if focused || outer > 0. {
+            layers = layers.push(frame(true));
+        }
         if has_cover {
             use iced::widget::svg;
             // Keep the cover corners inside the frame even on renderers without rounded images.

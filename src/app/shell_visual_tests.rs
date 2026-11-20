@@ -15,6 +15,10 @@ impl iced::advanced::widget::Operation for Bounds {
         _translation: iced::Vector,
         _state: &mut dyn iced::advanced::widget::operation::Scrollable,
     ) {
+        if id == Some(&iced::advanced::widget::Id::new("filter-tag-results")) {
+            self.0.insert("filter-tag-results", bounds);
+            self.0.insert("filter-tag-results-content", content_bounds);
+        }
         if id == Some(&iced::advanced::widget::Id::new("catalog-entries")) {
             self.0.insert("catalog-entries", bounds);
             self.0.insert("catalog-entries-content", content_bounds);
@@ -32,6 +36,8 @@ impl iced::advanced::widget::Operation for Bounds {
             "card-sections",
             "card-timestamp",
             "tile-preview-fade",
+            "filter-options",
+            "filter-tags",
         ] {
             if id == Some(&iced::advanced::widget::Id::new(key)) {
                 self.0.insert(key, bounds);
@@ -305,7 +311,25 @@ fn render_visual_fixtures() {
     render(&shell, "search-focus");
     shell.focus = None;
     shell.filters_open = true;
-    render(&shell, "filters");
+    let filters = render(&shell, "filters");
+    let options_height = filters.0["filter-options"].height;
+    assert_eq!(options_height, filters.0["filter-tags"].height);
+    let original_tag_count = shell.tags.len();
+    shell.tags.extend((0..35).map(|index| {
+        let name = format!("Фильтр {index:02}");
+        Tag {
+            id: TagId::new(),
+            key: crate::domain::model::name_key(&name),
+            name,
+            color: None,
+        }
+    }));
+    let filters = render(&shell, "filters-scroll");
+    assert_eq!(options_height, filters.0["filter-tags"].height);
+    assert!(
+        filters.0["filter-tag-results"].height < filters.0["filter-tag-results-content"].height
+    );
+    shell.tags.truncate(original_tag_count);
     shell.filters_open = false;
     shell.grouped = true;
     render(&shell, "groups");
