@@ -97,6 +97,56 @@ fn rename_exclusive(_: &Path, _: &Path) -> std::io::Result<()> {
         "Exclusive directory move requires the macOS backend",
     ))
 }
+fn unlink_purged_card(root: &Path, target: CardId) -> Result<()> {
+    let mut files = Vec::new();
+    let mut expected = HashMap::new();
+    for prefix in ["", ".dreamlist/trash/"] {
+        let folder = if prefix.is_empty() {
+            root.to_owned()
+        } else {
+            checked_path(root, ".dreamlist/trash")?
+        };
+        if !folder.exists() {
+            continue;
+        }
+        for entry in fs::read_dir(folder)? {
+            let entry = entry?;
+            let Ok(id) = entry.file_name().to_string_lossy().parse::<CardId>() else {
+                continue;
+            };
+            if id == target {
+                continue;
+            }
+            let path = format!("{prefix}{id}/card.json");
+            let bytes = fs::read(checked_path(root, &path)?)?;
+            let mut manifest: CardManifest = serde_json::from_slice(&bytes)?;
+            if !manifest.outgoing.contains(&target) {
+                continue;
+            }
+            if manifest.id != id {
+                return Err("ID карточки не совпадает с именем папки".into());
+            }
+            manifest.outgoing.retain(|id| *id != target);
+            manifest.revision = manifest
+                .revision
+                .next()
+                .ok_or("Ревизии карточки исчерпаны")?;
+            manifest.updated_at = chrono::Utc::now().max(manifest.updated_at);
+            manifest.validate()?;
+            expected.insert(path.clone(), Some(hash(&bytes)));
+            files.push(WriteFile {
+                path,
+                bytes: serde_json::to_vec_pretty(&manifest)?,
+            });
+        }
+    }
+    if !files.is_empty() {
+        transaction::commit_checked(root, files, &expected, |_| {})?;
+        transaction::recover(root, |_| {})?;
+    }
+    Ok(())
+}
+
 fn replay(root: &Path, intent: &Intent, hook: &mut impl FnMut(&str)) -> Result<()> {
     let (source, target) = paths(intent);
     let from = checked_path(root, &source)?;
@@ -120,6 +170,8 @@ fn replay(root: &Path, intent: &Intent, hook: &mut impl FnMut(&str)) -> Result<(
         return Err("Обе папки операции корзины отсутствуют".into());
     }
     if intent.action == Action::Purge {
+        unlink_purged_card(root, intent.card)?;
+        hook("unlinked");
         // The journal identifies this directory even after an interrupted recursive removal.
         if to.exists() {
             fs::remove_dir_all(&to)?;
@@ -288,4 +340,29 @@ pub fn deleted_at(root: &Path, id: CardId) -> Option<chrono::DateTime<chrono::Ut
     chrono::DateTime::parse_from_rfc3339(value.trim())
         .ok()
         .map(|date| date.to_utc())
+}
+
+pub(crate) fn related_manifests(
+    root: &Path,
+    card: CardId,
+    outgoing: &[CardId],
+) -> Result<Vec<CardManifest>> {
+    let folder = checked_path(root, ".dreamlist/trash")?;
+    if !folder.exists() {
+        return Ok(Vec::new());
+    }
+    let mut related = Vec::new();
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let Ok(id) = entry.file_name().to_string_lossy().parse::<CardId>() else {
+            continue;
+        };
+        let file = checked_path(root, &format!(".dreamlist/trash/{id}/card.json"))?;
+        let manifest: CardManifest = serde_json::from_slice(&fs::read(file)?)?;
+        if manifest.id == id && (outgoing.contains(&id) || manifest.outgoing.contains(&card)) {
+            related.push(manifest);
+        }
+    }
+    related.sort_by_key(|manifest| manifest.number);
+    Ok(related)
 }

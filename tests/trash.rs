@@ -11,9 +11,14 @@ fn seed(library: &mut Library, note: &str) -> CardId {
     editor.saved().unwrap().manifest.id
 }
 #[test]
-fn moves_recover_and_purge_never_reuses_numbers_or_changes_links() {
+fn moves_recover_and_purge_removes_links_without_reusing_numbers() {
     for action in [Action::Trash, Action::Restore, Action::Purge] {
-        for stage in ["intent", "renamed", "retired"] {
+        let stages = if action == Action::Purge {
+            &["intent", "renamed", "unlinked", "retired"][..]
+        } else {
+            &["intent", "renamed", "retired"][..]
+        };
+        for &stage in stages {
             let root = tempfile::tempdir().unwrap();
             let mut library = Library::create(root.path()).unwrap();
             let a = seed(&mut library, "A");
@@ -40,7 +45,11 @@ fn moves_recover_and_purge_never_reuses_numbers_or_changes_links() {
             let mut library = Library::open(root.path()).unwrap();
             assert_eq!(
                 library.read_card(a).unwrap().card().manifest.outgoing,
-                vec![b]
+                if action == Action::Purge {
+                    vec![]
+                } else {
+                    vec![b]
+                }
             );
             match action {
                 Action::Trash => {
@@ -132,4 +141,32 @@ fn bulk_purge_preserves_active_cards_and_reports_partial_failure() {
     assert!(library.purge_cards(&[last]).is_none());
     assert!(library.trash_cards().unwrap().is_empty());
     assert_eq!(library.read_card(active).unwrap().card().note, "Active");
+}
+
+#[test]
+fn purge_unlinks_cards_still_in_trash_before_restoring_them() {
+    let root = tempfile::tempdir().unwrap();
+    let mut library = Library::create(root.path()).unwrap();
+    let a = seed(&mut library, "A");
+    let b = seed(&mut library, "B");
+    let kept = seed(&mut library, "Kept");
+    let base = library.read_card(a).unwrap();
+    let mut draft = dreamlist::domain::model::DraftCard::from(base.card());
+    draft.outgoing = vec![b, kept];
+    library.save_edit(&base, &draft, &[]).unwrap();
+    library.move_card(a, Action::Trash).unwrap();
+    library.move_card(b, Action::Trash).unwrap();
+    assert!(
+        library
+            .trash_cards()
+            .unwrap()
+            .iter()
+            .any(|card| card.manifest.id == a && card.manifest.outgoing == vec![b, kept])
+    );
+    library.move_card(b, Action::Purge).unwrap();
+    library.move_card(a, Action::Restore).unwrap();
+    assert_eq!(
+        library.read_card(a).unwrap().card().manifest.outgoing,
+        vec![kept]
+    );
 }

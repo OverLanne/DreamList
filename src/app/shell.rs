@@ -268,6 +268,7 @@ pub enum Message {
     LinkDirection(bool),
     Related(CardId),
     LinkBack,
+    TrashedLinks(CardId, u64, Vec<crate::domain::model::CardManifest>),
     LinkPicker,
     LinkSearch(String),
     LinkAdd(CardId),
@@ -389,6 +390,7 @@ pub struct Shell {
     catalog_error: String,
     incoming_links: bool,
     link_history: Vec<CardId>,
+    trashed_links: Vec<crate::domain::model::CardManifest>,
     original_reduce: bool,
     tab: usize,
     error: String,
@@ -533,6 +535,7 @@ impl Shell {
             catalog_error: String::new(),
             incoming_links: false,
             link_history: vec![],
+            trashed_links: vec![],
             original_reduce: false,
             tab: 0,
             error: String::new(),
@@ -848,6 +851,9 @@ impl Shell {
                         );
                     }
                     targets.extend(self.selected_tags.iter().copied().map(Focus::TagFilter));
+                    if !self.link_history.is_empty() {
+                        targets.push(Focus::LinkBack);
+                    }
                     targets.extend((0..2).map(Focus::CardSection));
                     if self.description_visible() {
                         targets.push(Focus::Description);
@@ -862,9 +868,6 @@ impl Shell {
                                 self.outgoing.contains(&card.manifest.id)
                             }
                         }).map(|card| Focus::Related(card.manifest.id)));
-                        if !self.link_history.is_empty() {
-                            targets.push(Focus::LinkBack);
-                        }
                     }
                     targets
                 }
@@ -2801,6 +2804,30 @@ impl Shell {
                     self.card_section = section;
                     self.card_timestamp_hover = false;
                     self.card_timestamp_motion = Transition::default();
+                    if section == 1
+                        && let Some(Overlay::Card(id)) = self.nav.overlay
+                        && let LoadState::Ready(session) = &self.loader.state
+                    {
+                        let root = session.path.clone();
+                        let generation = self.catalog_generation;
+                        let outgoing = self.outgoing.clone();
+                        task = super::worker::run(
+                            move || {
+                                crate::storage::trash::related_manifests(&root, id, &outgoing)
+                                    .map_err(|error| error.to_string())
+                            },
+                            move |result| {
+                                Message::TrashedLinks(id, generation, result.unwrap_or_default())
+                            },
+                        );
+                    }
+                }
+            }
+            Message::TrashedLinks(id, generation, links) => {
+                if self.nav.overlay == Some(Overlay::Card(id))
+                    && self.catalog_generation == generation
+                {
+                    self.trashed_links = links;
                 }
             }
             Message::NotesLoaded(id, result) if self.nav.overlay == Some(Overlay::Card(id)) => {
@@ -3459,6 +3486,7 @@ impl Shell {
             task = Task::batch([task, self.measure_positions(true)]);
         }
         if old_overlay != self.nav.overlay {
+            self.trashed_links.clear();
             self.notes = None;
             self.note_editor = None;
             self.note_notice = None;
@@ -3928,7 +3956,7 @@ impl Shell {
         let active = state == Some(true);
         use crate::ui::icons::Icon;
         let icon = match focus {
-            Focus::MediaPrevious => Some(Icon::Earlier),
+            Focus::MediaPrevious | Focus::LinkBack => Some(Icon::Earlier),
             Focus::MediaNext => Some(Icon::Next),
             Focus::MediaZoomIn => Some(Icon::ZoomIn),
             Focus::MediaZoomOut => Some(Icon::ZoomOut),
@@ -4071,6 +4099,10 @@ impl Shell {
                 if !enabled {
                     style.text_color = style.text_color.scale_alpha(0.38);
                 }
+                if focus == Focus::LinkBack {
+                    style.border.color = theme.palette().primary;
+                    style.border.radius = 30.into();
+                }
                 if matches!(focus, Focus::TrashRequest(_, TrashAction::Trash)) {
                     style.border.radius = 30.into();
                     if let Some(iced::Background::Color(color)) = style.background {
@@ -4204,6 +4236,7 @@ impl Shell {
                     ))
                     .size(20),
                 )
+                .push(text("Связи с этими карточками тоже будут удалены.").size(14))
                 .push(
                     row![
                         self.action(
@@ -4245,7 +4278,7 @@ impl Shell {
                     .max_height(72),
                 );
             }
-            panel = panel.push(text(match action { TrashAction::Trash => "Папка и медиа сохранятся в корзине библиотеки. Карточку можно восстановить с прежним номером.", TrashAction::Restore => "Вернутся прежние ID, номер и содержимое. Занятые ID или номер не перезаписываются.", TrashAction::Purge => "Исчезнут оригиналы, превью и файлы карточки. Восстановление через приложение станет невозможно; ссылки сохранят недоступную цель." }).size(14));
+            panel = panel.push(text(match action { TrashAction::Trash => "Папка и медиа сохранятся в корзине библиотеки. Карточку можно восстановить с прежним номером.", TrashAction::Restore => "Вернутся прежние ID, номер и содержимое. Занятые ID или номер не перезаписываются.", TrashAction::Purge => "Исчезнут оригиналы, превью и файлы карточки. Связи с карточкой будут удалены. Восстановление через приложение станет невозможно." }).size(14));
             panel = panel.push(
                 row![
                     self.action(
@@ -6195,8 +6228,19 @@ impl Shell {
                     self.card_section == section,
                 ));
             }
+            let mut leading = row![]
+                .spacing(tokens::ACTION_GAP)
+                .align_y(iced::Alignment::Center);
+            if !self.link_history.is_empty() {
+                leading = leading.push(self.action(
+                    "Вернуться к предыдущей карточке",
+                    Focus::LinkBack,
+                    Message::LinkBack,
+                    false,
+                ));
+            }
             row![
-                container(text(caption).size(16)).width(Fill),
+                leading.push(text(caption).size(16)).width(Fill),
                 container(sections).id("card-sections"),
                 container(controls).align_right(Fill),
             ]
@@ -6624,8 +6668,10 @@ impl Shell {
         let incoming: Vec<_> = self
             .cards
             .iter()
-            .filter(|card| current.is_some_and(|id| card.manifest.outgoing.contains(&id)))
-            .map(|card| card.manifest.id)
+            .map(|card| &card.manifest)
+            .chain(&self.trashed_links)
+            .filter(|manifest| current.is_some_and(|id| manifest.outgoing.contains(&id)))
+            .map(|manifest| manifest.id)
             .collect();
         let mut directions = row![].spacing(tokens::ACTION_GAP);
         for (direction, label, count) in [
@@ -6696,6 +6742,13 @@ impl Shell {
                             }),
                     ),
                 );
+            } else if let Some(card) = self.trashed_links.iter().find(|card| card.id == *id) {
+                let title = card.title.as_deref().unwrap_or("");
+                line = line.push(
+                    text(format!("№{} {title} · В корзине", card.number.get()))
+                        .size(13)
+                        .color(tokens::muted(self.light_theme)),
+                );
             } else {
                 line = line.push(
                     text("Связанная карточка недоступна")
@@ -6712,14 +6765,6 @@ impl Shell {
                 ));
             }
             panel = panel.push(container(line).width(Fill).padding(4).style(tokens::panel));
-        }
-        if !self.editing && !self.link_history.is_empty() {
-            panel = panel.push(self.action(
-                "Вернуться к предыдущей карточке",
-                Focus::LinkBack,
-                Message::LinkBack,
-                false,
-            ));
         }
         panel.into()
     }
@@ -7265,6 +7310,10 @@ mod tests {
         assert_eq!(shell.nav.overlay, Some(Overlay::Card(b)));
         assert!(!shell.editing);
         assert_eq!(shell.link_history, vec![a]);
+        assert_eq!(shell.card_section, 0);
+        assert!(shell.targets().contains(&Focus::LinkBack));
+        let _ = shell.update(Message::CardSection(1));
+        assert!(shell.targets().contains(&Focus::LinkBack));
         assert!(shell.cards[1].manifest.outgoing.is_empty());
         let _ = shell.update(Message::LinkDirection(true));
         assert!(shell.incoming_links);
