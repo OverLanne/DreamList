@@ -180,6 +180,7 @@ pub enum Message {
     NativeEvent(crate::platform::editor_events::Event),
     NativeBounds(u64, Option<iced::Rectangle>),
     NativeSynced(u64, Result<(), String>),
+    SettingsFrame(u64, Option<iced::window::Screenshot>),
     SettingsBackdrop(u64, Option<iced::widget::image::Handle>),
     NativeSnapshot(u64, Option<Box<Message>>, Result<Document, String>),
     NativeResult(u64, Result<(), String>),
@@ -2220,15 +2221,28 @@ impl Shell {
                 }
             }
 
-            Message::SettingsBackdrop(capture, backdrop) => {
+            Message::SettingsFrame(capture, frame) => {
                 if capture != self.settings_capture
                     || self.nav.overlay.is_some()
                     || self.nav.dialog.is_some()
                 {
                     return Task::none();
                 }
-                self.settings_backdrop = backdrop;
-                return self.update_inner(Message::Navigate(Intent::Open(Overlay::Settings)), true);
+                let open =
+                    self.update_inner(Message::Navigate(Intent::Open(Overlay::Settings)), true);
+                let capture = self.settings_capture;
+                let blur = frame.map_or_else(Task::none, |frame| {
+                    super::worker::run(
+                        move || Ok(Self::blur_frame(frame)),
+                        move |result| Message::SettingsBackdrop(capture, result.ok().flatten()),
+                    )
+                });
+                return Task::batch([open, blur]);
+            }
+            Message::SettingsBackdrop(capture, backdrop) => {
+                if capture == self.settings_capture && self.nav.overlay == Some(Overlay::Settings) {
+                    self.settings_backdrop = backdrop;
+                }
             }
             Message::Navigate(intent) => {
                 if !captured
@@ -2241,19 +2255,10 @@ impl Shell {
                     let capture = self.settings_capture;
                     return iced::window::latest().then(move |id| {
                         id.map_or_else(
-                            || Task::done(Message::SettingsBackdrop(capture, None)),
+                            || Task::done(Message::SettingsFrame(capture, None)),
                             |id| {
-                                iced::window::screenshot(id).then(move |frame| {
-                                    super::worker::run(
-                                        move || Ok(Self::blur_frame(frame)),
-                                        move |result| {
-                                            Message::SettingsBackdrop(
-                                                capture,
-                                                result.ok().flatten(),
-                                            )
-                                        },
-                                    )
-                                })
+                                iced::window::screenshot(id)
+                                    .map(move |frame| Message::SettingsFrame(capture, Some(frame)))
                             },
                         )
                     });
@@ -4181,6 +4186,10 @@ impl Shell {
             .spacing(2)
             .into(),
             Some(icon) => container(icon.view()).center(24).into(),
+            None if matches!(focus, Focus::LinkDirection(_)) => text(label.to_string())
+                .size(14)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
             None => text(label.to_string()).size(14).into(),
         };
         let accessible_id = format!("button:{focus:?}:{label}");
@@ -5443,6 +5452,10 @@ impl Shell {
                 let mut top = self.grid_top;
                 let stride = height + tokens::GAP;
                 let numbers = self.collection_numbers();
+                let mut incoming = HashMap::<CardId, usize>::new();
+                for target in self.cards.iter().flat_map(|card| &card.manifest.outgoing) {
+                    *incoming.entry(*target).or_default() += 1;
+                }
                 for (group, label, cards) in self.group_catalog_cards(cards) {
                     if group.is_some() && self.nav.overlay.is_none() {
                         Self::record_group_letter(&mut letters, &label, top);
@@ -5489,6 +5502,7 @@ impl Shell {
                                 width,
                                 height,
                                 numbers.get(&card.manifest.id).copied(),
+                                incoming.get(&card.manifest.id).copied().unwrap_or(0),
                             ));
                         }
                         grid = grid
@@ -5687,13 +5701,32 @@ impl Shell {
         layers.into()
     }
     fn blur_frame(frame: iced::window::Screenshot) -> Option<iced::widget::image::Handle> {
-        let image =
-            image::RgbaImage::from_raw(frame.size.width, frame.size.height, frame.rgba.to_vec())?;
-        let width = (image.width() / 4).max(1);
-        let height = (image.height() / 4).max(1);
-        let small =
-            image::imageops::resize(&image, width, height, image::imageops::FilterType::Triangle);
-        let blurred = image::imageops::blur(&small, 2.5);
+        let iced::Size {
+            width: source_width,
+            height: source_height,
+        } = frame.size;
+        if source_width == 0
+            || source_height == 0
+            || frame.rgba.len() != source_width as usize * source_height as usize * 4
+        {
+            return None;
+        }
+        // Sample directly at blur resolution instead of filtering the Retina-sized frame.
+        let step = (6. * frame.scale_factor).round().max(1.) as u32;
+        let width = source_width.div_ceil(step);
+        let height = source_height.div_ceil(step);
+        let small = image::RgbaImage::from_fn(width, height, |x, y| {
+            let x = (x * step + step / 2).min(source_width - 1);
+            let y = (y * step + step / 2).min(source_height - 1);
+            let offset = (y as usize * source_width as usize + x as usize) * 4;
+            image::Rgba([
+                frame.rgba[offset],
+                frame.rgba[offset + 1],
+                frame.rgba[offset + 2],
+                255,
+            ])
+        });
+        let blurred = image::imageops::blur(&small, 1.7);
         Some(iced::widget::image::Handle::from_rgba(
             width,
             height,
@@ -6829,23 +6862,17 @@ impl Shell {
         let mut directions = row![].spacing(tokens::ACTION_GAP);
         for (direction, label, count) in [
             (false, "Из этой карточки", self.outgoing.len()),
-            (true, "На эту карточку", incoming.len()),
+            (true, "В эту карточку", incoming.len()),
         ] {
-            directions = directions.push(
-                container(self.action(
-                    &format!("{label} · {count}"),
-                    Focus::LinkDirection(direction),
-                    Message::LinkDirection(direction),
-                    self.incoming_links == direction,
-                ))
-                .center_x(Fill),
-            );
+            directions = directions.push(self.action(
+                &format!("{label} · {count}"),
+                Focus::LinkDirection(direction),
+                Message::LinkDirection(direction),
+                self.incoming_links == direction,
+            ));
         }
         let mut panel = column![
-            container(directions.width(Fill))
-                .padding(6)
-                .width(Fill)
-                .style(tokens::panel)
+            container(container(directions).padding(6).style(tokens::panel)).center_x(Fill)
         ]
         .spacing(10);
         let links = if self.incoming_links {
@@ -6996,6 +7023,35 @@ impl Shell {
                 .into(),
         )
     }
+    fn link_counter(count: usize, filled: bool) -> iced::widget::Container<'static, Message> {
+        let count = count.to_string();
+        let diameter = 26_f32.max(8. + count.len() as f32 * 7.);
+        container(text(count).size(12))
+            .center(diameter)
+            .style(move |theme: &iced::Theme| {
+                let accent = theme.palette().primary;
+                container::Style {
+                    background: Some(
+                        if filled {
+                            accent
+                        } else {
+                            tokens::surface(theme)
+                        }
+                        .into(),
+                    ),
+                    text_color: Some(if filled {
+                        theme.palette().background
+                    } else {
+                        accent
+                    }),
+                    border: iced::Border::default()
+                        .rounded(diameter / 2.)
+                        .color(accent)
+                        .width(1),
+                    ..Default::default()
+                }
+            })
+    }
     fn tile<'a>(
         &self,
         card: &'a SavedCard,
@@ -7003,6 +7059,7 @@ impl Shell {
         width: f32,
         height: f32,
         collection_number: Option<u64>,
+        incoming: usize,
     ) -> Element<'a, Message> {
         let id = card.manifest.id;
         let number = collection_number.unwrap_or_else(|| card.manifest.number.get());
@@ -7290,6 +7347,20 @@ impl Shell {
                 });
             }
         }
+        let outgoing = card.manifest.outgoing.len();
+        if outgoing > 0 || incoming > 0 {
+            let counters = column![
+                Self::link_counter(outgoing, false),
+                Self::link_counter(incoming, true)
+            ]
+            .spacing(5);
+            layers = layers.push(
+                container(counters)
+                    .align_right(Fill)
+                    .center_y(Fill)
+                    .padding(10),
+            );
+        }
         let tile = container(layers)
             .id(crate::ui::positions::cell_id(id, group))
             .clip(true)
@@ -7307,6 +7378,11 @@ impl Shell {
             || format!("Карточка №{number}"),
             |title| format!("Карточка №{number}, {title}"),
         );
+        let label = if outgoing > 0 || incoming > 0 {
+            format!("{label}. Исходящие связи: {outgoing}. Входящие связи: {incoming}")
+        } else {
+            label
+        };
         self.accessible_control(
             format!("card:{id}:{group:?}"),
             &label,
@@ -7323,6 +7399,24 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn settings_open_before_blur_and_ignore_an_old_backdrop() {
+        let mut shell = Shell::with_demo(false);
+        let _ = shell.update(Message::Navigate(Intent::Open(Overlay::Settings)));
+        let first = shell.settings_capture;
+        let _ = shell.update(Message::SettingsFrame(first, None));
+        assert_eq!(shell.nav.overlay, Some(Overlay::Settings));
+        assert!(shell.settings_backdrop.is_none());
+
+        let pending_blur = shell.settings_capture;
+        let _ = shell.update(Message::Navigate(Intent::Close));
+        let _ = shell.update(Message::Navigate(Intent::Open(Overlay::Settings)));
+        let _ = shell.update(Message::SettingsFrame(shell.settings_capture, None));
+        let image = iced::widget::image::Handle::from_rgba(1, 1, vec![0; 4]);
+        let _ = shell.update(Message::SettingsBackdrop(pending_blur, Some(image)));
+        assert!(shell.settings_backdrop.is_none());
+    }
+
     #[test]
     fn new_catalog_name_filters_matches_without_selecting_them() {
         let mut shell = Shell::with_demo(true);
