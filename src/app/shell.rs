@@ -179,6 +179,8 @@ pub enum Message {
     FilterTagSearch(String),
     NativeEvent(crate::platform::editor_events::Event),
     NativeBounds(u64, Option<iced::Rectangle>),
+    NativeSynced(u64, Result<(), String>),
+    SettingsBackdrop(u64, Option<iced::widget::image::Handle>),
     NativeSnapshot(u64, Option<Box<Message>>, Result<Document, String>),
     NativeResult(u64, Result<(), String>),
     NativeFormatting(u64, Option<[Option<bool>; 8]>),
@@ -352,6 +354,10 @@ pub struct Shell {
     editing: bool,
     description: Document,
     native_generation: u64,
+    native_snapshot_at: Option<Instant>,
+    native_layout: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    settings_backdrop: Option<iced::widget::image::Handle>,
+    settings_capture: u64,
     native_ready: bool,
     formatting: [Option<bool>; 8],
     title: String,
@@ -497,6 +503,10 @@ impl Shell {
             editing: false,
             description: Document::default(),
             native_generation: 0,
+            native_snapshot_at: None,
+            native_layout: Default::default(),
+            settings_backdrop: None,
+            settings_capture: 0,
             native_ready: false,
             formatting: [Some(false); 8],
             title: String::new(),
@@ -634,6 +644,7 @@ impl Shell {
         self.gallery_motion.active()
             || self.card_expansion.active()
             || self.card_timestamp_motion.active()
+            || self.native_snapshot_at.is_some()
             || self.note_notice.is_some()
             || self.settings_notice.is_some()
             || self.catalog_deadline.is_some()
@@ -694,7 +705,8 @@ impl Shell {
         }
     }
     fn native_visible(&self) -> bool {
-        self.note_editor.is_some() || self.description_visible()
+        matches!(self.nav.overlay, Some(Overlay::Card(_) | Overlay::NewCard))
+            && (self.note_editor.is_some() || self.description_visible())
     }
     fn targets(&self) -> Vec<Focus> {
         if self.import_cancel.is_some() {
@@ -1501,16 +1513,29 @@ impl Shell {
             )
         })
     }
-    fn layout_native(&self) -> Task<Message> {
-        let generation = self.native_generation;
+    fn layout_native(&self, revision: u64) -> Task<Message> {
         let target = if self.note_editor.is_some() {
             "note-document"
         } else {
             "description"
         };
         iced::advanced::widget::operate(crate::ui::editor_bounds::EditorBounds::named(target))
-            .map(move |bounds| Message::NativeBounds(generation, bounds))
+            .map(move |bounds| Message::NativeBounds(revision, bounds))
     }
+    fn native_visibility_task(&self, revision: u64, close: bool) -> Task<Message> {
+        let layout = self.native_layout.clone();
+        Self::on_window(move |_| {
+            if layout.load(std::sync::atomic::Ordering::Relaxed) == revision {
+                if close {
+                    crate::platform::editor_host::close();
+                } else {
+                    crate::platform::editor_host::hide();
+                }
+            }
+            Message::Noop
+        })
+    }
+
     pub fn update(&mut self, message: Message) -> Task<Message> {
         self.update_inner(message, false)
     }
@@ -1556,6 +1581,7 @@ impl Shell {
                 | Message::CardTimestampHover(_)
                 | Message::Noop
                 | Message::NativeResult(..)
+                | Message::NativeSynced(..)
                 | Message::NativeFormatting(..)
                 | Message::NativeBounds(..)
                 | Message::NativeEvent(..)
@@ -1657,7 +1683,14 @@ impl Shell {
             Message::GalleryFront(_)
                 | Message::CardSection(_)
                 | Message::NoteCommit
+                | Message::NotesLoaded(..)
                 | Message::NotesSaved(..)
+                | Message::TagInput(_)
+                | Message::AddTag
+                | Message::ToggleTag(_)
+                | Message::MediaEvent(..)
+                | Message::MediaRemove(_)
+                | Message::MediaEarlier(_)
                 | Message::Resize(_)
                 | Message::ToggleDetails
                 | Message::Edit
@@ -1979,7 +2012,9 @@ impl Shell {
                 use crate::platform::editor_events::Kind;
                 match event.kind {
                     Kind::Changed => {
-                        return Task::batch([self.capture_native(None), self.read_formatting()]);
+                        self.native_snapshot_at =
+                            Some(Instant::now() + std::time::Duration::from_millis(100));
+                        return Task::none();
                     }
                     Kind::Selection => return self.read_formatting(),
                     Kind::Focused => self.focus = Some(Focus::Description),
@@ -2023,9 +2058,13 @@ impl Shell {
                     }
                 }
             }
-            Message::NativeBounds(generation, bounds) => {
-                if generation != self.native_generation
+            Message::NativeBounds(revision, bounds) => {
+                if revision
+                    != self
+                        .native_layout
+                        .load(std::sync::atomic::Ordering::Relaxed)
                     || self.nav.dialog.is_some()
+                    || self.nav.saving
                     || !self.native_visible()
                 {
                     return Task::none();
@@ -2037,12 +2076,17 @@ impl Shell {
                         .map_or(&self.description, |(_, draft)| draft)
                         .clone();
                     let editable = (self.editing || self.note_editor.is_some()) && !self.nav.saving;
-                    let focus = !self.native_ready && editable;
+                    let focus =
+                        !self.native_ready && editable && self.focus == Some(Focus::Description);
                     let light = self.light_theme;
-                    self.native_ready = true;
+                    let generation = self.native_generation;
+                    let layout = self.native_layout.clone();
                     return Self::on_window(move |parent| {
-                        Message::NativeResult(
-                            generation,
+                        if layout.load(std::sync::atomic::Ordering::Relaxed) != revision {
+                            return Message::Noop;
+                        }
+                        Message::NativeSynced(
+                            revision,
                             crate::platform::editor_host::sync(
                                 parent,
                                 generation,
@@ -2053,6 +2097,25 @@ impl Shell {
                             ),
                         )
                     });
+                }
+                self.native_ready = false;
+                return self.native_visibility_task(revision, false);
+            }
+            Message::NativeSynced(revision, result) => {
+                if revision
+                    != self
+                        .native_layout
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return Task::none();
+                }
+                let first_mount = !self.native_ready;
+                self.native_ready = result.is_ok();
+                if let Err(error) = result {
+                    self.error = error;
+                    self.nav.dialog = Some(Dialog::Error);
+                } else if first_mount && (self.editing || self.note_editor.is_some()) {
+                    return self.read_formatting();
                 }
             }
             Message::NativeFormatting(generation, state) => {
@@ -2157,7 +2220,45 @@ impl Shell {
                 }
             }
 
+            Message::SettingsBackdrop(capture, backdrop) => {
+                if capture != self.settings_capture
+                    || self.nav.overlay.is_some()
+                    || self.nav.dialog.is_some()
+                {
+                    return Task::none();
+                }
+                self.settings_backdrop = backdrop;
+                return self.update_inner(Message::Navigate(Intent::Open(Overlay::Settings)), true);
+            }
             Message::Navigate(intent) => {
+                if !captured
+                    && intent == Intent::Open(Overlay::Settings)
+                    && self.nav.overlay.is_none()
+                    && self.nav.dialog.is_none()
+                    && !self.demo
+                {
+                    self.settings_capture += 1;
+                    let capture = self.settings_capture;
+                    return iced::window::latest().then(move |id| {
+                        id.map_or_else(
+                            || Task::done(Message::SettingsBackdrop(capture, None)),
+                            |id| {
+                                iced::window::screenshot(id).then(move |frame| {
+                                    super::worker::run(
+                                        move || Ok(Self::blur_frame(frame)),
+                                        move |result| {
+                                            Message::SettingsBackdrop(
+                                                capture,
+                                                result.ok().flatten(),
+                                            )
+                                        },
+                                    )
+                                })
+                            },
+                        )
+                    });
+                }
+                self.settings_capture += 1;
                 if self.note_editor.is_some() {
                     return self.update(Message::NoteCommit);
                 }
@@ -3385,6 +3486,15 @@ impl Shell {
             }
             Message::Tick(now) => {
                 if self
+                    .native_snapshot_at
+                    .is_some_and(|deadline| now >= deadline)
+                {
+                    self.native_snapshot_at = None;
+                    if self.native_ready && self.nav.dialog.is_none() && !self.nav.saving {
+                        task = Task::batch([task, self.capture_native(None)]);
+                    }
+                }
+                if self
                     .settings_notice
                     .as_ref()
                     .is_some_and(|(_, deadline)| now >= *deadline)
@@ -3486,6 +3596,9 @@ impl Shell {
             task = Task::batch([task, self.measure_positions(true)]);
         }
         if old_overlay != self.nav.overlay {
+            if self.nav.overlay != Some(Overlay::Settings) {
+                self.settings_backdrop = None;
+            }
             self.trashed_links.clear();
             self.notes = None;
             self.note_editor = None;
@@ -3622,42 +3735,38 @@ impl Shell {
         if note_changed && self.note_editor.is_none() && old_overlay == self.nav.overlay {
             self.focus = old_note_editor.map(Focus::NoteOpen);
         }
-        if old_overlay != self.nav.overlay || old_editing != self.editing || note_changed {
+        let replaced =
+            old_overlay != self.nav.overlay || old_editing != self.editing || note_changed;
+        if replaced {
             self.card_timestamp_hover = false;
             self.card_timestamp_motion = Transition::default();
-            self.native_generation = self
-                .native_generation
-                .checked_add(1)
-                .expect("editor generation");
+            self.native_generation += 1;
+            self.native_snapshot_at = None;
             self.native_ready = false;
-            native_task = Self::on_window(|_| {
-                crate::platform::editor_host::close();
-                Message::Noop
-            });
         }
-        if (self.nav.dialog.is_some() || self.nav.saving || !self.native_visible())
-            && (old_dialog != self.nav.dialog
-                || old_saving != self.nav.saving
-                || old_native_visible != self.native_visible())
+        let visibility_changed = old_native_visible != self.native_visible()
+            || old_dialog != self.nav.dialog
+            || old_saving != self.nav.saving;
+        if replaced
+            || visibility_changed
+            || (self.native_visible()
+                && (relayout
+                    || motion_layout != (self.gallery_motion.value(), self.card_expansion.value())))
         {
-            native_task = native_task.chain(Self::on_window(|_| {
-                crate::platform::editor_host::hide();
-                Message::Noop
-            }));
-        } else if self.nav.dialog.is_none()
-            && self.native_visible()
-            && !self.nav.saving
-            && matches!(self.nav.overlay, Some(Overlay::Card(_) | Overlay::NewCard))
-            && (relayout
-                || motion_layout != (self.gallery_motion.value(), self.card_expansion.value())
-                || old_native_visible != self.native_visible()
-                || note_changed
-                || old_overlay != self.nav.overlay
-                || old_editing != self.editing
-                || old_dialog != self.nav.dialog
-                || old_saving != self.nav.saving)
-        {
-            native_task = native_task.chain(self.layout_native());
+            let revision = self
+                .native_layout
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            native_task = if self.nav.dialog.is_none() && !self.nav.saving && self.native_visible()
+            {
+                self.layout_native(revision)
+            } else {
+                self.native_visibility_task(
+                    revision,
+                    replaced
+                        || !matches!(self.nav.overlay, Some(Overlay::Card(_) | Overlay::NewCard)),
+                )
+            };
         }
         if old_dialog == Some(Dialog::Media) && self.nav.dialog != Some(Dialog::Media) {
             super::photo_loader::cancel_pending();
@@ -4720,6 +4829,12 @@ impl Shell {
         };
         let mut panel = column![
             row![
+                self.action(
+                    "Фильтры",
+                    Focus::Filters,
+                    Message::Filters,
+                    self.filters_open
+                ),
                 text_input("Поиск по снам или № карточки", &self.nav.list.search)
                     .id("search")
                     .style(tokens::input)
@@ -4729,30 +4844,20 @@ impl Shell {
                             .is_none()
                             .then_some(Message::Search as fn(String) -> Message)
                     )
-                    .padding([11, 14])
-                    .size(16)
+                    .padding([9, 12])
+                    .size(14)
                     .width(Fill),
-                self.action(
-                    "Фильтры",
-                    Focus::Filters,
-                    Message::Filters,
-                    self.filters_open
-                ),
                 self.action(
                     "Сбросить поиск и фильтры",
                     Focus::FilterReset,
                     Message::FilterReset,
                     false
                 ),
-            ]
-            .spacing(8)
-            .align_y(iced::Alignment::Center),
-            row![
-                iced::widget::Space::new().width(Fill),
                 text(format!("Найдено: {results}"))
                     .size(12)
-                    .color(tokens::muted(self.light_theme))
+                    .color(tokens::muted(self.light_theme)),
             ]
+            .spacing(10)
             .align_y(iced::Alignment::Center),
         ]
         .spacing(10);
@@ -5103,9 +5208,24 @@ impl Shell {
         ]
         .spacing(4)
         .align_y(iced::Alignment::Center);
-        let header = container(
-            row![
-                container(text("DreamList").size(20)).width(Fill),
+        let header =
+            container(
+                row![
+                container(
+                    row![
+                        {
+                            static ICON: std::sync::LazyLock<iced::widget::image::Handle> =
+                                std::sync::LazyLock::new(|| iced::widget::image::Handle::from_bytes(
+                                    &include_bytes!("../../assets/icons/header-book.png")[..],
+                                ));
+                            iced::widget::image(ICON.clone()).width(34).height(34)
+                        },
+                        text("DreamList").size(21).font(iced::Font {
+                            weight: iced::font::Weight::Bold,
+                            ..crate::ui::fonts::FAMILY
+                        }),
+                    ].spacing(9).align_y(iced::Alignment::Center),
+                ).width(Fill),
                 navigation,
                 container(self.action(
                     "Настройки",
@@ -5116,22 +5236,13 @@ impl Shell {
                 .width(Fill)
                 .align_right(Fill)
             ]
-            .align_y(iced::Alignment::Center),
-        )
-        .height(tokens::HEADER_HEIGHT)
-        .padding([12., padding])
-        .style(tokens::panel);
-        let mut letters = vec![];
-        let body: Element<'_, Message> = if self.nav.overlay == Some(Overlay::Settings) {
-            scrollable(
-                container(self.settings_content())
-                    .padding(padding)
-                    .width(Fill),
+                .align_y(iced::Alignment::Center),
             )
-            .id("settings-page")
-            .height(Fill)
-            .into()
-        } else {
+            .height(tokens::HEADER_HEIGHT)
+            .padding([12., padding])
+            .style(tokens::panel);
+        let mut letters = vec![];
+        let body: Element<'_, Message> = {
             let title = if self.nav.page == Page::Home {
                 "Библиотека снов"
             } else {
@@ -5459,6 +5570,28 @@ impl Shell {
             .into()
         };
         let mut layers = stack![column![header, body]];
+        if self.nav.overlay == Some(Overlay::Settings) {
+            self.accessible.borrow_mut().clear();
+            if let Some(image) = &self.settings_backdrop {
+                layers = layers.push(
+                    iced::widget::image(image.clone())
+                        .width(Fill)
+                        .height(Fill)
+                        .content_fit(iced::ContentFit::Fill),
+                );
+            }
+            layers = layers.push(
+                self.backdrop_with(
+                    container(scrollable(self.settings_content()).height(iced::Length::Shrink))
+                        .padding(20)
+                        .width((self.size.width - 80.).min(860.))
+                        .max_height(self.size.height - 72.)
+                        .style(tokens::panel)
+                        .into(),
+                    Message::Navigate(Intent::Close),
+                ),
+            );
+        }
         if let Some(overlay @ (Overlay::Card(_) | Overlay::NewCard)) = self.nav.overlay {
             self.accessible.borrow_mut().clear();
             layers = layers.push(self.card_overlay(overlay));
@@ -5553,20 +5686,40 @@ impl Shell {
         }
         layers.into()
     }
+    fn blur_frame(frame: iced::window::Screenshot) -> Option<iced::widget::image::Handle> {
+        let image =
+            image::RgbaImage::from_raw(frame.size.width, frame.size.height, frame.rgba.to_vec())?;
+        let width = (image.width() / 4).max(1);
+        let height = (image.height() / 4).max(1);
+        let small =
+            image::imageops::resize(&image, width, height, image::imageops::FilterType::Triangle);
+        let blurred = image::imageops::blur(&small, 2.5);
+        Some(iced::widget::image::Handle::from_rgba(
+            width,
+            height,
+            blurred.into_raw(),
+        ))
+    }
+
     fn backdrop<'a>(&self, panel: Element<'a, Message>) -> Element<'a, Message> {
-        self.backdrop_with(panel, Message::Noop)
+        self.backdrop_with(panel, Message::Dismiss)
     }
     fn backdrop_with<'a>(
         &self,
         panel: Element<'a, Message>,
         on_background: Message,
     ) -> Element<'a, Message> {
+        let opacity = if self.settings_backdrop.is_some() && self.nav.dialog.is_none() {
+            0.38
+        } else {
+            0.75
+        };
         let shade = mouse_area(
             container(iced::widget::Space::new())
                 .width(Fill)
                 .height(Fill)
-                .style(|_| container::Style {
-                    background: Some(iced::Color::from_rgba(0., 0., 0., 0.75).into()),
+                .style(move |_| container::Style {
+                    background: Some(iced::Color::from_rgba(0., 0., 0., opacity).into()),
                     ..Default::default()
                 }),
         )
@@ -6466,7 +6619,7 @@ impl Shell {
             .padding(20)
             .style(tokens::panel);
         if self.editing {
-            return self.backdrop(panel.into());
+            return self.backdrop_with(panel.into(), Message::Navigate(Intent::Close));
         }
         let mut notes = column![].spacing(8);
         if let Some(entries) = &self.notes {
@@ -7489,6 +7642,41 @@ mod tests {
         shell.nav.saving = true;
         assert_eq!(shell.update(Message::Noop).units(), 0);
     }
+    #[test]
+    fn native_bounds_are_invalidated_by_notes_tags_and_close() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut shell = Shell::with_demo(true);
+        let id = shell.cards[0].manifest.id;
+        let _ = shell.update(Message::Navigate(Intent::Open(Overlay::Card(id))));
+        let initial = shell.native_layout.load(Relaxed);
+        let notes = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "items": []
+        }))
+        .unwrap();
+        let _ = shell.update(Message::NotesLoaded(id, Ok(notes)));
+        assert!(shell.native_layout.load(Relaxed) > initial);
+
+        let _ = shell.update(Message::Edit);
+        let before_tags = shell.native_layout.load(Relaxed);
+        let _ = shell.update(Message::TagInput("Луна".into()));
+        assert!(shell.native_layout.load(Relaxed) > before_tags);
+        let before_close = shell.native_layout.load(Relaxed);
+
+        let _ = shell.update(Message::Navigate(Intent::Close));
+        assert!(!shell.native_visible());
+        assert_eq!(
+            shell
+                .update(Message::NativeBounds(
+                    before_close,
+                    Some(iced::Rectangle::with_size(shell.size)),
+                ))
+                .units(),
+            0
+        );
+        assert!(!shell.native_ready);
+    }
+
     #[test]
     fn stale_native_snapshot_cannot_replace_current_draft() {
         let mut shell = Shell::with_demo(true);

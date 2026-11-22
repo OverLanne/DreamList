@@ -65,12 +65,10 @@ define_class!(
         }
         #[unsafe(method(textDidBeginEditing:))]
         fn began(&self, _notification: &AnyObject) {
-            super::macos::native_edit_shortcuts(self.mtm(), true);
             emit(self.ivars().generation.get(), EventKind::Focused);
         }
         #[unsafe(method(textDidEndEditing:))]
         fn ended(&self, _notification: &AnyObject) {
-            super::macos::native_edit_shortcuts(self.mtm(), false);
             emit(self.ivars().generation.get(), EventKind::Blurred);
         }
         #[unsafe(method(textView:doCommandBySelector:))]
@@ -225,8 +223,10 @@ impl RichTextView {
             let window: *mut AnyObject = msg_send![&*self.editor, window];
             let parent: *mut AnyObject = msg_send![&*self.scroll, superview];
             if !window.is_null() && !parent.is_null() {
-                let _: bool = msg_send![window, makeFirstResponder: parent];
-                super::macos::native_edit_shortcuts(self._main, false);
+                let responder: *mut AnyObject = msg_send![window, firstResponder];
+                if std::ptr::eq(responder, &*self.editor) {
+                    let _: bool = msg_send![window, makeFirstResponder: parent];
+                }
             }
         }
     }
@@ -252,7 +252,6 @@ impl RichTextView {
         }
     }
     pub fn focus(&self) {
-        super::macos::native_edit_shortcuts(self._main, true);
         // SAFETY: the window is borrowed only during this synchronous call.
         unsafe {
             let window: *mut AnyObject = msg_send![&*self.editor, window];
@@ -1001,7 +1000,6 @@ fn paste_into(editor: &AnyObject, pasteboard: &AnyObject) -> Result<(), String> 
         let _: () = msg_send![editor, didChangeText];
         let _: () =
             msg_send![editor, scrollRangeToVisible: NSRange::new(range.location + length, 0)];
-        super::macos::native_edit_shortcuts(main, true);
     }
     Ok(())
 }
@@ -1103,12 +1101,50 @@ fn clipboard_editor_class() -> &'static objc2::runtime::AnyClass {
             draw_list_markers(&*editor);
         }));
     }
+    unsafe extern "C" fn become_responder(
+        editor: *mut AnyObject,
+        _selector: Sel,
+    ) -> objc2::runtime::Bool {
+        // SAFETY: AppKit calls responder methods on the main thread.
+        unsafe {
+            let accepted: objc2::runtime::Bool =
+                msg_send![super(&*editor, class!(NSTextView)), becomeFirstResponder];
+            if accepted.as_bool()
+                && let Some(main) = MainThreadMarker::new()
+            {
+                super::macos::native_edit_shortcuts(main, true);
+            }
+            accepted
+        }
+    }
+    unsafe extern "C" fn resign(editor: *mut AnyObject, _selector: Sel) -> objc2::runtime::Bool {
+        // SAFETY: AppKit calls responder methods on the main thread.
+        unsafe {
+            let accepted: objc2::runtime::Bool =
+                msg_send![super(&*editor, class!(NSTextView)), resignFirstResponder];
+            if accepted.as_bool()
+                && let Some(main) = MainThreadMarker::new()
+            {
+                super::macos::native_edit_shortcuts(main, false);
+            }
+            accepted
+        }
+    }
     static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
     CLASS.get_or_init(|| {
         let mut builder = ClassBuilder::new(c"DreamListClipboardTextView", class!(NSTextView))
             .expect("unique editor class");
         // SAFETY: these overrides match NSTextView action method signatures.
         unsafe {
+            builder.add_method(
+                sel!(becomeFirstResponder),
+                become_responder
+                    as unsafe extern "C" fn(*mut AnyObject, Sel) -> objc2::runtime::Bool,
+            );
+            builder.add_method(
+                sel!(resignFirstResponder),
+                resign as unsafe extern "C" fn(*mut AnyObject, Sel) -> objc2::runtime::Bool,
+            );
             builder.add_method(
                 sel!(drawRect:),
                 draw as unsafe extern "C" fn(*mut AnyObject, Sel, NSRect),
