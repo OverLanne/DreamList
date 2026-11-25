@@ -1238,7 +1238,7 @@ impl Shell {
         BACKGROUNDS[(id.as_u128() % BACKGROUNDS.len() as u128) as usize].clone()
     }
 
-    fn poster(&self, title: &Title, w: f32, h: f32) -> Element<'static, Message> {
+    fn poster(&self, title: &Title, w: f32, h: f32, radius: f32) -> Element<'static, Message> {
         let handle = self
             .selected_cover(title)
             .map(std::path::Path::to_owned)
@@ -1251,6 +1251,7 @@ impl Shell {
             handle,
             size: Size::new(w, h),
             fit: iced::ContentFit::Cover,
+            radius,
         }
         .into()
     }
@@ -1305,7 +1306,7 @@ impl Shell {
             .width(Fill);
             suggestions = suggestions.push(
                 button(
-                    row![details, self.poster(title, 60., 90.)]
+                    row![details, self.poster(title, 60., 90., tokens::RADIUS)]
                         .spacing(12)
                         .align_y(iced::Alignment::Center),
                 )
@@ -1581,14 +1582,13 @@ impl Shell {
             })
         ]
         .spacing(5);
-        let mut preview_height = 0.;
         if hover > 0. && !t.description.trim().is_empty() {
-            preview_height = tokens::CARD_PREVIEW_HEIGHT * hover;
             let preview: String = t.description.trim().chars().take(144).collect();
             bottom = bottom.push(
                 container(text(preview).size(13))
+                    .id("cinema-tile-preview")
                     .width(Fill)
-                    .height(preview_height)
+                    .height(tokens::CARD_PREVIEW_HEIGHT * hover)
                     .clip(true),
             );
         }
@@ -1599,16 +1599,13 @@ impl Shell {
                 text_color: Some(iced::Color::WHITE),
                 ..Default::default()
             });
+        let inset = tokens::CARD_COVER_INSET;
+        let light = self.light_theme;
+        let radius = tokens::RADIUS - inset;
         let mut face = stack![
-            container(self.poster(t, w - 10., h - 10.)).padding(5),
-            container(Space::new())
-                .width(w)
-                .height(h)
-                .style(tokens::card_cover_shade)
+            container(self.poster(t, w - 2. * inset, h - 2. * inset, radius)).padding(inset),
+            Self::inset_tile_surface("tile-cover-shade", tokens::card_cover_shade),
         ];
-        if preview_height > 0. {
-            face = face.push(Self::tile_preview_fade(preview_height, hover, true, 1.));
-        }
         face = face
             .push(
                 column![
@@ -1639,7 +1636,13 @@ impl Shell {
             .padding(0)
             .clip(true)
             .on_press(msg(Action::Open(t.id)))
-            .style(tokens::note_card);
+            .style(move |theme, status| {
+                let mut style = tokens::note_card(theme, status);
+                if light {
+                    style.background = Some(tokens::surface(theme).into());
+                }
+                style
+            });
         if self.cinema_present() || self.nav.overlay.is_some() || self.nav.dialog.is_some() {
             return tile.into();
         }
@@ -2141,7 +2144,7 @@ impl Shell {
         let h = cover_height;
         let w = h * 2. / 3.;
         let cover = button(stack![
-            self.poster(t, w, h),
+            self.poster(t, w, h, tokens::RADIUS),
             container(
                 container(score(t))
                     .padding([4, 8])

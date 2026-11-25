@@ -7,6 +7,7 @@ pub struct Poster {
     pub handle: image::Handle,
     pub size: Size,
     pub fit: ContentFit,
+    pub radius: f32,
 }
 impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Poster {
     fn size(&self) -> Size<Length> {
@@ -43,7 +44,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Poster {
                     layout,
                     &self.handle,
                     None,
-                    super::theme::RADIUS.into(),
+                    self.radius.into(),
                     self.fit,
                     Default::default(),
                     Default::default(),
@@ -53,7 +54,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Poster {
             });
         };
         if software {
-            let r = super::theme::RADIUS;
+            let r = self.radius;
             for i in 0..r as u32 {
                 let y = i as f32;
                 let inset = (r - (r * r - (r - y - 0.5).powi(2)).sqrt()).round();

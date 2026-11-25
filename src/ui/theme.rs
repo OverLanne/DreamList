@@ -23,6 +23,7 @@ pub const BODY_SIZE: f32 = 16.;
 pub const SMALL_SIZE: f32 = 13.;
 pub const CARD_SECONDS: f32 = 0.3;
 pub const CARD_PREVIEW_HEIGHT: f32 = 68.;
+pub const CARD_COVER_INSET: f32 = 5.;
 pub fn theme() -> Theme {
     palette(false)
 }
@@ -102,7 +103,34 @@ pub fn card_cover_shade(theme: &Theme) -> container::Style {
         background: Some(
             Color::from_rgba(0.02, 0.02, 0.03, if light(theme) { 0.55 } else { 0.62 }).into(),
         ),
-        border: Border::default().rounded(RADIUS),
+        border: Border::default().rounded(RADIUS - CARD_COVER_INSET),
+        ..Default::default()
+    }
+}
+
+pub fn empty_card_gradient(theme: &Theme, hover: f32) -> container::Style {
+    let surface = surface(theme);
+    let tint = |color: Color, amount: f32| {
+        let blend = |from, to| from + (to - from) * amount;
+        Color::from_rgb(
+            blend(surface.r, color.r),
+            blend(surface.g, color.g),
+            blend(surface.b, color.b),
+        )
+    };
+    let bottom = if light(theme) {
+        tint(theme.palette().text, 0.07)
+    } else {
+        surface
+    };
+    container::Style {
+        background: Some(Background::Gradient(
+            iced::gradient::Linear::new(2.55)
+                .add_stop(0., tint(theme.palette().primary, 0.14 + 0.09 * hover))
+                .add_stop(1., bottom)
+                .into(),
+        )),
+        border: Border::default().rounded(RADIUS - CARD_COVER_INSET),
         ..Default::default()
     }
 }

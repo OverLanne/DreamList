@@ -43,6 +43,10 @@ impl iced::advanced::widget::Operation for Bounds {
             "card-edit-links",
             "card-timestamp",
             "tile-preview-fade",
+            "tile-cover-shade",
+            "tile-empty-gradient",
+            "quick-theme-button",
+            "cinema-tile-preview",
             "photo-content",
             "cinema-downloaded",
             "filter-options",
@@ -310,9 +314,12 @@ fn render_visual_fixtures() {
                 "tile-hover-dark"
             },
         );
-        let fade = hovered.0["tile-preview-fade"];
-        assert_eq!(fade.width, crate::ui::card_layout::CARD_WIDTH - 2.);
-        assert_eq!(fade.height, 92.);
+        let shade = hovered.0["tile-cover-shade"];
+        assert_eq!(
+            shade.width,
+            crate::ui::card_layout::CARD_WIDTH - 2. * tokens::CARD_COVER_INSET
+        );
+        assert!(!hovered.0.contains_key("tile-preview-fade"));
         shell.motion.remove(&covered);
     }
     shell.covers.remove(&covered);
@@ -323,10 +330,12 @@ fn render_visual_fixtures() {
         .or_default()
         .target(1., 0., true);
     let uncovered = render(&shell, "tile-hover-no-cover");
+    let gradient = uncovered.0["tile-preview-fade"];
     assert_eq!(
-        uncovered.0["tile-preview-fade"].width,
-        crate::ui::card_layout::CARD_WIDTH - 2.
+        gradient.width,
+        crate::ui::card_layout::CARD_WIDTH - 2. * tokens::CARD_COVER_INSET
     );
+    assert_eq!(gradient.height, 92.);
     shell.motion.remove(&covered);
     shell.light_theme = false;
     resize(&mut shell, 900., 640.);
@@ -556,6 +565,50 @@ fn render_visual_fixtures() {
 }
 
 #[test]
+#[ignore = "render the quick theme button and light card previews"]
+fn render_light_theme_previews() {
+    let mut shell = Shell::with_demo(true);
+    resize(&mut shell, 1280., 960.);
+    shell.nav.page = Page::List;
+    let _ = shell.view();
+    let id = iced::advanced::widget::Id::new("button:Theme:Включить светлую тему");
+    let action = shell.accessible.borrow()[&id].action.clone();
+    assert!(matches!(action, Message::ThemeRequested(true)));
+    let _ = shell.update(action);
+    assert!(shell.light_theme);
+
+    let covered = shell.cards.last().unwrap().manifest.id;
+    shell.covers.insert(
+        covered,
+        iced::widget::image::Handle::from_bytes(
+            &include_bytes!("../../assets/cinema/backgrounds/orbit.png")[..],
+        ),
+    );
+    shell
+        .motion
+        .entry(covered)
+        .or_default()
+        .target(1., 0., true);
+    let notes = render(&shell, "quick-theme-notes-light");
+    assert!(notes.0["quick-theme-button"].center_x() > shell.size.width / 2.);
+    let width = crate::ui::card_layout::CARD_WIDTH;
+    for surface in ["tile-cover-shade", "tile-empty-gradient"] {
+        assert_eq!(
+            notes.0[surface].width,
+            width - 2. * tokens::CARD_COVER_INSET
+        );
+    }
+    assert!(!notes.0.contains_key("tile-preview-fade"));
+
+    shell.nav.page = Page::Cinema;
+    render(&shell, "quick-theme-cinema-light");
+    assert!(shell.targets().contains(&Focus::Theme));
+    shell.focus = Some(Focus::Theme);
+    let _ = shell.activate();
+    assert!(!shell.light_theme);
+}
+
+#[test]
 #[ignore = "render both collection manager tabs"]
 fn render_collection_tabs() {
     let root = tempfile::tempdir().unwrap();
@@ -628,13 +681,14 @@ fn render_cinema_hover() {
     let _ = shell.update(Message::Tick(start));
     let _ = shell.update(Message::Tick(start + std::time::Duration::from_millis(350)));
     let preview = render(&shell, "cinema-hover-description");
-    assert!(preview.0.contains_key("tile-preview-fade"));
+    assert!(preview.0.contains_key("cinema-tile-preview"));
+    assert!(!preview.0.contains_key("tile-preview-fade"));
 
     let _ = shell.update(Message::Cinema(Action::Hover(without_description, true)));
     let _ = shell.update(Message::Tick(start + std::time::Duration::from_millis(351)));
     let _ = shell.update(Message::Tick(start + std::time::Duration::from_millis(700)));
     let preview = render(&shell, "cinema-hover-no-description");
-    assert!(!preview.0.contains_key("tile-preview-fade"));
+    assert!(!preview.0.contains_key("cinema-tile-preview"));
 }
 
 #[test]

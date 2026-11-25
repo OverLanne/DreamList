@@ -997,7 +997,13 @@ impl Shell {
                 }
             };
         }
-        let mut targets = vec![Focus::Home, Focus::List, Focus::Cinema, Focus::Settings];
+        let mut targets = vec![
+            Focus::Home,
+            Focus::List,
+            Focus::Cinema,
+            Focus::Theme,
+            Focus::Settings,
+        ];
         if self.can_create() {
             targets.push(Focus::New);
         }
@@ -3238,7 +3244,13 @@ impl Shell {
                         self.light_theme = light;
                         self.settings_toast("Тема сохранена".into());
                     }
-                    Err(error) => self.settings_toast(error),
+                    Err(error) if self.nav.overlay == Some(Overlay::Settings) => {
+                        self.settings_toast(error);
+                    }
+                    Err(error) => {
+                        self.error = error;
+                        self.nav.dialog = Some(Dialog::Error);
+                    }
                 }
             }
             Message::ThemeLoaded(result) => {
@@ -4600,6 +4612,11 @@ impl Shell {
             Focus::Group => Some(Icon::Group),
             Focus::FilterReset | Focus::ClearTagSearch => Some(Icon::Clear),
             Focus::Settings => Some(Icon::Settings),
+            Focus::Theme => Some(if self.light_theme {
+                Icon::Sun
+            } else {
+                Icon::Moon
+            }),
             Focus::New => Some(Icon::New),
             Focus::Close => Some(Icon::Close),
             Focus::Edit => Some(Icon::Edit),
@@ -4719,6 +4736,7 @@ impl Shell {
                     !crate::domain::model::normalized_name(&self.catalog_name).is_empty()
                 }
                 Focus::CinemaRestore(_) => !self.cinema.saving,
+                Focus::Theme => !self.theme_pending,
                 _ => true,
             };
         let action = message.clone();
@@ -5905,12 +5923,27 @@ impl Shell {
                     ].spacing(9).align_y(iced::Alignment::Center),
                 ).width(Fill),
                 navigation,
-                container(self.action(
-                    "Настройки",
-                    Focus::Settings,
-                    Message::Navigate(Intent::Open(Overlay::Settings)),
-                    self.nav.overlay == Some(Overlay::Settings)
-                ))
+                container(row![
+                    container(self.action(
+                        if self.light_theme {
+                            "Включить тёмную тему"
+                        } else {
+                            "Включить светлую тему"
+                        },
+                        Focus::Theme,
+                        Message::ThemeRequested(!self.light_theme),
+                        false,
+                    ))
+                    .id("quick-theme-button"),
+                    self.action(
+                        "Настройки",
+                        Focus::Settings,
+                        Message::Navigate(Intent::Open(Overlay::Settings)),
+                        self.nav.overlay == Some(Overlay::Settings)
+                    )
+                ]
+                .spacing(12)
+                .align_y(iced::Alignment::Center))
                 .width(Fill)
                 .align_right(Fill)
             ]
@@ -8100,32 +8133,46 @@ impl Shell {
                 }
             })
     }
-    fn tile_preview_fade(
-        height: f32,
-        opacity: f32,
-        dark: bool,
-        frame_width: f32,
+    fn inset_tile_surface(
+        id: &'static str,
+        style: impl Fn(&iced::Theme) -> container::Style + 'static,
     ) -> Element<'static, Message> {
+        container(
+            container(iced::widget::Space::new())
+                .id(id)
+                .width(Fill)
+                .height(Fill)
+                .style(style),
+        )
+        .padding(tokens::CARD_COVER_INSET)
+        .width(Fill)
+        .height(Fill)
+        .into()
+    }
+
+    fn tile_preview_fade(&self, height: f32, opacity: f32) -> Element<'static, Message> {
+        let light = self.light_theme;
+        let inset = tokens::CARD_COVER_INSET;
         let fade = container(iced::widget::Space::new())
             .id("tile-preview-fade")
             .width(Fill)
             .height(height + 24.)
-            .style(move |theme| {
-                let base = if dark {
-                    iced::Color::BLACK
+            .style(move |theme: &iced::Theme| {
+                let (base, strength) = if light {
+                    (theme.palette().text, 0.12)
                 } else {
-                    tokens::surface(theme)
+                    (tokens::surface(theme), 1.)
                 };
                 container::Style {
                     background: Some(iced::Background::Gradient(
                         iced::gradient::Linear::new(0.)
-                            .add_stop(0., iced::Color { a: opacity, ..base })
+                            .add_stop(0., base.scale_alpha(opacity * strength))
                             .add_stop(1., iced::Color { a: 0., ..base })
                             .into(),
                     )),
                     border: iced::Border::default().rounded(iced::border::Radius {
-                        bottom_left: tokens::RADIUS - frame_width,
-                        bottom_right: tokens::RADIUS - frame_width,
+                        bottom_left: tokens::RADIUS - inset,
+                        bottom_right: tokens::RADIUS - inset,
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -8136,9 +8183,9 @@ impl Shell {
             .align_bottom(Fill)
             .padding(iced::Padding {
                 top: 0.,
-                right: frame_width,
-                bottom: frame_width,
-                left: frame_width,
+                right: inset,
+                bottom: inset,
+                left: inset,
             })
             .into()
     }
@@ -8318,7 +8365,6 @@ impl Shell {
                 );
             }
         }
-        let light = self.light_theme;
         let foreground = container(tile_content)
             .padding(12)
             .width(Fill)
@@ -8329,38 +8375,31 @@ impl Shell {
             });
         let mut layers = stack![iced::widget::Space::new().width(Fill).height(Fill)];
         if let Some(cover) = self.covers.get(&id) {
-            // The software renderer ignores raster corner radii. Keep the image
-            // within the card's quarter-circle even before applying the corner masks.
-            let cover_inset = 5.;
+            let inset = tokens::CARD_COVER_INSET;
             layers = layers.push(
-                container(
-                    iced::widget::image(cover.clone())
-                        .border_radius(tokens::RADIUS - cover_inset)
-                        .width(Fill)
-                        .height(Fill)
-                        .content_fit(iced::ContentFit::Cover),
-                )
-                .padding(cover_inset)
-                .width(Fill)
-                .height(Fill),
+                container(crate::ui::poster::Poster {
+                    handle: cover.clone(),
+                    size: Size::new(width - 2. * inset, height - 2. * inset),
+                    fit: iced::ContentFit::Cover,
+                    radius: tokens::RADIUS - inset,
+                })
+                .padding(inset),
             );
-            layers = layers.push(
-                container(iced::widget::Space::new())
-                    .width(Fill)
-                    .height(Fill)
-                    .style(tokens::card_cover_shade),
-            );
-        }
-        layers = layers.push(foreground);
-        let frame_width = if focused { 2. } else { 1. };
-        if preview_height > 0. {
-            layers = layers.push(Self::tile_preview_fade(
-                preview_height,
-                outer,
-                has_cover || !light,
-                frame_width,
+            layers = layers.push(Self::inset_tile_surface(
+                "tile-cover-shade",
+                tokens::card_cover_shade,
+            ));
+        } else {
+            layers = layers.push(Self::inset_tile_surface(
+                "tile-empty-gradient",
+                move |theme| tokens::empty_card_gradient(theme, outer),
             ));
         }
+        let frame_width = if focused { 2. } else { 1. };
+        if !has_cover && preview_height > 0. {
+            layers = layers.push(self.tile_preview_fade(preview_height, outer));
+        }
+        layers = layers.push(foreground);
         layers = layers.push(
             container(iced::widget::Space::new())
                 .width(Fill)
@@ -8372,31 +8411,6 @@ impl Shell {
                 if focused { 1. } else { outer * 0.65 },
                 frame_width,
             ));
-        }
-        if has_cover {
-            use iced::widget::svg;
-            // Keep the cover corners inside the frame even on renderers without rounded images.
-            for (path, left, top) in [
-                ("M0 0H12A12 12 0 0 0 0 12Z", true, true),
-                ("M0 0H12V12A12 12 0 0 0 0 0Z", false, true),
-                ("M0 0A12 12 0 0 0 12 12H0Z", true, false),
-                ("M12 0V12H0A12 12 0 0 0 12 0Z", false, false),
-            ] {
-                let mask = svg(svg::Handle::from_memory(format!(
-                    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><path d="{path}"/></svg>"#
-                ).into_bytes())).width(tokens::RADIUS).height(tokens::RADIUS)
-                    .style(|theme: &iced::Theme, _| svg::Style { color: Some(theme.palette().background) });
-                let corner = if left {
-                    container(mask).align_left(Fill)
-                } else {
-                    container(mask).align_right(Fill)
-                };
-                layers = layers.push(if top {
-                    corner.align_top(Fill)
-                } else {
-                    corner.align_bottom(Fill)
-                });
-            }
         }
         let outgoing = card.manifest.outgoing.len();
         if outgoing > 0 || incoming > 0 {

@@ -4,6 +4,8 @@ use iced::widget::svg;
 #[derive(Clone, Copy)]
 pub enum Icon {
     Settings,
+    Sun,
+    Moon,
     Calendar,
     Sort,
     Direction,
@@ -56,6 +58,12 @@ impl Icon {
             }
             Self::Settings => {
                 r#"<path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/>"#
+            }
+            Self::Sun => {
+                r#"<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M19 5l-1.5 1.5m-11 11L5 19"/>"#
+            }
+            Self::Moon => {
+                r#"<path d="M20.9 13.35A8.5 8.5 0 0 1 10.65 3.1a8.5 8.5 0 1 0 10.25 10.25Z"/>"#
             }
             Self::New => r#"<path d="M12 5v14M5 12h14"/>"#,
             Self::Close | Self::Cancel => r#"<path d="m6 6 12 12M18 6 6 18"/>"#,
