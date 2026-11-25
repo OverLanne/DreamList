@@ -39,6 +39,7 @@ impl ReleaseDate {
 pub enum Action {
     New,
     Open(Uuid),
+    Hover(Uuid, bool),
     Close,
     Back,
     Edit,
@@ -97,7 +98,8 @@ pub(super) struct State {
     suggestion_seed: u128,
     #[cfg(test)]
     pub(super) header_save_preview: bool,
-    pub(super) format_motion: Transition,
+    format_motion: Transition,
+    tile_motion: std::collections::HashMap<Uuid, Transition>,
     current: Option<Uuid>,
     trail: Vec<Uuid>,
     draft: Option<Title>,
@@ -120,6 +122,35 @@ pub(super) struct State {
     pub(super) saving: bool,
 }
 impl State {
+    pub(super) fn animating(&self) -> bool {
+        self.format_motion.active() || self.tile_motion.values().any(Transition::active)
+    }
+
+    pub(super) fn tick(&mut self, seconds: f32) {
+        self.format_motion.tick(seconds);
+        self.tile_motion.retain(|_, motion| {
+            motion.tick(seconds);
+            motion.active() || motion.value() > 0.
+        });
+    }
+
+    pub(super) fn clear_tile_hover(&mut self) {
+        self.tile_motion.clear();
+    }
+
+    fn hover_tile(&mut self, id: Uuid, hovered: bool, reduce: bool) {
+        if hovered {
+            self.tile_motion.entry(id).or_default();
+        }
+        self.tile_motion.retain(|title, motion| {
+            if *title == id || hovered {
+                let target = if hovered && *title == id { 1. } else { 0. };
+                motion.target(target, tokens::CARD_SECONDS, reduce);
+            }
+            motion.active() || motion.value() > 0.
+        });
+    }
+
     pub(super) fn demo() -> Self {
         let mut data = Cinema::default();
         let now = chrono::Utc::now();
@@ -566,7 +597,30 @@ impl Shell {
         if c.saving && !matches!(a, Action::Saved(_)) {
             return Task::none();
         }
+        if matches!(
+            a,
+            Action::New
+                | Action::Open(_)
+                | Action::Query(_)
+                | Action::Category(_)
+                | Action::Filter(_)
+                | Action::FilterDownloaded(_)
+                | Action::FilterAnnounced(_)
+                | Action::ToggleFilters
+                | Action::ResetFilters
+        ) {
+            c.clear_tile_hover();
+        }
         match a {
+            Action::Hover(id, hovered) => {
+                if self.nav.page == Page::Cinema
+                    && self.nav.overlay.is_none()
+                    && self.nav.dialog.is_none()
+                    && c.current.is_none()
+                {
+                    c.hover_tile(id, hovered, self.reduce || self.system_reduce);
+                }
+            }
             Action::Saved(result) => {
                 c.saving = false;
                 match result {
@@ -1298,6 +1352,11 @@ impl Shell {
     fn cinema_tile<'a>(&self, t: &'a Title) -> Element<'a, Message> {
         let w = crate::ui::card_layout::CARD_WIDTH;
         let h = w * (2.5 - 0.9 * self.density.value());
+        let hover = self
+            .cinema
+            .tile_motion
+            .get(&t.id)
+            .map_or(0., Transition::value);
         let parts = self.cinema.data.visible_parts(t.id);
         let mut chips = row![].spacing(3);
         for (i, id) in parts.iter().enumerate().filter(|(i, _)| {
@@ -1305,67 +1364,94 @@ impl Shell {
         }) {
             chips = chips.push(part_button(i + 1, *id, t.id));
         }
-        let bottom = container(
-            column![
-                status_badge(t.status),
-                tile_label(&t.name, w - 32.),
-                category_badge(
-                    if custom_category(&t.category) {
-                        &t.category
-                    } else {
-                        t.format_label()
-                    },
-                    false
-                ),
-                text(format!(
-                    "{}   ·   {}",
-                    display_date(&t.premiere),
-                    progress(t)
-                ))
-                .size(13),
-                container(chips).height(38).padding(iced::Padding {
-                    top: 10.,
-                    ..iced::Padding::ZERO
-                })
-            ]
-            .spacing(5),
-        )
-        .width(Fill)
-        .padding(12)
-        .style(|_| container::Style {
-            text_color: Some(iced::Color::WHITE),
-            ..Default::default()
-        });
-        let face = stack![
+        let mut bottom = column![
+            status_badge(t.status),
+            tile_label(&t.name, w - 32.),
+            category_badge(
+                if custom_category(&t.category) {
+                    &t.category
+                } else {
+                    t.format_label()
+                },
+                false
+            ),
+            text(format!(
+                "{}   ·   {}",
+                display_date(&t.premiere),
+                progress(t)
+            ))
+            .size(13),
+            container(chips).height(38).padding(iced::Padding {
+                top: 10.,
+                ..iced::Padding::ZERO
+            })
+        ]
+        .spacing(5);
+        let mut preview_height = 0.;
+        if hover > 0. && !t.description.trim().is_empty() {
+            preview_height = tokens::CARD_PREVIEW_HEIGHT * hover;
+            let preview: String = t.description.trim().chars().take(144).collect();
+            bottom = bottom.push(
+                container(text(preview).size(13))
+                    .width(Fill)
+                    .height(preview_height)
+                    .clip(true),
+            );
+        }
+        let bottom = container(bottom)
+            .width(Fill)
+            .padding(12)
+            .style(|_| container::Style {
+                text_color: Some(iced::Color::WHITE),
+                ..Default::default()
+            });
+        let mut face = stack![
             container(self.poster(t, w - 10., h - 10.)).padding(5),
             container(Space::new())
                 .width(w)
                 .height(h)
-                .style(tokens::card_cover_shade),
-            column![
-                container(score(t))
-                    .padding(10)
-                    .center_x(Fill)
-                    .style(|_| container::Style {
-                        text_color: Some(iced::Color::WHITE),
-                        ..Default::default()
-                    }),
-                Space::new().height(Fill),
-                bottom
-            ]
-            .height(h),
-            container(Space::new())
-                .width(w)
-                .height(h)
-                .style(tokens::card_frame),
+                .style(tokens::card_cover_shade)
         ];
-        button(face)
+        if preview_height > 0. {
+            face = face.push(Self::tile_preview_fade(preview_height, hover, true, 1.));
+        }
+        face = face
+            .push(
+                column![
+                    container(score(t))
+                        .padding(10)
+                        .center_x(Fill)
+                        .style(|_| container::Style {
+                            text_color: Some(iced::Color::WHITE),
+                            ..Default::default()
+                        }),
+                    Space::new().height(Fill),
+                    bottom
+                ]
+                .height(h),
+            )
+            .push(
+                container(Space::new())
+                    .width(w)
+                    .height(h)
+                    .style(tokens::card_frame),
+            );
+        if hover > 0. {
+            face = face.push(Self::tile_accent(hover * 0.65, 1.));
+        }
+        let tile = button(face)
             .width(w)
             .height(h)
             .padding(0)
             .clip(true)
             .on_press(msg(Action::Open(t.id)))
-            .style(tokens::note_card)
+            .style(tokens::note_card);
+        if self.cinema_present() || self.nav.overlay.is_some() || self.nav.dialog.is_some() {
+            return tile.into();
+        }
+        mouse_area(tile)
+            .on_enter(msg(Action::Hover(t.id, true)))
+            .on_exit(msg(Action::Hover(t.id, false)))
             .into()
     }
     pub(super) fn cinema_settings(&self) -> Element<'_, Message> {
@@ -1540,9 +1626,16 @@ impl Shell {
                 false
             }
         };
-        let height = (self.size.height - 96.).min(if editing { 700. } else { 518. });
-        let cover_top = 78.;
         let series_reveal = c.format_motion.value();
+        let preferred_height = if editing {
+            490. + 120. * series_reveal
+        } else {
+            518.
+        };
+        let height = (self.size.height - 96.).min(preferred_height);
+        let cover_top = 78.;
+        let cover_actions_top = 12. - 4. * series_reveal;
+        let footer_top_gap = 8.;
         let cover_height = (if editing {
             330. + 66. * series_reveal
         } else {
@@ -1845,19 +1938,18 @@ impl Shell {
                     .color(muted),
                 );
             }
-            fields = fields.push(iced::widget::rule::horizontal(1));
+            fields = fields
+                .push(iced::widget::rule::horizontal(1))
+                .push(rating_panel(t));
         }
-        fields = fields.push(rating_panel(t));
         if !c.error.is_empty() {
             fields = fields.push(text(&c.error).color(iced::Color::from_rgb8(245, 150, 140)))
         }
-        let fields_scroll = scrollable(fields).width(Fill);
-        let fields_scroll: Element<'_, Message> = if editing {
-            container(fields_scroll.height(iced::Length::Shrink).spacing(10))
-                .max_height(height - 150.)
-                .into()
+        let fields_scroll = scrollable(fields).width(Fill).height(Fill);
+        let fields_scroll = if editing {
+            fields_scroll.spacing(10)
         } else {
-            fields_scroll.height(Fill).into()
+            fields_scroll
         };
         let mut article = column![fields_scroll].spacing(6);
         if editing {
@@ -1871,7 +1963,15 @@ impl Shell {
                     .push(btn("Отмена", Action::Close, false))
                     .push(btn("Сохранить", Action::Save, true));
             }
-            article = article.push(iced::widget::rule::horizontal(1)).push(footer);
+            article = article
+                .push(rating_panel(t))
+                .push(
+                    container(iced::widget::rule::horizontal(1)).padding(iced::Padding {
+                        top: footer_top_gap,
+                        ..iced::Padding::ZERO
+                    }),
+                )
+                .push(footer);
         }
         let mut body = row![article.width(Fill)].spacing(8);
         if !editing && !parts.is_empty() {
@@ -1894,12 +1994,7 @@ impl Shell {
         )
         .padding(22)
         .width(704)
-        .height(if editing {
-            iced::Length::Shrink
-        } else {
-            height.into()
-        })
-        .max_height(height)
+        .height(height)
         .style(tokens::panel);
         let h = cover_height;
         let w = h * 2. / 3.;
@@ -1950,7 +2045,7 @@ impl Shell {
             }
             cover_column =
                 cover_column.push(container(actions).center_x(w).padding(iced::Padding {
-                    top: 8.,
+                    top: cover_actions_top,
                     ..iced::Padding::ZERO
                 }));
         }
@@ -1958,7 +2053,7 @@ impl Shell {
         // actions even when the film form is shorter than the cover column.
         let mut cover_offset = Space::new().width(w - 132.);
         if editing {
-            cover_offset = cover_offset.height(cover_top + h + 40.);
+            cover_offset = cover_offset.height(cover_top + h + cover_actions_top + 32.);
         }
         let frame = stack![row![cover_offset, panel], cover_column];
         let mut layers = stack![self.backdrop_with(frame.into(), close.clone())];

@@ -568,6 +568,28 @@ fn render_cinema_fixtures() {
 }
 
 #[test]
+#[ignore = "render cinema hover with and without a description"]
+fn render_cinema_hover() {
+    use cinema::Action;
+    let mut shell = Shell::with_demo(true);
+    resize(&mut shell, 1280., 850.);
+    shell.nav.page = Page::Cinema;
+    let [with_description, without_description] = [100, 101].map(uuid::Uuid::from_u128);
+    let start = std::time::Instant::now();
+    let _ = shell.update(Message::Cinema(Action::Hover(with_description, true)));
+    let _ = shell.update(Message::Tick(start));
+    let _ = shell.update(Message::Tick(start + std::time::Duration::from_millis(350)));
+    let preview = render(&shell, "cinema-hover-description");
+    assert!(preview.0.contains_key("tile-preview-fade"));
+
+    let _ = shell.update(Message::Cinema(Action::Hover(without_description, true)));
+    let _ = shell.update(Message::Tick(start + std::time::Duration::from_millis(351)));
+    let _ = shell.update(Message::Tick(start + std::time::Duration::from_millis(700)));
+    let preview = render(&shell, "cinema-hover-no-description");
+    assert!(!preview.0.contains_key("tile-preview-fade"));
+}
+
+#[test]
 #[ignore = "render cinema date fields and picker"]
 fn render_cinema_dates() {
     use crate::storage::cinema::ProjectStyle;

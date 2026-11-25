@@ -22,6 +22,7 @@ pub const SECTION_SIZE: f32 = 20.;
 pub const BODY_SIZE: f32 = 16.;
 pub const SMALL_SIZE: f32 = 13.;
 pub const CARD_SECONDS: f32 = 0.3;
+pub const CARD_PREVIEW_HEIGHT: f32 = 68.;
 pub fn theme() -> Theme {
     palette(false)
 }

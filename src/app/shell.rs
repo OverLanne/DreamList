@@ -685,7 +685,7 @@ impl Shell {
     }
     fn animating(&self) -> bool {
         self.gallery_motion.active()
-            || self.cinema.format_motion.active()
+            || self.cinema.animating()
             || self.card_expansion.active()
             || self.media_collapse.active()
             || self.card_timestamp_motion.active()
@@ -1889,7 +1889,7 @@ impl Shell {
                     self.nav.request(Intent::Page(Page::Cinema));
                 }
                 let task = self.cinema_update(action);
-                if !was_animating && self.cinema.format_motion.active() {
+                if !was_animating && self.cinema.animating() {
                     self.last = None;
                 }
                 return task;
@@ -3895,7 +3895,7 @@ impl Shell {
                 self.last = Some(now);
                 self.density.tick(dt);
                 self.gallery_motion.tick(dt);
-                self.cinema.format_motion.tick(dt);
+                self.cinema.tick(dt);
                 self.card_timestamp_motion.tick(dt);
                 self.card_expansion.tick(dt);
                 self.media_collapse.tick(dt);
@@ -3958,6 +3958,7 @@ impl Shell {
             self.tile_delete.clear();
             self.letter_motion.clear();
             self.motion.clear();
+            self.cinema.clear_tile_hover();
             self.hover = None;
         }
         if old_page != self.nav.page && self.nav.page == Page::List {
@@ -7857,6 +7858,63 @@ impl Shell {
                 }
             })
     }
+    fn tile_preview_fade(
+        height: f32,
+        opacity: f32,
+        dark: bool,
+        frame_width: f32,
+    ) -> Element<'static, Message> {
+        let fade = container(iced::widget::Space::new())
+            .id("tile-preview-fade")
+            .width(Fill)
+            .height(height + 24.)
+            .style(move |theme| {
+                let base = if dark {
+                    iced::Color::BLACK
+                } else {
+                    tokens::surface(theme)
+                };
+                container::Style {
+                    background: Some(iced::Background::Gradient(
+                        iced::gradient::Linear::new(0.)
+                            .add_stop(0., iced::Color { a: opacity, ..base })
+                            .add_stop(1., iced::Color { a: 0., ..base })
+                            .into(),
+                    )),
+                    border: iced::Border::default().rounded(iced::border::Radius {
+                        bottom_left: tokens::RADIUS - frame_width,
+                        bottom_right: tokens::RADIUS - frame_width,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+            });
+        container(fade)
+            .width(Fill)
+            .align_bottom(Fill)
+            .padding(iced::Padding {
+                top: 0.,
+                right: frame_width,
+                bottom: frame_width,
+                left: frame_width,
+            })
+            .into()
+    }
+
+    fn tile_accent(opacity: f32, frame_width: f32) -> Element<'static, Message> {
+        container(iced::widget::Space::new())
+            .width(Fill)
+            .height(Fill)
+            .style(move |theme: &iced::Theme| container::Style {
+                border: iced::Border::default()
+                    .color(theme.palette().primary.scale_alpha(opacity))
+                    .width(frame_width)
+                    .rounded(tokens::RADIUS),
+                ..Default::default()
+            })
+            .into()
+    }
+
     fn tile<'a>(
         &self,
         card: &'a SavedCard,
@@ -8004,7 +8062,7 @@ impl Shell {
         if outer > 0. {
             let preview = card.description.plain_preview(144);
             if !preview.trim().is_empty() {
-                preview_height = 68. * outer;
+                preview_height = tokens::CARD_PREVIEW_HEIGHT * outer;
                 let preview_text = text(preview).size(13);
                 tile_content = tile_content.push(
                     container(if has_cover {
@@ -8054,38 +8112,11 @@ impl Shell {
         layers = layers.push(foreground);
         let frame_width = if focused { 2. } else { 1. };
         if preview_height > 0. {
-            let fade = container(iced::widget::Space::new())
-                .id("tile-preview-fade")
-                .width(Fill)
-                .height(preview_height + 24.)
-                .style(move |theme| {
-                    let base = if has_cover || !light {
-                        iced::Color::BLACK
-                    } else {
-                        tokens::surface(theme)
-                    };
-                    container::Style {
-                        background: Some(iced::Background::Gradient(
-                            iced::gradient::Linear::new(0.)
-                                .add_stop(0., iced::Color { a: outer, ..base })
-                                .add_stop(1., iced::Color { a: 0., ..base })
-                                .into(),
-                        )),
-                        border: iced::Border::default().rounded(iced::border::Radius {
-                            bottom_left: tokens::RADIUS - frame_width,
-                            bottom_right: tokens::RADIUS - frame_width,
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    }
-                });
-            layers = layers.push(container(fade).width(Fill).align_bottom(Fill).padding(
-                iced::Padding {
-                    top: 0.,
-                    right: frame_width,
-                    bottom: frame_width,
-                    left: frame_width,
-                },
+            layers = layers.push(Self::tile_preview_fade(
+                preview_height,
+                outer,
+                has_cover || !light,
+                frame_width,
             ));
         }
         layers = layers.push(
@@ -8095,22 +8126,10 @@ impl Shell {
                 .style(tokens::card_frame),
         );
         if focused || outer > 0. {
-            layers = layers.push(
-                container(iced::widget::Space::new())
-                    .width(Fill)
-                    .height(Fill)
-                    .style(move |theme: &iced::Theme| container::Style {
-                        border: iced::Border::default()
-                            .color(theme.palette().primary.scale_alpha(if focused {
-                                1.
-                            } else {
-                                outer * 0.65
-                            }))
-                            .width(frame_width)
-                            .rounded(tokens::RADIUS),
-                        ..Default::default()
-                    }),
-            );
+            layers = layers.push(Self::tile_accent(
+                if focused { 1. } else { outer * 0.65 },
+                frame_width,
+            ));
         }
         if has_cover {
             use iced::widget::svg;
