@@ -685,6 +685,7 @@ impl Shell {
     }
     fn animating(&self) -> bool {
         self.gallery_motion.active()
+            || self.cinema.format_motion.active()
             || self.card_expansion.active()
             || self.media_collapse.active()
             || self.card_timestamp_motion.active()
@@ -1887,7 +1888,11 @@ impl Shell {
                 {
                     self.nav.request(Intent::Page(Page::Cinema));
                 }
-                return self.cinema_update(action);
+                let task = self.cinema_update(action);
+                if !was_animating && self.cinema.format_motion.active() {
+                    self.last = None;
+                }
+                return task;
             }
             Message::ToggleMediaSection => {
                 if self.editing && !self.nav.saving && self.nav.dialog.is_none() {
@@ -3890,6 +3895,7 @@ impl Shell {
                 self.last = Some(now);
                 self.density.tick(dt);
                 self.gallery_motion.tick(dt);
+                self.cinema.format_motion.tick(dt);
                 self.card_timestamp_motion.tick(dt);
                 self.card_expansion.tick(dt);
                 self.media_collapse.tick(dt);

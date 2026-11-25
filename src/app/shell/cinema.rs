@@ -97,6 +97,7 @@ pub(super) struct State {
     suggestion_seed: u128,
     #[cfg(test)]
     pub(super) header_save_preview: bool,
+    pub(super) format_motion: Transition,
     current: Option<Uuid>,
     trail: Vec<Uuid>,
     draft: Option<Title>,
@@ -225,6 +226,8 @@ impl State {
     }
     fn edit(&mut self, t: Title) {
         self.current = Some(t.id);
+        self.format_motion
+            .target(if t.film { 0. } else { 1. }, 0., true);
         self.film_watched = t.status == WATCHED;
         self.seen = if t.film { 0 } else { t.seen }.to_string();
         self.total = t
@@ -245,6 +248,7 @@ impl State {
     fn close(&mut self) {
         self.current = None;
         self.draft = None;
+        self.format_motion = Transition::default();
         self.calendar = None;
         self.trail.clear();
         self.links = false;
@@ -574,6 +578,7 @@ impl Shell {
                             c.close()
                         }
                         c.draft = None;
+                        c.format_motion = Transition::default();
                         c.calendar = None;
                         c.cover_source = None;
                         c.links = false;
@@ -747,6 +752,11 @@ impl Shell {
                     && t.film != f
                 {
                     t.film = f;
+                    c.format_motion.target(
+                        if f { 0. } else { 1. },
+                        0.26,
+                        self.reduce || self.system_reduce,
+                    );
                     if !custom_category(&t.category) {
                         set_default_category(t, &c.data.catalog.categories);
                     }
@@ -1532,7 +1542,13 @@ impl Shell {
         };
         let height = (self.size.height - 96.).min(if editing { 700. } else { 518. });
         let cover_top = 78.;
-        let cover_height = (if editing && t.film { 330f32 } else { 396. }).min(height - 84.);
+        let series_reveal = c.format_motion.value();
+        let cover_height = (if editing {
+            330. + 66. * series_reveal
+        } else {
+            396.
+        })
+        .min(height - 84.);
         let parts = c.data.visible_parts(t.id);
         let mut head = row![].spacing(10).align_y(iced::Alignment::Center);
         if !editing && !c.trail.is_empty() {
@@ -1668,7 +1684,7 @@ impl Shell {
                 }
                 fields = fields.push(chooser);
             }
-            if t.film {
+            let mut dates = if t.film {
                 let watched = row![
                     btn(
                         "Просмотрено",
@@ -1681,30 +1697,24 @@ impl Shell {
                 ]
                 .spacing(8)
                 .align_y(iced::Alignment::Center);
-                fields = fields.push(
+                column![
                     row![
                         date_field(ReleaseDate::Premiere),
                         container(watched).center_y(35),
                     ]
                     .spacing(16)
                     .align_y(iced::Alignment::End),
-                );
+                ]
             } else {
-                fields = fields
-                    .push(
-                        row![
-                            date_field(ReleaseDate::Premiere),
-                            date_field(ReleaseDate::End)
-                        ]
-                        .spacing(8),
-                    )
-                    .push(
-                        row![
-                            field("Просмотрено серий", &c.seen, Field::Seen),
-                            field("Всего серий", &c.total, Field::Episodes)
-                        ]
-                        .spacing(8),
-                    );
+                column![
+                    row![
+                        date_field(ReleaseDate::Premiere),
+                        date_field(ReleaseDate::End)
+                    ]
+                    .spacing(8),
+                ]
+            };
+            if !t.film || series_reveal > 0. {
                 let release = pick_list(
                     ["Автоматически", "Продолжается", "Завершён", "Прекращён"],
                     Some(t.release.as_str()),
@@ -1719,7 +1729,14 @@ impl Shell {
                     Action::Announced(!t.announced),
                     t.announced,
                 );
-                fields = fields.push(iced::widget::rule::horizontal(1)).push(
+                let series_fields = column![
+                    Space::new(),
+                    row![
+                        field("Просмотрено серий", &c.seen, Field::Seen),
+                        field("Всего серий", &c.total, Field::Episodes)
+                    ]
+                    .spacing(8),
+                    iced::widget::rule::horizontal(1),
                     row![
                         column![text("Состояние выпуска").size(12), release].spacing(3),
                         Space::new().width(Fill),
@@ -1727,8 +1744,25 @@ impl Shell {
                     ]
                     .spacing(8)
                     .align_y(iced::Alignment::End),
+                ]
+                .spacing(10);
+                // Keep the fields at their natural size while their viewport opens.
+                let reveal_height = if c.format_motion.active() {
+                    136. * series_reveal
+                } else {
+                    f32::INFINITY
+                };
+                let hidden = iced::widget::scrollable::Scrollbar::hidden();
+                dates = dates.push(
+                    container(
+                        scrollable(series_fields)
+                            .direction(iced::widget::scrollable::Direction::Vertical(hidden))
+                            .height(iced::Length::Shrink),
+                    )
+                    .max_height(reveal_height),
                 );
             }
+            fields = fields.push(dates);
         } else {
             let mut badges = row![category_badge(t.format_label(), self.light_theme)];
             if custom_category(&t.category) {
@@ -2004,6 +2038,31 @@ pub(super) fn tile_label<'a>(title: &'a str, width: f32) -> Element<'a, Message>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format_transition_reverses_and_respects_reduced_motion() {
+        let mut shell = Shell::with_demo(true);
+        let _ = shell.update(msg(Action::New));
+        let _ = shell.update(msg(Action::Film(false)));
+        assert!(shell.animating());
+        assert_eq!(shell.cinema.format_motion.value(), 0.);
+
+        let start = std::time::Instant::now();
+        let _ = shell.update(Message::Tick(start));
+        let _ = shell.update(Message::Tick(start + std::time::Duration::from_millis(90)));
+        let height = shell.cinema.format_motion.value();
+        assert!(height > 0. && height < 1.);
+        let _ = shell.update(msg(Action::Film(true)));
+        assert_eq!(shell.cinema.format_motion.value(), height);
+        let _ = shell.update(Message::Tick(start + std::time::Duration::from_millis(400)));
+        assert_eq!(shell.cinema.format_motion.value(), 0.);
+        assert!(!shell.cinema.format_motion.active());
+
+        shell.system_reduce = true;
+        let _ = shell.update(msg(Action::Film(false)));
+        assert_eq!(shell.cinema.format_motion.value(), 1.);
+        assert!(!shell.cinema.format_motion.active());
+    }
 
     #[test]
     fn new_title_dates_default_to_today_and_save_in_iso_format() {

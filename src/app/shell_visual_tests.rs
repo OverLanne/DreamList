@@ -580,6 +580,11 @@ fn render_cinema_dates() {
     render(&shell, "cinema-new-film");
     let _ = shell.update(Message::Cinema(Action::Film(false)));
     let _ = shell.update(Message::Cinema(Action::Style(ProjectStyle::Animation)));
+    let start = std::time::Instant::now();
+    let _ = shell.update(Message::Tick(start));
+    let _ = shell.update(Message::Tick(start + std::time::Duration::from_millis(75)));
+    render(&shell, "cinema-format-transition");
+    let _ = shell.update(Message::Tick(start + std::time::Duration::from_millis(300)));
     render(&shell, "cinema-new-series");
     let _ = shell.update(Message::Cinema(Action::Calendar(ReleaseDate::End)));
     render(&shell, "cinema-date-picker");
