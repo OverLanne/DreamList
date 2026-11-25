@@ -13,7 +13,9 @@ pub struct Snapshot {
 pub fn run(library: &mut Library, action: Option<(CardId, Action)>) -> Result<Snapshot, String> {
     let mut warnings = vec![];
     if let Some((id, action)) = action {
-        let outcome = library.move_card(id, action).map_err(|e| e.to_string())?;
+        let outcome = library
+            .move_card(id, action)
+            .map_err(|e| crate::storage::errors::describe(&*e))?;
         if outcome.cleanup_pending {
             warnings.push(
                 "Операция завершена, очистка журнала требует повторного открытия библиотеки".into(),

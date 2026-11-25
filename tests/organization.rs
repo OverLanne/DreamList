@@ -171,6 +171,10 @@ fn explicit_catalog_commands_normalize_reject_duplicates_and_keep_identity() {
     let tab = snapshot.catalog.tabs[1].id;
     let snapshot = apply(&mut library, Command::Earlier(tab)).unwrap();
     assert_eq!(snapshot.catalog.tabs[0].id, tab);
+    let snapshot = apply(&mut library, Command::Later(tab)).unwrap();
+    assert_eq!(snapshot.catalog.tabs[1].id, tab);
+    let snapshot = apply(&mut library, Command::Later(tab)).unwrap();
+    assert_eq!(snapshot.catalog.tabs[1].id, tab);
     drop(library);
     let library = Library::open(root.path()).unwrap();
     assert_eq!(library.catalog(), &snapshot.catalog);

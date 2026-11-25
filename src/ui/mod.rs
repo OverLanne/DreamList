@@ -10,3 +10,4 @@ pub mod theme;
 pub mod virtual_rows;
 
 pub mod accessible;
+pub mod poster;

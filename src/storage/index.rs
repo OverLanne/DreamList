@@ -68,7 +68,7 @@ impl Library {
         let mut cards = vec![];
         for prefix in ["", ".dreamlist/trash/"] {
             let folder = if prefix.is_empty() {
-                self.root().to_owned()
+                super::layout::notes(self.root())?
             } else {
                 checked_path(self.root(), ".dreamlist/trash")?
             };

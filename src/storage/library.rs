@@ -9,6 +9,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Debug, Clone)]
+pub struct MigrationRequired {
+    pub path: PathBuf,
+    pub id: LibraryId,
+}
+impl std::fmt::Display for MigrationRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Требуется подтверждение переноса: {}",
+            self.path.display()
+        )
+    }
+}
+impl std::error::Error for MigrationRequired {}
+
 pub struct Library {
     root: PathBuf,
     // Ownership keeps the OS lock alive; a stale pathname alone never locks it.
@@ -75,14 +91,26 @@ impl Library {
         }
         Ok(library)
     }
+    pub fn create_for_ui(path: &Path) -> Result<Self> {
+        let mut library = Self::create(path)?;
+        super::layout::migrate(&library.root, &mut library.manifest)?;
+        Ok(library)
+    }
     pub fn open(path: &Path) -> Result<Self> {
-        Self::open_impl(path, false)
+        Self::open_impl(path, false, None)
     }
     /// UI publishes a partial first page, then performs the full scan on its worker.
     pub fn open_for_ui(path: &Path) -> Result<Self> {
-        Self::open_impl(path, true)
+        Self::open_impl(path, true, None)
     }
-    fn open_impl(path: &Path, reuse_index: bool) -> Result<Self> {
+    pub fn open_with_migration_consent(path: &Path, approved: Option<LibraryId>) -> Result<Self> {
+        Self::open_impl(path, true, Some(approved))
+    }
+    fn open_impl(
+        path: &Path,
+        reuse_index: bool,
+        consent: Option<Option<LibraryId>>,
+    ) -> Result<Self> {
         let root = fs::canonicalize(path)?;
         // Refuse arbitrary directories before creating any service files.
         if !checked_path(&root, ".dreamlist")?.is_dir() {
@@ -95,10 +123,25 @@ impl Library {
         }
         let lock = Self::lock(&root)?;
         transaction::recover(&root, |_| {})?;
-        let manifest: LibraryManifest =
+        let mut manifest: LibraryManifest =
             serde_json::from_slice(&fs::read(checked_path(&root, "library.json")?)?)?;
         manifest.validate()?;
+        if let Some(approved) = consent {
+            if approved.is_some_and(|id| id != manifest.id) {
+                return Err("Выбранная библиотека изменилась. Откройте её снова.".into());
+            }
+            if manifest.version == 1 && approved.is_none() && !super::layout::pending(&root)? {
+                return Err(MigrationRequired {
+                    path: root,
+                    id: manifest.id,
+                }
+                .into());
+            }
+        }
         super::trash::recover(&root, manifest.id)?;
+        if reuse_index || manifest.version == 2 || super::layout::pending(&root)? {
+            super::layout::migrate(&root, &mut manifest)?;
+        }
         let catalog: Catalog =
             serde_json::from_slice(&fs::read(checked_path(&root, ".dreamlist/catalog.json")?)?)?;
         catalog.validate()?;
@@ -204,10 +247,7 @@ impl Library {
         catalog.validate()?;
         self.manifest = manifest;
         self.catalog = catalog;
-        let mut report = self.rebuild_index()?;
-        report
-            .diagnostics
-            .extend(super::import_cleanup::run(self.root(), self.manifest.id));
+        let report = self.rebuild_index()?;
         self.diagnostics = report.diagnostics.clone();
         self.index_error = None;
         Ok(report)

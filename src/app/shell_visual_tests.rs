@@ -19,6 +19,9 @@ impl iced::advanced::widget::Operation for Bounds {
             self.0.insert("filter-tag-results", bounds);
             self.0.insert("filter-tag-results-content", content_bounds);
         }
+        if id == Some(&iced::advanced::widget::Id::new("edit-media-ribbon")) {
+            self.0.insert("edit-media-ribbon", bounds);
+        }
         if id == Some(&iced::advanced::widget::Id::new("catalog-entries")) {
             self.0.insert("catalog-entries", bounds);
             self.0.insert("catalog-entries-content", content_bounds);
@@ -32,12 +35,19 @@ impl iced::advanced::widget::Operation for Bounds {
             "media-view",
             "note-document",
             "card-gallery",
+            "gallery-hitbox",
+            "gallery-next",
+            "gallery-previous",
             "card-panel",
             "card-sections",
+            "card-edit-links",
             "card-timestamp",
             "tile-preview-fade",
             "filter-options",
             "filter-tags",
+            "catalog-editor",
+            "link-existing",
+            "link-available",
         ] {
             if id == Some(&iced::advanced::widget::Id::new(key)) {
                 self.0.insert(key, bounds);
@@ -140,6 +150,10 @@ fn render(shell: &Shell, name: &str) -> Bounds {
         &[bounds],
         theme.palette().background,
     );
+    // The software compositor writes BGRA while the PNG encoder expects RGBA.
+    for pixel in pixmap.data_mut().chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/p12-visual");
     std::fs::create_dir_all(&folder).unwrap();
     pixmap
@@ -168,6 +182,12 @@ fn render(shell: &Shell, name: &str) -> Bounds {
             (panel.center_x() - sections.center_x()).abs() <= 1.,
             "{name}"
         );
+    }
+    if let (Some(panel), Some(links)) = (
+        measured.0.get("card-panel"),
+        measured.0.get("card-edit-links"),
+    ) {
+        assert!((panel.center_x() - links.center_x()).abs() <= 1., "{name}");
     }
     if let (Some(description), Some(timestamp)) = (
         measured.0.get("description-frame"),
@@ -379,11 +399,48 @@ fn render_visual_fixtures() {
     }
     shell.media.cover = Some(shell.media.items[0].id);
     render(&shell, "card-edit-20-media");
+    let selected = shell.media.items[1].id;
+    assert!(
+        shell
+            .accessible
+            .borrow()
+            .values()
+            .all(|entry| entry.control.label != "Просмотреть вложение")
+    );
+    let _ = shell.update(Message::MediaSelect(selected));
+    render(&shell, "card-edit-selected-media");
+    assert!(shell.accessible.borrow().values().any(|entry| {
+        entry.control.label == "Просмотреть вложение"
+            && matches!(entry.action, Message::MediaOpen(id) if id == selected)
+    }));
+    let expanded = render(&shell, "media-expanded");
+    shell.reduce = false;
+    shell.system_reduce = false;
+    let _ = shell.update(Message::ToggleMediaSection);
+    assert!(shell.media_collapse.active());
+    assert_eq!(shell.selected_media, None);
+    assert_eq!(shell.focus, Some(Focus::ToggleMediaSection));
+    shell.media_collapse.tick(0.08);
+    let mid = render(&shell, "media-collapsing");
+    assert!(mid.0["edit-media-ribbon"].height > 0.);
+    assert!(mid.0["edit-media-ribbon"].height < expanded.0["edit-media-ribbon"].height);
+    shell.media_collapse.tick(0.3);
+    let collapsed = render(&shell, "media-collapsed");
+    assert!(!collapsed.0.contains_key("edit-media-ribbon"));
+    assert!(collapsed.0["description"].height > expanded.0["description"].height);
+    let _ = shell.update(Message::ToggleMediaSection);
+    shell.media_collapse.tick(0.3);
+    assert_eq!(shell.selected_media, None);
+
     shell.details_open = true;
     render(&shell, "card-edit-details");
     shell.details_open = false;
     shell.nav.dialog = Some(Dialog::LinkPicker);
-    render(&shell, "link-picker");
+    let layout = render(&shell, "link-picker");
+    let existing = layout.0["link-existing"];
+    let available = layout.0["link-available"];
+    assert!(existing.x + existing.width <= available.x);
+    assert_eq!(existing.y, available.y);
     shell.nav.dialog = None;
     resize(&mut shell, 1280., 850.);
     render(&shell, "card-edit");
@@ -402,13 +459,22 @@ fn render_visual_fixtures() {
     shell.note_editor = None;
     let resting = render(&shell, "card-gallery-back");
     let back = resting.0["card-gallery"];
+    assert!(resting.0.contains_key("gallery-next"));
+    assert!(!resting.0.contains_key("gallery-previous"));
     assert!((resting.0["card-panel"].y - back.y - 58.).abs() < 0.1);
     shell.gallery_motion.target(0.5, 0., true);
-    let swap = render(&shell, "card-gallery-swap").0["card-gallery"];
+    let swap_layout = render(&shell, "card-gallery-swap");
+    let swap = swap_layout.0["card-gallery"];
+    assert_eq!(swap_layout.0["gallery-hitbox"], resting.0["gallery-hitbox"]);
     shell.gallery_motion.target(1., 0., true);
     let front = render(&shell, "card-gallery-front").0["card-gallery"];
     assert!((back.y - swap.y - 24.).abs() < 0.1);
     assert_eq!(front, back);
+    shell.gallery_scroll_x = f32::MAX;
+    let end = render(&shell, "card-gallery-end");
+    assert!(end.0.contains_key("gallery-previous"));
+    assert!(!end.0.contains_key("gallery-next"));
+    shell.gallery_scroll_x = 0.;
     shell.gallery_motion.target(0., 0., true);
     resize(&mut shell, 900., 640.);
     shell.viewer_media = Some(shell.media.items[1].id);
@@ -438,7 +504,16 @@ fn render_visual_fixtures() {
     shell.nav.dialog = Some(Dialog::Catalog);
     shell.catalog_tags = true;
     shell.focus = Some(Focus::CatalogName);
-    render(&shell, "tag-manager");
+    let manager = render(&shell, "tag-manager");
+    assert!(manager.0["catalog-editor"].center_y() < manager.0["catalog-entries"].y);
+    shell.catalog_tags = false;
+    shell.catalog_selection = Some(CatalogEntry::Tab(shell.tabs[0].id));
+    shell.catalog_name.clone_from(&shell.tabs[0].name);
+    let collections = render(&shell, "collection-manager");
+    assert!(collections.0["catalog-editor"].center_y() < collections.0["catalog-entries"].y);
+    shell.catalog_tags = true;
+    shell.catalog_selection = None;
+    shell.catalog_name.clear();
     let original_tag_count = shell.tags.len();
     shell.tags.extend((0..35).map(|index| {
         let name = format!("Тестовая запись {index:02}");
@@ -475,4 +550,51 @@ fn render_visual_fixtures() {
     render(&empty, "empty-home");
     empty.nav.page = Page::List;
     render(&empty, "empty-list");
+}
+
+#[test]
+#[ignore = "render cinema layouts explicitly"]
+fn render_cinema_fixtures() {
+    use cinema::Action;
+    let mut shell = Shell::with_demo(true);
+    resize(&mut shell, 1280., 850.);
+    let _ = shell.update(Message::Navigate(Intent::Page(Page::Cinema)));
+    render(&shell, "cinema-list");
+    let _ = shell.update(Message::Cinema(Action::Open(uuid::Uuid::from_u128(100))));
+    render(&shell, "cinema-view");
+    let _ = shell.update(Message::Cinema(Action::Edit));
+    render(&shell, "cinema-edit");
+}
+
+#[test]
+#[ignore = "render the migration confirmation"]
+fn render_migration_confirmation() {
+    let mut shell = Shell::with_demo(false);
+    resize(&mut shell, 1280., 850.);
+    shell.migration = Some(crate::storage::library::MigrationRequired {
+        path: "/Users/demo/Documents/Библиотека DreamList".into(),
+        id: crate::domain::ids::LibraryId::new(),
+    });
+    render(&shell, "migration-confirmation");
+}
+
+#[test]
+#[ignore = "render cinema editor alternatives"]
+fn render_cinema_editor_options() {
+    use cinema::Action;
+    let mut shell = Shell::with_demo(true);
+    resize(&mut shell, 1280., 850.);
+    shell.nav.page = Page::Cinema;
+    let _ = shell.update(Message::Cinema(Action::Open(uuid::Uuid::from_u128(100))));
+    render(&shell, "cinema-view-aligned");
+    let _ = shell.update(Message::Cinema(Action::Edit));
+    render(&shell, "cinema-edit-footer");
+    shell.cinema.header_save_preview = true;
+    render(&shell, "cinema-edit-header");
+    let _ = shell.update(Message::Cinema(Action::Field(
+        cinema::Field::Name,
+        "Изменённый тайтл".into(),
+    )));
+    let _ = shell.update(Message::Cinema(Action::Close));
+    render(&shell, "cinema-unsaved");
 }

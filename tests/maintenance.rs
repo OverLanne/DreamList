@@ -86,3 +86,28 @@ fn abandoned_import_cleanup_requires_ownership_and_preserves_unknown_files() {
         );
     }
 }
+
+#[test]
+fn background_rescan_never_removes_an_active_import() {
+    use dreamlist::app::import_staging::ImportJob;
+    let root = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let photo = source.path().join("photo.bin");
+    fs::write(&photo, b"pending original").unwrap();
+    let mut library = Library::create(root.path()).unwrap();
+    let mut job = ImportJob::new(root.path(), 0, 1).unwrap();
+    let staged = job
+        .copy_source(
+            &photo,
+            &std::sync::atomic::AtomicBool::new(false),
+            |_, _| {},
+        )
+        .unwrap()
+        .path
+        .clone();
+    library.retry_access().unwrap();
+    assert_eq!(fs::read(&staged).unwrap(), b"pending original");
+    drop(job);
+    assert!(!staged.exists());
+    assert!(photo.exists());
+}

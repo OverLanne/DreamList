@@ -110,7 +110,7 @@ impl Library {
         let mut expected = HashMap::from([(".dreamlist/catalog.json".into(), Some(hash(&bytes)))]);
         for prefix in ["", ".dreamlist/trash/"] {
             let folder = if prefix.is_empty() {
-                self.root().to_owned()
+                super::layout::notes(self.root())?
             } else {
                 checked_path(self.root(), ".dreamlist/trash")?
             };
@@ -174,7 +174,7 @@ impl Library {
         let mut count = 0;
         for prefix in ["", ".dreamlist/trash/"] {
             let folder = if prefix.is_empty() {
-                self.root().to_owned()
+                super::layout::notes(self.root())?
             } else {
                 checked_path(self.root(), ".dreamlist/trash")?
             };

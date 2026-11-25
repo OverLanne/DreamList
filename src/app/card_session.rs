@@ -31,7 +31,11 @@ pub struct SaveNotice {
 impl CardSession {
     pub fn open(library: &Library, id: CardId) -> Result<Self, String> {
         Ok(Self {
-            mode: Mode::View(library.read_card(id).map_err(|e| e.to_string())?),
+            mode: Mode::View(
+                library
+                    .read_card(id)
+                    .map_err(|e| crate::storage::errors::describe(&*e))?,
+            ),
         })
     }
     pub fn new(dream_at: DateTime<FixedOffset>, tab: Option<TabId>) -> Self {
@@ -180,6 +184,15 @@ impl CardSession {
         library: &mut Library,
         media: &HashMap<MediaId, crate::storage::card::MediaPayload>,
     ) -> Result<SaveNotice, String> {
+        self.save_payloads_with_incoming(library, media, &Default::default())
+            .map(|(notice, _)| notice)
+    }
+    pub(crate) fn save_payloads_with_incoming(
+        &mut self,
+        library: &mut Library,
+        media: &HashMap<MediaId, crate::storage::card::MediaPayload>,
+        incoming: &std::collections::BTreeMap<crate::domain::ids::CardId, bool>,
+    ) -> Result<(SaveNotice, Vec<crate::domain::model::CardManifest>), String> {
         let Mode::Edit { base, session } = &self.mode else {
             return Err("Нет изменений для сохранения".into());
         };
@@ -208,16 +221,111 @@ impl CardSession {
         let mut seen = std::collections::HashSet::new();
         draft.tags.retain(|id| seen.insert(*id));
         let outcome = match base {
-            Some(base) => library.save_edit_payloads(base, &draft, &new_tags, media),
-            None => library.save_new_payloads(&draft, &new_tags, media),
+            Some(base) => {
+                library.save_edit_payloads_with_incoming(base, &draft, &new_tags, media, incoming)
+            }
+            None => library.save_new_payloads_with_incoming(&draft, &new_tags, media, incoming),
         }
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| crate::storage::errors::describe(&*e))?;
         let notice = SaveNotice {
             cleanup_pending: outcome.cleanup_pending,
             index_error: outcome.index_error,
             media_warning: None,
         };
         self.mode = Mode::View(outcome.snapshot);
-        Ok(notice)
+        Ok((notice, outcome.updated_links))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::ids::CardId;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn incoming_links_commit_with_new_and_existing_cards() {
+        let root = tempfile::tempdir().unwrap();
+        let mut library = Library::create(root.path()).unwrap();
+        let date = chrono::DateTime::parse_from_rfc3339("2026-11-17T23:30:00+03:00").unwrap();
+        let mut source = CardSession::new(date, None);
+        source.draft_mut().unwrap().title = Some("Источник".into());
+        source.save_payloads(&mut library, &HashMap::new()).unwrap();
+        let source_id = source.saved().unwrap().manifest.id;
+
+        let mut target = CardSession::new(date, None);
+        target.draft_mut().unwrap().title = Some("Цель".into());
+        let target_id = target.draft().unwrap().id;
+        let incoming = BTreeMap::from([(source_id, true)]);
+        let (_, changed) = target
+            .save_payloads_with_incoming(&mut library, &HashMap::new(), &incoming)
+            .unwrap();
+        assert_eq!(changed[0].outgoing, [target_id]);
+        assert_eq!(
+            library
+                .read_card(source_id)
+                .unwrap()
+                .card()
+                .manifest
+                .outgoing,
+            [target_id]
+        );
+
+        target.begin_edit();
+        target.draft_mut().unwrap().title = Some("Отредактированная цель".into());
+        let invalid = BTreeMap::from([(source_id, false), (CardId::new(), true)]);
+        assert!(
+            target
+                .save_payloads_with_incoming(&mut library, &HashMap::new(), &invalid)
+                .is_err()
+        );
+        assert_eq!(
+            library
+                .read_card(source_id)
+                .unwrap()
+                .card()
+                .manifest
+                .outgoing,
+            [target_id]
+        );
+        assert_eq!(
+            library
+                .read_card(target_id)
+                .unwrap()
+                .card()
+                .manifest
+                .title
+                .as_deref(),
+            Some("Цель")
+        );
+
+        target
+            .save_payloads_with_incoming(
+                &mut library,
+                &HashMap::new(),
+                &BTreeMap::from([(source_id, false)]),
+            )
+            .unwrap();
+        drop(library);
+        let library = Library::open(root.path()).unwrap();
+        assert!(
+            library
+                .read_card(source_id)
+                .unwrap()
+                .card()
+                .manifest
+                .outgoing
+                .is_empty()
+        );
+        assert_eq!(
+            library
+                .read_card(target_id)
+                .unwrap()
+                .card()
+                .manifest
+                .title
+                .as_deref(),
+            Some("Отредактированная цель")
+        );
     }
 }

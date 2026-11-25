@@ -18,4 +18,9 @@ pub mod trash;
 
 pub(crate) mod import_cleanup;
 
+pub mod errors;
+
 pub mod notes;
+
+pub mod cinema;
+mod layout;

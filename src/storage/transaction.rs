@@ -113,6 +113,27 @@ fn invalid(message: &str) -> Box<dyn std::error::Error + Send + Sync> {
 }
 /// Reject symlinks in every existing component, not merely at the leaf.
 pub fn checked_path(root: &Path, relative: &str) -> Result<PathBuf> {
+    if relative
+        .split('/')
+        .next()
+        .is_some_and(|part| Uuid::parse_str(part).is_ok())
+        && super::layout::active(root)?
+    {
+        return physical_path(root, &format!("notes/{relative}"));
+    }
+    if (relative == ".dreamlist/trash" || relative.starts_with(".dreamlist/trash/"))
+        && !relative.starts_with(".dreamlist/trash/titles/")
+        && relative != ".dreamlist/trash/titles"
+        && super::layout::active(root)?
+    {
+        return physical_path(
+            root,
+            &relative.replacen(".dreamlist/trash", ".dreamlist/trash/notes", 1),
+        );
+    }
+    physical_path(root, relative)
+}
+pub(super) fn physical_path(root: &Path, relative: &str) -> Result<PathBuf> {
     let meta = fs::symlink_metadata(root)?;
     if !meta.is_dir() || meta.file_type().is_symlink() {
         return Err(invalid("Корень библиотеки недоступен или заменён ссылкой"));
@@ -191,9 +212,28 @@ fn replace(
 }
 
 fn validate_destination(path: &str) -> Result<()> {
+    if let Some(relative) = path
+        .strip_prefix("titles/")
+        .or_else(|| path.strip_prefix(".dreamlist/trash/titles/"))
+        && let Some((id, file)) = relative.split_once('/')
+        && Uuid::parse_str(id).is_ok_and(|value| value.to_string() == id)
+        && (matches!(file, "title.json" | "cover.png")
+            || file
+                .strip_prefix("cover-")
+                .and_then(|name| name.strip_suffix(".png"))
+                .is_some_and(|hash| {
+                    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                }))
+    {
+        return Ok(());
+    }
     if [
         "library.json",
         ".dreamlist/catalog.json",
+        ".dreamlist/titles-catalog.json",
+        ".dreamlist/title-move.json",
+        ".dreamlist/layout-migration.json",
+        ".dreamlist/layout-v2",
         ".dreamlist/move.json",
         ".dreamlist/reservations.json",
     ]
@@ -399,8 +439,8 @@ fn commit_inner(
         if target.exists() {
             return Err(invalid("Папка карточки создана извне"));
         }
-        fs::rename(folder.join("card"), target)?;
-        sync_dir(root)?;
+        fs::rename(folder.join("card"), &target)?;
+        sync_dir(target.parent().ok_or("Нет родительской папки")?)?;
         sync_dir(&folder)?;
         hook("card.published");
     }
@@ -628,7 +668,7 @@ pub fn recover(root: &Path, mut hook: impl FnMut(&str)) -> Result<usize> {
                     }
                 }
                 fs::remove_dir(&target)?;
-                sync_dir(root)?;
+                sync_dir(target.parent().ok_or("Нет родительской папки")?)?;
             }
         }
         retire(&staging, &folder, id, &mut hook)?;

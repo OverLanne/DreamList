@@ -87,6 +87,7 @@ fn first_page_is_explicitly_partial_and_full_scan_reconciles_external_add_remove
     assert_eq!(
         fs::read_to_string(
             root.path()
+                .join("notes")
                 .join(ids[99].to_string())
                 .join("description.txt")
         )

@@ -26,6 +26,18 @@ define_class!(
     #[ivars = ObserverState]
     struct DreamListTextObserver;
     impl DreamListTextObserver {
+        #[unsafe(method(clipBoundsChanged:))]
+        fn clip_bounds_changed(&self, notification: &AnyObject) {
+            // SAFETY: this notification is registered for the editor's own NSClipView.
+            unsafe {
+                let clip: *mut AnyObject = msg_send![notification, object];
+                let document: *mut AnyObject = msg_send![clip, documentView];
+                if !document.is_null() {
+                    let visible: NSRect = msg_send![clip, documentVisibleRect];
+                    let _: () = msg_send![document, setNeedsDisplayInRect: visible];
+                }
+            }
+        }
         #[unsafe(method(textDidChange:))]
         fn text_changed(&self, notification: &AnyObject) {
             // TextKit normally invalidates glyph rectangles only; markers occupy the gutter.
@@ -189,9 +201,17 @@ impl RichTextView {
             let _: () = msg_send![&*editor, setBackgroundColor: background];
             let _: () = msg_send![&*editor, setTextColor: foreground];
             let _: () = msg_send![&*editor, setInsertionPointColor: foreground];
+            // Give TextKit its own drawing surface above the GPU-backed parent.
+            let _: () = msg_send![&*scroll, setWantsLayer: true];
+            let clip: *mut AnyObject = msg_send![&*scroll, contentView];
+
             let _: () = msg_send![&*scroll, setHasVerticalScroller: true];
             let _: () = msg_send![&*scroll, setDocumentView: &*editor];
             let observer = DreamListTextObserver::new(main);
+            let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+            let bounds_changed = NSString::from_str("NSViewBoundsDidChangeNotification");
+            let _: () = msg_send![clip, setPostsBoundsChangedNotifications: true];
+            let _: () = msg_send![center, addObserver: &*observer, selector: sel!(clipBoundsChanged:), name: &*bounds_changed, object: clip];
             let _: () = msg_send![&*editor, setDelegate: &*observer];
             let mut view = Self {
                 scroll,
@@ -209,6 +229,7 @@ impl RichTextView {
         unsafe {
             let background: *mut AnyObject = msg_send![class!(NSColor), colorWithCalibratedWhite: if light {1.0f64} else {0.04f64}, alpha: 1.0f64];
             let foreground: *mut AnyObject = msg_send![class!(NSColor), colorWithCalibratedWhite: if light {0.10f64} else {0.95f64}, alpha: 1.0f64];
+            let _: () = msg_send![&*self.scroll, setBackgroundColor: background];
             let _: () = msg_send![&*self.editor, setBackgroundColor: background];
             let _: () = msg_send![&*self.editor, setTextColor: foreground];
             let _: () = msg_send![&*self.editor, setInsertionPointColor: foreground];
@@ -790,7 +811,8 @@ impl RichTextView {
             let storage: *mut AnyObject = msg_send![editor, textStorage];
             let length: usize = msg_send![storage, length];
             let key = NSString::from_str("NSFont");
-            let mut runs = Vec::new();
+            let manager: *mut AnyObject = msg_send![class!(NSFontManager), sharedFontManager];
+            let mut spans = Vec::new();
             let mut index = 0;
             while index < length {
                 let mut range = NSRange::new(0, 0);
@@ -804,33 +826,31 @@ impl RichTextView {
                 // Export only the unvisited suffix, never repeat preceding characters.
                 range = NSRange::new(index, end - index);
                 let substring: *mut NSString = msg_send![value,substringWithRange:range];
-                let size: f64 = if font.is_null() {
-                    20.0
-                } else {
-                    msg_send![font, pointSize]
-                };
-                let manager: *mut AnyObject = msg_send![class!(NSFontManager), sharedFontManager];
                 let traits: usize = if font.is_null() {
                     0
                 } else {
                     msg_send![manager,traitsOfFont:font]
                 };
-                runs.push(serde_json::json!({"text":(*substring).to_string(),"size":size,"bold":traits&2!=0,"italic":traits&1!=0}));
-                index = range.location + range.length;
+                spans.push(Span {
+                    text: (*substring).to_string(),
+                    marks: Marks {
+                        bold: traits & 2 != 0,
+                        italic: traits & 1 != 0,
+                    },
+                });
+                index = end;
             }
-            let mut blocks = BlockDocument::from_spans(runs.iter().map(|run| Span {
-                text: run["text"].as_str().unwrap_or("").into(),
-                marks: Marks {
-                    bold: run["bold"].as_bool().unwrap_or(false),
-                    italic: run["italic"].as_bool().unwrap_or(false),
-                },
-            }));
+            let mut blocks = BlockDocument::from_spans(spans);
             let paragraph_key = NSString::from_str("NSParagraphStyle");
             let mut offset = 0;
             for block in &mut blocks.blocks {
                 {
                     let mut effective = NSRange::new(0, 0);
-                    let typing: *mut AnyObject = msg_send![editor, typingAttributes];
+                    let typing: *mut AnyObject = if offset < length {
+                        std::ptr::null_mut()
+                    } else {
+                        msg_send![editor, typingAttributes]
+                    };
                     let font: *mut AnyObject = if offset < length {
                         msg_send![storage,attribute:&*key, atIndex:offset, effectiveRange:&mut effective]
                     } else {
@@ -884,6 +904,8 @@ impl Drop for RichTextView {
         // SAFETY: the main-thread marker prevents moving this owner to a worker.
         // Detach before releasing so the parent cannot retain a stale editor.
         unsafe {
+            let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+            let _: () = msg_send![center, removeObserver: &*self.observer];
             let _: () = msg_send![&*self.editor, setDelegate: std::ptr::null::<AnyObject>()];
             let _: () = msg_send![&*self.scroll, removeFromSuperview];
         }

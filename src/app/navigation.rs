@@ -8,6 +8,7 @@ pub enum Page {
     #[default]
     Home,
     List,
+    Cinema,
 }
 #[derive(Debug, Clone)]
 pub struct ListContext {
@@ -75,6 +76,7 @@ pub enum Overlay {
 pub enum Dialog {
     Media,
     LinkPicker,
+    Calendar,
     Catalog,
     Trash,
     ConfirmLeave,

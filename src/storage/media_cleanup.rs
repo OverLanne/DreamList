@@ -158,7 +158,7 @@ pub(super) fn run(root: &Path, card: CardId) -> Result<()> {
 }
 pub(super) fn run_all(root: &Path) -> Vec<super::index::Diagnostic> {
     let mut diagnostics = vec![];
-    let Ok(entries) = fs::read_dir(root) else {
+    let Ok(entries) = super::layout::notes(root).and_then(|dir| Ok(fs::read_dir(dir)?)) else {
         return diagnostics;
     };
     for entry in entries.flatten() {

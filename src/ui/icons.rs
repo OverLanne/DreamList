@@ -4,6 +4,7 @@ use iced::widget::svg;
 #[derive(Clone, Copy)]
 pub enum Icon {
     Settings,
+    Calendar,
     Sort,
     Direction,
     DirectionReverse,
@@ -17,6 +18,7 @@ pub enum Icon {
     FolderPlus,
     Tag,
     Details,
+    Links,
     Paragraph,
     Heading1,
     Heading2,
@@ -30,13 +32,21 @@ pub enum Icon {
     Attach,
     Cover,
     Earlier,
+    Up,
+    Down,
     Next,
+    Eye,
+    ChevronUp,
+    ChevronDown,
     ZoomIn,
     ZoomOut,
 }
 impl Icon {
     pub fn view(self) -> svg::Svg<'static> {
         let path = match self {
+            Self::Calendar => {
+                r#"<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18m-13 5h2m4 0h2"/>"#
+            }
             Self::Sort => r#"<path d="M4 5h16M4 12h11M4 19h6"/>"#,
             Self::DirectionReverse => r#"<path d="M8 21V3m-4 4 4-4 4 4M17 3v18m-4-4 4 4 4-4"/>"#,
             Self::Direction => r#"<path d="M8 3v18m-4-4 4 4 4-4M17 21V3m-4 4 4-4 4 4"/>"#,
@@ -53,6 +63,9 @@ impl Icon {
             Self::Folder => r#"<path d="M3 6h7l2 3h9v11H3Z"/>"#,
             Self::FolderPlus => r#"<path d="M3 6h7l2 3h9v11H3ZM12 11v7M8.5 14.5h7"/>"#,
             Self::Tag => r#"<path d="M3 3h8l10 10-8 8L3 11Z"/><circle cx="7.5" cy="7.5" r="1"/>"#,
+            Self::Links => {
+                r#"<path d="M10 13a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-2 2 M14 11a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l2-2"/>"#
+            }
             Self::Details => {
                 r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16M18 9v6"/>"#
             }
@@ -69,10 +82,17 @@ impl Icon {
             }
             Self::Cover => r#"<path d="m12 3 3 6 7 1-5 5 1 7-6-3-6 3 1-7-5-5 7-1Z"/>"#,
             Self::Next => r#"<path d="m10 5 7 7-7 7M17 12H3"/>"#,
+            Self::ChevronUp => r#"<path d="m6 15 6-6 6 6"/>"#,
+            Self::ChevronDown => r#"<path d="m6 9 6 6 6-6"/>"#,
+            Self::Eye => {
+                r#"<path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.5"/>"#
+            }
             Self::ZoomIn => {
                 r#"<circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M10 6v8M6 10h8"/>"#
             }
             Self::ZoomOut => r#"<circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M6 10h8"/>"#,
+            Self::Up => r#"<path d="M12 20V4m-6 6 6-6 6 6"/>"#,
+            Self::Down => r#"<path d="M12 4v16m-6-6 6 6 6-6"/>"#,
             Self::Earlier => r#"<path d="m14 5-7 7 7 7M7 12h14"/>"#,
             Self::Bullet => {
                 r#"<path d="M9 6h12M9 12h12M9 18h12"/><circle cx="3" cy="6" r="1"/><circle cx="3" cy="12" r="1"/><circle cx="3" cy="18" r="1"/>"#

@@ -1,0 +1,471 @@
+//! The cinema catalog owns ordering and categories. Each title owns its metadata.
+use super::{
+    library::Library,
+    transaction::{self, Result, WriteFile, checked_path},
+};
+use chrono::{Datelike, NaiveDate};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+};
+use uuid::Uuid;
+
+pub const STATUSES: [&str; 5] = [
+    "Запланировано",
+    "Смотрю",
+    "Просмотрено",
+    "Отложено",
+    "Брошено",
+];
+pub const CRITERIA: [&str; 4] = [
+    "Лор/сюжет",
+    "Рисовка/анимации",
+    "Главный герой",
+    "Повествование",
+];
+const CATALOG: &str = ".dreamlist/titles-catalog.json";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Title {
+    pub id: Uuid,
+    pub name: String,
+    pub description: String,
+    pub category: String,
+    pub film: bool,
+    pub premiere: String,
+    pub end: String,
+    pub status: usize,
+    pub seen: u32,
+    pub episodes: Option<u32>,
+    pub ratings: [u8; 5],
+    #[serde(default)]
+    pub series: String,
+    #[serde(default)]
+    pub latest_season_end: String,
+    pub release: String,
+    pub announced: bool,
+    pub cover: bool,
+    #[serde(default)]
+    pub cover_digest: Option<String>,
+    pub updated: chrono::DateTime<chrono::Utc>,
+}
+impl Title {
+    pub fn new(category: String) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: String::new(),
+            description: String::new(),
+            category,
+            film: true,
+            premiere: String::new(),
+            end: String::new(),
+            status: 0,
+            seen: 0,
+            episodes: Some(1),
+            ratings: [0; 5],
+            series: String::new(),
+            latest_season_end: String::new(),
+            release: "Автоматически".into(),
+            announced: false,
+            cover: false,
+            cover_digest: None,
+            updated: chrono::Utc::now(),
+        }
+    }
+    pub fn score(&self) -> Option<u16> {
+        let [base, extra @ ..] = self.ratings;
+        if base == 0 {
+            return None;
+        }
+        let n = extra.iter().filter(|x| **x != 0).count() as i32;
+        let sum: i32 = extra.iter().map(|x| i32::from(*x)).sum();
+        let base = i32::from(base) * 10;
+        Some(
+            if n == 0 {
+                base
+            } else {
+                (2 * n * base + 9 * (sum - 3 * n) + n) / (2 * n)
+            }
+            .clamp(10, 100) as u16,
+        )
+    }
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.name.trim().is_empty()
+            || self.id.is_nil()
+            || self
+                .cover_digest
+                .as_ref()
+                .is_some_and(|d| d.len() != 64 || !d.bytes().all(|c| c.is_ascii_hexdigit()))
+            || self.status >= STATUSES.len()
+            || self.ratings[0] > 10
+            || self.ratings[1..].iter().any(|v| *v > 5)
+            || self.episodes.is_some_and(|n| n == 0 || n < self.seen)
+            || (self.film && self.episodes != Some(1))
+        {
+            return Err("Проверьте название, оценки и количество серий".into());
+        }
+        for date in [&self.premiere, &self.end, &self.latest_season_end] {
+            if !date.is_empty() && date_bound(date, true).is_none() {
+                return Err("Введите дату в формате ГГГГ-ММ-ДД или год".into());
+            }
+        }
+        if let (Some(start), Some(end)) = (
+            date_bound(&self.premiere, false),
+            date_bound(&self.end, true),
+        ) && end < start
+        {
+            return Err("Окончание раньше премьеры".into());
+        }
+        Ok(())
+    }
+}
+fn date_bound(value: &str, last: bool) -> Option<NaiveDate> {
+    if value.len() == 4 && value.bytes().all(|b| b.is_ascii_digit()) {
+        return NaiveDate::from_ymd_opt(
+            value.parse().ok()?,
+            if last { 12 } else { 1 },
+            if last { 31 } else { 1 },
+        );
+    }
+    NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Catalog {
+    version: u32,
+    pub categories: Vec<String>,
+    pub ids: Vec<Uuid>,
+    pub groups: Vec<Vec<Uuid>>,
+    #[serde(default)]
+    pub trash: Vec<Uuid>,
+}
+impl Default for Catalog {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            categories: ["Фильмы", "Сериалы", "Аниме"].map(String::from).to_vec(),
+            ids: vec![],
+            groups: vec![],
+            trash: vec![],
+        }
+    }
+}
+#[derive(Default, Debug, Clone)]
+pub struct Cinema {
+    pub catalog: Catalog,
+    pub titles: BTreeMap<Uuid, Title>,
+    hashes: HashMap<String, Option<String>>,
+}
+impl Cinema {
+    pub fn active_titles(&self) -> impl Iterator<Item = &Title> {
+        self.titles
+            .values()
+            .filter(|t| !self.catalog.trash.contains(&t.id))
+    }
+    pub fn visible_parts(&self, id: Uuid) -> Vec<Uuid> {
+        self.parts(id)
+            .iter()
+            .copied()
+            .filter(|id| !self.catalog.trash.contains(id))
+            .collect()
+    }
+    pub fn parts(&self, id: Uuid) -> &[Uuid] {
+        self.catalog
+            .groups
+            .iter()
+            .find(|g| g.contains(&id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+    pub fn release_label(&self, t: &Title, today: NaiveDate) -> String {
+        if t.film {
+            return String::new();
+        }
+        let mut members = vec![t];
+        let key = crate::domain::model::name_key(&t.series);
+        if key.is_empty() {
+            members.extend(
+                self.parts(t.id)
+                    .iter()
+                    .filter_map(|id| self.titles.get(id))
+                    .filter(|other| {
+                        other.id != t.id && !other.film && other.series.trim().is_empty()
+                    }),
+            );
+        } else {
+            members.extend(self.titles.values().filter(|other| {
+                other.id != t.id
+                    && !other.film
+                    && crate::domain::model::name_key(&other.series) == key
+            }));
+        }
+        if let Some(manual) = members
+            .iter()
+            .filter(|other| other.release != "Автоматически")
+            .max_by_key(|other| other.updated)
+        {
+            return manual.release.clone();
+        }
+        if members.iter().any(|other| other.announced) {
+            return "Анонсирован сезон".into();
+        }
+        let explicit = members
+            .iter()
+            .filter_map(|other| date_bound(&other.latest_season_end, true))
+            .max();
+        let mut last = explicit;
+        for member in members {
+            if let Some(end) = date_bound(&member.end, true) {
+                last = last.max(Some(end))
+            } else if explicit.is_none() || date_bound(&member.premiere, false) > explicit {
+                return "Состояние выпуска не указано".into();
+            }
+        }
+        if let Some(last) = last
+            && let Some(limit) = NaiveDate::from_ymd_opt(last.year() + 10, last.month(), last.day())
+                .or_else(|| NaiveDate::from_ymd_opt(last.year() + 10, 2, 28))
+            && today > limit
+        {
+            return "Завершён · по давности".into();
+        }
+        "Состояние выпуска не указано".into()
+    }
+    pub fn join(&mut self, anchor: Uuid, other: Uuid) {
+        if anchor == other || self.parts(anchor).contains(&other) {
+            return;
+        }
+        let mut group = self.parts(anchor).to_vec();
+        if group.is_empty() {
+            group.push(anchor)
+        }
+        let mut added = self.parts(other).to_vec();
+        if added.is_empty() {
+            added.push(other)
+        }
+        self.catalog
+            .groups
+            .retain(|g| !g.contains(&anchor) && !g.contains(&other));
+        let i = group.iter().position(|x| *x == anchor).unwrap() + 1;
+        group.splice(i..i, added);
+        self.catalog.groups.push(group);
+    }
+    fn validate(&self) -> Result<()> {
+        let c = &self.catalog;
+        let ids: HashSet<_> = c.ids.iter().copied().collect();
+        let mut members = HashSet::new();
+        if c.trash.iter().any(|id| !ids.contains(id))
+            || c.trash.iter().collect::<HashSet<_>>().len() != c.trash.len()
+            || c.version != 1
+            || ids.len() != c.ids.len()
+            || ids.len() != self.titles.len()
+            || c.groups
+                .iter()
+                .any(|g| g.len() < 2 || g.iter().any(|id| !ids.contains(id) || !members.insert(id)))
+        {
+            return Err("Некорректный каталог кинотеки".into());
+        }
+        for id in ids {
+            let t = self.titles.get(&id).ok_or("Тайтл отсутствует")?;
+            if t.id != id {
+                return Err("UUID тайтла не совпадает".into());
+            }
+            t.validate()?;
+        }
+        Ok(())
+    }
+}
+fn title_dir(id: Uuid, trash: bool) -> String {
+    format!(
+        "{}/{id}",
+        if trash {
+            ".dreamlist/trash/titles"
+        } else {
+            "titles"
+        }
+    )
+}
+fn manifest_path(id: Uuid, trash: bool) -> String {
+    format!("{}/title.json", title_dir(id, trash))
+}
+const MOVE_FILE: &str = ".dreamlist/title-move.json";
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TitleMove {
+    library: crate::domain::ids::LibraryId,
+    id: Uuid,
+    trash: bool,
+    hash: String,
+}
+impl Library {
+    fn finish_title_move(&self) -> Result<()> {
+        let journal = checked_path(self.root(), MOVE_FILE)?;
+        if !journal.try_exists()? {
+            return Ok(());
+        }
+        let m: TitleMove = serde_json::from_slice(&fs::read(&journal)?)?;
+        if m.library != self.manifest().id {
+            return Err("Операция принадлежит другой библиотеке".into());
+        }
+        let from = checked_path(self.root(), &title_dir(m.id, !m.trash))?;
+        let to = checked_path(self.root(), &title_dir(m.id, m.trash))?;
+        let source = from.try_exists()?;
+        if source == to.try_exists()? {
+            return Err("Конфликт папок при перемещении тайтла".into());
+        }
+        let file = checked_path(
+            self.root(),
+            &manifest_path(m.id, if source { !m.trash } else { m.trash }),
+        )?;
+        if transaction::hash_file(&file)? != m.hash {
+            return Err("Тайтл изменился во время перемещения".into());
+        }
+        if source {
+            let parent = to.parent().unwrap();
+            fs::create_dir_all(parent)?;
+            fs::File::open(parent.parent().unwrap())?.sync_all()?;
+            super::trash::rename_exclusive(&from, &to)?;
+        }
+        for dir in [from.parent().unwrap(), to.parent().unwrap()] {
+            fs::File::open(dir)?.sync_all()?
+        }
+        fs::remove_file(&journal)?;
+        fs::File::open(journal.parent().unwrap())?.sync_all()?;
+        Ok(())
+    }
+    pub fn cinema(&self) -> Result<Cinema> {
+        self.finish_title_move()?;
+        let mut data = Cinema::default();
+        let path = checked_path(self.root(), CATALOG)?;
+        if !path.try_exists()? {
+            return Ok(data);
+        }
+        let bytes = fs::read(path)?;
+        data.catalog = serde_json::from_slice(&bytes)?;
+        if data.catalog.version != 1 {
+            return Err("Неизвестная версия кинотеки".into());
+        }
+        data.hashes
+            .insert(CATALOG.into(), Some(transaction::hash(&bytes)));
+        for id in &data.catalog.ids {
+            let rel = manifest_path(*id, data.catalog.trash.contains(id));
+            let bytes = fs::read(checked_path(self.root(), &rel)?)?;
+            data.titles.insert(*id, serde_json::from_slice(&bytes)?);
+            data.hashes.insert(rel, Some(transaction::hash(&bytes)));
+        }
+        data.validate()?;
+        Ok(data)
+    }
+    pub fn save_cinema(
+        &self,
+        old: &Cinema,
+        mut next: Cinema,
+        cover: Option<(Uuid, Vec<u8>)>,
+    ) -> Result<Cinema> {
+        let current: crate::domain::model::LibraryManifest =
+            serde_json::from_slice(&fs::read(checked_path(self.root(), "library.json")?)?)?;
+        if current.id != self.manifest().id || current.version != self.manifest().version {
+            return Err("Библиотека изменилась после открытия".into());
+        }
+        transaction::recover(self.root(), |_| {})?;
+        self.ensure_readable()?;
+        self.finish_title_move()?;
+        let attachment = if let Some((id, bytes)) = cover {
+            let digest = transaction::hash(&bytes);
+            let title = next.titles.get_mut(&id).ok_or("Не найден тайтл обложки")?;
+            title.cover_digest = Some(digest.clone());
+            Some(WriteFile {
+                path: format!("titles/{id}/cover-{digest}.png"),
+                bytes,
+            })
+        } else {
+            None
+        };
+        next.validate()?;
+        let mut files = vec![];
+        let mut expected = HashMap::new();
+        let mut add = |path: String, bytes: Vec<u8>| {
+            expected.insert(path.clone(), old.hashes.get(&path).cloned().flatten());
+            next.hashes
+                .insert(path.clone(), Some(transaction::hash(&bytes)));
+            files.push(WriteFile { path, bytes });
+        };
+        if old.catalog != next.catalog {
+            add(CATALOG.into(), serde_json::to_vec_pretty(&next.catalog)?);
+        }
+        for (id, t) in &next.titles {
+            if old.titles.get(id) != Some(t) {
+                add(
+                    manifest_path(*id, next.catalog.trash.contains(id)),
+                    serde_json::to_vec_pretty(t)?,
+                );
+            }
+        }
+        if let Some(file) = attachment {
+            files.push(file)
+        }
+        let moves: Vec<_> = next
+            .catalog
+            .ids
+            .iter()
+            .filter(|id| old.catalog.trash.contains(id) != next.catalog.trash.contains(id))
+            .copied()
+            .collect();
+        if moves.len() > 1 {
+            return Err("Перемещайте тайтлы по одному".into());
+        }
+        if let Some(id) = moves.first().copied() {
+            let trash = next.catalog.trash.contains(&id);
+            let old_path = manifest_path(id, !trash);
+            let hash = old
+                .hashes
+                .get(&old_path)
+                .cloned()
+                .flatten()
+                .ok_or("Неизвестное содержимое тайтла")?;
+            if old.titles.get(&id) != next.titles.get(&id)
+                || checked_path(self.root(), &title_dir(id, trash))?.try_exists()?
+                || transaction::hash_file(&checked_path(self.root(), &old_path)?)? != hash
+            {
+                return Err("Исходный тайтл или назначение изменились".into());
+            }
+            let m = TitleMove {
+                library: self.manifest().id,
+                id,
+                trash,
+                hash: hash.clone(),
+            };
+            files.push(WriteFile {
+                path: MOVE_FILE.into(),
+                bytes: serde_json::to_vec(&m)?,
+            });
+            expected.insert(MOVE_FILE.into(), None);
+            next.hashes.remove(&old_path);
+            next.hashes.insert(manifest_path(id, trash), Some(hash));
+        }
+        if !files.is_empty() {
+            transaction::commit_checked(self.root(), files, &expected, |_| {})?;
+            self.finish_title_move()?;
+            for (id, previous) in &old.titles {
+                if let Some(digest) = &previous.cover_digest
+                    && next
+                        .titles
+                        .get(id)
+                        .is_some_and(|t| t.cover_digest.as_ref() != Some(digest))
+                {
+                    let relative = format!(
+                        "{}/cover-{digest}.png",
+                        title_dir(*id, next.catalog.trash.contains(id))
+                    );
+                    if let Ok(path) = checked_path(self.root(), &relative)
+                        && transaction::hash_file(&path).ok().as_ref() == Some(digest)
+                    {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+            }
+        }
+        Ok(next)
+    }
+}

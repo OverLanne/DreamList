@@ -14,6 +14,7 @@ pub enum Command {
         name: String,
     },
     Earlier(TabId),
+    Later(TabId),
     Delete(CatalogEntry),
 }
 #[derive(Debug, Clone)]
@@ -68,14 +69,19 @@ pub fn apply(library: &mut Library, command: Command) -> Result<Snapshot, String
                         }),
                     }
                 }
-                Command::Earlier(id) => {
+                Command::Earlier(id) | Command::Later(id) => {
                     let index = next
                         .tabs
                         .iter()
                         .position(|tab| tab.id == id)
                         .ok_or("Вкладка отсутствует")?;
-                    if index > 0 {
-                        next.tabs.swap(index, index - 1);
+                    let adjacent = if matches!(command, Command::Earlier(_)) {
+                        index.checked_sub(1)
+                    } else {
+                        (index + 1 < next.tabs.len()).then_some(index + 1)
+                    };
+                    if let Some(adjacent) = adjacent {
+                        next.tabs.swap(index, adjacent);
                     }
                 }
                 Command::Delete(_) => unreachable!(),
@@ -84,7 +90,7 @@ pub fn apply(library: &mut Library, command: Command) -> Result<Snapshot, String
             library.save_catalog(&base, next)
         }
     }
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| crate::storage::errors::describe(&*error))?;
     // Commit stays successful even when a projection cannot be refreshed.
     let mut warnings = vec![];
     if outcome.cleanup_pending {
@@ -117,5 +123,5 @@ pub fn apply(library: &mut Library, command: Command) -> Result<Snapshot, String
 pub fn affected_count(library: &Library, entry: CatalogEntry) -> Result<usize, String> {
     library
         .catalog_assignment_count(entry)
-        .map_err(|e| e.to_string())
+        .map_err(|e| crate::storage::errors::describe(&*e))
 }

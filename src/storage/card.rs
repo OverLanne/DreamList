@@ -5,9 +5,9 @@ use super::{
 };
 use crate::domain::{
     ids::{CardId, LibraryId},
-    model::SavedCard,
+    model::{CardManifest, SavedCard},
 };
-use std::fs;
+use std::{collections::BTreeMap, fs};
 #[derive(Debug, Clone)]
 pub enum MediaPayload {
     Bytes(Vec<u8>),
@@ -143,6 +143,7 @@ impl Library {
 #[derive(Debug)]
 pub struct SaveOutcome {
     pub snapshot: LoadedCard,
+    pub(crate) updated_links: Vec<CardManifest>,
     pub cleanup_pending: bool,
     pub index_error: Option<String>,
 }
@@ -193,7 +194,7 @@ impl Library {
             .iter()
             .map(|(id, bytes)| (*id, MediaPayload::Bytes(bytes.clone())))
             .collect();
-        self.save_edit_payloads_with_hook(base, draft, new_tags, &media, hook)
+        self.save_edit_payloads_with_hook(base, draft, new_tags, &media, &BTreeMap::new(), hook)
     }
     pub fn save_edit_payloads(
         &mut self,
@@ -202,7 +203,17 @@ impl Library {
         new_tags: &[crate::domain::model::Tag],
         media: &std::collections::HashMap<crate::domain::ids::MediaId, MediaPayload>,
     ) -> Result<SaveOutcome> {
-        self.save_edit_payloads_with_hook(base, draft, new_tags, media, |_| {})
+        self.save_edit_payloads_with_incoming(base, draft, new_tags, media, &BTreeMap::new())
+    }
+    pub(crate) fn save_edit_payloads_with_incoming(
+        &mut self,
+        base: &LoadedCard,
+        draft: &crate::domain::model::DraftCard,
+        new_tags: &[crate::domain::model::Tag],
+        media: &std::collections::HashMap<crate::domain::ids::MediaId, MediaPayload>,
+        incoming: &BTreeMap<CardId, bool>,
+    ) -> Result<SaveOutcome> {
+        self.save_edit_payloads_with_hook(base, draft, new_tags, media, incoming, |_| {})
     }
     fn save_edit_payloads_with_hook(
         &mut self,
@@ -210,6 +221,7 @@ impl Library {
         draft: &crate::domain::model::DraftCard,
         new_tags: &[crate::domain::model::Tag],
         media: &std::collections::HashMap<crate::domain::ids::MediaId, MediaPayload>,
+        incoming: &BTreeMap<CardId, bool>,
         hook: impl FnMut(&str),
     ) -> Result<SaveOutcome> {
         let mut sources = vec![];
@@ -321,15 +333,14 @@ impl Library {
             files.push(cleanup);
         }
         expected.insert(".dreamlist/catalog.json".into(), Some(hash(&catalog_bytes)));
+        let updated_links =
+            self.stage_incoming_links(draft.id, incoming, &mut files, &mut expected)?;
         let outcome =
             transaction::commit_with_sources(self.root(), files, sources, &expected, hook)?;
         let media_cleanup_pending =
             !outcome.cleanup_pending && super::media_cleanup::run(self.root(), draft.id).is_err();
         self.catalog = catalog;
-        let index_error = self
-            .index_saved_card(&card.manifest)
-            .err()
-            .map(|e| e.to_string());
+        let index_error = self.index_saved_links(&card.manifest, &updated_links);
         // No fallible read after COMMITTED: a cleanup/read/index failure must
         // never tell the editor that an already committed edit was not saved.
         self.index_error.clone_from(&index_error);
@@ -339,6 +350,7 @@ impl Library {
                 library: self.manifest().id,
                 fingerprints,
             },
+            updated_links,
             cleanup_pending: outcome.cleanup_pending || media_cleanup_pending,
             index_error,
         })
@@ -366,7 +378,7 @@ impl Library {
             .iter()
             .map(|(id, bytes)| (*id, MediaPayload::Bytes(bytes.clone())))
             .collect();
-        self.save_new_payloads_with_hook(draft, new_tags, &media, hook)
+        self.save_new_payloads_with_hook(draft, new_tags, &media, &BTreeMap::new(), hook)
     }
     pub fn save_new_payloads(
         &mut self,
@@ -374,13 +386,23 @@ impl Library {
         new_tags: &[crate::domain::model::Tag],
         media: &std::collections::HashMap<crate::domain::ids::MediaId, MediaPayload>,
     ) -> Result<SaveOutcome> {
-        self.save_new_payloads_with_hook(draft, new_tags, media, |_| {})
+        self.save_new_payloads_with_incoming(draft, new_tags, media, &BTreeMap::new())
+    }
+    pub(crate) fn save_new_payloads_with_incoming(
+        &mut self,
+        draft: &crate::domain::model::DraftCard,
+        new_tags: &[crate::domain::model::Tag],
+        media: &std::collections::HashMap<crate::domain::ids::MediaId, MediaPayload>,
+        incoming: &BTreeMap<CardId, bool>,
+    ) -> Result<SaveOutcome> {
+        self.save_new_payloads_with_hook(draft, new_tags, media, incoming, |_| {})
     }
     fn save_new_payloads_with_hook(
         &mut self,
         draft: &crate::domain::model::DraftCard,
         new_tags: &[crate::domain::model::Tag],
         media: &std::collections::HashMap<crate::domain::ids::MediaId, MediaPayload>,
+        incoming: &BTreeMap<CardId, bool>,
         hook: impl FnMut(&str),
     ) -> Result<SaveOutcome> {
         let mut sources = vec![];
@@ -469,6 +491,8 @@ impl Library {
         if fs::read(checked_path(self.root(), ".dreamlist/catalog.json")?)? != catalog_bytes {
             return Err("Справочник изменён во время сохранения".into());
         }
+        let updated_links =
+            self.stage_incoming_links(draft.id, incoming, &mut files, &mut expected)?;
         let outcome = transaction::commit_new_card_with_sources(
             self.root(),
             &draft.id.to_string(),
@@ -478,10 +502,7 @@ impl Library {
             hook,
         )?;
         self.catalog = catalog;
-        let index_error = self
-            .index_saved_card(&card.manifest)
-            .err()
-            .map(|e| e.to_string());
+        let index_error = self.index_saved_links(&card.manifest, &updated_links);
         self.index_error.clone_from(&index_error);
         Ok(SaveOutcome {
             snapshot: LoadedCard {
@@ -489,8 +510,74 @@ impl Library {
                 library: self.manifest().id,
                 fingerprints,
             },
+            updated_links,
             cleanup_pending: outcome.cleanup_pending,
             index_error,
+        })
+    }
+}
+
+impl Library {
+    fn stage_incoming_links(
+        &self,
+        target: CardId,
+        incoming: &BTreeMap<CardId, bool>,
+        files: &mut Vec<super::transaction::WriteFile>,
+        expected: &mut std::collections::HashMap<String, Option<String>>,
+    ) -> Result<Vec<CardManifest>> {
+        let mut updated = Vec::new();
+        for (&source, &linked) in incoming {
+            if source == target {
+                return Err("Карточка не может ссылаться на себя".into());
+            }
+            let path = format!("{source}/card.json");
+            let bytes = fs::read(checked_path(self.root(), &path)?)?;
+            let mut manifest: CardManifest = serde_json::from_slice(&bytes)?;
+            manifest.validate()?;
+            if manifest.id != source {
+                return Err("ID связанной карточки не совпадает с папкой".into());
+            }
+            if manifest.outgoing.contains(&target) == linked {
+                updated.push(manifest);
+                continue;
+            }
+            if linked {
+                manifest.outgoing.push(target);
+            } else {
+                manifest.outgoing.retain(|id| *id != target);
+            }
+            manifest.revision = manifest
+                .revision
+                .next()
+                .ok_or("Ревизии карточки исчерпаны")?;
+            manifest.updated_at = chrono::Utc::now().max(manifest.updated_at);
+            manifest.validate()?;
+            expected.insert(path.clone(), Some(hash(&bytes)));
+            files.push(super::transaction::WriteFile {
+                path,
+                bytes: serde_json::to_vec_pretty(&manifest)?,
+            });
+            updated.push(manifest);
+        }
+        Ok(updated)
+    }
+
+    fn index_saved_links(
+        &mut self,
+        saved: &CardManifest,
+        linked: &[CardManifest],
+    ) -> Option<String> {
+        let mut errors = Vec::new();
+        for manifest in std::iter::once(saved).chain(linked) {
+            if let Err(error) = self.index_saved_card(manifest) {
+                errors.push(error.to_string());
+            }
+        }
+        (!errors.is_empty()).then(|| {
+            errors.join(
+                "
+",
+            )
         })
     }
 }

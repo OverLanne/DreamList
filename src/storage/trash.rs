@@ -58,7 +58,7 @@ fn verify(root: &Path, relative: &str, intent: &Intent) -> Result<CardManifest> 
     Ok(manifest)
 }
 fn restore_conflicts(root: &Path, restored: &CardManifest) -> Result<()> {
-    for entry in fs::read_dir(root)? {
+    for entry in fs::read_dir(super::layout::notes(root)?)? {
         let entry = entry?;
         let Ok(id) = entry.file_name().to_string_lossy().parse::<CardId>() else {
             continue;
@@ -73,7 +73,7 @@ fn restore_conflicts(root: &Path, restored: &CardManifest) -> Result<()> {
     Ok(())
 }
 #[cfg(target_os = "macos")]
-fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(super) fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::{
         ffi::{CString, c_char},
         os::unix::ffi::OsStrExt,
@@ -91,7 +91,7 @@ fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 #[cfg(not(target_os = "macos"))]
-fn rename_exclusive(_: &Path, _: &Path) -> std::io::Result<()> {
+pub(super) fn rename_exclusive(_: &Path, _: &Path) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "Exclusive directory move requires the macOS backend",
@@ -102,7 +102,7 @@ fn unlink_purged_card(root: &Path, target: CardId) -> Result<()> {
     let mut expected = HashMap::new();
     for prefix in ["", ".dreamlist/trash/"] {
         let folder = if prefix.is_empty() {
-            root.to_owned()
+            super::layout::notes(root)?
         } else {
             checked_path(root, ".dreamlist/trash")?
         };

@@ -31,7 +31,11 @@ pub struct LibraryManifest {
 }
 impl LibraryManifest {
     pub fn validate(&self) -> Result<(), String> {
-        schema(self.version)
+        if self.version == 2 {
+            Ok(())
+        } else {
+            schema(self.version)
+        }
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
