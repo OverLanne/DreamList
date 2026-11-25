@@ -98,11 +98,10 @@ pub fn panel(theme: &Theme) -> container::Style {
         ..Default::default()
     }
 }
-pub fn card_cover_shade(theme: &Theme) -> container::Style {
+pub fn card_cover_shade(theme: &Theme, light_opacity: f32) -> container::Style {
+    let opacity = if light(theme) { light_opacity } else { 0.62 };
     container::Style {
-        background: Some(
-            Color::from_rgba(0.02, 0.02, 0.03, if light(theme) { 0.55 } else { 0.62 }).into(),
-        ),
+        background: Some(Color::from_rgba(0.02, 0.02, 0.03, opacity).into()),
         border: Border::default().rounded(RADIUS - CARD_COVER_INSET),
         ..Default::default()
     }
@@ -289,6 +288,17 @@ pub fn chip_surface(theme: &Theme) -> container::Style {
             radius: 100.into(),
         },
         ..Default::default()
+    }
+}
+
+pub fn cinema_category_chip(theme: &Theme) -> container::Style {
+    container::Style {
+        text_color: Some(if light(theme) {
+            Color::from_rgb8(5, 94, 70)
+        } else {
+            theme.palette().primary
+        }),
+        ..chip_surface(theme)
     }
 }
 

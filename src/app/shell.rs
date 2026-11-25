@@ -8385,10 +8385,9 @@ impl Shell {
                 })
                 .padding(inset),
             );
-            layers = layers.push(Self::inset_tile_surface(
-                "tile-cover-shade",
-                tokens::card_cover_shade,
-            ));
+            layers = layers.push(Self::inset_tile_surface("tile-cover-shade", |theme| {
+                tokens::card_cover_shade(theme, 0.55)
+            }));
         } else {
             layers = layers.push(Self::inset_tile_surface(
                 "tile-empty-gradient",

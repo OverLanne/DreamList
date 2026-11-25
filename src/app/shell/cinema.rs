@@ -469,18 +469,17 @@ fn rating_panel(t: &Title) -> Element<'static, Message> {
     .spacing(7)
     .into()
 }
-fn category_badge(category: &str, light: bool) -> Element<'_, Message> {
+fn category_badge(category: &str) -> Element<'_, Message> {
     container(
         text(if category.is_empty() {
             "Без категории"
         } else {
             category
         })
-        .size(13)
-        .color(tokens::accent(light)),
+        .size(13),
     )
     .padding([4, 8])
-    .style(tokens::chip_surface)
+    .style(tokens::cinema_category_chip)
     .into()
 }
 
@@ -1561,14 +1560,11 @@ impl Shell {
         let mut bottom = column![
             badges,
             tile_label(&t.name, w - 32.),
-            container(category_badge(
-                if custom_category(&t.category) {
-                    &t.category
-                } else {
-                    t.format_label()
-                },
-                false
-            ))
+            container(category_badge(if custom_category(&t.category) {
+                &t.category
+            } else {
+                t.format_label()
+            }))
             .padding([3, 0]),
             text(format!(
                 "{}   ·   {}",
@@ -1604,7 +1600,9 @@ impl Shell {
         let radius = tokens::RADIUS - inset;
         let mut face = stack![
             container(self.poster(t, w - 2. * inset, h - 2. * inset, radius)).padding(inset),
-            Self::inset_tile_surface("tile-cover-shade", tokens::card_cover_shade),
+            Self::inset_tile_surface("tile-cover-shade", |theme| {
+                tokens::card_cover_shade(theme, 0.45)
+            }),
         ];
         face = face
             .push(
@@ -1974,9 +1972,9 @@ impl Shell {
             }
             fields = fields.push(dates);
         } else {
-            let mut badges = row![category_badge(t.format_label(), self.light_theme)];
+            let mut badges = row![category_badge(t.format_label())];
             if custom_category(&t.category) {
-                badges = badges.push(category_badge(&t.category, self.light_theme));
+                badges = badges.push(category_badge(&t.category));
             }
             fields = fields
                 .push(text(&t.name).size(30).font(iced::Font {
