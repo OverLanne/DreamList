@@ -73,15 +73,22 @@ pub enum Action {
     Join(Uuid),
     Move(Uuid, bool),
     Unlink(Uuid),
-    Categories(bool),
-    CategoryName(String),
-    AddCategory,
-    SelectCategory(String),
-    ShiftCategory(String, bool),
-    RemoveCategory(String),
     Trash(Uuid, bool),
     Saved(Result<Box<Cinema>, String>),
 }
+pub(super) enum CatalogCommand {
+    Name { index: Option<usize>, name: String },
+    Shift { index: usize, earlier: bool },
+    Delete(usize),
+}
+
+#[derive(Debug, Clone)]
+pub struct CatalogUpdate {
+    data: Box<Cinema>,
+    selection: Option<usize>,
+    category: Option<String>,
+}
+
 fn msg(a: Action) -> Message {
     Message::Cinema(a)
 }
@@ -111,17 +118,88 @@ pub(super) struct State {
     cover_source: Option<PathBuf>,
     links: bool,
     link_query: String,
-    zoom: bool,
     pending_exit: Option<Intent>,
     dirty: bool,
     film_watched: bool,
-    category_mode: bool,
-    category_name: String,
-    editing_category: Option<String>,
     error: String,
     pub(super) saving: bool,
 }
 impl State {
+    fn change_catalog(&self, command: CatalogCommand) -> Result<CatalogUpdate, String> {
+        use crate::domain::model::{name_key, normalized_name};
+
+        let mut data = Box::new(self.data.clone());
+        let categories = &mut data.catalog.categories;
+        let mut category = self.category.clone();
+        let selection = match command {
+            CatalogCommand::Name { index, name } => {
+                let name = normalized_name(&name);
+                if name.is_empty() {
+                    return Err("Название не может быть пустым".into());
+                }
+                let key = name_key(&name);
+                if categories
+                    .iter()
+                    .enumerate()
+                    .any(|(other, existing)| Some(other) != index && name_key(existing) == key)
+                {
+                    return Err("Категория с таким названием уже есть".into());
+                }
+                if let Some(index) = index {
+                    let current = categories.get_mut(index).ok_or("Категория отсутствует")?;
+                    for title in data
+                        .titles
+                        .values_mut()
+                        .filter(|title| title.category == *current)
+                    {
+                        title.style = Some(title.project_style());
+                        title.category.clone_from(&name);
+                    }
+                    if category.as_ref() == Some(current) {
+                        category = Some(name.clone());
+                    }
+                    *current = name;
+                } else {
+                    categories.push(name);
+                }
+                index
+            }
+            CatalogCommand::Shift { index, earlier } => {
+                if index >= categories.len() {
+                    return Err("Категория отсутствует".into());
+                }
+                let adjacent = if earlier {
+                    index.saturating_sub(1)
+                } else {
+                    (index + 1).min(categories.len() - 1)
+                };
+                categories.swap(index, adjacent);
+                Some(adjacent)
+            }
+            CatalogCommand::Delete(index) => {
+                let current = categories.get(index).ok_or("Категория отсутствует")?;
+                for title in data
+                    .titles
+                    .values_mut()
+                    .filter(|title| title.category == *current)
+                {
+                    title.style = Some(title.project_style());
+                    title.category.clear();
+                }
+                if category.as_ref() == Some(current) {
+                    category = None;
+                }
+                categories.remove(index);
+                None
+            }
+        };
+        Ok(CatalogUpdate {
+            data,
+            selection,
+            category,
+        })
+    }
+
     pub(super) fn animating(&self) -> bool {
         self.format_motion.active() || self.tile_motion.values().any(Transition::active)
     }
@@ -283,7 +361,6 @@ impl State {
         self.calendar = None;
         self.trail.clear();
         self.links = false;
-        self.zoom = false;
         self.cover_source = None;
         self.dirty = false;
         self.error.clear();
@@ -435,6 +512,32 @@ fn status_badge(i: usize) -> Element<'static, Message> {
         })
         .into()
 }
+fn downloaded_badge() -> Element<'static, Message> {
+    let (foreground, background) = status_colors(0);
+    tooltip(
+        container(
+            Icon::Archive
+                .view()
+                .width(14)
+                .height(14)
+                .style(move |_, _| iced::widget::svg::Style {
+                    color: Some(foreground),
+                }),
+        )
+        .id("cinema-downloaded")
+        .center(23)
+        .style(move |_| container::Style {
+            background: Some(background.into()),
+            border: iced::Border::default().rounded(12),
+            ..Default::default()
+        }),
+        container(text("Скачано").size(13))
+            .padding([5, 8])
+            .style(tokens::panel),
+        tooltip::Position::Top,
+    )
+    .into()
+}
 fn dropdown_style(theme: &iced::Theme, status: pick_list::Status) -> pick_list::Style {
     let panel = tokens::panel(theme);
     pick_list::Style {
@@ -556,16 +659,28 @@ impl Shell {
         if self.cinema.saving {
             return Task::none();
         }
-        let id = self.cinema.current;
-        let LoadState::Ready(session) = &self.loader.state else {
+        if !matches!(self.loader.state, LoadState::Ready(_)) {
             if self.demo {
                 return self.cinema_update(Action::Saved(Ok(Box::new(next))));
             }
             return Task::none();
+        }
+        self.cinema.saving = true;
+        self.write_cinema(next, cover, |result| msg(Action::Saved(result)))
+    }
+
+    fn write_cinema(
+        &self,
+        next: Cinema,
+        cover: Option<PathBuf>,
+        complete: impl Fn(Result<Box<Cinema>, String>) -> Message + Send + 'static,
+    ) -> Task<Message> {
+        let LoadState::Ready(session) = &self.loader.state else {
+            return Task::none();
         };
+        let id = self.cinema.current;
         let lib = session.library.clone();
         let old = self.cinema.data.clone();
-        self.cinema.saving = true;
         super::super::worker::run(
             move || {
                 let cover = cover
@@ -589,9 +704,48 @@ impl Shell {
                     .map(Box::new)
                     .map_err(|e| e.to_string())
             },
-            |result| msg(Action::Saved(result)),
+            complete,
         )
     }
+    pub(super) fn cinema_catalog_command(&mut self, command: CatalogCommand) -> Task<Message> {
+        if self.nav.dialog != Some(Dialog::Catalog)
+            || !self.catalog_cinema
+            || self.nav.saving
+            || self.cinema.saving
+            || !self.cinema.load_error.is_empty()
+            || !matches!(self.loader.state, LoadState::Ready(_))
+        {
+            return Task::none();
+        }
+        let update = match self.cinema.change_catalog(command) {
+            Ok(update) => update,
+            Err(error) => {
+                self.fail_catalog_change(error);
+                return Task::none();
+            }
+        };
+        self.nav.saving = true;
+        self.catalog_error.clear();
+        let CatalogUpdate {
+            data,
+            selection,
+            category,
+        } = update;
+        self.write_cinema(*data, None, move |result| {
+            Message::CinemaCatalogUpdated(result.map(|data| CatalogUpdate {
+                data,
+                selection,
+                category: category.clone(),
+            }))
+        })
+    }
+
+    pub(super) fn apply_cinema_catalog(&mut self, update: CatalogUpdate) -> Option<usize> {
+        self.cinema.data = *update.data;
+        self.cinema.category = update.category;
+        update.selection
+    }
+
     pub(super) fn cinema_update(&mut self, a: Action) -> Task<Message> {
         let c = &mut self.cinema;
         if c.saving && !matches!(a, Action::Saved(_)) {
@@ -638,8 +792,6 @@ impl Shell {
                         c.links = false;
                         c.dirty = false;
                         c.error.clear();
-                        c.category_name.clear();
-                        c.editing_category = None;
                         if let Some(intent) = c.pending_exit.take() {
                             c.close();
                             if intent != Intent::Close {
@@ -689,9 +841,7 @@ impl Shell {
                 if c.calendar.take().is_some() {
                     return Task::none();
                 }
-                if c.zoom {
-                    c.zoom = false
-                } else if c.links {
+                if c.links {
                     c.links = false
                 } else if c.dirty {
                     c.pending_exit = Some(Intent::Close)
@@ -720,7 +870,7 @@ impl Shell {
                 }
                 c.links = matches!(a, Action::Links)
             }
-            Action::Cover => c.zoom = true,
+            Action::Cover => return self.open_cinema_cover(),
             Action::Attach => {
                 if !self.demo && c.draft.is_some() {
                     return Self::on_window(|_| {
@@ -984,50 +1134,6 @@ impl Shell {
                 let cover = c.cover_source.clone();
                 return self.persist_cinema(next, cover);
             }
-            Action::Categories(v) => c.category_mode = v,
-            Action::CategoryName(v) => c.category_name = v,
-            Action::SelectCategory(name) => {
-                c.category_name = name.clone();
-                c.editing_category = Some(name)
-            }
-            Action::ShiftCategory(name, up) => {
-                let mut next = c.data.clone();
-                if let Some(i) = next.catalog.categories.iter().position(|x| *x == name) {
-                    let j = if up {
-                        i.saturating_sub(1)
-                    } else {
-                        (i + 1).min(next.catalog.categories.len() - 1)
-                    };
-                    next.catalog.categories.swap(i, j);
-                    return self.persist_cinema(next, None);
-                }
-            }
-            Action::AddCategory => {
-                let name = c.category_name.trim();
-                if !name.is_empty()
-                    && !c.data.catalog.categories.iter().any(|x| {
-                        crate::domain::model::name_key(x) == crate::domain::model::name_key(name)
-                    })
-                {
-                    let mut next = c.data.clone();
-                    if let Some(old) = &c.editing_category {
-                        if let Some(value) = next.catalog.categories.iter_mut().find(|v| *v == old)
-                        {
-                            *value = name.into()
-                        }
-                        for t in next.titles.values_mut().filter(|t| t.category == *old) {
-                            t.style = Some(t.project_style());
-                            t.category = name.into();
-                        }
-                        if c.category.as_ref() == Some(old) {
-                            c.category = Some(name.into())
-                        }
-                    } else {
-                        next.catalog.categories.push(name.into());
-                    }
-                    return self.persist_cinema(next, None);
-                }
-            }
             Action::Trash(id, trash) => {
                 let mut next = c.data.clone();
                 if !next.titles.contains_key(&id) || next.catalog.trash.contains(&id) == trash {
@@ -1040,56 +1146,84 @@ impl Shell {
                 }
                 return self.persist_cinema(next, None);
             }
-            Action::RemoveCategory(name) => {
-                let mut next = c.data.clone();
-                next.catalog.categories.retain(|s| s != &name);
-                for t in next.titles.values_mut() {
-                    if t.category == name {
-                        t.style = Some(t.project_style());
-                        t.category.clear();
-                    }
-                }
-                if c.category.as_ref() == Some(&name) {
-                    c.category = None
-                }
-                return self.persist_cinema(next, None);
-            }
         }
         Task::none()
     }
-    fn poster(&self, t: &Title, w: f32, h: f32) -> Element<'static, Message> {
-        let path = if self.cinema.draft.as_ref().is_some_and(|d| d.id == t.id) {
-            self.cinema.cover_source.clone()
-        } else {
-            None
+    fn cinema_title(&self) -> Option<&Title> {
+        let cinema = &self.cinema;
+        cinema
+            .draft
+            .as_ref()
+            .or_else(|| cinema.current.and_then(|id| cinema.data.titles.get(&id)))
+    }
+
+    pub(super) fn cinema_cover_title(&self) -> Option<&str> {
+        self.cinema_title()
+            .map(|title| title.name.as_str())
+            .filter(|name| !name.is_empty())
+    }
+
+    fn selected_cover(&self, title: &Title) -> Option<&std::path::Path> {
+        (title.cover
+            && self
+                .cinema
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.id == title.id))
+        .then_some(self.cinema.cover_source.as_deref())
+        .flatten()
+    }
+
+    fn stored_cover(&self, title: &Title) -> Option<(&std::path::Path, PathBuf)> {
+        let LoadState::Ready(session) = &self.loader.state else {
+            return None;
         };
-        if t.cover
-            && let Some(path) = path.or_else(|| match &self.loader.state {
-                LoadState::Ready(s) => {
-                    let file = t.cover_digest.as_ref().map_or_else(
-                        || "cover.png".to_owned(),
-                        |hash| format!("cover-{hash}.png"),
-                    );
-                    crate::storage::transaction::checked_path(
-                        &s.path,
-                        &format!("titles/{}/{file}", t.id),
-                    )
-                    .ok()
-                }
-                _ => None,
-            })
-        {
-            return crate::ui::poster::Poster {
-                handle: iced::widget::image::Handle::from_path(path),
-                size: Size::new(w, h),
-                fit: if self.cinema.zoom && self.cinema.current == Some(t.id) {
-                    iced::ContentFit::Contain
-                } else {
-                    iced::ContentFit::Cover
-                },
-            }
-            .into();
+        if !title.cover {
+            return None;
         }
+        let file = title.cover_digest.as_ref().map_or_else(
+            || "cover.png".to_owned(),
+            |hash| format!("cover-{hash}.png"),
+        );
+        let path = crate::storage::transaction::checked_path(
+            &session.path,
+            &format!("titles/{}/{file}", title.id),
+        )
+        .ok()?;
+        Some((&session.path, path))
+    }
+
+    fn open_cinema_cover(&mut self) -> Task<Message> {
+        if self.nav.dialog.is_some() {
+            return Task::none();
+        }
+        let Some(title) = self.cinema_title() else {
+            return Task::none();
+        };
+        let id = title.id;
+        let selected = self.selected_cover(title).map(std::path::Path::to_owned);
+        let stored = self
+            .stored_cover(title)
+            .map(|(root, path)| (root.to_owned(), path));
+        let generation = self.begin_media_view(None, false);
+        use super::super::photo_loader;
+        let load = if let Some(path) = selected {
+            photo_loader::load_selected_photo(path)
+        } else if let Some((root, path)) = stored {
+            photo_loader::load(
+                root,
+                path,
+                crate::domain::model::MediaKind::Photo,
+                Vec::new(),
+            )
+        } else {
+            self.viewer_photo = Some(Self::default_poster(id));
+            return Task::none();
+        };
+        load.map(move |result| Message::MediaLoaded(generation, result))
+    }
+
+    fn default_poster(id: Uuid) -> iced::widget::image::Handle {
         static BACKGROUNDS: std::sync::LazyLock<[iced::widget::image::Handle; 5]> =
             std::sync::LazyLock::new(|| {
                 [
@@ -1101,13 +1235,26 @@ impl Shell {
                 ]
                 .map(iced::widget::image::Handle::from_bytes)
             });
+        BACKGROUNDS[(id.as_u128() % BACKGROUNDS.len() as u128) as usize].clone()
+    }
+
+    fn poster(&self, title: &Title, w: f32, h: f32) -> Element<'static, Message> {
+        let handle = self
+            .selected_cover(title)
+            .map(std::path::Path::to_owned)
+            .or_else(|| self.stored_cover(title).map(|(_, path)| path))
+            .map_or_else(
+                || Self::default_poster(title.id),
+                iced::widget::image::Handle::from_path,
+            );
         crate::ui::poster::Poster {
-            handle: BACKGROUNDS[(t.id.as_u128() % 5) as usize].clone(),
+            handle,
             size: Size::new(w, h),
             fit: iced::ContentFit::Cover,
         }
         .into()
     }
+
     pub(super) fn refresh_cinema_suggestions(&mut self) {
         self.cinema.suggestion_seed = Uuid::new_v4().as_u128();
     }
@@ -1181,6 +1328,47 @@ impl Shell {
 
     pub(super) fn cinema_categories(&self) -> &[String] {
         &self.cinema.data.catalog.categories
+    }
+
+    pub(super) fn cinema_category_entries(&self) -> Vec<(CatalogItem, &str, usize)> {
+        let mut counts = HashMap::new();
+        for title in self.cinema.data.active_titles() {
+            *counts.entry(title.category.as_str()).or_insert(0) += 1;
+        }
+        self.cinema_categories()
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let count = counts.get(name.as_str()).copied().unwrap_or_default();
+                (CatalogItem::Cinema(index), name.as_str(), count)
+            })
+            .collect()
+    }
+
+    pub(super) fn cinema_category_assignment_count(&self, index: usize) -> Option<usize> {
+        let name = self.cinema_categories().get(index)?;
+        Some(
+            self.cinema
+                .data
+                .titles
+                .values()
+                .filter(|title| &title.category == name)
+                .count(),
+        )
+    }
+
+    pub(super) fn cinema_trash(&self) -> impl Iterator<Item = (Uuid, &str)> {
+        self.cinema.data.catalog.trash.iter().filter_map(|id| {
+            self.cinema
+                .data
+                .titles
+                .get(id)
+                .map(|title| (*id, title.name.as_str()))
+        })
+    }
+
+    pub(super) fn cinema_trash_error(&self) -> &str {
+        &self.cinema.error
     }
 
     pub(super) fn cinema_page(&self) -> Element<'_, Message> {
@@ -1364,17 +1552,23 @@ impl Shell {
         }) {
             chips = chips.push(part_button(i + 1, *id, t.id));
         }
+        let mut badges =
+            row![status_badge(t.status), Space::new().width(Fill)].align_y(iced::Alignment::Center);
+        if t.downloaded {
+            badges = badges.push(downloaded_badge());
+        }
         let mut bottom = column![
-            status_badge(t.status),
+            badges,
             tile_label(&t.name, w - 32.),
-            category_badge(
+            container(category_badge(
                 if custom_category(&t.category) {
                     &t.category
                 } else {
                     t.format_label()
                 },
                 false
-            ),
+            ))
+            .padding([3, 0]),
             text(format!(
                 "{}   ·   {}",
                 display_date(&t.premiere),
@@ -1454,75 +1648,6 @@ impl Shell {
             .on_exit(msg(Action::Hover(t.id, false)))
             .into()
     }
-    pub(super) fn cinema_settings(&self) -> Element<'_, Message> {
-        let c = &self.cinema;
-        let mut body = column![
-            row![
-                text("Категории").size(18),
-                btn("Заметки", Action::Categories(false), !c.category_mode),
-                btn("Кинотека", Action::Categories(true), c.category_mode)
-            ]
-            .spacing(8)
-        ]
-        .spacing(7);
-        if c.category_mode {
-            if !c.load_error.is_empty() {
-                body = body.push(text(&c.load_error))
-            } else if self.can_create() {
-                for name in &c.data.catalog.categories {
-                    body = body.push(
-                        row![
-                            text(name).width(Fill),
-                            btn("Переименовать", Action::SelectCategory(name.clone()), false),
-                            btn("↑", Action::ShiftCategory(name.clone(), true), false),
-                            btn("↓", Action::ShiftCategory(name.clone(), false), false),
-                            btn("Убрать", Action::RemoveCategory(name.clone()), false)
-                        ]
-                        .align_y(iced::Alignment::Center),
-                    )
-                }
-                body = body.push(
-                    row![
-                        text_input("Название категории", &c.category_name)
-                            .on_input(|v| msg(Action::CategoryName(v))),
-                        btn(
-                            if c.editing_category.is_some() {
-                                "Сохранить"
-                            } else {
-                                "Добавить"
-                            },
-                            Action::AddCategory,
-                            false
-                        )
-                    ]
-                    .spacing(8),
-                );
-                for id in &c.data.catalog.trash {
-                    if let Some(t) = c.data.titles.get(id) {
-                        body = body.push(row![
-                            text(format!("Корзина · {}", t.name)).width(Fill),
-                            btn("Восстановить", Action::Trash(*id, false), false)
-                        ])
-                    }
-                }
-                if !c.error.is_empty() {
-                    body = body.push(text(&c.error))
-                }
-            }
-        } else if self.can_create() {
-            body = body.push(self.action(
-                "Управление категориями заметок",
-                Focus::ManageTabs,
-                Message::ManageCatalog(false),
-                false,
-            ))
-        }
-        container(body)
-            .width(Fill)
-            .padding(12)
-            .style(tokens::panel)
-            .into()
-    }
     pub(super) fn cinema_overlay(&self) -> Element<'_, Message> {
         let c = &self.cinema;
         let t = c
@@ -1555,17 +1680,6 @@ impl Shell {
                     .style(tokens::panel)
                     .into(),
                 msg(Action::Stay),
-            );
-        }
-        if c.zoom {
-            let h = (self.size.height - 100.).min(720.);
-            return self.backdrop_with(
-                column![
-                    self.poster(t, h * 2. / 3., h),
-                    btn("Закрыть обложку", Action::Close, false)
-                ]
-                .into(),
-                close,
             );
         }
         if c.links {
@@ -1980,7 +2094,35 @@ impl Shell {
                 .align_x(iced::Alignment::Center)
                 .width(Fill);
             for (i, id) in parts.into_iter().enumerate() {
-                rail = rail.push(part_button(i + 1, id, t.id));
+                let button = part_button(i + 1, id, t.id);
+                let label = if id == t.id {
+                    Some(if t.film {
+                        "Текущая часть"
+                    } else {
+                        "Текущий сезон"
+                    })
+                } else {
+                    c.data.titles.get(&id).map(|part| part.name.as_str())
+                };
+                rail = rail.push(match label {
+                    Some(label) => tooltip(
+                        button,
+                        container(
+                            text(label)
+                                .size(13)
+                                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                        )
+                        .max_width(280)
+                        .padding([6, 10])
+                        .style(tokens::panel),
+                        tooltip::Position::Left,
+                    )
+                    .gap(8)
+                    .snap_within_viewport(true)
+                    .delay(std::time::Duration::from_millis(250))
+                    .into(),
+                    None => button,
+                });
             }
             body = body.push(scrollable(rail).width(54).height(Fill));
         }
@@ -2133,6 +2275,89 @@ pub(super) fn tile_label<'a>(title: &'a str, width: f32) -> Element<'a, Message>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cover_uses_the_media_dialog_and_returns_to_the_same_draft() {
+        let mut shell = Shell::with_demo(true);
+        let id = Uuid::from_u128(100);
+        let _ = shell.update(msg(Action::Open(id)));
+        let _ = shell.update(msg(Action::Edit));
+        let _ = shell.update(msg(Action::Field(Field::Name, "Черновик".into())));
+        let _ = shell.update(msg(Action::Cover));
+        assert_eq!(shell.nav.dialog, Some(Dialog::Media));
+        assert!(shell.viewer_photo.is_some());
+        assert_eq!(shell.viewer_media, None);
+        assert!(shell.targets().contains(&Focus::MediaZoomIn));
+        assert!(!shell.targets().contains(&Focus::MediaNext));
+        let _ = shell.update(Message::MediaZoom(0.5));
+        assert_eq!(shell.viewer_zoom, 1.5);
+
+        let _ = shell.update(Message::Dismiss);
+        assert!(shell.nav.dialog.is_none());
+        assert!(shell.viewer_photo.is_none());
+        assert_eq!(shell.cinema.current, Some(id));
+        assert_eq!(shell.cinema.draft.as_ref().unwrap().name, "Черновик");
+        assert!(shell.cinema.dirty);
+    }
+
+    #[test]
+    fn category_management_keeps_notes_and_updates_assignments_in_trash() {
+        let root = tempfile::tempdir().unwrap();
+        let library = crate::storage::library::Library::create_for_ui(root.path()).unwrap();
+        let note_collections = library.catalog().tabs.clone();
+        let empty = library.cinema().unwrap();
+        let mut data = empty.clone();
+        let mut title = Title::new("Аниме".into());
+        title.name = "Первый сезон".into();
+        let id = title.id;
+        data.catalog.ids.push(id);
+        data.titles.insert(id, title);
+        let data = library.save_cinema(&empty, data, None).unwrap();
+        let mut trashed = data.clone();
+        trashed.catalog.trash.push(id);
+        let mut state = State {
+            data: library.save_cinema(&data, trashed, None).unwrap(),
+            category: Some("Аниме".into()),
+            ..State::default()
+        };
+
+        let renamed = state
+            .change_catalog(CatalogCommand::Name {
+                index: Some(2),
+                name: " Анимация ".into(),
+            })
+            .unwrap();
+        assert_eq!(renamed.category.as_deref(), Some("Анимация"));
+        assert_eq!(renamed.data.titles[&id].category, "Анимация");
+        assert_eq!(
+            renamed.data.titles[&id].project_style(),
+            ProjectStyle::Anime
+        );
+        state.data = library
+            .save_cinema(&state.data, *renamed.data, None)
+            .unwrap();
+        state.category = renamed.category;
+
+        let shifted = state
+            .change_catalog(CatalogCommand::Shift {
+                index: 2,
+                earlier: true,
+            })
+            .unwrap();
+        assert_eq!(shifted.selection, Some(1));
+        state.data = library
+            .save_cinema(&state.data, *shifted.data, None)
+            .unwrap();
+        let removed = state.change_catalog(CatalogCommand::Delete(1)).unwrap();
+        assert!(removed.category.is_none());
+        library
+            .save_cinema(&state.data, *removed.data, None)
+            .unwrap();
+        let saved = library.cinema().unwrap();
+        assert!(saved.titles[&id].category.is_empty());
+        assert_eq!(saved.catalog.trash, [id]);
+        assert_eq!(library.catalog().tabs, note_collections);
+    }
 
     #[test]
     fn format_transition_reverses_and_respects_reduced_motion() {

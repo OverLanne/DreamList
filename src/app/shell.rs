@@ -73,6 +73,12 @@ fn scrollable<'a>(
         })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogItem {
+    Notes(CatalogEntry),
+    Cinema(usize),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Focus {
     Home,
@@ -95,15 +101,17 @@ enum Focus {
     Finder,
     IndexRebuild,
     TrashOpen,
+    CinemaRestore(uuid::Uuid),
     DeleteCard,
     TrashRequest(CardId, TrashAction),
     TrashConfirm,
     TrashCancel,
     ManageTags,
     ManageTabs,
+    CatalogCollection(bool),
     CatalogName,
     TrashAll,
-    CatalogSelect(CatalogEntry),
+    CatalogSelect(CatalogItem),
     CatalogApply,
     CatalogEarlier,
     CatalogLater,
@@ -268,18 +276,20 @@ pub enum Message {
         Result<super::maintenance::Snapshot, String>,
     ),
     ManageCatalog(bool),
+    CatalogCollection(bool),
     CatalogName(String),
     TrashAll,
     TrashDates(HashMap<CardId, chrono::DateTime<chrono::Utc>>),
-    CatalogSelect(Option<CatalogEntry>),
+    CatalogSelect(Option<CatalogItem>),
     CatalogApply,
     CatalogEarlier,
     CatalogLater,
     CatalogDelete,
-    CatalogDeletePreview(Result<(CatalogEntry, usize), String>),
+    CatalogDeletePreview(Result<(CatalogItem, usize), String>),
     CatalogDeleteConfirm,
     CatalogDeleteCancel,
     CatalogUpdated(Result<super::organization::Snapshot, String>),
+    CinemaCatalogUpdated(Result<cinema::CatalogUpdate, String>),
     Tab(usize),
     Scroll(f32),
     Positions(bool, crate::ui::positions::Positions),
@@ -331,7 +341,8 @@ pub struct Shell {
     featured: Option<CardId>,
     catalog_deadline: Option<Instant>,
     catalog_close: bool,
-    catalog_deferred_selection: Option<Option<CatalogEntry>>,
+    catalog_deferred_selection: Option<Option<CatalogItem>>,
+    catalog_deferred_collection: Option<bool>,
     settings_notice: Option<(String, Instant)>,
     trash_all: bool,
     trash_dates: HashMap<CardId, chrono::DateTime<chrono::Utc>>,
@@ -423,9 +434,10 @@ pub struct Shell {
     trash_confirm: Option<(CardId, TrashAction)>,
     trash_error: String,
     catalog_tags: bool,
+    catalog_cinema: bool,
     catalog_name: String,
-    catalog_selection: Option<CatalogEntry>,
-    catalog_confirm: Option<(CatalogEntry, usize)>,
+    catalog_selection: Option<CatalogItem>,
+    catalog_confirm: Option<(CatalogItem, usize)>,
     catalog_error: String,
     incoming_links: bool,
     link_history: Vec<CardId>,
@@ -521,6 +533,7 @@ impl Shell {
             catalog_deadline: None,
             catalog_close: false,
             catalog_deferred_selection: None,
+            catalog_deferred_collection: None,
             settings_notice: None,
             trash_all: false,
             trash_dates: HashMap::new(),
@@ -585,6 +598,7 @@ impl Shell {
             trash_confirm: None,
             trash_error: String::new(),
             catalog_tags: true,
+            catalog_cinema: false,
             catalog_name: String::new(),
             catalog_selection: None,
             catalog_confirm: None,
@@ -775,12 +789,14 @@ impl Shell {
             if self.adjacent_media(true).is_some() {
                 targets.push(Focus::MediaNext);
             }
-            if self.viewer_media.is_some_and(|id| {
-                self.media
-                    .items
-                    .iter()
-                    .any(|m| m.id == id && m.kind == crate::domain::model::MediaKind::Photo)
-            }) {
+            if self.viewing_cinema_cover()
+                || self.viewer_media.is_some_and(|id| {
+                    self.media
+                        .items
+                        .iter()
+                        .any(|m| m.id == id && m.kind == crate::domain::model::MediaKind::Photo)
+                })
+            {
                 targets.extend([Focus::MediaZoomOut, Focus::MediaZoomIn]);
             }
             return targets;
@@ -847,6 +863,7 @@ impl Shell {
                     Focus::TrashRequest(card.manifest.id, TrashAction::Purge),
                 ]);
             }
+            targets.extend(self.cinema_trash().map(|(id, _)| Focus::CinemaRestore(id)));
             return targets;
         }
         if self.nav.dialog == Some(Dialog::Catalog) {
@@ -854,6 +871,12 @@ impl Shell {
                 return vec![Focus::CatalogDeleteCancel, Focus::CatalogDeleteConfirm];
             }
             let mut targets = vec![Focus::Close, Focus::CatalogName];
+            if !self.catalog_tags {
+                targets.extend([
+                    Focus::CatalogCollection(false),
+                    Focus::CatalogCollection(true),
+                ]);
+            }
             if self.catalog_selection.is_some() {
                 targets.push(Focus::CatalogDelete);
                 if !self.catalog_tags {
@@ -1117,6 +1140,7 @@ impl Shell {
             Some(Focus::Finder) => Message::Finder,
             Some(Focus::IndexRebuild) => Message::IndexRebuild,
             Some(Focus::TrashOpen) => Message::TrashOpen,
+            Some(Focus::CinemaRestore(id)) => Message::Cinema(cinema::Action::Trash(id, false)),
             Some(Focus::DeleteCard) => match self.nav.overlay {
                 Some(Overlay::Card(id)) => Message::TrashRequest(id, TrashAction::Trash),
                 _ => Message::Noop,
@@ -1126,6 +1150,7 @@ impl Shell {
             Some(Focus::TrashCancel) => Message::TrashCancel,
             Some(Focus::ManageTags) => Message::ManageCatalog(true),
             Some(Focus::ManageTabs) => Message::ManageCatalog(false),
+            Some(Focus::CatalogCollection(cinema)) => Message::CatalogCollection(cinema),
             Some(Focus::CatalogSelect(entry)) => Message::CatalogSelect(Some(entry)),
             Some(Focus::CatalogApply) => Message::CatalogApply,
             Some(Focus::TrashAll) => Message::TrashAll,
@@ -1359,6 +1384,23 @@ impl Shell {
             Message::Noop
         })
     }
+    fn begin_media_view(&mut self, media: Option<MediaId>, keep_photo: bool) -> u64 {
+        super::photo_loader::cancel_pending();
+        self.bump_viewer_generation();
+        if !keep_photo {
+            self.viewer_photo = None;
+        }
+        self.viewer_media = media;
+        self.viewer_path = None;
+        self.viewer_zoom = 1.;
+        self.nav.dialog = Some(Dialog::Media);
+        self.viewer_generation
+    }
+
+    fn viewing_cinema_cover(&self) -> bool {
+        self.cinema_present() && self.viewer_media.is_none()
+    }
+
     fn open_media(&mut self, id: MediaId) -> Task<Message> {
         let Some(item) = self.media.items.iter().find(|m| m.id == id).cloned() else {
             return Task::none();
@@ -1366,18 +1408,9 @@ impl Shell {
         let Some(path) = self.media_path(id) else {
             return Task::none();
         };
-        super::photo_loader::cancel_pending();
-        self.bump_viewer_generation();
-        if self.nav.dialog != Some(Dialog::Media)
-            || item.kind != crate::domain::model::MediaKind::Photo
-        {
-            self.viewer_photo = None;
-        }
-        self.viewer_media = Some(id);
-        self.viewer_path = None;
-        self.viewer_zoom = 1.;
-        self.nav.dialog = Some(Dialog::Media);
-        let generation = self.viewer_generation;
+        let keep_photo = self.nav.dialog == Some(Dialog::Media)
+            && item.kind == crate::domain::model::MediaKind::Photo;
+        let generation = self.begin_media_view(Some(id), keep_photo);
         let close = self.close_viewer_player();
         let LoadState::Ready(session) = &self.loader.state else {
             return close;
@@ -1883,16 +1916,19 @@ impl Shell {
         let mut task = Task::none();
         match message {
             Message::Cinema(action) => {
+                let opens_media = matches!(action, cinema::Action::Cover);
                 if matches!(action, cinema::Action::Filter(_) | cinema::Action::Open(_))
                     && self.nav.page == Page::Home
                 {
                     self.nav.request(Intent::Page(Page::Cinema));
                 }
-                let task = self.cinema_update(action);
-                if !was_animating && self.cinema.animating() {
-                    self.last = None;
+                task = self.cinema_update(action);
+                if !opens_media {
+                    if !was_animating && self.cinema.animating() {
+                        self.last = None;
+                    }
+                    return task;
                 }
-                return task;
             }
             Message::ToggleMediaSection => {
                 if self.editing && !self.nav.saving && self.nav.dialog.is_none() {
@@ -1951,7 +1987,12 @@ impl Shell {
                             .map(move |bounds| Message::MediaBounds(generation, bounds));
                         }
                         Err(error) => {
-                            self.error = format!("Не удалось открыть вложение: {error}");
+                            let target = if self.viewing_cinema_cover() {
+                                "обложку"
+                            } else {
+                                "вложение"
+                            };
+                            self.error = format!("Не удалось открыть {target}: {error}");
                             self.nav.dialog = Some(Dialog::Error);
                         }
                     }
@@ -2528,6 +2569,13 @@ impl Shell {
                 }
             }
             Message::Navigate(intent) => {
+                if self.viewing_cinema_cover()
+                    && matches!(self.nav.dialog, Some(Dialog::Media | Dialog::Error))
+                {
+                    return self
+                        .update(Message::Dismiss)
+                        .chain(Task::done(Message::Navigate(intent)));
+                }
                 if !captured
                     && intent == Intent::Open(Overlay::Settings)
                     && self.nav.overlay.is_none()
@@ -2981,14 +3029,24 @@ impl Shell {
                     && matches!(self.loader.state, LoadState::Ready(_))
                 {
                     self.catalog_tags = tags;
-                    self.catalog_deadline = None;
-                    self.catalog_close = false;
-                    self.catalog_deferred_selection = None;
-                    self.catalog_name.clear();
-                    self.catalog_selection = None;
-                    self.catalog_confirm = None;
-                    self.catalog_error.clear();
+                    self.set_collection_catalog(false);
                     self.nav.dialog = Some(Dialog::Catalog);
+                }
+            }
+            Message::CatalogCollection(cinema) => {
+                if self.nav.dialog == Some(Dialog::Catalog)
+                    && !self.catalog_tags
+                    && self.catalog_confirm.is_none()
+                    && !self.nav.saving
+                    && self.catalog_cinema != cinema
+                {
+                    if self.catalog_rename_pending() {
+                        self.catalog_deferred_collection = Some(cinema);
+                        return self.update(Message::CatalogApply);
+                    }
+                    self.set_collection_catalog(cinema);
+                    self.focus = Some(Focus::CatalogCollection(cinema));
+                    task = self.focus_task();
                 }
             }
             Message::CatalogName(value) => {
@@ -3002,7 +3060,9 @@ impl Shell {
             }
             Message::CatalogSelect(entry) => {
                 if self.nav.dialog == Some(Dialog::Catalog) && !self.nav.saving {
-                    let entry = entry.filter(|entry| self.catalog_selection != Some(*entry));
+                    let entry = entry
+                        .filter(|entry| self.catalog_selection != Some(*entry))
+                        .filter(|entry| self.catalog_entry_name(*entry).is_some());
                     if self.catalog_rename_pending() {
                         self.catalog_deferred_selection = Some(entry);
                         return self.update(Message::CatalogApply);
@@ -3016,15 +3076,36 @@ impl Shell {
                 if self.catalog_selection.is_some() && !self.catalog_rename_pending() {
                     return Task::none();
                 }
-                task = self.catalog_command(super::organization::Command::Name {
-                    entry: self.catalog_selection,
-                    tags: self.catalog_tags,
-                    name: self.catalog_name.clone(),
-                });
+                if self.catalog_cinema {
+                    let index = self.catalog_selection.and_then(|entry| match entry {
+                        CatalogItem::Cinema(index) => Some(index),
+                        CatalogItem::Notes(_) => None,
+                    });
+                    task = self.cinema_catalog_command(cinema::CatalogCommand::Name {
+                        index,
+                        name: self.catalog_name.clone(),
+                    });
+                } else {
+                    let entry = self.catalog_selection.and_then(|entry| match entry {
+                        CatalogItem::Notes(entry) => Some(entry),
+                        CatalogItem::Cinema(_) => None,
+                    });
+                    task = self.catalog_command(super::organization::Command::Name {
+                        entry,
+                        tags: self.catalog_tags,
+                        name: self.catalog_name.clone(),
+                    });
+                }
             }
             Message::CatalogEarlier | Message::CatalogLater => {
-                if let Some(CatalogEntry::Tab(id)) = self.catalog_selection {
-                    let command = if matches!(message, Message::CatalogEarlier) {
+                let earlier = matches!(message, Message::CatalogEarlier);
+                if let Some(CatalogItem::Cinema(index)) = self.catalog_selection {
+                    task = self
+                        .cinema_catalog_command(cinema::CatalogCommand::Shift { index, earlier });
+                } else if let Some(CatalogItem::Notes(CatalogEntry::Tab(id))) =
+                    self.catalog_selection
+                {
+                    let command = if earlier {
                         super::organization::Command::Earlier(id)
                     } else {
                         super::organization::Command::Later(id)
@@ -3036,20 +3117,30 @@ impl Shell {
                 if !self.nav.saving
                     && self.nav.dialog == Some(Dialog::Catalog)
                     && let Some(entry) = self.catalog_selection
-                    && let LoadState::Ready(session) = &self.loader.state
                 {
-                    let library = session.library.clone();
-                    self.nav.saving = true;
-                    task = super::worker::run(
-                        move || {
-                            let library = library
-                                .lock()
-                                .map_err(|_| "Библиотека недоступна".to_string())?;
-                            super::organization::affected_count(&library, entry)
-                                .map(|count| (entry, count))
-                        },
-                        Message::CatalogDeletePreview,
-                    );
+                    match entry {
+                        CatalogItem::Cinema(index) => {
+                            if let Some(count) = self.cinema_category_assignment_count(index) {
+                                self.catalog_confirm = Some((entry, count));
+                            }
+                        }
+                        CatalogItem::Notes(note_entry) => {
+                            if let LoadState::Ready(session) = &self.loader.state {
+                                let library = session.library.clone();
+                                self.nav.saving = true;
+                                task = super::worker::run(
+                                    move || {
+                                        let library = library
+                                            .lock()
+                                            .map_err(|_| "Библиотека недоступна".to_string())?;
+                                        super::organization::affected_count(&library, note_entry)
+                                            .map(|count| (entry, count))
+                                    },
+                                    Message::CatalogDeletePreview,
+                                );
+                            }
+                        }
+                    }
                 }
             }
             Message::CatalogDeletePreview(result) => {
@@ -3066,7 +3157,14 @@ impl Shell {
             }
             Message::CatalogDeleteConfirm => {
                 if let Some((entry, _)) = self.catalog_confirm {
-                    task = self.catalog_command(super::organization::Command::Delete(entry));
+                    task = match entry {
+                        CatalogItem::Notes(entry) => {
+                            self.catalog_command(super::organization::Command::Delete(entry))
+                        }
+                        CatalogItem::Cinema(index) => {
+                            self.cinema_catalog_command(cinema::CatalogCommand::Delete(index))
+                        }
+                    };
                 }
             }
             Message::CatalogUpdated(result) => {
@@ -3110,20 +3208,26 @@ impl Shell {
                         } else {
                             self.catalog_error.clone()
                         });
-                        if std::mem::take(&mut self.catalog_close) {
-                            self.nav.dialog = None;
-                            self.catalog_deferred_selection = None;
-                        } else if let Some(entry) = self.catalog_deferred_selection.take() {
-                            self.select_catalog_entry(entry);
-                        }
-                        task = self.load_covers();
+                        task = Task::batch([self.finish_catalog_change(), self.load_covers()]);
                     }
                     Err(error) => {
-                        self.catalog_close = false;
-                        self.catalog_deferred_selection = None;
                         self.settings_toast(error.clone());
-                        self.catalog_error = error;
+                        self.fail_catalog_change(error);
                     }
+                }
+            }
+            Message::CinemaCatalogUpdated(result) => {
+                self.nav.saving = false;
+                match result {
+                    Ok(update) => {
+                        let selection = self.apply_cinema_catalog(update).map(CatalogItem::Cinema);
+                        self.select_catalog_entry(selection);
+                        self.catalog_confirm = None;
+                        self.catalog_error.clear();
+                        self.settings_toast("Справочник обновлён".into());
+                        task = self.finish_catalog_change();
+                    }
+                    Err(error) => self.fail_catalog_change(error),
                 }
             }
             Message::FilterTagSearch(query) => self.filter_tag_search = query,
@@ -4614,6 +4718,7 @@ impl Shell {
                 Focus::CatalogApply => {
                     !crate::domain::model::normalized_name(&self.catalog_name).is_empty()
                 }
+                Focus::CinemaRestore(_) => !self.cinema.saving,
                 _ => true,
             };
         let action = message.clone();
@@ -4679,22 +4784,62 @@ impl Shell {
         self.settings_notice = Some((message, Instant::now() + std::time::Duration::from_secs(4)));
     }
 
-    fn catalog_entry_name(&self, entry: CatalogEntry) -> Option<&str> {
+    fn set_collection_catalog(&mut self, cinema: bool) {
+        self.catalog_cinema = cinema;
+        self.catalog_deadline = None;
+        self.catalog_close = false;
+        self.catalog_deferred_selection = None;
+        self.catalog_deferred_collection = None;
+        self.select_catalog_entry(None);
+        self.catalog_confirm = None;
+        self.catalog_error.clear();
+    }
+
+    fn finish_catalog_change(&mut self) -> Task<Message> {
+        if std::mem::take(&mut self.catalog_close) {
+            self.nav.dialog = None;
+            self.catalog_deferred_selection = None;
+            self.catalog_deferred_collection = None;
+        } else if let Some(cinema) = self.catalog_deferred_collection.take() {
+            self.set_collection_catalog(cinema);
+            self.focus = Some(Focus::CatalogCollection(cinema));
+            return self.focus_task();
+        } else if let Some(entry) = self.catalog_deferred_selection.take() {
+            self.select_catalog_entry(entry);
+        }
+        Task::none()
+    }
+
+    fn fail_catalog_change(&mut self, error: String) {
+        self.catalog_close = false;
+        self.catalog_deferred_selection = None;
+        self.catalog_deferred_collection = None;
+        self.catalog_error = error;
+    }
+
+    fn catalog_entry_name(&self, entry: CatalogItem) -> Option<&str> {
         match entry {
-            CatalogEntry::Tag(id) => self
+            CatalogItem::Cinema(index) if self.catalog_cinema => {
+                self.cinema_categories().get(index).map(String::as_str)
+            }
+            CatalogItem::Notes(CatalogEntry::Tag(id)) if self.catalog_tags => self
                 .tags
                 .iter()
                 .find(|tag| tag.id == id)
                 .map(|tag| tag.name.as_str()),
-            CatalogEntry::Tab(id) => self
-                .tabs
-                .iter()
-                .find(|tab| tab.id == id)
-                .map(|tab| tab.name.as_str()),
+            CatalogItem::Notes(CatalogEntry::Tab(id))
+                if !self.catalog_tags && !self.catalog_cinema =>
+            {
+                self.tabs
+                    .iter()
+                    .find(|tab| tab.id == id)
+                    .map(|tab| tab.name.as_str())
+            }
+            _ => None,
         }
     }
 
-    fn select_catalog_entry(&mut self, entry: Option<CatalogEntry>) {
+    fn select_catalog_entry(&mut self, entry: Option<CatalogItem>) {
         self.catalog_selection = entry;
         self.catalog_name = entry
             .and_then(|entry| self.catalog_entry_name(entry))
@@ -4753,6 +4898,7 @@ impl Shell {
         )
     }
     fn trash_dialog(&self) -> Element<'_, Message> {
+        let has_cinema_trash = self.cinema_trash().next().is_some();
         let mut panel = column![
             row![
                 text("Корзина").size(22),
@@ -4760,7 +4906,16 @@ impl Shell {
                 if self.trash.is_empty() || self.trash_confirm.is_some() || self.trash_all {
                     Element::from(iced::widget::Space::new())
                 } else {
-                    self.action("Очистить всё", Focus::TrashAll, Message::TrashAll, false)
+                    self.action(
+                        if has_cinema_trash {
+                            "Очистить записи"
+                        } else {
+                            "Очистить всё"
+                        },
+                        Focus::TrashAll,
+                        Message::TrashAll,
+                        false,
+                    )
                 },
                 self.action("Закрыть", Focus::Close, Message::Dismiss, false)
             ]
@@ -4838,7 +4993,7 @@ impl Shell {
             );
         } else {
             let mut items = column![].spacing(12);
-            if self.trash.is_empty() {
+            if self.trash.is_empty() && !has_cinema_trash {
                 items = items.push(text("Корзина пуста").color(tokens::muted(self.light_theme)));
             }
             for card in &self.trash {
@@ -4885,6 +5040,31 @@ impl Shell {
                     .style(tokens::panel),
                 );
             }
+            for (id, name) in self.cinema_trash() {
+                items = items.push(
+                    container(
+                        row![
+                            column![
+                                text("Кинотека")
+                                    .size(12)
+                                    .color(tokens::muted(self.light_theme)),
+                                text(name).size(15)
+                            ]
+                            .width(Fill),
+                            self.action(
+                                "Восстановить",
+                                Focus::CinemaRestore(id),
+                                Message::Cinema(cinema::Action::Trash(id, false)),
+                                false
+                            ),
+                        ]
+                        .spacing(tokens::ACTION_GAP)
+                        .align_y(iced::Alignment::Center),
+                    )
+                    .padding(10)
+                    .style(tokens::panel),
+                );
+            }
             panel = panel.push(scrollable(items).height(Fill));
         }
         if !self.trash_error.is_empty() {
@@ -4894,7 +5074,14 @@ impl Shell {
                     .color(tokens::muted(self.light_theme)),
             );
         }
-        if self.nav.saving {
+        if !self.cinema_trash_error().is_empty() {
+            panel = panel.push(
+                text(self.cinema_trash_error())
+                    .size(13)
+                    .color(tokens::muted(self.light_theme)),
+            );
+        }
+        if self.nav.saving || self.cinema.saving {
             panel = panel.push(text("Обработка…").size(13));
         }
         self.backdrop_with(
@@ -4907,8 +5094,10 @@ impl Shell {
             Message::Dismiss,
         )
     }
-    fn catalog_entries(&self) -> Vec<(CatalogEntry, &str, usize)> {
-        if self.catalog_tags {
+    fn catalog_entries(&self) -> Vec<(CatalogItem, &str, usize)> {
+        if self.catalog_cinema {
+            self.cinema_category_entries()
+        } else if self.catalog_tags {
             let mut counts = HashMap::new();
             for card in &self.cards {
                 for &id in &card.manifest.tags {
@@ -4918,7 +5107,7 @@ impl Shell {
             self.tags
                 .iter()
                 .map(|tag| {
-                    let entry = CatalogEntry::Tag(tag.id);
+                    let entry = CatalogItem::Notes(CatalogEntry::Tag(tag.id));
                     (
                         entry,
                         tag.name.as_str(),
@@ -4938,7 +5127,7 @@ impl Shell {
             self.tabs
                 .iter()
                 .map(|tab| {
-                    let entry = CatalogEntry::Tab(tab.id);
+                    let entry = CatalogItem::Notes(CatalogEntry::Tab(tab.id));
                     (
                         entry,
                         tab.name.as_str(),
@@ -4948,7 +5137,7 @@ impl Shell {
                 .collect()
         }
     }
-    fn filtered_catalog_entries(&self) -> Vec<(CatalogEntry, &str, usize)> {
+    fn filtered_catalog_entries(&self) -> Vec<(CatalogItem, &str, usize)> {
         let query = if self.catalog_selection.is_some() {
             String::new()
         } else {
@@ -4981,26 +5170,45 @@ impl Shell {
         )
     }
     fn catalog_dialog(&self) -> Element<'_, Message> {
-        let mut panel = column![
-            row![
-                text(if self.catalog_tags {
-                    "Теги"
-                } else {
-                    "Коллекции"
-                })
-                .size(22),
-                iced::widget::Space::new().width(Fill),
-                self.action("Закрыть", Focus::Close, Message::Dismiss, false)
-            ]
+        let title = text(if self.catalog_tags {
+            "Теги"
+        } else {
+            "Коллекции"
+        })
+        .size(22);
+        let mut header = row![title]
             .spacing(tokens::ACTION_GAP)
-            .align_y(iced::Alignment::Center)
-        ]
-        .spacing(16);
+            .align_y(iced::Alignment::Center);
+        if !self.catalog_tags && self.catalog_confirm.is_none() {
+            header = header.push(
+                row![
+                    self.action(
+                        "Заметки",
+                        Focus::CatalogCollection(false),
+                        Message::CatalogCollection(false),
+                        !self.catalog_cinema
+                    ),
+                    self.action(
+                        "Кинотека",
+                        Focus::CatalogCollection(true),
+                        Message::CatalogCollection(true),
+                        self.catalog_cinema
+                    ),
+                ]
+                .spacing(4),
+            );
+        }
+        header = header
+            .push(iced::widget::Space::new().width(Fill))
+            .push(self.action("Закрыть", Focus::Close, Message::Dismiss, false));
+        let mut panel = column![header].spacing(16);
         if let Some((entry, count)) = self.catalog_confirm {
             panel = panel.push(
                 text(format!(
                     "Удалить {}?",
-                    if self.catalog_tags {
+                    if self.catalog_cinema {
+                        "категорию"
+                    } else if self.catalog_tags {
                         "тег"
                     } else {
                         "вкладку"
@@ -5018,7 +5226,11 @@ impl Shell {
                         .max_height(64),
                 );
             }
-            panel = panel.push(text(format!("Назначение будет снято с {count} карточек, включая корзину. Карточки и их содержимое сохранятся.")));
+            panel = panel.push(text(if self.catalog_cinema {
+                format!("Категория будет снята с {count} тайтлов, включая корзину. Тайтлы и их содержимое сохранятся.")
+            } else {
+                format!("Назначение будет снято с {count} карточек, включая корзину. Карточки и их содержимое сохранятся.")
+            }));
             panel = panel.push(
                 row![
                     self.action(
@@ -5036,6 +5248,8 @@ impl Shell {
                 ]
                 .spacing(10),
             );
+        } else if self.catalog_cinema && !self.cinema.load_error.is_empty() {
+            panel = panel.push(text(&self.cinema.load_error).size(14));
         } else {
             let mut actions = row![].spacing(tokens::ACTION_GAP);
             if self.catalog_selection.is_some() {
@@ -5067,11 +5281,14 @@ impl Shell {
                     !self.catalog_tags,
                 ));
             }
-            let caption = text(if self.catalog_selection.is_some() {
-                "Выбранная запись"
-            } else {
-                "Новая запись"
-            })
+            let caption = text(
+                match (self.catalog_cinema, self.catalog_selection.is_some()) {
+                    (true, true) => "Выбранная категория",
+                    (true, false) => "Новая категория",
+                    (false, true) => "Выбранная запись",
+                    (false, false) => "Новая запись",
+                },
+            )
             .size(14);
             let input = text_input(
                 if self.catalog_selection.is_some() {
@@ -5117,11 +5334,23 @@ impl Shell {
                 ));
             }
             if !found {
-                entries = entries.push(text("Записей нет").size(13));
+                entries = entries.push(
+                    text(if self.catalog_cinema {
+                        "Категорий нет"
+                    } else {
+                        "Записей нет"
+                    })
+                    .size(13),
+                );
             }
             let list = container(
                 column![
-                    text("Записи").size(14),
+                    text(if self.catalog_cinema {
+                        "Категории"
+                    } else {
+                        "Записи"
+                    })
+                    .size(14),
                     scrollable(entries)
                         .id("catalog-entries")
                         .width(Fill)
@@ -6436,7 +6665,6 @@ impl Shell {
             ]
             .align_y(iced::Alignment::Center),
             controls,
-            self.cinema_settings(),
             container(library)
                 .padding(16)
                 .width(Fill)
@@ -6467,7 +6695,13 @@ impl Shell {
             .items
             .iter()
             .find(|m| Some(m.id) == self.viewer_media);
-        let title = item.map(|m| m.original_name.as_str()).unwrap_or("Медиа");
+        let cover = self.viewing_cinema_cover();
+        let title = if cover {
+            self.cinema_cover_title()
+                .map_or_else(|| "Обложка".into(), |name| format!("Обложка · {name}"))
+        } else {
+            item.map_or_else(|| "Медиа".into(), |m| m.original_name.clone())
+        };
         let mut body = column![
             row![
                 container(text(title).size(16))
@@ -6524,24 +6758,26 @@ impl Shell {
                     .center_y(Fill),
             );
         }
-        let mut controls = row![
-            self.action(
-                "Предыдущее вложение",
-                Focus::MediaPrevious,
-                Message::MediaStep(false),
-                false
-            ),
-            self.action(
-                "Следующее вложение",
-                Focus::MediaNext,
-                Message::MediaStep(true),
-                false
-            ),
-            iced::widget::Space::new().width(Fill)
-        ]
-        .spacing(tokens::ACTION_GAP)
-        .align_y(iced::Alignment::Center);
-        if item.is_some_and(|m| m.kind == crate::domain::model::MediaKind::Photo) {
+        let mut controls = row![]
+            .spacing(tokens::ACTION_GAP)
+            .align_y(iced::Alignment::Center);
+        if !cover {
+            controls = controls
+                .push(self.action(
+                    "Предыдущее вложение",
+                    Focus::MediaPrevious,
+                    Message::MediaStep(false),
+                    false,
+                ))
+                .push(self.action(
+                    "Следующее вложение",
+                    Focus::MediaNext,
+                    Message::MediaStep(true),
+                    false,
+                ));
+        }
+        controls = controls.push(iced::widget::Space::new().width(Fill));
+        if cover || item.is_some_and(|m| m.kind == crate::domain::model::MediaKind::Photo) {
             controls = controls
                 .push(self.action(
                     "Уменьшить",
@@ -8269,6 +8505,7 @@ mod tests {
         shell.nav.dialog = Some(Dialog::Catalog);
         for entry in [CatalogEntry::Tag(tag), CatalogEntry::Tab(shell.tabs[0].id)] {
             shell.catalog_tags = matches!(entry, CatalogEntry::Tag(_));
+            let entry = CatalogItem::Notes(entry);
             let _ = shell.update(Message::CatalogSelect(Some(entry)));
             let original = shell.catalog_name.clone();
             assert!(!shell.targets().contains(&Focus::CatalogApply));
@@ -8861,12 +9098,10 @@ mod tests {
         shell.nav.list.tab = Some(tab);
         let _ = shell.update(Message::ManageCatalog(false));
         assert_eq!(shell.nav.dialog, Some(Dialog::Catalog));
-        let _ = shell.update(Message::CatalogSelect(Some(CatalogEntry::Tab(tab))));
+        let entry = CatalogItem::Notes(CatalogEntry::Tab(tab));
+        let _ = shell.update(Message::CatalogSelect(Some(entry)));
         assert_eq!(shell.catalog_name, shell.tabs[0].name);
-        let _ = shell.update(Message::CatalogDeletePreview(Ok((
-            CatalogEntry::Tab(tab),
-            0,
-        ))));
+        let _ = shell.update(Message::CatalogDeletePreview(Ok((entry, 0))));
         assert!(shell.catalog_confirm.is_some());
         let _ = shell.update(Message::CatalogDeleteCancel);
         assert!(shell.catalog_confirm.is_none());

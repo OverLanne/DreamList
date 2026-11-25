@@ -43,6 +43,8 @@ impl iced::advanced::widget::Operation for Bounds {
             "card-edit-links",
             "card-timestamp",
             "tile-preview-fade",
+            "photo-content",
+            "cinema-downloaded",
             "filter-options",
             "filter-tags",
             "catalog-editor",
@@ -507,7 +509,7 @@ fn render_visual_fixtures() {
     let manager = render(&shell, "tag-manager");
     assert!(manager.0["catalog-editor"].center_y() < manager.0["catalog-entries"].y);
     shell.catalog_tags = false;
-    shell.catalog_selection = Some(CatalogEntry::Tab(shell.tabs[0].id));
+    shell.catalog_selection = Some(CatalogItem::Notes(CatalogEntry::Tab(shell.tabs[0].id)));
     shell.catalog_name.clone_from(&shell.tabs[0].name);
     let collections = render(&shell, "collection-manager");
     assert!(collections.0["catalog-editor"].center_y() < collections.0["catalog-entries"].y);
@@ -529,7 +531,7 @@ fn render_visual_fixtures() {
     assert!(manager.0["catalog-entries"].height < manager.0["catalog-entries-content"].height);
     shell.catalog_name.clear();
     shell.tags.truncate(original_tag_count);
-    shell.catalog_confirm = Some((CatalogEntry::Tag(shell.tags[0].id), 234));
+    shell.catalog_confirm = Some((CatalogItem::Notes(CatalogEntry::Tag(shell.tags[0].id)), 234));
     render(&shell, "tag-delete");
     shell.catalog_confirm = None;
     shell.nav.dialog = Some(Dialog::Trash);
@@ -553,6 +555,29 @@ fn render_visual_fixtures() {
 }
 
 #[test]
+#[ignore = "render both collection manager tabs"]
+fn render_collection_tabs() {
+    let root = tempfile::tempdir().unwrap();
+    let settings = tempfile::tempdir().unwrap();
+    let session = Session::connect(settings.path(), root.path(), true, false).unwrap();
+    let mut shell = Shell::with_demo(true);
+    resize(&mut shell, 1280., 850.);
+    shell.loader.state = LoadState::Ready(session);
+    shell.nav.overlay = Some(Overlay::Settings);
+    render(&shell, "settings-with-collections");
+    let _ = shell.update(Message::ManageCatalog(false));
+    assert!(!shell.catalog_cinema);
+    render(&shell, "collections-notes");
+
+    let _ = shell.update(Message::CatalogCollection(true));
+    assert!(shell.catalog_cinema);
+    let layout = render(&shell, "collections-cinema");
+    assert!(layout.0["catalog-editor"].center_y() < layout.0["catalog-entries"].y);
+    let _ = shell.update(Message::CatalogSelect(Some(CatalogItem::Cinema(0))));
+    render(&shell, "collections-cinema-selected");
+}
+
+#[test]
 #[ignore = "render cinema layouts explicitly"]
 fn render_cinema_fixtures() {
     use cinema::Action;
@@ -565,6 +590,25 @@ fn render_cinema_fixtures() {
     render(&shell, "cinema-view");
     let _ = shell.update(Message::Cinema(Action::Edit));
     render(&shell, "cinema-edit");
+}
+
+#[test]
+#[ignore = "render the shared photo viewer for a cover and the downloaded badge"]
+fn render_cinema_cover_and_archive() {
+    use cinema::Action;
+    let mut shell = Shell::with_demo(true);
+    resize(&mut shell, 1280., 850.);
+    shell.nav.page = Page::Cinema;
+    let _ = shell.update(Message::Cinema(Action::Open(uuid::Uuid::from_u128(100))));
+    let _ = shell.update(Message::Cinema(Action::Downloaded(true)));
+    let _ = shell.update(Message::Cinema(Action::Close));
+    let list = render(&shell, "cinema-downloaded");
+    assert!(list.0.contains_key("cinema-downloaded"));
+
+    let _ = shell.update(Message::Cinema(Action::Open(uuid::Uuid::from_u128(100))));
+    let _ = shell.update(Message::Cinema(Action::Cover));
+    let viewer = render(&shell, "cinema-cover-viewer");
+    assert!(viewer.0.contains_key("photo-content"));
 }
 
 #[test]

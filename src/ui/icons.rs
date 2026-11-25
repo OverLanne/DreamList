@@ -16,6 +16,7 @@ pub enum Icon {
     Cancel,
     Folder,
     FolderPlus,
+    Archive,
     Tag,
     Details,
     Links,
@@ -62,6 +63,9 @@ impl Icon {
             Self::Save => r#"<path d="M5 3h12l4 4v14H3V3ZM7 3v6h10V3M7 21v-8h10v8"/>"#,
             Self::Folder => r#"<path d="M3 6h7l2 3h9v11H3Z"/>"#,
             Self::FolderPlus => r#"<path d="M3 6h7l2 3h9v11H3ZM12 11v7M8.5 14.5h7"/>"#,
+            Self::Archive => {
+                r#"<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v11h14V9m-9 4h4"/>"#
+            }
             Self::Tag => r#"<path d="M3 3h8l10 10-8 8L3 11Z"/><circle cx="7.5" cy="7.5" r="1"/>"#,
             Self::Links => {
                 r#"<path d="M10 13a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-2 2 M14 11a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l2-2"/>"#

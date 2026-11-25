@@ -12,7 +12,7 @@ pub enum Loaded {
     Video { path: PathBuf },
 }
 struct Job {
-    root: PathBuf,
+    root: Option<PathBuf>,
     kind: MediaKind,
     path: PathBuf,
     _imports: Vec<Arc<ImportJob>>,
@@ -37,10 +37,15 @@ fn queue() -> &'static Arc<Queue> {
                 }
                 let job = pending.take().expect("pending job");
                 drop(pending);
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    open(&job.root, &job.path, job.kind)
-                }))
-                .unwrap_or_else(|_| Err("Не удалось открыть вложение".into()));
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job.root {
+                        Some(root) => open(&root, &job.path, job.kind),
+                        None => decode(&job.path).map(|handle| Loaded::Photo {
+                            path: job.path,
+                            handle,
+                        }),
+                    }))
+                    .unwrap_or_else(|_| Err("Не удалось открыть вложение".into()));
                 let _ = job.reply.send(result);
             }
         });
@@ -88,6 +93,20 @@ fn decode(path: &std::path::Path) -> Result<Handle, String> {
 }
 pub fn load(
     root: PathBuf,
+    path: PathBuf,
+    kind: MediaKind,
+    imports: Vec<Arc<ImportJob>>,
+) -> Task<Result<Loaded, String>> {
+    queue_load(Some(root), path, kind, imports)
+}
+
+/// The native file picker explicitly provides the source of a draft cover.
+pub fn load_selected_photo(path: PathBuf) -> Task<Result<Loaded, String>> {
+    queue_load(None, path, MediaKind::Photo, Vec::new())
+}
+
+fn queue_load(
+    root: Option<PathBuf>,
     path: PathBuf,
     kind: MediaKind,
     imports: Vec<Arc<ImportJob>>,
