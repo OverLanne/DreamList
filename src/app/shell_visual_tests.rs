@@ -48,6 +48,7 @@ impl iced::advanced::widget::Operation for Bounds {
             "filter-options",
             "filter-tags",
             "catalog-editor",
+            "catalog-tabs",
             "link-existing",
             "link-available",
         ] {
@@ -567,11 +568,14 @@ fn render_collection_tabs() {
     render(&shell, "settings-with-collections");
     let _ = shell.update(Message::ManageCatalog(false));
     assert!(!shell.catalog_cinema);
-    render(&shell, "collections-notes");
+    let notes = render(&shell, "collections-notes");
 
     let _ = shell.update(Message::CatalogCollection(true));
     assert!(shell.catalog_cinema);
     let layout = render(&shell, "collections-cinema");
+    for bounds in [&notes, &layout] {
+        assert!((bounds.0["catalog-tabs"].center_x() - shell.size.width / 2.).abs() < 1.);
+    }
     assert!(layout.0["catalog-editor"].center_y() < layout.0["catalog-entries"].y);
     let _ = shell.update(Message::CatalogSelect(Some(CatalogItem::Cinema(0))));
     render(&shell, "collections-cinema-selected");

@@ -5176,31 +5176,37 @@ impl Shell {
             "Коллекции"
         })
         .size(22);
-        let mut header = row![title]
-            .spacing(tokens::ACTION_GAP)
-            .align_y(iced::Alignment::Center);
-        if !self.catalog_tags && self.catalog_confirm.is_none() {
-            header = header.push(
-                row![
-                    self.action(
-                        "Заметки",
-                        Focus::CatalogCollection(false),
-                        Message::CatalogCollection(false),
-                        !self.catalog_cinema
-                    ),
-                    self.action(
-                        "Кинотека",
-                        Focus::CatalogCollection(true),
-                        Message::CatalogCollection(true),
-                        self.catalog_cinema
-                    ),
-                ]
-                .spacing(4),
-            );
-        }
-        header = header
-            .push(iced::widget::Space::new().width(Fill))
-            .push(self.action("Закрыть", Focus::Close, Message::Dismiss, false));
+        let heading = row![
+            title,
+            iced::widget::Space::new().width(Fill),
+            self.action("Закрыть", Focus::Close, Message::Dismiss, false),
+        ]
+        .spacing(tokens::ACTION_GAP)
+        .align_y(iced::Alignment::Center);
+        let header: Element<'_, Message> = if !self.catalog_tags && self.catalog_confirm.is_none() {
+            let tabs = row![
+                self.action(
+                    "Заметки",
+                    Focus::CatalogCollection(false),
+                    Message::CatalogCollection(false),
+                    !self.catalog_cinema
+                ),
+                self.action(
+                    "Кинотека",
+                    Focus::CatalogCollection(true),
+                    Message::CatalogCollection(true),
+                    self.catalog_cinema
+                ),
+            ]
+            .spacing(4);
+            stack![
+                heading,
+                container(container(tabs).id("catalog-tabs")).center(Fill)
+            ]
+            .into()
+        } else {
+            heading.into()
+        };
         let mut panel = column![header].spacing(16);
         if let Some((entry, count)) = self.catalog_confirm {
             panel = panel.push(
