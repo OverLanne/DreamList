@@ -191,11 +191,14 @@ impl Cinema {
                     .iter()
                     .filter_map(|id| self.titles.get(id))
                     .filter(|other| {
-                        other.id != t.id && !other.film && other.series.trim().is_empty()
+                        other.id != t.id
+                            && !other.film
+                            && other.series.trim().is_empty()
+                            && !self.catalog.trash.contains(&other.id)
                     }),
             );
         } else {
-            members.extend(self.titles.values().filter(|other| {
+            members.extend(self.active_titles().filter(|other| {
                 other.id != t.id
                     && !other.film
                     && crate::domain::model::name_key(&other.series) == key

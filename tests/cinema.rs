@@ -127,6 +127,19 @@ fn ordered_seasons_share_release_dates_but_keep_personal_status() {
     );
     data.titles.get_mut(&b.id).unwrap().announced = true;
     assert!(data.release_label(&a, anniversary).contains("Анонс"));
+    data.catalog.trash.push(b.id);
+    let after_anniversary = anniversary.succ_opt().unwrap();
+    assert!(
+        data.release_label(&a, after_anniversary)
+            .contains("Завершён")
+    );
+    for title in data.titles.values_mut() {
+        title.series = "Сериал".into();
+    }
+    assert!(
+        data.release_label(&data.titles[&a.id], after_anniversary)
+            .contains("Завершён")
+    );
     assert_eq!(a.status, 1);
     for (ratings, expected) in [
         ([5, 1, 1, 1, 1], Some(41)),

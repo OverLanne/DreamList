@@ -154,14 +154,30 @@ pub fn pick_library_directory(_main: MainThreadMarker, create: bool) -> Option<s
     }
 }
 
-pub fn pick_media(_main: MainThreadMarker) -> Vec<std::path::PathBuf> {
+pub fn pick_media(main: MainThreadMarker) -> Vec<std::path::PathBuf> {
+    pick_media_files(main, false)
+}
+
+pub fn pick_cover(main: MainThreadMarker) -> Option<std::path::PathBuf> {
+    pick_media_files(main, true).into_iter().next()
+}
+
+fn pick_media_files(_main: MainThreadMarker, cover: bool) -> Vec<std::path::PathBuf> {
     // SAFETY: native picker runs synchronously on the window thread.
     unsafe {
         let panel: *mut AnyObject = msg_send![class!(NSOpenPanel), openPanel];
         let _: () = msg_send![panel, setCanChooseDirectories: false];
         let _: () = msg_send![panel, setCanChooseFiles: true];
-        let _: () = msg_send![panel, setAllowsMultipleSelection: true];
-        let _: () = msg_send![panel, setMessage: &*NSString::from_str("Выберите фото JPEG, PNG, WebP или видео MP4. Всего до 20 вложений.")];
+        let _: () = msg_send![panel, setAllowsMultipleSelection: !cover];
+        let prompt = if cover {
+            let extensions = ["jpg", "jpeg", "png", "webp"].map(NSString::from_str);
+            let types = objc2_foundation::NSArray::from_slice(&extensions.each_ref().map(|s| &**s));
+            let _: () = msg_send![panel, setAllowedFileTypes: &*types];
+            "Выберите изображение для обложки (JPEG, PNG или WebP)."
+        } else {
+            "Выберите фото JPEG, PNG, WebP или видео MP4. Всего до 20 вложений."
+        };
+        let _: () = msg_send![panel, setMessage: &*NSString::from_str(prompt)];
         let response: isize = msg_send![panel, runModal];
         if response != 1 {
             return vec![];

@@ -576,13 +576,9 @@ impl Shell {
             Action::Attach => {
                 if !self.demo && c.draft.is_some() {
                     return Self::on_window(|_| {
-                        msg(Action::Picked(
-                            crate::platform::macos::pick_media(
-                                objc2::MainThreadMarker::new().expect("window thread"),
-                            )
-                            .into_iter()
-                            .next(),
-                        ))
+                        msg(Action::Picked(crate::platform::macos::pick_cover(
+                            objc2::MainThreadMarker::new().expect("window thread"),
+                        )))
                     });
                 }
             }
@@ -941,12 +937,12 @@ impl Shell {
             c.category.is_none()
         )]
         .spacing(8);
+        let mut counts = std::collections::HashMap::new();
+        for title in c.data.active_titles() {
+            *counts.entry(title.category.as_str()).or_insert(0usize) += 1;
+        }
         for (index, name) in c.data.catalog.categories.iter().enumerate() {
-            let count = c
-                .data
-                .active_titles()
-                .filter(|t| &t.category == name)
-                .count();
+            let count = counts.get(name.as_str()).copied().unwrap_or_default();
             cats = cats.push(self.action(
                 &format!("{name} · {count}"),
                 Focus::Tab(index + 1),
@@ -981,7 +977,8 @@ impl Shell {
             .filter(|t| {
                 c.filter.is_none_or(|i| t.status == i)
                     && c.category.as_ref().is_none_or(|cat| cat == &t.category)
-                    && crate::domain::model::name_key(&t.name).contains(&needle)
+                    && (needle.is_empty()
+                        || crate::domain::model::name_key(&t.name).contains(&needle))
             })
             .collect::<Vec<_>>();
         titles.sort_by_key(|t| std::cmp::Reverse(t.updated));
