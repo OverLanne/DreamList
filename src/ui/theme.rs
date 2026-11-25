@@ -96,6 +96,25 @@ pub fn panel(theme: &Theme) -> container::Style {
         ..Default::default()
     }
 }
+pub fn card_cover_shade(theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(
+            Color::from_rgba(0.02, 0.02, 0.03, if light(theme) { 0.55 } else { 0.62 }).into(),
+        ),
+        border: Border::default().rounded(RADIUS),
+        ..Default::default()
+    }
+}
+
+pub fn card_frame(theme: &Theme) -> container::Style {
+    container::Style {
+        border: Border::default()
+            .color(border(theme))
+            .width(1.)
+            .rounded(RADIUS),
+        ..Default::default()
+    }
+}
 pub fn switch(theme: &Theme, status: toggler::Status) -> toggler::Style {
     let mut style = toggler::default(theme, status);
     let enabled = matches!(

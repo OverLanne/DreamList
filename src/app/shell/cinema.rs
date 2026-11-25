@@ -1,6 +1,9 @@
 use super::*;
-use crate::storage::cinema::{CRITERIA, Cinema, STATUSES, Title};
+use crate::storage::cinema::{
+    CRITERIA, Cinema, DEFAULT_CATEGORIES, PLANNED, ProjectStyle, STATUSES, Title, WATCHED,
+};
 use crate::ui::icons::Icon;
+use chrono::{Datelike, Local, NaiveDate};
 use iced::widget::{Space, column, pick_list, tooltip};
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -9,14 +12,28 @@ use uuid::Uuid;
 pub enum Field {
     Name,
     Description,
-    Premiere,
-    Series,
-    LatestSeasonEnd,
-    End,
+    Date(ReleaseDate),
     Seen,
     Episodes,
     Release,
     Category,
+}
+#[derive(Debug, Clone, Copy)]
+pub enum ReleaseDate {
+    Premiere,
+    End,
+}
+impl ReleaseDate {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Premiere => "Премьера",
+            Self::End => "Последняя серия",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
 }
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -34,13 +51,21 @@ pub enum Action {
     Picked(Option<PathBuf>),
     RemoveCover,
     Field(Field, String),
+    Calendar(ReleaseDate),
+    CalendarMonth(bool),
+    CalendarDay(NaiveDate),
     Status(usize),
     Film(bool),
+    Style(ProjectStyle),
     Announced(bool),
+    Downloaded(bool),
+    FilmWatched(bool),
     Rate(usize, u8),
     Query(String),
     Category(Option<String>),
     Filter(Option<usize>),
+    FilterDownloaded(bool),
+    FilterAnnounced(bool),
     ToggleFilters,
     ResetFilters,
     LinkQuery(String),
@@ -66,6 +91,8 @@ pub(super) struct State {
     query: String,
     category: Option<String>,
     filter: Option<usize>,
+    downloaded_only: bool,
+    announced_only: bool,
     filters_open: bool,
     suggestion_seed: u128,
     #[cfg(test)]
@@ -76,12 +103,15 @@ pub(super) struct State {
     groups: Vec<Vec<Uuid>>,
     seen: String,
     total: String,
+    dates: [String; 2],
+    calendar: Option<(ReleaseDate, NaiveDate)>,
     cover_source: Option<PathBuf>,
     links: bool,
     link_query: String,
     zoom: bool,
     pending_exit: Option<Intent>,
     dirty: bool,
+    film_watched: bool,
     category_mode: bool,
     category_name: String,
     editing_category: Option<String>,
@@ -195,8 +225,16 @@ impl State {
     }
     fn edit(&mut self, t: Title) {
         self.current = Some(t.id);
-        self.seen = t.seen.to_string();
-        self.total = t.episodes.map(|n| n.to_string()).unwrap_or_default();
+        self.film_watched = t.status == WATCHED;
+        self.seen = if t.film { 0 } else { t.seen }.to_string();
+        self.total = t
+            .episodes
+            .filter(|_| !t.film)
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        self.dates = [&t.premiere, &t.end].map(|value| {
+            parse_release_day(value).map_or_else(|| value.clone(), format_release_day)
+        });
         self.link_query.clear();
         self.groups = self.data.catalog.groups.clone();
         self.draft = Some(t);
@@ -207,6 +245,7 @@ impl State {
     fn close(&mut self) {
         self.current = None;
         self.draft = None;
+        self.calendar = None;
         self.trail.clear();
         self.links = false;
         self.zoom = false;
@@ -261,8 +300,14 @@ fn part_button(position: usize, id: Uuid, current: Uuid) -> Element<'static, Mes
         .into()
 }
 fn score(t: &Title) -> Element<'static, Message> {
+    let numeral = |label: String| {
+        text(label).size(33).font(iced::Font {
+            weight: iced::font::Weight::Bold,
+            ..crate::ui::fonts::FAMILY
+        })
+    };
     let Some(value) = t.score() else {
-        return text("—").size(33).into();
+        return numeral("—".into()).into();
     };
     let n = if value % 10 == 0 {
         (value / 10).to_string()
@@ -275,7 +320,7 @@ fn score(t: &Title) -> Element<'static, Message> {
         } else {
             iced::Color::WHITE
         }),
-        text(n).size(33),
+        numeral(n),
         text("/10").size(12)
     ]
     .spacing(3)
@@ -400,18 +445,44 @@ fn status_picker(i: usize) -> Element<'static, Message> {
 fn status_label(status: usize) -> String {
     format!("{} {}", ["◷", "▶", "✓", "Ⅱ", "×"][status], STATUSES[status])
 }
+fn parse_release_day(value: &str) -> Option<NaiveDate> {
+    ["%d.%m.%Y", "%Y-%m-%d"]
+        .into_iter()
+        .find_map(|format| NaiveDate::parse_from_str(value.trim(), format).ok())
+}
+fn format_release_day(day: NaiveDate) -> String {
+    day.format("%d.%m.%Y").to_string()
+}
+fn normalize_release_date(value: &str, field: ReleaseDate) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() || (value.len() == 4 && value.bytes().all(|b| b.is_ascii_digit())) {
+        return Ok(value.to_owned());
+    }
+    parse_release_day(value)
+        .map(|day| day.format("%Y-%m-%d").to_string())
+        .ok_or_else(|| {
+            format!(
+                "«{}» — введите дату как 25.11.2026 или укажите год.",
+                field.label()
+            )
+        })
+}
 fn display_date(value: &str) -> String {
-    chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
-        .map(|d| d.format("%d.%m.%Y").to_string())
-        .unwrap_or_else(|_| {
+    parse_release_day(value).map_or_else(
+        || {
             if value.is_empty() {
                 "—".into()
             } else {
                 value.to_owned()
             }
-        })
+        },
+        format_release_day,
+    )
 }
 fn progress(t: &Title) -> String {
+    if t.film {
+        return format!("{} / 1", t.watched_films());
+    }
     format!(
         "{} / {}",
         t.seen,
@@ -419,6 +490,17 @@ fn progress(t: &Title) -> String {
             .map(|n| n.to_string())
             .unwrap_or_else(|| "?".into())
     )
+}
+fn set_default_category(t: &mut Title, categories: &[String]) {
+    let category = t.default_category();
+    t.category = categories
+        .iter()
+        .find(|name| name.as_str() == category)
+        .cloned()
+        .unwrap_or_default();
+}
+fn custom_category(name: &str) -> bool {
+    !name.is_empty() && !DEFAULT_CATEGORIES.contains(&name)
 }
 impl Shell {
     pub(super) fn cinema_present(&self) -> bool {
@@ -492,6 +574,7 @@ impl Shell {
                             c.close()
                         }
                         c.draft = None;
+                        c.calendar = None;
                         c.cover_source = None;
                         c.links = false;
                         c.dirty = false;
@@ -522,11 +605,14 @@ impl Shell {
                         .or_else(|| c.data.catalog.categories.first().cloned())
                         .unwrap_or_default(),
                 );
+                t.premiere = Local::now().date_naive().format("%Y-%m-%d").to_string();
                 if t.category == "Аниме" || t.category == "Сериалы" {
                     t.film = false;
-                    t.episodes = None
+                    t.episodes = None;
                 }
+                t.style = Some(t.project_style());
                 c.edit(t);
+                c.dates[ReleaseDate::End.index()] = c.dates[ReleaseDate::Premiere.index()].clone();
             }
             Action::Open(id) => {
                 if c.data.titles.contains_key(&id) && c.current != Some(id) {
@@ -539,6 +625,9 @@ impl Shell {
             }
             Action::Close => {
                 if c.pending_exit.take().is_some() {
+                    return Task::none();
+                }
+                if c.calendar.take().is_some() {
                     return Task::none();
                 }
                 if c.zoom {
@@ -603,25 +692,77 @@ impl Shell {
                     match key {
                         Field::Name => t.name = value,
                         Field::Description => t.description = value,
-                        Field::Series => t.series = value,
-                        Field::LatestSeasonEnd => t.latest_season_end = value,
-                        Field::Premiere => t.premiere = value,
-                        Field::End => t.end = value,
+                        Field::Date(field) => c.dates[field.index()] = value,
                         Field::Seen => c.seen = value,
                         Field::Episodes => c.total = value,
-                        Field::Category => t.category = value,
+                        Field::Category => {
+                            if value.is_empty() {
+                                set_default_category(t, &c.data.catalog.categories);
+                            } else {
+                                t.category = value;
+                            }
+                        }
                         Field::Release => t.release = value,
                     }
                     c.dirty = true
                 }
             }
-            Action::Film(f) => {
-                if let Some(t) = &mut c.draft {
-                    t.film = f;
-                    if f {
-                        c.total = "1".into()
+            Action::Calendar(field) => {
+                if c.draft.is_some() {
+                    let value = &c.dates[field.index()];
+                    let day = parse_release_day(value)
+                        .or_else(|| {
+                            value
+                                .parse()
+                                .ok()
+                                .and_then(|year| NaiveDate::from_ymd_opt(year, 1, 1))
+                        })
+                        .unwrap_or_else(|| Local::now().date_naive());
+                    c.calendar = day.with_day(1).map(|month| (field, month));
+                }
+            }
+            Action::CalendarMonth(next) => {
+                if let Some((_, month)) = &mut c.calendar {
+                    let shift = chrono::Months::new(1);
+                    if let Some(new) = if next {
+                        month.checked_add_months(shift)
+                    } else {
+                        month.checked_sub_months(shift)
+                    } {
+                        *month = new;
                     }
+                }
+            }
+            Action::CalendarDay(day) => {
+                if let Some((field, _)) = c.calendar.take() {
+                    let date = format_release_day(day);
+                    if c.dates[field.index()] != date {
+                        c.dates[field.index()] = date;
+                        c.dirty = true;
+                    }
+                }
+            }
+            Action::Film(f) => {
+                if let Some(t) = &mut c.draft
+                    && t.film != f
+                {
+                    t.film = f;
+                    if !custom_category(&t.category) {
+                        set_default_category(t, &c.data.catalog.categories);
+                    }
+                    c.error.clear();
                     c.dirty = true
+                }
+            }
+            Action::Style(style) => {
+                if let Some(t) = &mut c.draft
+                    && t.project_style() != style
+                {
+                    t.style = Some(style);
+                    if !custom_category(&t.category) {
+                        set_default_category(t, &c.data.catalog.categories);
+                    }
+                    c.dirty = true;
                 }
             }
             Action::Announced(v) => {
@@ -630,16 +771,30 @@ impl Shell {
                     c.dirty = true
                 }
             }
+            Action::FilmWatched(v) => {
+                if c.draft.as_ref().is_some_and(|t| t.film) {
+                    c.film_watched = v;
+                    c.dirty = true;
+                }
+            }
+            Action::Downloaded(downloaded) => {
+                if c.draft.is_none()
+                    && let Some(id) = c.current
+                {
+                    let mut next = c.data.clone();
+                    if let Some(t) = next.titles.get_mut(&id) {
+                        t.downloaded = downloaded;
+                        return self.persist_cinema(next, None);
+                    }
+                }
+            }
             Action::Status(v) => {
                 if c.draft.is_none()
                     && let Some(id) = c.current
                 {
                     let mut next = c.data.clone();
                     if let Some(t) = next.titles.get_mut(&id) {
-                        t.status = v;
-                        if t.film && v == 2 {
-                            t.seen = 1
-                        }
+                        t.set_viewing_status(v);
                         t.updated = chrono::Utc::now();
                         return self.persist_cinema(next, None);
                     }
@@ -664,10 +819,14 @@ impl Shell {
             Action::Query(q) => c.query = q,
             Action::Category(cat) => c.category = cat,
             Action::Filter(f) => c.filter = f,
+            Action::FilterDownloaded(v) => c.downloaded_only = v,
+            Action::FilterAnnounced(v) => c.announced_only = v,
             Action::ToggleFilters => c.filters_open = !c.filters_open,
             Action::ResetFilters => {
                 c.query.clear();
                 c.filter = None;
+                c.downloaded_only = false;
+                c.announced_only = false;
             }
 
             Action::LinkQuery(v) => c.link_query = v,
@@ -700,23 +859,53 @@ impl Shell {
                 c.dirty = true
             }
             Action::Save => {
+                if c.calendar.is_some() {
+                    return Task::none();
+                }
                 let Some(mut t) = c.draft.clone() else {
                     return Task::none();
                 };
                 t.name = t.name.trim().into();
-                let Ok(seen) = c.seen.parse() else {
-                    c.error = "Введите количество просмотренных серий".into();
-                    return Task::none();
-                };
-                t.seen = seen;
-                t.episodes = if c.total.trim().is_empty() {
-                    None
-                } else if let Ok(n) = c.total.parse() {
-                    Some(n)
+                t.style = Some(t.project_style());
+                let dates = [
+                    (ReleaseDate::Premiere, &mut t.premiere),
+                    (ReleaseDate::End, &mut t.end),
+                ];
+                for (field, target) in dates {
+                    if t.film && !matches!(field, ReleaseDate::Premiere) {
+                        continue;
+                    }
+                    match normalize_release_date(&c.dates[field.index()], field) {
+                        Ok(date) => *target = date,
+                        Err(error) => {
+                            c.error = error;
+                            return Task::none();
+                        }
+                    }
+                }
+                if t.film {
+                    t.set_viewing_status(if c.film_watched {
+                        WATCHED
+                    } else if t.status == WATCHED {
+                        PLANNED
+                    } else {
+                        t.status
+                    });
                 } else {
-                    c.error = "Введите целое число серий".into();
-                    return Task::none();
-                };
+                    let Ok(seen) = c.seen.trim().parse() else {
+                        c.error = "Введите количество просмотренных серий".into();
+                        return Task::none();
+                    };
+                    let total = if c.total.trim().is_empty() {
+                        None
+                    } else if let Ok(n) = c.total.trim().parse() {
+                        Some(n)
+                    } else {
+                        c.error = "Введите целое число серий".into();
+                        return Task::none();
+                    };
+                    t.set_series_progress(seen, total);
+                }
                 if let Err(e) = t.validate() {
                     c.error = e.to_string();
                     return Task::none();
@@ -763,7 +952,8 @@ impl Shell {
                             *value = name.into()
                         }
                         for t in next.titles.values_mut().filter(|t| t.category == *old) {
-                            t.category = name.into()
+                            t.style = Some(t.project_style());
+                            t.category = name.into();
                         }
                         if c.category.as_ref() == Some(old) {
                             c.category = Some(name.into())
@@ -791,7 +981,8 @@ impl Shell {
                 next.catalog.categories.retain(|s| s != &name);
                 for t in next.titles.values_mut() {
                     if t.category == name {
-                        t.category.clear()
+                        t.style = Some(t.project_style());
+                        t.category.clear();
                     }
                 }
                 if c.category.as_ref() == Some(&name) {
@@ -976,6 +1167,8 @@ impl Shell {
             .active_titles()
             .filter(|t| {
                 c.filter.is_none_or(|i| t.status == i)
+                    && (!c.downloaded_only || t.downloaded)
+                    && (!c.announced_only || (!t.film && t.announced))
                     && c.category.as_ref().is_none_or(|cat| cat == &t.category)
                     && (needle.is_empty()
                         || crate::domain::model::name_key(&t.name).contains(&needle))
@@ -1021,18 +1214,45 @@ impl Shell {
             for (i, label) in STATUSES.iter().enumerate() {
                 filters = filters.push(btn(*label, Action::Filter(Some(i)), c.filter == Some(i)));
             }
+            let flags = row![
+                btn(
+                    "Скачано",
+                    Action::FilterDownloaded(!c.downloaded_only),
+                    c.downloaded_only
+                ),
+                btn(
+                    "С анонсом сезона",
+                    Action::FilterAnnounced(!c.announced_only),
+                    c.announced_only
+                ),
+            ]
+            .spacing(8);
             controls = controls.push(
-                container(filters)
+                container(column![filters, flags].spacing(8))
                     .padding(12)
                     .width(Fill)
                     .style(tokens::panel),
             );
-        } else if let Some(i) = c.filter {
-            controls = controls.push(btn(
-                format!("{}  ×", STATUSES[i]),
-                Action::Filter(None),
-                true,
-            ));
+        } else if c.filter.is_some() || c.downloaded_only || c.announced_only {
+            let mut chips = row![].spacing(8);
+            if let Some(i) = c.filter {
+                chips = chips.push(btn(
+                    format!("{}  ×", STATUSES[i]),
+                    Action::Filter(None),
+                    true,
+                ));
+            }
+            if c.downloaded_only {
+                chips = chips.push(btn("Скачано  ×", Action::FilterDownloaded(false), true));
+            }
+            if c.announced_only {
+                chips = chips.push(btn(
+                    "С анонсом сезона  ×",
+                    Action::FilterAnnounced(false),
+                    true,
+                ));
+            }
+            controls = controls.push(chips);
         }
         let mut page = column![heading].spacing(tokens::SECTION_GAP);
         if self.demo {
@@ -1079,7 +1299,14 @@ impl Shell {
             column![
                 status_badge(t.status),
                 tile_label(&t.name, w - 32.),
-                category_badge(&t.category, false),
+                category_badge(
+                    if custom_category(&t.category) {
+                        &t.category
+                    } else {
+                        t.format_label()
+                    },
+                    false
+                ),
                 text(format!(
                     "{}   ·   {}",
                     display_date(&t.premiere),
@@ -1100,21 +1327,11 @@ impl Shell {
             ..Default::default()
         });
         let face = stack![
-            self.poster(t, w, h),
+            container(self.poster(t, w - 10., h - 10.)).padding(5),
             container(Space::new())
                 .width(w)
                 .height(h)
-                .style(|_| container::Style {
-                    background: Some(iced::Background::Gradient(
-                        iced::gradient::Linear::new(0.)
-                            .add_stop(0., iced::Color::from_rgba(0., 0., 0., 0.80))
-                            .add_stop(0.65, iced::Color::from_rgba(0., 0., 0., 0.05))
-                            .add_stop(1., iced::Color::from_rgba(0., 0., 0., 0.24))
-                            .into()
-                    )),
-                    border: iced::Border::default().rounded(tokens::RADIUS),
-                    ..Default::default()
-                }),
+                .style(tokens::card_cover_shade),
             column![
                 container(score(t))
                     .padding(10)
@@ -1126,7 +1343,11 @@ impl Shell {
                 Space::new().height(Fill),
                 bottom
             ]
-            .height(h)
+            .height(h),
+            container(Space::new())
+                .width(w)
+                .height(h)
+                .style(tokens::card_frame),
         ];
         button(face)
             .width(w)
@@ -1310,7 +1531,8 @@ impl Shell {
             }
         };
         let height = (self.size.height - 96.).min(if editing { 700. } else { 518. });
-        let cover_height = 396f32.min(height - 84.);
+        let cover_top = 78.;
+        let cover_height = (if editing && t.film { 330f32 } else { 396. }).min(height - 84.);
         let parts = c.data.visible_parts(t.id);
         let mut head = row![].spacing(10).align_y(iced::Alignment::Center);
         if !editing && !c.trail.is_empty() {
@@ -1355,28 +1577,29 @@ impl Shell {
             head.into()
         };
         let rating_label = text("Основная оценка").size(12);
-        let mut fields = column![rating_label].spacing(10);
+        let mut fields = column![].spacing(10);
         if editing {
             fields = fields.push(
                 row![
-                    stars(t, 0),
+                    column![rating_label, stars(t, 0)].spacing(5),
                     Space::new().width(Fill),
-                    pick_list(
-                        c.data.catalog.categories.clone(),
-                        (!t.category.is_empty()).then(|| t.category.clone()),
-                        |value| msg(Action::Field(Field::Category, value))
-                    )
-                    .placeholder("Без категории")
-                    .style(dropdown_style)
-                    .menu_style(dropdown_menu)
-                    .text_size(13)
-                    .padding([6, 10])
+                    column![
+                        text("Стиль").size(12),
+                        pick_list(ProjectStyle::ALL, Some(t.project_style()), |style| msg(
+                            Action::Style(style)
+                        ),)
+                        .style(dropdown_style)
+                        .menu_style(dropdown_menu)
+                        .text_size(13)
+                        .padding([6, 10])
+                    ]
+                    .spacing(5)
                 ]
                 .spacing(12)
-                .align_y(iced::Alignment::Center),
+                .align_y(iced::Alignment::End),
             );
         } else {
-            fields = fields.push(stars(t, 0));
+            fields = fields.push(rating_label).push(stars(t, 0));
         }
         if editing {
             let field = |label: &'static str, v: &str, f: Field| {
@@ -1389,80 +1612,142 @@ impl Shell {
                 ]
                 .spacing(3)
             };
+            let date_field = |field: ReleaseDate| {
+                column![
+                    text(field.label()).size(12),
+                    row![
+                        text_input("ДД.ММ.ГГГГ или год", &c.dates[field.index()])
+                            .style(tokens::input)
+                            .padding(7)
+                            .on_input(move |value| msg(Action::Field(Field::Date(field), value))),
+                        icon("Выбрать дату", Icon::Calendar, Action::Calendar(field)),
+                    ]
+                    .spacing(6)
+                    .align_y(iced::Alignment::Center),
+                ]
+                .spacing(3)
+                .width(Fill)
+            };
             fields = fields
                 .push(field("Название", &t.name, Field::Name))
-                .push(field("Описание", &t.description, Field::Description))
-                .push(
+                .push(field("Описание", &t.description, Field::Description));
+            let custom: Vec<_> = c
+                .data
+                .catalog
+                .categories
+                .iter()
+                .filter(|name| custom_category(name))
+                .map(String::as_str)
+                .collect();
+            if !custom.is_empty() {
+                let mut chooser = row![
+                    text("Категория").size(12),
+                    pick_list(
+                        custom,
+                        custom_category(&t.category).then_some(t.category.as_str()),
+                        |name| { msg(Action::Field(Field::Category, name.into())) }
+                    )
+                    .placeholder(if t.category.is_empty() {
+                        "Без категории"
+                    } else {
+                        &t.category
+                    })
+                    .style(dropdown_style)
+                    .menu_style(dropdown_menu)
+                    .text_size(13)
+                    .padding([6, 10])
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center);
+                if custom_category(&t.category) {
+                    chooser = chooser.push(icon(
+                        "Вернуть категорию по формату",
+                        Icon::Close,
+                        Action::Field(Field::Category, String::new()),
+                    ));
+                }
+                fields = fields.push(chooser);
+            }
+            if t.film {
+                let watched = row![
+                    btn(
+                        "Просмотрено",
+                        Action::FilmWatched(!c.film_watched),
+                        c.film_watched
+                    ),
+                    text(if c.film_watched { "1/1" } else { "0/1" })
+                        .size(13)
+                        .color(tokens::muted(self.light_theme))
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center);
+                fields = fields.push(
                     row![
-                        field("Премьера", &t.premiere, Field::Premiere),
-                        field("Последняя серия", &t.end, Field::End)
+                        date_field(ReleaseDate::Premiere),
+                        container(watched).center_y(35),
                     ]
-                    .spacing(8),
-                )
-                .push(
-                    row![
-                        field("Просмотрено", &c.seen, Field::Seen),
-                        field("Всего", &c.total, Field::Episodes)
-                    ]
-                    .spacing(8),
+                    .spacing(16)
+                    .align_y(iced::Alignment::End),
                 );
-            if !t.film {
+            } else {
+                fields = fields
+                    .push(
+                        row![
+                            date_field(ReleaseDate::Premiere),
+                            date_field(ReleaseDate::End)
+                        ]
+                        .spacing(8),
+                    )
+                    .push(
+                        row![
+                            field("Просмотрено серий", &c.seen, Field::Seen),
+                            field("Всего серий", &c.total, Field::Episodes)
+                        ]
+                        .spacing(8),
+                    );
                 let release = pick_list(
                     ["Автоматически", "Продолжается", "Завершён", "Прекращён"],
                     Some(t.release.as_str()),
                     |v| msg(Action::Field(Field::Release, v.into())),
                 )
                 .style(dropdown_style)
-                .menu_style(dropdown_menu);
-                let announcement =
-                    btn("Анонс сезона", Action::Announced(!t.announced), t.announced);
-                let mut section_header = row![text("Выпуск сериала").size(15).width(Fill)]
+                .menu_style(dropdown_menu)
+                .text_size(13)
+                .padding([6, 10]);
+                let announcement = btn(
+                    "Анонс нового сезона",
+                    Action::Announced(!t.announced),
+                    t.announced,
+                );
+                fields = fields.push(iced::widget::rule::horizontal(1)).push(
+                    row![
+                        column![text("Состояние выпуска").size(12), release].spacing(3),
+                        Space::new().width(Fill),
+                        announcement,
+                    ]
                     .spacing(8)
-                    .align_y(iced::Alignment::Center);
-                let state = if header_save {
-                    section_header = section_header.push(release).push(announcement);
-                    None
-                } else {
-                    section_header = section_header.push(announcement);
-                    Some(release)
-                };
-                let mut release_dates = row![field(
-                    "Конец последнего сезона",
-                    &t.latest_season_end,
-                    Field::LatestSeasonEnd
-                )]
-                .spacing(8);
-                if let Some(state) = state {
-                    release_dates = release_dates
-                        .push(column![text("Состояние выпуска").size(12), state].spacing(3));
-                }
-                let release_fields = column![
-                    section_header,
-                    field("Название сериала", &t.series, Field::Series),
-                    release_dates,
-                ]
-                .spacing(8);
-                fields = fields
-                    .push(iced::widget::rule::horizontal(1))
-                    .push(release_fields);
+                    .align_y(iced::Alignment::End),
+                );
             }
         } else {
+            let mut badges = row![category_badge(t.format_label(), self.light_theme)];
+            if custom_category(&t.category) {
+                badges = badges.push(category_badge(&t.category, self.light_theme));
+            }
             fields = fields
                 .push(text(&t.name).size(30).font(iced::Font {
                     weight: iced::font::Weight::Bold,
                     ..crate::ui::fonts::FAMILY
                 }))
                 .push(
-                    row![
-                        category_badge(&t.category, self.light_theme),
-                        status_picker(t.status)
-                    ]
-                    .spacing(10)
-                    .align_y(iced::Alignment::Center),
+                    badges
+                        .push(status_picker(t.status))
+                        .spacing(10)
+                        .align_y(iced::Alignment::Center),
                 );
         }
         if !editing {
-            let dates = if t.end.is_empty() {
+            let dates = if t.film || t.end.is_empty() {
                 display_date(&t.premiere)
             } else {
                 format!("{} — {}", display_date(&t.premiere), display_date(&t.end))
@@ -1485,8 +1770,9 @@ impl Shell {
                 iced::font::Weight::Normal,
             );
             let fixed_height = if t.film { 247. } else { 275. };
-            let gap = (cover_height + 78. - 83. - fixed_height - title_height - description_height)
-                .max(0.);
+            let gap =
+                (cover_height + cover_top - 83. - fixed_height - title_height - description_height)
+                    .max(0.);
             fields = fields
                 .push(Space::new().height(4))
                 .push(text(&t.description).size(15).line_height(1.55))
@@ -1509,8 +1795,11 @@ impl Shell {
                             text(count).size(15)
                         ]
                         .spacing(3),
+                        Space::new().width(Fill),
+                        btn("Скачано", Action::Downloaded(!t.downloaded), t.downloaded),
                     ]
-                    .spacing(20),
+                    .spacing(14)
+                    .align_y(iced::Alignment::Center),
                 );
             if !t.film {
                 fields = fields.push(
@@ -1528,13 +1817,15 @@ impl Shell {
         if !c.error.is_empty() {
             fields = fields.push(text(&c.error).color(iced::Color::from_rgb8(245, 150, 140)))
         }
-        let fields_scroll = scrollable(fields).height(Fill).width(Fill);
-        let fields_scroll = if editing {
-            fields_scroll.spacing(10)
+        let fields_scroll = scrollable(fields).width(Fill);
+        let fields_scroll: Element<'_, Message> = if editing {
+            container(fields_scroll.height(iced::Length::Shrink).spacing(10))
+                .max_height(height - 150.)
+                .into()
         } else {
-            fields_scroll
+            fields_scroll.height(Fill).into()
         };
-        let mut article = column![fields_scroll].spacing(10);
+        let mut article = column![fields_scroll].spacing(6);
         if editing {
             let mut footer = row![].spacing(8).align_y(iced::Alignment::Center);
             if c.data.titles.contains_key(&t.id) && !c.dirty {
@@ -1569,7 +1860,12 @@ impl Shell {
         )
         .padding(22)
         .width(704)
-        .height(height)
+        .height(if editing {
+            iced::Length::Shrink
+        } else {
+            height.into()
+        })
+        .max_height(height)
         .style(tokens::panel);
         let h = cover_height;
         let w = h * 2. / 3.;
@@ -1600,7 +1896,9 @@ impl Shell {
                 .align_bottom(h)
                 .padding(8),
         );
-        let mut cover_column = column![Space::new().height(78), cover].spacing(0).width(w);
+        let mut cover_column = column![Space::new().height(cover_top), cover]
+            .spacing(0)
+            .width(w);
         if editing {
             let mut actions = row![btn(
                 if t.cover {
@@ -1622,8 +1920,26 @@ impl Shell {
                     ..iced::Padding::ZERO
                 }));
         }
-        let frame = stack![row![Space::new().width(w - 132.), panel], cover_column];
-        self.backdrop_with(frame.into(), close)
+        // The stack measures the panel first. Reserve room for the cover
+        // actions even when the film form is shorter than the cover column.
+        let mut cover_offset = Space::new().width(w - 132.);
+        if editing {
+            cover_offset = cover_offset.height(cover_top + h + 40.);
+        }
+        let frame = stack![row![cover_offset, panel], cover_column];
+        let mut layers = stack![self.backdrop_with(frame.into(), close.clone())];
+        if let Some((field, month)) = c.calendar {
+            let calendar = self.date_calendar(
+                field.label(),
+                month,
+                parse_release_day(&c.dates[field.index()]),
+                close,
+                |next| msg(Action::CalendarMonth(next)),
+                |day| msg(Action::CalendarDay(day)),
+            );
+            layers = layers.push(calendar);
+        }
+        layers.into()
     }
 }
 fn paragraph_height(
@@ -1688,6 +2004,103 @@ pub(super) fn tile_label<'a>(title: &'a str, width: f32) -> Element<'a, Message>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_title_dates_default_to_today_and_save_in_iso_format() {
+        let mut shell = Shell::with_demo(true);
+        let _ = shell.update(msg(Action::New));
+        let id = shell.cinema.current.unwrap();
+        let today = Local::now().date_naive();
+        assert_eq!(parse_release_day(&shell.cinema.dates[0]), Some(today));
+        let _ = shell.update(msg(Action::Film(false)));
+        assert_eq!(parse_release_day(&shell.cinema.dates[1]), Some(today));
+
+        let _ = shell.update(msg(Action::Field(Field::Name, "Новый сериал".into())));
+        let _ = shell.update(msg(Action::Field(
+            Field::Date(ReleaseDate::Premiere),
+            "20.02.2024".into(),
+        )));
+        let _ = shell.update(msg(Action::Calendar(ReleaseDate::End)));
+        let _ = shell.update(msg(Action::CalendarDay("2024-02-29".parse().unwrap())));
+        let _ = shell.update(msg(Action::Save));
+        let title = &shell.cinema.data.titles[&id];
+        assert_eq!(title.premiere, "2024-02-20");
+        assert_eq!(title.end, "2024-02-29");
+        let _ = shell.update(msg(Action::Edit));
+        let _ = shell.update(msg(Action::Film(true)));
+        let _ = shell.update(msg(Action::Field(
+            Field::Date(ReleaseDate::Premiere),
+            "30.02.2024".into(),
+        )));
+        let _ = shell.update(msg(Action::Save));
+        assert!(shell.cinema.error.contains("Премьера"));
+        let _ = shell.update(msg(Action::Field(
+            Field::Date(ReleaseDate::Premiere),
+            "2025".into(),
+        )));
+        let _ = shell.update(msg(Action::Save));
+        assert_eq!(shell.cinema.data.titles[&id].premiere, "2025");
+    }
+
+    #[test]
+    fn style_and_series_progress_survive_switching_formats_in_a_draft() {
+        let mut shell = Shell::with_demo(true);
+        let _ = shell.update(msg(Action::New));
+        let id = shell.cinema.current.unwrap();
+        let _ = shell.update(msg(Action::Style(ProjectStyle::Animation)));
+        let _ = shell.update(msg(Action::Film(false)));
+        let _ = shell.update(msg(Action::Field(Field::Name, "Мультсериал".into())));
+        let _ = shell.update(msg(Action::Field(Field::Seen, "3".into())));
+        let _ = shell.update(msg(Action::Field(Field::Episodes, "12".into())));
+        let _ = shell.update(msg(Action::Film(true)));
+        let _ = shell.update(msg(Action::Film(false)));
+        let _ = shell.update(msg(Action::Save));
+        let title = &shell.cinema.data.titles[&id];
+        assert_eq!(title.project_style(), ProjectStyle::Animation);
+        assert_eq!(title.category, "Сериалы");
+        assert_eq!(progress(title), "3 / 12");
+
+        let _ = shell.update(msg(Action::Edit));
+        let _ = shell.update(msg(Action::Film(true)));
+        let _ = shell.update(msg(Action::Save));
+        let title = &shell.cinema.data.titles[&id];
+        assert_eq!(title.category, "Фильмы");
+        assert_eq!(title.format_label(), "Мультфильм");
+        assert_eq!(title.episodes, Some(1));
+        assert_eq!(progress(title), "0 / 1");
+
+        let _ = shell.update(msg(Action::Edit));
+        let _ = shell.update(msg(Action::FilmWatched(true)));
+        assert_eq!(progress(&shell.cinema.data.titles[&id]), "0 / 1");
+        let _ = shell.update(msg(Action::Save));
+        assert_eq!(shell.cinema.data.titles[&id].status, WATCHED);
+        assert_eq!(progress(&shell.cinema.data.titles[&id]), "1 / 1");
+        let _ = shell.update(msg(Action::Status(0)));
+        assert_eq!(progress(&shell.cinema.data.titles[&id]), "0 / 1");
+    }
+
+    #[test]
+    fn watched_series_syncs_both_ways_and_downloads_change_in_view() {
+        let mut shell = Shell::with_demo(true);
+        let id = Uuid::from_u128(100);
+        let _ = shell.update(msg(Action::Open(id)));
+        let _ = shell.update(msg(Action::Status(WATCHED)));
+        assert_eq!(progress(&shell.cinema.data.titles[&id]), "12 / 12");
+        let _ = shell.update(msg(Action::Status(PLANNED)));
+        assert_eq!(progress(&shell.cinema.data.titles[&id]), "12 / 12");
+
+        let _ = shell.update(msg(Action::Downloaded(true)));
+        assert!(shell.cinema.data.titles[&id].downloaded);
+        let _ = shell.update(msg(Action::Edit));
+        let _ = shell.update(msg(Action::Downloaded(false)));
+        let _ = shell.update(msg(Action::Field(Field::Seen, "11".into())));
+        let _ = shell.update(msg(Action::Save));
+        let _ = shell.update(msg(Action::Edit));
+        let _ = shell.update(msg(Action::Field(Field::Seen, "12".into())));
+        let _ = shell.update(msg(Action::Save));
+        assert_eq!(shell.cinema.data.titles[&id].status, WATCHED);
+        assert!(shell.cinema.data.titles[&id].downloaded);
+    }
 
     #[test]
     fn season_backtracks_actual_route_and_new_open_starts_fresh() {

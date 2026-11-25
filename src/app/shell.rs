@@ -6848,10 +6848,32 @@ impl Shell {
             .into()
     }
     fn calendar_dialog(&self) -> Element<'_, Message> {
-        use chrono::Datelike;
         let Some(month) = self.calendar_month else {
             return self.backdrop(iced::widget::Space::new().into());
         };
+        let selected = super::card_fields::parse_date(&self.date_input, self.original_date)
+            .unwrap_or(self.original_date)
+            .date_naive();
+        self.date_calendar(
+            "Дата записи",
+            month,
+            Some(selected),
+            Message::Dismiss,
+            Message::CalendarMonth,
+            Message::CalendarDay,
+        )
+    }
+
+    fn date_calendar(
+        &self,
+        title: &'static str,
+        month: chrono::NaiveDate,
+        selected: Option<chrono::NaiveDate>,
+        close: Message,
+        change_month: impl Fn(bool) -> Message,
+        select_day: impl Fn(chrono::NaiveDate) -> Message,
+    ) -> Element<'_, Message> {
+        use chrono::Datelike;
         let names = [
             "Январь",
             "Февраль",
@@ -6866,21 +6888,18 @@ impl Shell {
             "Ноябрь",
             "Декабрь",
         ];
-        let selected = super::card_fields::parse_date(&self.date_input, self.original_date)
-            .unwrap_or(self.original_date)
-            .date_naive();
         let mut calendar = column![
             row![
-                text("Дата записи").size(20),
+                text(title).size(20),
                 iced::widget::Space::new().width(Fill),
-                self.action("Закрыть", Focus::Close, Message::Dismiss, false)
+                self.action("Закрыть", Focus::Close, close.clone(), false)
             ]
             .align_y(iced::Alignment::Center),
             row![
                 self.action(
                     "Предыдущий месяц",
                     Focus::CalendarMonth(false),
-                    Message::CalendarMonth(false),
+                    change_month(false),
                     false
                 ),
                 container(
@@ -6895,7 +6914,7 @@ impl Shell {
                 self.action(
                     "Следующий месяц",
                     Focus::CalendarMonth(true),
-                    Message::CalendarMonth(true),
+                    change_month(true),
                     false
                 ),
             ]
@@ -6920,8 +6939,8 @@ impl Shell {
                             container(self.action(
                                 &day.day().to_string(),
                                 Focus::CalendarDay(day),
-                                Message::CalendarDay(day),
-                                selected == day,
+                                select_day(day),
+                                selected == Some(day),
                             ))
                             .center(42),
                         )
@@ -6932,12 +6951,13 @@ impl Shell {
             }
             calendar = calendar.push(days);
         }
-        self.backdrop(
+        self.backdrop_with(
             container(calendar)
                 .padding(16)
                 .width(344)
                 .style(tokens::panel)
                 .into(),
+            close,
         )
     }
 
@@ -8022,19 +8042,7 @@ impl Shell {
                 container(iced::widget::Space::new())
                     .width(Fill)
                     .height(Fill)
-                    .style(move |_| container::Style {
-                        background: Some(
-                            iced::Color::from_rgba(
-                                0.02,
-                                0.02,
-                                0.03,
-                                if light { 0.55 } else { 0.62 },
-                            )
-                            .into(),
-                        ),
-                        border: iced::Border::default().rounded(tokens::RADIUS),
-                        ..Default::default()
-                    }),
+                    .style(tokens::card_cover_shade),
             );
         }
         layers = layers.push(foreground);
@@ -8074,30 +8082,29 @@ impl Shell {
                 },
             ));
         }
-        let frame = |accent| {
+        layers = layers.push(
             container(iced::widget::Space::new())
                 .width(Fill)
                 .height(Fill)
-                .style(move |theme: &iced::Theme| container::Style {
-                    border: iced::Border {
-                        color: if accent {
-                            theme.palette().primary.scale_alpha(if focused {
+                .style(tokens::card_frame),
+        );
+        if focused || outer > 0. {
+            layers = layers.push(
+                container(iced::widget::Space::new())
+                    .width(Fill)
+                    .height(Fill)
+                    .style(move |theme: &iced::Theme| container::Style {
+                        border: iced::Border::default()
+                            .color(theme.palette().primary.scale_alpha(if focused {
                                 1.
                             } else {
                                 outer * 0.65
-                            })
-                        } else {
-                            tokens::panel(theme).border.color
-                        },
-                        width: if accent { frame_width } else { 1. },
-                        radius: tokens::RADIUS.into(),
-                    },
-                    ..Default::default()
-                })
-        };
-        layers = layers.push(frame(false));
-        if focused || outer > 0. {
-            layers = layers.push(frame(true));
+                            }))
+                            .width(frame_width)
+                            .rounded(tokens::RADIUS),
+                        ..Default::default()
+                    }),
+            );
         }
         if has_cover {
             use iced::widget::svg;

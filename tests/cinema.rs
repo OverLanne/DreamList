@@ -1,7 +1,7 @@
 use dreamlist::{
     domain::model::DraftCard,
     storage::{
-        cinema::{Cinema, Title},
+        cinema::{Cinema, ProjectStyle, Title},
         library::Library,
         trash::Action,
     },
@@ -43,6 +43,9 @@ fn upgrade_preserves_notes_trash_counters_and_cinema_across_reopen() {
     let mut new = old.clone();
     let mut t = Title::new("Аниме".into());
     t.name = "Орбита тишины".into();
+    assert_eq!(t.project_style(), ProjectStyle::Anime);
+    t.style = Some(ProjectStyle::Animation);
+    t.downloaded = true;
     t.ratings = [9, 4, 4, 3, 3];
     new.catalog.ids.push(t.id);
     new.titles.insert(t.id, t.clone());
@@ -109,6 +112,7 @@ fn ordered_seasons_share_release_dates_but_keep_personal_status() {
     let mut b = a.clone();
     b.id = uuid::Uuid::new_v4();
     b.end = "2016-11-24".into();
+    assert!(!b.downloaded);
     let mut c = b.clone();
     c.id = uuid::Uuid::new_v4();
     c.end = "2016-11-25".into();

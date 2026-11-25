@@ -18,6 +18,10 @@ pub const STATUSES: [&str; 5] = [
     "Отложено",
     "Брошено",
 ];
+pub const PLANNED: usize = 0;
+pub const WATCHING: usize = 1;
+pub const WATCHED: usize = 2;
+pub const DEFAULT_CATEGORIES: [&str; 3] = ["Фильмы", "Сериалы", "Аниме"];
 pub const CRITERIA: [&str; 4] = [
     "Лор/сюжет",
     "Рисовка/анимации",
@@ -25,6 +29,26 @@ pub const CRITERIA: [&str; 4] = [
     "Повествование",
 ];
 const CATALOG: &str = ".dreamlist/titles-catalog.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectStyle {
+    LiveAction,
+    Animation,
+    Anime,
+}
+impl ProjectStyle {
+    pub const ALL: [Self; 3] = [Self::LiveAction, Self::Animation, Self::Anime];
+}
+impl std::fmt::Display for ProjectStyle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::LiveAction => "С живыми актёрами",
+            Self::Animation => "Мультипликация",
+            Self::Anime => "Аниме",
+        })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +58,8 @@ pub struct Title {
     pub description: String,
     pub category: String,
     pub film: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<ProjectStyle>,
     pub premiere: String,
     pub end: String,
     pub status: usize,
@@ -46,6 +72,8 @@ pub struct Title {
     pub latest_season_end: String,
     pub release: String,
     pub announced: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub downloaded: bool,
     pub cover: bool,
     #[serde(default)]
     pub cover_digest: Option<String>,
@@ -59,6 +87,7 @@ impl Title {
             description: String::new(),
             category,
             film: true,
+            style: None,
             premiere: String::new(),
             end: String::new(),
             status: 0,
@@ -69,9 +98,72 @@ impl Title {
             latest_season_end: String::new(),
             release: "Автоматически".into(),
             announced: false,
+            downloaded: false,
             cover: false,
             cover_digest: None,
             updated: chrono::Utc::now(),
+        }
+    }
+    pub fn project_style(&self) -> ProjectStyle {
+        self.style.unwrap_or(if self.category == "Аниме" {
+            ProjectStyle::Anime
+        } else {
+            ProjectStyle::LiveAction
+        })
+    }
+    pub fn default_category(&self) -> &'static str {
+        if self.project_style() == ProjectStyle::Anime {
+            "Аниме"
+        } else if self.film {
+            "Фильмы"
+        } else {
+            "Сериалы"
+        }
+    }
+    pub fn format_label(&self) -> &'static str {
+        match (self.project_style(), self.film) {
+            (ProjectStyle::LiveAction, true) => "Игровой фильм",
+            (ProjectStyle::LiveAction, false) => "Игровой сериал",
+            (ProjectStyle::Animation, true) => "Мультфильм",
+            (ProjectStyle::Animation, false) => "Мультсериал",
+            (ProjectStyle::Anime, true) => "Аниме-фильм",
+            (ProjectStyle::Anime, false) => "Аниме-сериал",
+        }
+    }
+    pub fn watched_films(&self) -> u32 {
+        u32::from(self.status == WATCHED)
+    }
+    pub fn set_viewing_status(&mut self, status: usize) {
+        self.status = status;
+        if self.film {
+            self.seen = self.watched_films();
+            self.episodes = Some(1);
+        } else if status == WATCHED
+            && let Some(total) = self.episodes
+        {
+            self.seen = total;
+        }
+    }
+
+    pub fn set_series_progress(&mut self, seen: u32, total: Option<u32>) {
+        if self.seen == seen && self.episodes == total {
+            return;
+        }
+        // A watched series with an unknown count can be filled once its
+        // episode count is supplied, unless the user also entered progress.
+        let fill_total = self.status == WATCHED && self.episodes.is_none() && self.seen == seen;
+        self.episodes = total;
+        self.seen = if fill_total {
+            total.unwrap_or(seen)
+        } else {
+            seen
+        };
+        if let Some(total) = total {
+            if total > 0 && self.seen == total {
+                self.status = WATCHED;
+            } else if self.status == WATCHED && self.seen < total {
+                self.status = if self.seen == 0 { PLANNED } else { WATCHING };
+            }
         }
     }
     pub fn score(&self) -> Option<u16> {
@@ -111,10 +203,12 @@ impl Title {
                 return Err("Введите дату в формате ГГГГ-ММ-ДД или год".into());
             }
         }
-        if let (Some(start), Some(end)) = (
-            date_bound(&self.premiere, false),
-            date_bound(&self.end, true),
-        ) && end < start
+        if !self.film
+            && let (Some(start), Some(end)) = (
+                date_bound(&self.premiere, false),
+                date_bound(&self.end, true),
+            )
+            && end < start
         {
             return Err("Окончание раньше премьеры".into());
         }
@@ -145,7 +239,7 @@ impl Default for Catalog {
     fn default() -> Self {
         Self {
             version: 1,
-            categories: ["Фильмы", "Сериалы", "Аниме"].map(String::from).to_vec(),
+            categories: DEFAULT_CATEGORIES.map(String::from).to_vec(),
             ids: vec![],
             groups: vec![],
             trash: vec![],

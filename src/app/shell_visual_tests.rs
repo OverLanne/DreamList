@@ -559,11 +559,33 @@ fn render_cinema_fixtures() {
     let mut shell = Shell::with_demo(true);
     resize(&mut shell, 1280., 850.);
     let _ = shell.update(Message::Navigate(Intent::Page(Page::Cinema)));
+    let _ = shell.update(Message::Cinema(Action::ToggleFilters));
     render(&shell, "cinema-list");
     let _ = shell.update(Message::Cinema(Action::Open(uuid::Uuid::from_u128(100))));
     render(&shell, "cinema-view");
     let _ = shell.update(Message::Cinema(Action::Edit));
     render(&shell, "cinema-edit");
+}
+
+#[test]
+#[ignore = "render cinema date fields and picker"]
+fn render_cinema_dates() {
+    use crate::storage::cinema::ProjectStyle;
+    use cinema::{Action, ReleaseDate};
+    let mut shell = Shell::with_demo(true);
+    resize(&mut shell, 1280., 850.);
+    shell.nav.page = Page::Cinema;
+    let _ = shell.update(Message::Cinema(Action::New));
+    let _ = shell.update(Message::Cinema(Action::FilmWatched(true)));
+    render(&shell, "cinema-new-film");
+    let _ = shell.update(Message::Cinema(Action::Film(false)));
+    let _ = shell.update(Message::Cinema(Action::Style(ProjectStyle::Animation)));
+    render(&shell, "cinema-new-series");
+    let _ = shell.update(Message::Cinema(Action::Calendar(ReleaseDate::End)));
+    render(&shell, "cinema-date-picker");
+    let _ = shell.update(Message::Cinema(Action::Close));
+    resize(&mut shell, 900., 640.);
+    render(&shell, "cinema-new-series-compact");
 }
 
 #[test]
