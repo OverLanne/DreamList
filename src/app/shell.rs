@@ -379,6 +379,7 @@ pub struct Shell {
     catalog_deferred_selection: Option<Option<CatalogItem>>,
     catalog_deferred_collection: Option<bool>,
     settings_notice: Option<(String, Instant)>,
+    activity_notice: Option<(String, bool, Instant)>,
     trash_all: bool,
     storage: storage_manager::State,
     trash_dates: HashMap<CardId, chrono::DateTime<chrono::Utc>>,
@@ -572,6 +573,7 @@ impl Shell {
             catalog_deferred_selection: None,
             catalog_deferred_collection: None,
             settings_notice: None,
+            activity_notice: None,
             trash_all: false,
             storage: storage_manager::State::default(),
             trash_dates: HashMap::new(),
@@ -744,6 +746,7 @@ impl Shell {
             || self.native_snapshot_at.is_some()
             || self.note_notice.is_some()
             || self.settings_notice.is_some()
+            || self.activity_notice.is_some()
             || self.catalog_deadline.is_some()
             || self.search_deadline.is_some()
             || self.drop_deadline.is_some()
@@ -3065,6 +3068,16 @@ impl Shell {
                 let cleared = std::mem::take(&mut self.trash_all);
                 match result {
                     Ok(snapshot) => {
+                        if let Some((_, action)) = action {
+                            self.activity_toast(
+                                match action {
+                                    TrashAction::Trash => "Заметка удалена и находится в корзине",
+                                    TrashAction::Restore => "Заметка восстановлена",
+                                    TrashAction::Purge => "Заметка удалена окончательно",
+                                },
+                                false,
+                            );
+                        }
                         if self.nav.overlay == Some(Overlay::Settings)
                             && (action.is_some() || cleared)
                         {
@@ -3118,7 +3131,15 @@ impl Shell {
                         }
                         task = Task::batch([self.load_covers(), self.load_trash_dates()]);
                     }
-                    Err(error) => self.trash_error = error,
+                    Err(error) => {
+                        if action.is_some() || cleared {
+                            self.activity_toast(
+                                format!("Не удалось обновить корзину: {error}"),
+                                true,
+                            );
+                        }
+                        self.trash_error = error;
+                    }
                 }
             }
             Message::ManageCatalog(tags) => {
@@ -3963,6 +3984,14 @@ impl Shell {
                             existing.manifest = manifest;
                         }
                     }
+                    self.activity_toast(
+                        if self.nav.overlay == Some(Overlay::NewCard) {
+                            "Заметка создана"
+                        } else {
+                            "Изменения заметки сохранены"
+                        },
+                        false,
+                    );
                     let id = card.manifest.id;
                     self.nav.overlay = Some(Overlay::Card(id));
                     // The committed snapshot may normalize title or resolve tag IDs.
@@ -4008,6 +4037,7 @@ impl Shell {
                     }
                 }
                 Err(error) => {
+                    self.activity_toast(format!("Не удалось сохранить заметку: {error}"), true);
                     self.error = error;
                     self.nav.saved(false);
                 }
@@ -4052,6 +4082,13 @@ impl Shell {
                     if self.native_ready && self.nav.dialog.is_none() && !self.nav.saving {
                         task = Task::batch([task, self.capture_native(None)]);
                     }
+                }
+                if self
+                    .activity_notice
+                    .as_ref()
+                    .is_some_and(|(_, _, deadline)| now >= *deadline)
+                {
+                    self.activity_notice = None;
                 }
                 if self
                     .settings_notice
@@ -4903,6 +4940,14 @@ impl Shell {
         };
         self.accessible_control(accessible_id, &accessible_label, enabled, action, control)
     }
+    fn activity_toast(&mut self, message: impl Into<String>, failed: bool) {
+        self.activity_notice = Some((
+            message.into(),
+            failed,
+            Instant::now() + std::time::Duration::from_secs(4),
+        ));
+    }
+
     fn settings_toast(&mut self, message: String) {
         self.settings_notice = Some((message, Instant::now() + std::time::Duration::from_secs(4)));
     }
@@ -6684,6 +6729,7 @@ impl Shell {
             );
         }
         if self.nav.overlay == Some(Overlay::Settings)
+            && self.activity_notice.is_none()
             && let Some((message, _)) = &self.settings_notice
         {
             layers = layers.push(
@@ -6692,6 +6738,39 @@ impl Shell {
                         .max_width(360)
                         .padding([10, 14])
                         .style(tokens::panel),
+                )
+                .padding(18)
+                .align_right(Fill)
+                .align_bottom(Fill),
+            );
+        }
+        if let Some((message, failed, _)) = &self.activity_notice {
+            layers = layers.push(
+                container(
+                    container(
+                        column![
+                            text(if *failed {
+                                "Ошибка"
+                            } else {
+                                "Готово"
+                            })
+                            .size(12)
+                            .color(if *failed {
+                                if self.light_theme {
+                                    iced::Color::from_rgb8(158, 41, 65)
+                                } else {
+                                    iced::Color::from_rgb8(252, 157, 173)
+                                }
+                            } else {
+                                tokens::accent(self.light_theme)
+                            }),
+                            text(message).size(14),
+                        ]
+                        .spacing(4),
+                    )
+                    .max_width(360)
+                    .padding([10, 14])
+                    .style(tokens::panel),
                 )
                 .padding(18)
                 .align_right(Fill)

@@ -99,6 +99,8 @@ pub enum Action {
     ResetFilters,
     LinkQuery(String),
     Trash(Uuid, bool),
+    RequestTrash(Uuid),
+    CancelTrash,
     Saved(Result<Box<Cinema>, String>),
 }
 
@@ -296,6 +298,8 @@ pub(super) struct State {
     upgrade_error: String,
     pending_exit: Option<Intent>,
     dirty: bool,
+    trash_confirmation: Option<Uuid>,
+    save_notice: Option<&'static str>,
     film_watched: bool,
     error: String,
     pub(super) saving: bool,
@@ -704,6 +708,7 @@ impl State {
         self.error.clear();
     }
     fn close(&mut self) {
+        self.trash_confirmation = None;
         self.current = None;
         self.draft = None;
         self.format_motion = Transition::default();
@@ -1410,7 +1415,7 @@ impl Shell {
         self.cinema.current.is_some()
     }
     pub(super) fn cinema_navigation(&mut self, intent: Intent) -> bool {
-        if self.cinema.saving {
+        if self.cinema.saving || self.cinema.trash_confirmation.is_some() {
             return true;
         }
         if self.cinema.dirty {
@@ -1420,17 +1425,30 @@ impl Shell {
         self.cinema.close();
         false
     }
-    fn persist_cinema(&mut self, next: Cinema, cover: Option<Bytes>) -> Task<Message> {
+    fn cinema_form_error(&mut self, error: impl Into<String>) -> Task<Message> {
+        self.cinema.error = error.into();
+        self.activity_toast(self.cinema.error.clone(), true);
+        Task::none()
+    }
+
+    fn persist_cinema(
+        &mut self,
+        next: Cinema,
+        cover: Option<Bytes>,
+        notice: &'static str,
+    ) -> Task<Message> {
         if self.cinema.saving || self.cinema.data.needs_link_upgrade() {
             return Task::none();
         }
         if !matches!(self.loader.state, LoadState::Ready(_)) {
             if self.demo {
+                self.cinema.save_notice = Some(notice);
                 return self.cinema_update(Action::Saved(Ok(Box::new(next))));
             }
             return Task::none();
         }
         self.cinema.saving = true;
+        self.cinema.save_notice = Some(notice);
         self.write_cinema(next, cover, |result| msg(Action::Saved(result)))
     }
 
@@ -1506,7 +1524,27 @@ impl Shell {
 
     pub(super) fn cinema_update(&mut self, a: Action) -> Task<Message> {
         let c = &mut self.cinema;
-        if c.saving && !matches!(a, Action::Saved(_) | Action::UpgradeCopyReady(_)) {
+        if c.saving
+            && !matches!(
+                a,
+                Action::Saved(_)
+                    | Action::UpgradeCopyReady(_)
+                    | Action::Picked(..)
+                    | Action::CoverPrepared(..)
+            )
+        {
+            return Task::none();
+        }
+        if c.trash_confirmation.is_some()
+            && !matches!(
+                a,
+                Action::CancelTrash
+                    | Action::Close
+                    | Action::Trash(_, true)
+                    | Action::Picked(..)
+                    | Action::CoverPrepared(..)
+            )
+        {
             return Task::none();
         }
         let reset_scroll = matches!(
@@ -1563,6 +1601,24 @@ impl Shell {
                 }
             }
             Action::Saved(result) => {
+                let notice = c.save_notice.take();
+                match (&result, notice) {
+                    (Ok(_), Some(text)) => {
+                        self.activity_notice = Some((
+                            text.into(),
+                            false,
+                            Instant::now() + std::time::Duration::from_secs(4),
+                        ))
+                    }
+                    (Err(error), _) => {
+                        self.activity_notice = Some((
+                            format!("Не удалось сохранить изменения Кинотеки: {error}"),
+                            true,
+                            Instant::now() + std::time::Duration::from_secs(4),
+                        ))
+                    }
+                    _ => {}
+                }
                 c.saving = false;
                 match result {
                     Ok(next) => {
@@ -1717,6 +1773,10 @@ impl Shell {
                     c.error.clear();
                 }
             }
+            Action::Close | Action::CancelTrash if c.trash_confirmation.is_some() => {
+                c.trash_confirmation = None;
+            }
+            Action::CancelTrash => {}
             Action::Close => {
                 if c.pending_exit.take().is_some() {
                     return Task::none();
@@ -1873,7 +1933,11 @@ impl Shell {
                             c.dirty = true;
                             c.error.clear();
                         }
-                        Err(error) => c.error = format!("Не удалось загрузить обложку: {error}"),
+                        Err(error) => {
+                            return self.cinema_form_error(format!(
+                                "Не удалось загрузить обложку: {error}"
+                            ));
+                        }
                     }
                 }
             }
@@ -1997,7 +2061,7 @@ impl Shell {
                     let mut next = c.data.clone();
                     if let Some(t) = next.titles.get_mut(&id) {
                         t.downloaded = downloaded;
-                        return self.persist_cinema(next, None);
+                        return self.persist_cinema(next, None, "Отметка обновлена");
                     }
                 }
             }
@@ -2009,7 +2073,7 @@ impl Shell {
                     if let Some(t) = next.titles.get_mut(&id) {
                         t.set_viewing_status(v);
                         t.updated = chrono::Utc::now();
-                        return self.persist_cinema(next, None);
+                        return self.persist_cinema(next, None, "Статус просмотра обновлён");
                     }
                 }
             }
@@ -2025,7 +2089,7 @@ impl Shell {
                     if let Some(t) = next.titles.get_mut(&id) {
                         set(t);
                         t.updated = chrono::Utc::now();
-                        return self.persist_cinema(next, None);
+                        return self.persist_cinema(next, None, "Оценка сохранена");
                     }
                 }
             }
@@ -2085,8 +2149,7 @@ impl Shell {
                     match normalize_release_date(&c.dates[field.index()], field) {
                         Ok(date) => *target = date,
                         Err(error) => {
-                            c.error = error;
-                            return Task::none();
+                            return self.cinema_form_error(error);
                         }
                     }
                 }
@@ -2100,34 +2163,55 @@ impl Shell {
                     });
                 } else {
                     let Ok(seen) = c.seen.trim().parse() else {
-                        c.error = "Введите количество просмотренных серий".into();
-                        return Task::none();
+                        return self.cinema_form_error("Введите количество просмотренных серий");
                     };
                     let total = if c.total.trim().is_empty() {
                         None
                     } else if let Ok(n) = c.total.trim().parse() {
                         Some(n)
                     } else {
-                        c.error = "Введите целое число серий".into();
-                        return Task::none();
+                        return self.cinema_form_error("Введите целое число серий");
                     };
                     t.set_series_progress(seen, total);
                 }
                 if let Err(e) = t.validate() {
-                    c.error = e.to_string();
-                    return Task::none();
+                    return self.cinema_form_error(e.to_string());
                 }
                 t.updated = chrono::Utc::now();
                 let mut next = c.data.clone();
-                if !next.titles.contains_key(&t.id) {
+                let created = !next.titles.contains_key(&t.id);
+                if created {
                     next.catalog.ids.push(t.id)
                 }
                 next.titles.insert(t.id, t);
                 next.catalog.links = c.draft_links.clone();
                 let cover = c.draft_cover.as_ref().map(|cover| cover.bytes.clone());
-                return self.persist_cinema(next, cover);
+                return self.persist_cinema(
+                    next,
+                    cover,
+                    if created {
+                        "Тайтл создан"
+                    } else {
+                        "Изменения тайтла сохранены"
+                    },
+                );
+            }
+            Action::RequestTrash(id) => {
+                if c.current == Some(id)
+                    && c.data.titles.contains_key(&id)
+                    && !c.data.catalog.trash.contains(&id)
+                    && !c.data.needs_link_upgrade()
+                {
+                    c.trash_confirmation = Some(id);
+                }
             }
             Action::Trash(id, trash) => {
+                if trash {
+                    if c.trash_confirmation != Some(id) {
+                        return Task::none();
+                    }
+                    c.trash_confirmation = None;
+                }
                 let mut next = c.data.clone();
                 if !next.titles.contains_key(&id) || next.catalog.trash.contains(&id) == trash {
                     return Task::none();
@@ -2137,7 +2221,15 @@ impl Shell {
                 } else {
                     next.catalog.trash.retain(|v| *v != id)
                 }
-                return self.persist_cinema(next, None);
+                return self.persist_cinema(
+                    next,
+                    None,
+                    if trash {
+                        "Тайтл удалён и находится в корзине"
+                    } else {
+                        "Тайтл восстановлен из корзины"
+                    },
+                );
             }
         }
         if reset_scroll {
@@ -3069,6 +3161,109 @@ impl Shell {
             .or_else(|| c.current.and_then(|id| c.data.titles.get(&id)))
             .unwrap();
         let close = msg(Action::Close);
+        if let Some(id) = c.trash_confirmation {
+            let muted = tokens::muted(self.light_theme);
+            let danger = if self.light_theme {
+                iced::Color::from_rgb8(151, 38, 55)
+            } else {
+                iced::Color::from_rgb8(248, 161, 175)
+            };
+            let mut dialog = column![
+                row![
+                    container(
+                        Icon::Discard
+                            .view()
+                            .width(22)
+                            .height(22)
+                            .style(move |_, _| iced::widget::svg::Style {
+                                color: Some(danger)
+                            })
+                    )
+                    .center(42)
+                    .style(move |_| container::Style {
+                        background: Some(danger.scale_alpha(0.12).into()),
+                        border: iced::Border::default().rounded(9),
+                        ..Default::default()
+                    }),
+                    column![
+                        text("Переместить в корзину?").size(22),
+                        text(&t.name).size(14).color(muted),
+                    ]
+                    .spacing(4),
+                ]
+                .spacing(12)
+                .align_y(iced::Alignment::Center),
+                text("Тайтл можно будет восстановить из корзины.")
+                    .size(14)
+                    .color(muted),
+            ]
+            .spacing(14);
+            if c.dirty {
+                dialog = dialog.push(
+                    container(
+                        text("Несохранённые изменения будут потеряны.")
+                            .size(14)
+                            .color(danger),
+                    )
+                    .padding([10, 12])
+                    .width(Fill)
+                    .style(move |_| container::Style {
+                        background: Some(danger.scale_alpha(0.10).into()),
+                        border: iced::Border {
+                            color: danger.scale_alpha(0.28),
+                            width: 1.,
+                            radius: 8.into(),
+                        },
+                        ..Default::default()
+                    }),
+                );
+            }
+            let action = |label, action, destructive| {
+                let message = msg(action);
+                let control = button(container(text(label).size(14)).center_x(Fill))
+                    .width(Fill)
+                    .padding([9, 12])
+                    .on_press(message.clone())
+                    .style(move |theme, status| {
+                        let mut style = tokens::control(theme, status, true, false);
+                        if destructive {
+                            let alpha = if matches!(
+                                status,
+                                button::Status::Hovered | button::Status::Pressed
+                            ) {
+                                0.26
+                            } else {
+                                0.16
+                            };
+                            style.background = Some(danger.scale_alpha(alpha).into());
+                            style.text_color = danger;
+                            style.border.color = danger.scale_alpha(0.38);
+                        }
+                        style
+                    });
+                let id = if destructive {
+                    "cinema-trash-confirm"
+                } else {
+                    "cinema-trash-cancel"
+                };
+                self.accessible_control(id.into(), label, true, message, control)
+            };
+            dialog = dialog.push(iced::widget::rule::horizontal(1)).push(
+                row![
+                    action("Отмена", Action::CancelTrash, false),
+                    action("В корзину", Action::Trash(id, true), true),
+                ]
+                .spacing(10),
+            );
+            return self.backdrop_with(
+                container(dialog)
+                    .width(448)
+                    .padding(24)
+                    .style(tokens::panel)
+                    .into(),
+                msg(Action::CancelTrash),
+            );
+        }
         if c.pending_exit.is_some() {
             let mut dialog = column![
                 text("Сохранить изменения?").size(24),
@@ -3145,6 +3340,9 @@ impl Shell {
         );
         if editing && header_save {
             head = head.push(btn("Сохранить", Action::Save, true));
+        }
+        if !read_only && c.data.titles.contains_key(&t.id) {
+            head = head.push(icon("В корзину", Icon::Discard, Action::RequestTrash(t.id)));
         }
         if editing {
             head = head.push(icon("Настроить связи", Icon::Links, Action::Links));
@@ -3452,9 +3650,6 @@ impl Shell {
         let mut article = column![fields_scroll].spacing(6);
         if editing {
             let mut footer = row![].spacing(8).align_y(iced::Alignment::Center);
-            if c.data.titles.contains_key(&t.id) && !c.dirty {
-                footer = footer.push(icon("В корзину", Icon::Discard, Action::Trash(t.id, true)));
-            }
             if !header_save {
                 footer = footer
                     .push(Space::new().width(Fill))
@@ -4214,6 +4409,42 @@ mod tests {
     }
 
     #[test]
+    fn dirty_title_requires_confirmation_and_reports_trash_and_restore() {
+        let mut shell = Shell::with_demo(true);
+        let id = shell.cinema.data.catalog.ids[0];
+        let _ = shell.cinema_update(Action::Open(id));
+        let _ = shell.cinema_update(Action::Edit);
+        let request = Uuid::new_v4();
+        shell.cinema.cover_request = Some(CoverRequest::Loading(request));
+        let _ = shell.cinema_update(Action::CoverPrepared(
+            request,
+            Ok(DraftCover {
+                bytes: Bytes::new(),
+                preview: Shell::default_poster(id),
+            }),
+        ));
+        assert!(shell.cinema.dirty && shell.cinema.draft_cover.is_some());
+        let _ = shell.cinema_update(Action::Trash(id, true));
+        assert!(!shell.cinema.data.catalog.trash.contains(&id));
+        let _ = shell.cinema_update(Action::RequestTrash(id));
+        assert_eq!(shell.cinema.trash_confirmation, Some(id));
+        let _ = shell.cinema_update(Action::CancelTrash);
+        assert!(shell.cinema.dirty && shell.cinema.draft_cover.is_some());
+        let _ = shell.cinema_update(Action::RequestTrash(id));
+        let _ = shell.cinema_update(Action::Trash(id, true));
+        assert!(shell.cinema.data.catalog.trash.contains(&id));
+        assert!(shell.cinema.current.is_none());
+        assert!(
+            matches!(&shell.activity_notice, Some((message, false, _)) if message.contains("находится в корзине"))
+        );
+        let _ = shell.cinema_update(Action::Trash(id, false));
+        assert!(!shell.cinema.data.catalog.trash.contains(&id));
+        assert!(
+            matches!(&shell.activity_notice, Some((message, false, _)) if message.contains("восстановлен"))
+        );
+    }
+
+    #[test]
     fn cached_cinema_results_follow_persisted_edits_trash_and_catalog_changes() {
         let mut shell = Shell::with_demo(true);
         let id = Uuid::from_u128(100);
@@ -4466,6 +4697,22 @@ mod tests {
             assert_eq!(std::fs::read(path).unwrap(), cover.bytes.as_ref(),);
         }
         shell
+    }
+
+    #[test]
+    #[ignore = "render cinema trash screenshots"]
+    fn render_cinema_trash_flow() {
+        use super::super::visual_tests::render;
+        let mut shell = reused_cover_fixture();
+        shell.size = Size::new(1280., 880.);
+        let id = shell.cinema.current.unwrap();
+        render(&shell, "cinema-trash-header");
+        let _ = shell.update(msg(Action::RequestTrash(id)));
+        assert_eq!(shell.cinema.trash_confirmation, Some(id));
+        render(&shell, "cinema-trash-confirm");
+        let _ = shell.update(msg(Action::Trash(id, true)));
+        assert!(shell.cinema.data.catalog.trash.contains(&id));
+        render(&shell, "cinema-trash-toast");
     }
 
     #[test]
