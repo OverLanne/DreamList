@@ -311,11 +311,26 @@ fn newer_format_offers_a_compatible_archive_without_overwriting_current_data() {
         serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
     newer["version"] = 3.into();
     fs::write(&manifest, serde_json::to_vec(&newer).unwrap()).unwrap();
+    let config = root.join(".dreamlist/compatibility.json");
+    let mut history: serde_json::Value =
+        serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    history.as_object_mut().unwrap().remove("min_app_version");
+    fs::write(&config, serde_json::to_vec(&history).unwrap()).unwrap();
+    assert!(
+        dreamlist::storage::compatibility::recovery_offer(&root)
+            .unwrap()
+            .unwrap()
+            .min_app_version
+            .is_none()
+    );
+    history["min_app_version"] = "2.0.0".into();
+    fs::write(&config, serde_json::to_vec(&history).unwrap()).unwrap();
     let LibraryOpen::Restore(offer) =
         Session::open_with_consent(settings.path(), &root, false, false, None).unwrap()
     else {
         panic!("expected compatible archive offer")
     };
+    assert_eq!(offer.min_app_version.as_deref(), Some("2.0.0"));
     assert_eq!(
         offer.archive.format,
         Format {

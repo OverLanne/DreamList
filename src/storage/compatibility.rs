@@ -15,7 +15,8 @@ use std::{
 use uuid::Uuid;
 
 const HISTORY: &str = ".dreamlist/compatibility.json";
-pub(super) const INITIAL_HISTORY: &[u8] = br#"{"version":1,"archives":[]}"#;
+pub(super) const INITIAL_HISTORY: &[u8] =
+    br#"{"version":1,"min_app_version":"1.1.1","archives":[]}"#;
 const ARCHIVES: &str = ".dreamlist/archives";
 const SUPPORTED_LAYOUT: u32 = 2;
 const SUPPORTED_CINEMA: u32 = 2;
@@ -53,11 +54,14 @@ struct Fingerprints {
 pub struct RestoreOffer {
     pub root: PathBuf,
     pub archive: Archive,
+    pub min_app_version: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct History {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min_app_version: Option<String>,
     archives: Vec<Archive>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cleanup: Vec<ArchiveFile>,
@@ -156,6 +160,7 @@ fn history(root: &Path) -> Result<(History, Option<String>)> {
         return Ok((
             History {
                 version: 1,
+                min_app_version: None,
                 archives: Vec::new(),
                 cleanup: Vec::new(),
             },
@@ -183,6 +188,15 @@ fn history(root: &Path) -> Result<(History, Option<String>)> {
         return Err("В журнале архива указаны конфликтующие файлы.".into());
     }
     Ok((history, Some(transaction::hash(&bytes))))
+}
+
+pub(super) fn ensure_minimum_version(root: &Path) -> Result<()> {
+    let (mut history, fingerprint) = history(root)?;
+    if history.min_app_version.is_none() && format(root)?.readable() {
+        history.min_app_version = Some("1.1.1".into());
+        save_history(root, &history, fingerprint)?;
+    }
+    Ok(())
 }
 
 fn save_history(root: &Path, history: &History, fingerprint: Option<String>) -> Result<()> {
@@ -413,6 +427,16 @@ impl Library {
     }
 }
 
+fn release_numbers(version: &str) -> Option<[u32; 3]> {
+    let mut parts = version.split('.');
+    let release = [
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ];
+    parts.next().is_none().then_some(release)
+}
+
 pub fn recovery_offer(path: &Path) -> Result<Option<RestoreOffer>> {
     let root = fs::canonicalize(path)?;
     if !checked_path(&root, "library.json")?.try_exists()? {
@@ -435,7 +459,16 @@ pub fn recovery_offer(path: &Path) -> Result<Option<RestoreOffer>> {
                 |sha| transaction::hash_file(&source).ok().as_ref() == Some(sha),
             )
         {
-            return Ok(Some(RestoreOffer { root, archive }));
+            let min_app_version = history.min_app_version.filter(|value| {
+                release_numbers(value)
+                    .zip(release_numbers(env!("CARGO_PKG_VERSION")))
+                    .is_some_and(|(required, running)| required > running)
+            });
+            return Ok(Some(RestoreOffer {
+                root,
+                archive,
+                min_app_version,
+            }));
         }
     }
     Err("Библиотека записана в более новом формате. Подходящего архива для этой версии DreamList не найдено.".into())

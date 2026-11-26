@@ -152,6 +152,7 @@ impl Library {
         let catalog: Catalog =
             serde_json::from_slice(&fs::read(checked_path(&root, ".dreamlist/catalog.json")?)?)?;
         catalog.validate()?;
+        super::compatibility::ensure_minimum_version(&root)?;
         let mut library = Self {
             root,
             _lock: lock,

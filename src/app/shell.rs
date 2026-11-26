@@ -6522,18 +6522,91 @@ impl Shell {
         if let Some(offer) = &self.compatibility_restore {
             self.accessible.borrow_mut().clear();
             let archive = &offer.archive;
-            let panel = container(column![
-                text("Открыть архивную копию?").size(23),
-                text(format!("Архив от {} · формат библиотеки {} · формат Кинотеки {}",
-                    archive.created_at.with_timezone(&chrono::Local).format("%d.%m.%Y %H:%M"),
-                    archive.format.layout, archive.format.cinema)).size(13).color(tokens::muted(self.light_theme)),
-                text("Текущая библиотека требует более новой версии DreamList. Приложение восстановит данные на дату архива в отдельную папку рядом с библиотекой и откроет её."),
-                row![
-                    self.action(if self.nav.saving { "Восстанавливаем…" } else { "Восстановить копию" }, Focus::ConfirmSave, Message::RestoreCompatibility, true),
-                    self.action("Открыть другую", Focus::OpenLibrary, Message::ChooseLibrary(false), false),
-                    self.action("Отмена", Focus::Cancel, Message::DismissCompatibility, false),
-                ].spacing(10).wrap(),
-            ].spacing(14)).width(590).padding(24).style(tokens::panel);
+            let muted = tokens::muted(self.light_theme);
+            let requirement = offer.min_app_version.as_ref().map_or_else(
+                || "Для открытия этой библиотеки нужна более новая версия DreamList.".to_owned(),
+                |version| {
+                    format!("Для открытия этой библиотеки нужна DreamList v{version} или новее.")
+                },
+            );
+            let section = |icon: Icon, label, title: String, detail: String| {
+                container(
+                    column![
+                        icon.view().width(20).height(20),
+                        text(label).size(13).color(muted),
+                        text(title).size(15),
+                        text(detail).size(12).color(muted),
+                    ]
+                    .spacing(6),
+                )
+                .padding(14)
+                .width(Fill)
+                .style(tokens::panel)
+            };
+            let panel = container(
+                column![
+                    row![
+                        text("Восстановление библиотеки").size(22).width(Fill),
+                        self.action(
+                            "Закрыть",
+                            Focus::Cancel,
+                            Message::DismissCompatibility,
+                            false
+                        )
+                    ]
+                    .align_y(iced::Alignment::Center),
+                    text(requirement).size(14),
+                    row![
+                        section(
+                            Icon::Archive,
+                            "Из архива",
+                            archive
+                                .created_at
+                                .with_timezone(&chrono::Local)
+                                .format("%d.%m.%Y · %H:%M")
+                                .to_string(),
+                            format!(
+                                "Формат библиотеки {} · Кинотека {}",
+                                archive.format.layout, archive.format.cinema
+                            )
+                        ),
+                        text("→").color(muted),
+                        section(
+                            Icon::Folder,
+                            "В отдельную папку",
+                            "Восстановленная копия".into(),
+                            "Рядом с текущей библиотекой".into()
+                        ),
+                    ]
+                    .spacing(9)
+                    .align_y(iced::Alignment::Center),
+                    iced::widget::rule::horizontal(1),
+                    row![
+                        iced::widget::Space::new().width(Fill),
+                        self.action(
+                            "Открыть другую…",
+                            Focus::OpenLibrary,
+                            Message::ChooseLibrary(false),
+                            false
+                        ),
+                        self.action(
+                            if self.nav.saving {
+                                "Восстанавливаем…"
+                            } else {
+                                "Восстановить копию"
+                            },
+                            Focus::ConfirmSave,
+                            Message::RestoreCompatibility,
+                            true
+                        ),
+                    ]
+                    .spacing(10),
+                ]
+                .spacing(15),
+            )
+            .width((self.size.width - 48.).clamp(280., 610.))
+            .padding(22)
+            .style(tokens::panel);
             layers = layers.push(self.backdrop_with(panel.into(), Message::Noop));
         }
         if self.nav.dialog == Some(Dialog::Error) {
