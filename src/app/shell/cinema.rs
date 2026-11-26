@@ -2312,18 +2312,30 @@ impl Shell {
                 *count += 1;
             }
         }
-        let mut stats = row![].spacing(tokens::GAP);
-        for (label, count) in [
+        let mut stats = row![].spacing(16).align_y(iced::Alignment::Center);
+        let metrics = [
             ("Всего", total),
             (STATUSES[1], counts[1]),
             (STATUSES[0], counts[0]),
             (STATUSES[2], counts[2]),
-        ] {
+        ];
+        for (index, (label, count)) in metrics.into_iter().enumerate() {
+            if index > 0 {
+                stats = stats.push(container(Space::new()).width(1).height(24).style(|theme| {
+                    container::Style {
+                        background: Some(tokens::panel(theme).border.color.into()),
+                        ..Default::default()
+                    }
+                }));
+            }
             stats = stats.push(
                 row![
-                    text(label).size(13).color(tokens::muted(self.light_theme)),
+                    text(label).size(12).color(tokens::muted(self.light_theme)),
                     Space::new().width(Fill),
-                    text(count.to_string()).size(17),
+                    text(count.to_string()).size(21).font(iced::Font {
+                        weight: iced::font::Weight::Bold,
+                        ..crate::ui::fonts::FAMILY
+                    }),
                 ]
                 .align_y(iced::Alignment::Center)
                 .width(Fill),
