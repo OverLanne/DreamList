@@ -23,4 +23,8 @@ pub mod errors;
 pub mod notes;
 
 pub mod cinema;
+pub mod compatibility;
 mod layout;
+pub(crate) mod media_assets;
+mod png_compaction;
+mod zip_snapshot;

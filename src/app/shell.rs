@@ -1,5 +1,6 @@
 //! Two-page shell. --demo exercises navigation without touching a user library.
 pub mod cinema;
+pub mod storage_manager;
 use super::card_session::{CardSession, SaveNotice};
 use super::navigation::{Dialog, Effect, Intent, LeaveChoice, Navigation, Overlay, Page};
 use super::{
@@ -11,13 +12,16 @@ use crate::{
     domain::{
         ids::{CardId, MediaId, TabId, TagId},
         model::{CardManifest, SavedCard, Tag},
+        query::SortBy,
         rich_text::Document,
     },
-    ui::{card_layout::Density, motion::Transition, theme as tokens},
+    ui::{card_layout::Density, icons::Icon, motion::Transition, theme as tokens},
 };
 use iced::{
     Element, Fill, Size, Subscription, Task,
-    widget::{button, column, container, mouse_area, opaque, row, stack, text, text_input},
+    widget::{
+        button, column, container, mouse_area, opaque, pick_list, row, stack, text, text_input,
+    },
 };
 use std::{
     cell::RefCell,
@@ -25,6 +29,31 @@ use std::{
     sync::{Arc, Mutex},
     time::Instant,
 };
+
+fn framed_icon(
+    label: &'static str,
+    glyph: Icon,
+    message: Option<Message>,
+    focused: bool,
+) -> Element<'static, Message> {
+    use iced::widget::tooltip;
+    tooltip(
+        button(container(glyph.view().width(17).height(17)).center(32))
+            .padding(0)
+            .on_press_maybe(message)
+            .style(move |theme, status| {
+                let mut style = tokens::control(theme, status, true, focused);
+                if !focused {
+                    style.border.color = tokens::panel(theme).border.color;
+                }
+                style
+            }),
+        text(label),
+        tooltip::Position::Bottom,
+    )
+    .into()
+}
+
 fn scrollbar() -> iced::widget::scrollable::Scrollbar {
     iced::widget::scrollable::Scrollbar::new()
         .width(6)
@@ -101,6 +130,8 @@ enum Focus {
     Finder,
     IndexRebuild,
     TrashOpen,
+    StorageOpen,
+    StorageControl(storage_manager::Control),
     CinemaRestore(uuid::Uuid),
     DeleteCard,
     TrashRequest(CardId, TrashAction),
@@ -174,6 +205,7 @@ enum Focus {
 #[derive(Debug, Clone)]
 pub enum Message {
     Cinema(cinema::Action),
+    Storage(storage_manager::Action),
     AxRefresh,
     AxLayout(Vec<crate::platform::accessible::Node>),
     AxPress(String),
@@ -211,7 +243,7 @@ pub enum Message {
     MediaPlayerResult(u64, Result<(), String>),
     MediaAttach,
     ToggleMediaSection,
-    MediaPaths(Vec<std::path::PathBuf>),
+    MediaPaths(u64, Vec<std::path::PathBuf>),
     MediaDropped(std::path::PathBuf),
     MediaEvent(u64, super::media_import::Event),
     MediaCancel,
@@ -219,8 +251,8 @@ pub enum Message {
     MediaCover(MediaId),
     MediaEarlier(MediaId),
     MediaLater(MediaId),
-    MediaPosters(u64, Vec<(MediaId, std::path::PathBuf)>),
-    Covers(u64, Vec<(CardId, std::path::PathBuf)>),
+    MediaPosters(u64, Vec<(MediaId, iced::widget::image::Handle)>),
+    Covers(u64, Vec<(CardId, iced::widget::image::Handle)>),
     Format(usize),
     CancelEdit,
     ChooseLibrary(bool),
@@ -232,6 +264,8 @@ pub enum Message {
         Result<(LibraryOpen, bool), String>,
     ),
     ApproveMigration,
+    RestoreCompatibility,
+    DismissCompatibility,
 
     Loaded(
         super::navigation::RequestToken,
@@ -249,7 +283,7 @@ pub enum Message {
     Leave(CardId),
     Search(String),
     Filters,
-    Sort,
+    Sort(SortBy),
     Direction,
     Group,
     FilterTag(TagId),
@@ -336,6 +370,7 @@ pub struct Shell {
     settings_dir: Option<std::path::PathBuf>,
     create_library: bool,
     migration: Option<crate::storage::library::MigrationRequired>,
+    compatibility_restore: Option<crate::storage::compatibility::RestoreOffer>,
     demo: bool,
     cards: Vec<SavedCard>,
     featured: Option<CardId>,
@@ -345,6 +380,7 @@ pub struct Shell {
     catalog_deferred_collection: Option<bool>,
     settings_notice: Option<(String, Instant)>,
     trash_all: bool,
+    storage: storage_manager::State,
     trash_dates: HashMap<CardId, chrono::DateTime<chrono::Utc>>,
     tile_delete: HashMap<CardId, Transition>,
     letter_motion: HashMap<char, Transition>,
@@ -500,6 +536,7 @@ impl Shell {
             settings_dir: crate::storage::settings::SettingsStore::application_support_path().ok(),
             create_library: false,
             migration: None,
+            compatibility_restore: None,
             demo,
             catalog_generation: 0,
             catalog_epoch: 0,
@@ -536,6 +573,7 @@ impl Shell {
             catalog_deferred_collection: None,
             settings_notice: None,
             trash_all: false,
+            storage: storage_manager::State::default(),
             trash_dates: HashMap::new(),
             tile_delete: HashMap::new(),
             letter_motion: HashMap::new(),
@@ -772,6 +810,9 @@ impl Shell {
                     && !self.gallery_motion.active()))
     }
     fn targets(&self) -> Vec<Focus> {
+        if self.compatibility_restore.is_some() && self.nav.dialog.is_none() {
+            return vec![Focus::ConfirmSave, Focus::OpenLibrary, Focus::Cancel];
+        }
         if self.migration.is_some() && self.nav.dialog.is_none() {
             return vec![Focus::ConfirmSave, Focus::CreateLibrary, Focus::OpenLibrary];
         }
@@ -849,6 +890,9 @@ impl Shell {
             );
             return targets;
         }
+        if self.nav.dialog == Some(Dialog::Storage) {
+            return self.storage_focus_targets();
+        }
         if self.nav.dialog == Some(Dialog::Trash) {
             if self.trash_confirm.is_some() || self.trash_all {
                 return vec![Focus::TrashCancel, Focus::TrashConfirm];
@@ -912,6 +956,7 @@ impl Shell {
                     Focus::ManageTags,
                     Focus::ManageTabs,
                     Focus::TrashOpen,
+                    Focus::StorageOpen,
                     Focus::IndexRebuild,
                     Focus::Finder,
                     Focus::Save,
@@ -1137,6 +1182,16 @@ impl Shell {
     }
     fn activate(&mut self) -> Task<Message> {
         let message = match self.focus.clone() {
+            Some(Focus::ConfirmSave)
+                if self.compatibility_restore.is_some() && self.nav.dialog.is_none() =>
+            {
+                Message::RestoreCompatibility
+            }
+            Some(Focus::Cancel)
+                if self.compatibility_restore.is_some() && self.nav.dialog.is_none() =>
+            {
+                Message::DismissCompatibility
+            }
             Some(Focus::ConfirmSave) if self.migration.is_some() && self.nav.dialog.is_none() => {
                 Message::ApproveMigration
             }
@@ -1146,6 +1201,8 @@ impl Shell {
             Some(Focus::Finder) => Message::Finder,
             Some(Focus::IndexRebuild) => Message::IndexRebuild,
             Some(Focus::TrashOpen) => Message::TrashOpen,
+            Some(Focus::StorageOpen) => Message::Storage(storage_manager::Action::Open),
+            Some(Focus::StorageControl(control)) => Message::Storage(control.action()),
             Some(Focus::CinemaRestore(id)) => Message::Cinema(cinema::Action::Trash(id, false)),
             Some(Focus::DeleteCard) => match self.nav.overlay {
                 Some(Overlay::Card(id)) => Message::TrashRequest(id, TrashAction::Trash),
@@ -1186,7 +1243,7 @@ impl Shell {
             }
             Some(Focus::Tab(tab)) => Message::Tab(tab),
             Some(Focus::Filters) => Message::Filters,
-            Some(Focus::Sort) => Message::Sort,
+            Some(Focus::Sort) => Message::Sort(self.nav.list.sort.next()),
             Some(Focus::Direction) => Message::Direction,
             Some(Focus::Group) => Message::Group,
             Some(Focus::FilterTag(id)) => Message::FilterTag(id),
@@ -1332,6 +1389,7 @@ impl Shell {
             return Task::none();
         };
         let root = session.path.clone();
+        let library = session.library.clone();
         let covers: Vec<_> = self
             .cards
             .iter()
@@ -1339,20 +1397,17 @@ impl Shell {
                 card.manifest
                     .cover
                     .or_else(|| card.manifest.media.first().map(|m| m.id))
-                    .map(|media| (card.manifest.id, media))
+                    .and_then(|id| card.manifest.media.iter().find(|item| item.id == id))
+                    .map(|item| (card.manifest.id, item.clone()))
             })
             .collect();
         super::worker::run(
             move || {
                 Ok(covers
                     .into_iter()
-                    .filter_map(|(card, media)| {
-                        let path = crate::storage::transaction::checked_path(
-                            &root,
-                            &format!("{card}/previews/{media}.png"),
-                        )
-                        .ok()?;
-                        path.is_file().then_some((card, path))
+                    .filter_map(|(card, item)| {
+                        super::media_state::stored_poster(&root, &library, card, &item)
+                            .map(|handle| (card, handle))
                     })
                     .collect())
             },
@@ -1390,12 +1445,10 @@ impl Shell {
             Message::Noop
         })
     }
-    fn begin_media_view(&mut self, media: Option<MediaId>, keep_photo: bool) -> u64 {
+    fn begin_media_view(&mut self, media: Option<MediaId>) -> u64 {
         super::photo_loader::cancel_pending();
         self.bump_viewer_generation();
-        if !keep_photo {
-            self.viewer_photo = None;
-        }
+        self.viewer_photo = None;
         self.viewer_media = media;
         self.viewer_path = None;
         self.viewer_zoom = 1.;
@@ -1414,9 +1467,7 @@ impl Shell {
         let Some(path) = self.media_path(id) else {
             return Task::none();
         };
-        let keep_photo = self.nav.dialog == Some(Dialog::Media)
-            && item.kind == crate::domain::model::MediaKind::Photo;
-        let generation = self.begin_media_view(Some(id), keep_photo);
+        let generation = self.begin_media_view(Some(id));
         let close = self.close_viewer_player();
         let LoadState::Ready(session) = &self.loader.state else {
             return close;
@@ -1444,18 +1495,15 @@ impl Shell {
             (self.nav.overlay, &self.loader.state)
         {
             let root = session.path.clone();
+            let library = session.library.clone();
             let items = self.media.items.clone();
             return super::worker::run(
                 move || {
                     Ok(items
                         .into_iter()
                         .filter_map(|item| {
-                            let path = crate::storage::transaction::checked_path(
-                                &root,
-                                &format!("{id}/previews/{}.png", item.id),
-                            )
-                            .ok()?;
-                            path.is_file().then_some((item.id, path))
+                            super::media_state::stored_poster(&root, &library, id, &item)
+                                .map(|handle| (item.id, handle))
                         })
                         .collect::<Vec<_>>())
                 },
@@ -1538,7 +1586,6 @@ impl Shell {
         let media = self.media.items.clone();
         let cover = self.media.cover;
         let payloads = self.media.payloads.clone();
-        let posters = self.media.poster_bytes.clone();
         let jobs = self.media.jobs.clone();
         self.nav.saving = true;
         super::worker::run(
@@ -1561,16 +1608,8 @@ impl Shell {
                 let mut library = library
                     .lock()
                     .map_err(|_| "Сессия библиотеки недоступна".to_string())?;
-                let (mut notice, linked) =
+                let (notice, linked) =
                     editor.save_payloads_with_incoming(&mut library, &payloads, &incoming)?;
-                if let Some(saved) = editor.saved() {
-                    notice.media_warning = super::media_state::cache_posters(
-                        library.root(),
-                        saved.manifest.id,
-                        &posters,
-                    )
-                    .err();
-                }
                 Ok((
                     editor
                         .saved()
@@ -1820,6 +1859,15 @@ impl Shell {
         {
             return Task::none();
         }
+        if self.cinema_upgrade_prompt() && matches!(message, Message::Dismiss) {
+            return self.cinema_update(cinema::Action::ShowLinkUpgrade(false));
+        }
+        if self.compatibility_restore.is_some()
+            && self.nav.dialog.is_none()
+            && matches!(message, Message::Dismiss)
+        {
+            return self.update(Message::DismissCompatibility);
+        }
         if self.cinema_present() && self.nav.dialog.is_none() {
             match &message {
                 Message::Dismiss => return self.cinema_update(cinema::Action::Close),
@@ -1849,6 +1897,10 @@ impl Shell {
         {
             return Task::none();
         }
+        if matches!(&message, Message::MediaPaths(generation, _) if *generation != self.native_generation)
+        {
+            return Task::none();
+        }
         if !captured
             && self.editing
             && self.native_ready
@@ -1861,7 +1913,7 @@ impl Shell {
                     | Message::Related(_)
                     | Message::LinkPicker
                     | Message::Calendar
-                    | Message::MediaPaths(_)
+                    | Message::MediaPaths(_, _)
                     | Message::Dismiss
                     | Message::CancelEdit
                     | Message::MediaAttach
@@ -2037,7 +2089,7 @@ impl Shell {
                 }
             }
             Message::MediaAttach => {
-                if !self.editing || self.nav.saving {
+                if !self.editing || self.nav.saving || self.nav.dialog.is_some() {
                     return Task::none();
                 }
                 if self.demo || !matches!(self.loader.state, LoadState::Ready(_)) {
@@ -2047,10 +2099,14 @@ impl Shell {
                     self.error = "Достигнут лимит 20 вложений".into();
                     self.nav.dialog = Some(Dialog::Error);
                 } else {
-                    task = Self::on_window(|_| {
-                        Message::MediaPaths(crate::platform::macos::pick_media(
-                            objc2::MainThreadMarker::new().expect("window thread"),
-                        ))
+                    let generation = self.native_generation;
+                    task = Self::on_window(move |_| {
+                        Message::MediaPaths(
+                            generation,
+                            crate::platform::macos::pick_media(
+                                objc2::MainThreadMarker::new().expect("window thread"),
+                            ),
+                        )
                     });
                 }
             }
@@ -2061,8 +2117,9 @@ impl Shell {
                         Some(Instant::now() + std::time::Duration::from_millis(120));
                 }
             }
-            Message::MediaPaths(paths) => {
-                if !self.editing || self.nav.saving || paths.is_empty() {
+            Message::MediaPaths(_, paths) => {
+                if !self.editing || self.nav.saving || self.nav.dialog.is_some() || paths.is_empty()
+                {
                     return Task::none();
                 }
                 if let LoadState::Ready(session) = &self.loader.state {
@@ -2148,21 +2205,17 @@ impl Shell {
                     }
                 }
             }
-            Message::Covers(generation, paths) => {
+            Message::Covers(generation, posters) => {
                 if generation == self.cover_generation {
-                    self.covers = paths
-                        .into_iter()
-                        .map(|(id, path)| (id, iced::widget::image::Handle::from_path(path)))
-                        .collect();
+                    self.covers = posters.into_iter().collect();
                 }
             }
-            Message::MediaPosters(generation, paths) => {
+            Message::MediaPosters(generation, posters) => {
                 if generation == self.media_generation {
-                    for (id, path) in paths {
-                        self.media
-                            .posters
-                            .entry(id)
-                            .or_insert_with(|| iced::widget::image::Handle::from_path(path));
+                    for (id, handle) in posters {
+                        if self.media.items.iter().any(|item| item.id == id) {
+                            self.media.posters.entry(id).or_insert(handle);
+                        }
                     }
                 }
             }
@@ -2243,6 +2296,13 @@ impl Shell {
                         }
                         return Task::done(Message::AxRefresh);
                     }
+                    Ok((LibraryOpen::Restore(offer), reduce)) => {
+                        if self.loader.complete(token, Ok(None)) {
+                            self.reduce = reduce;
+                            self.compatibility_restore = Some(offer);
+                        }
+                        return Task::done(Message::AxRefresh);
+                    }
                     Ok((LibraryOpen::Ready(session), reduce)) => (Ok(Some(*session)), Some(reduce)),
                     Ok((LibraryOpen::Unconfigured, reduce)) => (Ok(None), Some(reduce)),
                     Err(error) => (Err(error), None),
@@ -2253,7 +2313,13 @@ impl Shell {
                 self.nav.saving = false;
                 match result {
                     Ok(LibraryOpen::Confirm(request)) => {
+                        self.compatibility_restore = None;
                         self.migration = Some(request);
+                        return Task::done(Message::AxRefresh);
+                    }
+                    Ok(LibraryOpen::Restore(offer)) => {
+                        self.migration = None;
+                        self.compatibility_restore = Some(offer);
                         return Task::done(Message::AxRefresh);
                     }
                     Ok(LibraryOpen::Ready(session)) => {
@@ -2286,11 +2352,37 @@ impl Shell {
                     );
                 }
             }
+            Message::DismissCompatibility => {
+                if !self.nav.saving {
+                    self.compatibility_restore = None;
+                }
+            }
+            Message::RestoreCompatibility => {
+                if self.nav.saving {
+                    return Task::none();
+                }
+                if let (Some(offer), Some(settings)) = (
+                    self.compatibility_restore.clone(),
+                    self.settings_dir.clone(),
+                ) {
+                    self.nav.saving = true;
+                    let reduce = self.reduce;
+                    return super::worker::run(
+                        move || {
+                            let path = crate::storage::compatibility::restore_copy(&offer)
+                                .map_err(|e| e.to_string())?;
+                            Session::open_with_consent(&settings, &path, false, reduce, None)
+                        },
+                        Message::LibraryOpened,
+                    );
+                }
+            }
             Message::Connected(result) => {
                 self.nav.saving = false;
                 match result {
                     Ok(session) => {
                         self.migration = None;
+                        self.compatibility_restore = None;
                         self.cinema = cinema::State::load(&session.cinema);
                         self.cards = session.cards.clone();
                         self.tabs = session.tabs.clone();
@@ -2603,8 +2695,7 @@ impl Shell {
                 self.settings_capture += 1;
                 if self.note_editor.is_some() {
                     return self.update(Message::NoteCommit);
-                }
-                if let Some(cancel) = &self.import_cancel {
+                } else if let Some(cancel) = &self.import_cancel {
                     cancel.store(true, std::sync::atomic::Ordering::Release);
                     self.after_import = Some(intent);
                     self.import_status = "Отмена импорта перед переходом…".into();
@@ -2704,21 +2795,21 @@ impl Shell {
                     }
                     return self.update(Message::CatalogApply);
                 }
-                if self.nav.dialog == Some(Dialog::Trash) && self.trash_all {
+                if self.nav.dialog == Some(Dialog::Storage) {
+                    task = self.dismiss_storage();
+                } else if self.nav.dialog == Some(Dialog::Trash) && self.trash_all {
                     self.trash_all = false;
                     return Task::none();
-                }
-                if self.note_editor.is_some() && self.nav.dialog.is_none() {
+                } else if self.note_editor.is_some() && self.nav.dialog.is_none() {
                     return self.update(Message::NoteCommit);
-                }
-                if let Some(cancel) = &self.import_cancel {
+                } else if let Some(cancel) = &self.import_cancel {
                     cancel.store(true, std::sync::atomic::Ordering::Release);
                     self.import_status = "Отмена импорта…".into();
                     return Task::none();
+                } else {
+                    let effect = self.nav.escape();
+                    task = self.effect(effect);
                 }
-
-                let effect = self.nav.escape();
-                task = self.effect(effect);
             }
             Message::Key(_) | Message::Noop | Message::AxRefresh => {}
             Message::AxLayout(_) | Message::AxPress(_) => unreachable!("handled before update"),
@@ -2883,6 +2974,7 @@ impl Shell {
                 self.focus = Some(Focus::IndexRebuild);
                 self.nav.dialog = Some(Dialog::Error);
             }
+            Message::Storage(action) => task = self.update_storage(action),
             Message::TrashOpen => {
                 if self.nav.overlay == Some(Overlay::Settings) && !self.nav.saving {
                     self.trash_confirm = None;
@@ -3453,15 +3545,8 @@ impl Shell {
                 self.nav.list.reset_scroll();
                 task = Self::scroll_list(0.);
             }
-            Message::Sort => {
-                use crate::domain::query::SortBy;
-                self.nav.list.sort = match self.nav.list.sort {
-                    SortBy::DreamDate => SortBy::Number,
-                    SortBy::Number => SortBy::Created,
-                    SortBy::Created => SortBy::Updated,
-                    SortBy::Updated => SortBy::Title,
-                    SortBy::Title => SortBy::DreamDate,
-                };
+            Message::Sort(sort) => {
+                self.nav.list.sort = sort;
                 self.nav.list.reset_scroll();
                 task = Self::scroll_list(0.);
             }
@@ -3916,11 +4001,6 @@ impl Shell {
                         self.error = "Карточка сохранена. Очистка служебных файлов будет повторена при открытии библиотеки.".into();
                         self.nav.dialog = Some(Dialog::Error);
                     }
-                    if let Some(error) = notice.media_warning {
-                        self.error =
-                            format!("Карточка сохранена. Не удалось записать превью: {error}");
-                        self.nav.dialog = Some(Dialog::Error);
-                    }
                     if let Some(error) = notice.index_error {
                         self.error =
                             format!("Карточка сохранена. Индекс требует восстановления: {error}");
@@ -4001,7 +4081,7 @@ impl Shell {
                     self.drop_deadline = None;
                     let paths = std::mem::take(&mut self.dropped_paths);
                     if self.editing && !self.nav.saving && self.nav.dialog.is_none() {
-                        task = Task::done(Message::MediaPaths(paths));
+                        task = Task::done(Message::MediaPaths(self.native_generation, paths));
                     }
                 }
                 let dt = self
@@ -4102,8 +4182,6 @@ impl Shell {
             }
             self.gallery_motion = Transition::default();
             self.card_expansion = Transition::default();
-            self.dropped_paths.clear();
-            self.drop_deadline = None;
             self.card_session = None;
             self.hover = None;
             self.editing = false;
@@ -4190,6 +4268,7 @@ impl Shell {
                 self.dialog_focus = if old_overlay == Some(Overlay::Settings) {
                     match self.nav.dialog {
                         Some(Dialog::Trash) => Some(Focus::TrashOpen),
+                        Some(Dialog::Storage) => Some(Focus::StorageOpen),
                         Some(Dialog::Catalog) if self.catalog_tags => Some(Focus::ManageTags),
                         Some(Dialog::Catalog) => Some(Focus::ManageTabs),
                         Some(Dialog::Error) if self.focus == Some(Focus::IndexRebuild) => {
@@ -4277,6 +4356,8 @@ impl Shell {
             self.card_timestamp_hover = false;
             self.card_timestamp_motion = Transition::default();
             self.native_generation += 1;
+            self.dropped_paths.clear();
+            self.drop_deadline = None;
             self.native_snapshot_at = None;
             self.native_ready = false;
         }
@@ -4597,6 +4678,8 @@ impl Shell {
             Focus::TrashRequest(_, TrashAction::Restore) => Some(Icon::Earlier),
             Focus::TrashRequest(_, _) => Some(Icon::Discard),
             Focus::TrashAll | Focus::TrashOpen | Focus::DeleteCard => Some(Icon::Discard),
+            Focus::StorageOpen => Some(Icon::Archive),
+            Focus::StorageControl(storage_manager::Control::Delete(_)) => Some(Icon::Discard),
             Focus::CatalogApply => Some(Icon::New),
 
             Focus::CatalogEarlier => Some(Icon::Up),
@@ -4607,8 +4690,6 @@ impl Shell {
             Focus::LinkRemove(_) => Some(Icon::Discard),
             Focus::LinkAdd(_) => Some(Icon::New),
             Focus::Filters => Some(Icon::Settings),
-            Focus::Sort => Some(Icon::Sort),
-            Focus::Direction => Some(Icon::Direction),
             Focus::Group => Some(Icon::Group),
             Focus::FilterReset | Focus::ClearTagSearch => Some(Icon::Clear),
             Focus::Settings => Some(Icon::Settings),
@@ -4621,7 +4702,8 @@ impl Shell {
             Focus::Close => Some(Icon::Close),
             Focus::Edit => Some(Icon::Edit),
             Focus::ConfirmSave | Focus::CreateLibrary | Focus::OpenLibrary
-                if self.migration.is_some() && self.nav.dialog.is_none() =>
+                if (self.migration.is_some() || self.compatibility_restore.is_some())
+                    && self.nav.dialog.is_none() =>
             {
                 None
             }
@@ -4667,33 +4749,6 @@ impl Shell {
             )
             .center(24)
             .into(),
-            Some(Icon::Sort) if focus == Focus::Sort => row![
-                Icon::Sort.view(),
-                text(match self.nav.list.sort {
-                    crate::domain::query::SortBy::DreamDate => "Дата записи",
-                    crate::domain::query::SortBy::Number => "Номер",
-                    crate::domain::query::SortBy::Created => "Создано",
-                    crate::domain::query::SortBy::Updated => "Изменено",
-                    crate::domain::query::SortBy::Title => "Название",
-                })
-                .size(13)
-            ]
-            .spacing(8)
-            .align_y(iced::Alignment::Center)
-            .into(),
-            Some(Icon::Direction) => container(
-                if matches!(
-                    self.nav.list.direction,
-                    crate::domain::query::Direction::Ascending
-                ) {
-                    Icon::Direction
-                } else {
-                    Icon::DirectionReverse
-                }
-                .view(),
-            )
-            .center(24)
-            .into(),
             Some(icon @ (Icon::Earlier | Icon::Next))
                 if (focus == Focus::MediaPrevious && self.adjacent_media(false).is_none())
                     || (focus == Focus::MediaNext && self.adjacent_media(true).is_none()) =>
@@ -4710,6 +4765,19 @@ impl Shell {
             ]
             .spacing(2)
             .into(),
+            Some(Icon::Discard) if matches!(focus, Focus::StorageControl(_)) => {
+                container(Icon::Discard.view().width(16).height(16).style(|theme, _| {
+                    iced::widget::svg::Style {
+                        color: Some(if theme.palette().background.r < 0.5 {
+                            iced::Color::from_rgb8(252, 157, 173)
+                        } else {
+                            iced::Color::from_rgb8(158, 41, 65)
+                        }),
+                    }
+                }))
+                .center(24)
+                .into()
+            }
             Some(icon) => container(icon.view()).center(24).into(),
             None if matches!(focus, Focus::LinkDirection(_)) => text(label.to_string())
                 .size(14)
@@ -4740,26 +4808,63 @@ impl Shell {
                 _ => true,
             };
         let action = message.clone();
-        let control = button(content)
-            .padding(
-                if matches!(
-                    focus,
-                    Focus::MediaOpen(_)
-                        | Focus::MediaCover(_)
-                        | Focus::MediaEarlier(_)
-                        | Focus::MediaLater(_)
-                        | Focus::MediaRemove(_)
-                ) {
-                    [6, 2]
-                } else if icon.is_some() {
-                    [8, 8]
-                } else {
-                    [8, 12]
-                },
+        let storage_button = self.nav.dialog == Some(Dialog::Storage)
+            && matches!(focus, Focus::StorageControl(_) | Focus::Close);
+        let storage_delete = matches!(
+            focus,
+            Focus::StorageControl(
+                storage_manager::Control::Delete(_) | storage_manager::Control::ClearAll
             )
+        ) || (focus
+            == Focus::StorageControl(storage_manager::Control::Confirm)
+            && self.storage.confirming_deletion());
+        let control = button(content)
+            .padding(if storage_button && icon.is_some() {
+                [5, 5]
+            } else if matches!(
+                focus,
+                Focus::MediaOpen(_)
+                    | Focus::MediaCover(_)
+                    | Focus::MediaEarlier(_)
+                    | Focus::MediaLater(_)
+                    | Focus::MediaRemove(_)
+            ) {
+                [6, 2]
+            } else if icon.is_some() {
+                [8, 8]
+            } else {
+                [8, 12]
+            })
             .on_press_maybe(enabled.then_some(message))
             .style(move |theme, status| {
                 let mut style = tokens::control(theme, status, active, focused);
+                if storage_button {
+                    let dark = theme.palette().background.r < 0.5;
+                    style.background = Some(
+                        if dark {
+                            if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                                iced::Color::from_rgb8(46, 46, 50)
+                            } else {
+                                iced::Color::from_rgb8(29, 29, 32)
+                            }
+                        } else {
+                            theme.extended_palette().background.weak.color
+                        }
+                        .into(),
+                    );
+                    if !focused {
+                        style.border.color = tokens::panel(theme).border.color;
+                    }
+                    style.text_color = if storage_delete {
+                        if dark {
+                            iced::Color::from_rgb8(252, 157, 173)
+                        } else {
+                            iced::Color::from_rgb8(158, 41, 65)
+                        }
+                    } else {
+                        theme.palette().text
+                    };
+                }
                 if !enabled {
                     style.text_color = style.text_color.scale_alpha(0.38);
                 }
@@ -5503,20 +5608,8 @@ impl Shell {
         )
     }
     fn catalog_controls(&self, results: usize) -> Element<'_, Message> {
-        use crate::domain::query::{Direction, SortBy, TagMatch};
+        use crate::domain::query::{Direction, TagMatch};
         let filter = &self.nav.list.filter;
-        let sort = match self.nav.list.sort {
-            SortBy::DreamDate => "Дата записи",
-            SortBy::Number => "Номер",
-            SortBy::Created => "Создано",
-            SortBy::Updated => "Изменено",
-            SortBy::Title => "Название",
-        };
-        let direction = if matches!(self.nav.list.direction, Direction::Descending) {
-            "По убыванию"
-        } else {
-            "По возрастанию"
-        };
         let mut panel = column![
             row![
                 self.action(
@@ -5599,24 +5692,52 @@ impl Shell {
             );
         }
         if self.filters_open {
+            let sort = self.nav.list.sort;
+            let sort_focused = self.focus == Some(Focus::Sort);
+            let enabled = !self.nav.saving;
+            let (direction, direction_icon) = match self.nav.list.direction {
+                Direction::Ascending => ("По возрастанию", Icon::DirectionReverse),
+                Direction::Descending => ("По убыванию", Icon::Direction),
+            };
             let ordering = row![
-                self.action(
-                    &format!("Сортировка: {sort}. Переключить"),
-                    Focus::Sort,
-                    Message::Sort,
-                    false
+                self.accessible_control(
+                    "notes-sort".into(),
+                    &format!("Сортировка: {sort}. Следующий критерий"),
+                    enabled,
+                    Message::Sort(sort.next()),
+                    pick_list(SortBy::ALL, Some(sort), move |sort| {
+                        if enabled {
+                            Message::Sort(sort)
+                        } else {
+                            Message::Noop
+                        }
+                    })
+                    .style(move |theme, status| {
+                        let mut style = tokens::dropdown(theme, status);
+                        if sort_focused {
+                            style.border.color = theme.palette().primary;
+                            style.border.width = 2.;
+                        }
+                        style
+                    })
+                    .menu_style(tokens::dropdown_menu)
+                    .text_size(13)
+                    .padding([6, 10])
                 ),
-                self.action(
+                self.accessible_control(
+                    "notes-sort-direction".into(),
                     direction,
-                    Focus::Direction,
+                    enabled,
                     Message::Direction,
-                    matches!(
-                        self.nav.list.direction,
-                        crate::domain::query::Direction::Ascending
+                    framed_icon(
+                        direction,
+                        direction_icon,
+                        enabled.then_some(Message::Direction),
+                        self.focus == Some(Focus::Direction),
                     )
                 ),
             ]
-            .spacing(6)
+            .spacing(8)
             .align_y(iced::Alignment::Center);
             let grouping = self.accessible_control(
                 "group-by-tags".into(),
@@ -6294,6 +6415,11 @@ impl Shell {
         if self.cinema_present() {
             layers = layers.push(self.cinema_overlay());
         }
+        if self.migration.is_none()
+            && let Some(dialog) = self.cinema_upgrade_overlay()
+        {
+            layers = layers.push(dialog);
+        }
         if self.nav.overlay == Some(Overlay::Settings) {
             self.accessible.borrow_mut().clear();
             if let Some(image) = &self.settings_backdrop {
@@ -6325,6 +6451,9 @@ impl Shell {
         }
         if self.nav.dialog == Some(Dialog::Trash) {
             layers = layers.push(self.trash_dialog());
+        }
+        if self.nav.dialog == Some(Dialog::Storage) {
+            layers = layers.push(self.storage_dialog());
         }
         if self.nav.dialog == Some(Dialog::Catalog) {
             layers = layers.push(self.catalog_dialog());
@@ -6381,13 +6510,30 @@ impl Shell {
             let panel = container(column![
                 text("Перенести библиотеку в новый формат?").size(23),
                 text(request.path.display().to_string()).size(13).color(tokens::muted(self.light_theme)),
-                text("DreamList перенесёт заметки и вложения в отдельную папку. Для открытия библиотеки после переноса потребуется новая версия приложения."),
+                text("DreamList сначала сохранит архив библиотеки, затем перенесёт заметки и вложения в отдельную папку. Для открытия текущей библиотеки после переноса потребуется новая версия приложения."),
                 row![
                     action(if self.nav.saving {"Подождите…"} else {"Перенести"}, Focus::ConfirmSave, Message::ApproveMigration),
                     action("Новая папка", Focus::CreateLibrary, Message::ChooseLibrary(true)),
                     action("Открыть существующую", Focus::OpenLibrary, Message::ChooseLibrary(false)),
                 ].spacing(10)
             ].spacing(16)).width(626).padding(24).style(tokens::panel);
+            layers = layers.push(self.backdrop_with(panel.into(), Message::Noop));
+        }
+        if let Some(offer) = &self.compatibility_restore {
+            self.accessible.borrow_mut().clear();
+            let archive = &offer.archive;
+            let panel = container(column![
+                text("Открыть архивную копию?").size(23),
+                text(format!("Архив от {} · формат библиотеки {} · формат Кинотеки {}",
+                    archive.created_at.with_timezone(&chrono::Local).format("%d.%m.%Y %H:%M"),
+                    archive.format.layout, archive.format.cinema)).size(13).color(tokens::muted(self.light_theme)),
+                text("Текущая библиотека требует более новой версии DreamList. Приложение восстановит данные на дату архива в отдельную папку рядом с библиотекой и откроет её."),
+                row![
+                    self.action(if self.nav.saving { "Восстанавливаем…" } else { "Восстановить копию" }, Focus::ConfirmSave, Message::RestoreCompatibility, true),
+                    self.action("Открыть другую", Focus::OpenLibrary, Message::ChooseLibrary(false), false),
+                    self.action("Отмена", Focus::Cancel, Message::DismissCompatibility, false),
+                ].spacing(10).wrap(),
+            ].spacing(14)).width(590).padding(24).style(tokens::panel);
             layers = layers.push(self.backdrop_with(panel.into(), Message::Noop));
         }
         if self.nav.dialog == Some(Dialog::Error) {
@@ -6504,6 +6650,7 @@ impl Shell {
                 "Индекс ускоряет загрузку и поиск. Карточки хранятся в папке библиотеки."
             }
             Focus::TrashOpen => "Удалённые карточки можно восстановить или удалить навсегда.",
+            Focus::StorageOpen => "Размер библиотеки, превью и архивы отката.",
             _ => "",
         }
     }
@@ -6670,6 +6817,12 @@ impl Shell {
                     Focus::TrashOpen,
                     Message::TrashOpen,
                 ),
+                (
+                    "Хранилище",
+                    "Открыть хранилище",
+                    Focus::StorageOpen,
+                    Message::Storage(storage_manager::Action::Open),
+                ),
             ]
             .into_iter()
             .enumerate()
@@ -6694,6 +6847,9 @@ impl Shell {
         let body = column![
             row![
                 text("Настройки").size(22),
+                text(env!("CARGO_PKG_VERSION"))
+                    .size(12)
+                    .color(tokens::muted(self.light_theme)),
                 iced::widget::Space::new().width(Fill),
                 self.action(
                     "Закрыть",
@@ -6702,6 +6858,7 @@ impl Shell {
                     false
                 )
             ]
+            .spacing(8)
             .align_y(iced::Alignment::Center),
             controls,
             container(library)
@@ -8687,7 +8844,6 @@ mod tests {
         let notice = super::super::card_session::SaveNotice {
             cleanup_pending: false,
             index_error: None,
-            media_warning: None,
         };
         let _ = shell.update(Message::Persisted(Ok((saved.clone(), notice, vec![]))));
         assert!(!shell.editing);
@@ -8952,6 +9108,52 @@ mod tests {
         assert_eq!(shell.media.cover, Some(items[0].id));
         assert!(!shell.nav.dirty);
     }
+    #[test]
+    fn switching_gallery_attachments_clears_previous_pixels_and_ignores_late_results() {
+        use crate::app::photo_loader::Loaded;
+        use iced::widget::image::Handle;
+
+        let mut shell = Shell::with_demo(true);
+        let first = shell.begin_media_view(Some(MediaId::new()));
+        let handle = Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
+        let loaded = Loaded::Photo {
+            path: "first.png".into(),
+            handle: handle.clone(),
+        };
+        let _ = shell.update(Message::MediaLoaded(first, Ok(loaded.clone())));
+        assert_eq!(shell.viewer_photo, Some(handle));
+        let second_id = MediaId::new();
+        let second = shell.begin_media_view(Some(second_id));
+        let _ = shell.update(Message::MediaLoaded(first, Ok(loaded)));
+        assert_eq!(shell.viewer_media, Some(second_id));
+        assert!(shell.viewer_photo.is_none());
+        assert!(shell.viewer_path.is_none());
+
+        let handle = Handle::from_rgba(1, 1, vec![255, 255, 255, 255]);
+        let _ = shell.update(Message::MediaLoaded(
+            second,
+            Ok(Loaded::Photo {
+                path: "second.png".into(),
+                handle: handle.clone(),
+            }),
+        ));
+        assert_eq!(shell.viewer_photo, Some(handle));
+    }
+
+    #[test]
+    fn late_note_picker_result_does_not_start_import_in_the_next_draft() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = tempfile::tempdir().unwrap();
+        let mut shell = Shell::with_demo(false);
+        shell.loader.state =
+            LoadState::Ready(Session::connect(settings.path(), root.path(), true, false).unwrap());
+        shell.editing = true;
+        shell.native_generation = 2;
+        let _ = shell.update(Message::MediaPaths(1, vec!["old.png".into()]));
+        assert!(shell.import_cancel.is_none());
+        assert!(!shell.nav.saving);
+    }
+
     #[test]
     fn stale_import_and_photo_results_do_not_mutate_new_context() {
         let mut shell = Shell::with_demo(true);

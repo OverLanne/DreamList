@@ -10,6 +10,8 @@ use std::{
     fs,
 };
 use uuid::Uuid;
+mod links;
+pub use links::{Chronology, Links, Work, neighbor};
 
 pub const STATUSES: [&str; 5] = [
     "Запланировано",
@@ -29,6 +31,7 @@ pub const CRITERIA: [&str; 4] = [
     "Повествование",
 ];
 const CATALOG: &str = ".dreamlist/titles-catalog.json";
+pub const LINKS_BACKUP: &str = ".dreamlist/titles-catalog-v1.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -80,6 +83,10 @@ pub struct Title {
     pub updated: chrono::DateTime<chrono::Utc>,
 }
 impl Title {
+    pub(crate) fn premiere_date(&self) -> Option<NaiveDate> {
+        date_bound(&self.premiere, false)
+    }
+
     pub fn new(category: String) -> Self {
         Self {
             id: Uuid::new_v4(),
@@ -231,17 +238,21 @@ pub struct Catalog {
     version: u32,
     pub categories: Vec<String>,
     pub ids: Vec<Uuid>,
-    pub groups: Vec<Vec<Uuid>>,
+    #[serde(default, rename = "groups", skip_serializing_if = "Vec::is_empty")]
+    legacy_groups: Vec<Vec<Uuid>>,
+    #[serde(default, skip_serializing_if = "Links::is_empty")]
+    pub links: Links,
     #[serde(default)]
     pub trash: Vec<Uuid>,
 }
 impl Default for Catalog {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: 2,
             categories: DEFAULT_CATEGORIES.map(String::from).to_vec(),
             ids: vec![],
-            groups: vec![],
+            legacy_groups: vec![],
+            links: Links::default(),
             trash: vec![],
         }
     }
@@ -251,8 +262,61 @@ pub struct Cinema {
     pub catalog: Catalog,
     pub titles: BTreeMap<Uuid, Title>,
     hashes: HashMap<String, Option<String>>,
+    cover_paths: HashMap<Uuid, std::path::PathBuf>,
+    legacy_preview: Links,
 }
 impl Cinema {
+    pub fn needs_link_upgrade(&self) -> bool {
+        self.catalog.version == 1
+    }
+
+    pub fn links(&self) -> &Links {
+        if self.needs_link_upgrade() {
+            &self.legacy_preview
+        } else {
+            &self.catalog.links
+        }
+    }
+
+    pub fn work_name<'a>(&'a self, chronology: &Chronology, work: &'a Work) -> &'a str {
+        if !work.short.is_empty() {
+            return &work.short;
+        }
+        chronology
+            .ordered_parts(work)
+            .find_map(|id| {
+                self.titles.get(&id).map(|title| {
+                    if title.series.trim().is_empty() {
+                        title.name.as_str()
+                    } else {
+                        title.series.as_str()
+                    }
+                })
+            })
+            .unwrap_or("Произведение")
+    }
+
+    pub(crate) fn cover_path(&self, id: Uuid) -> Option<&std::path::Path> {
+        self.cover_paths.get(&id).map(|path| path.as_path())
+    }
+
+    fn refresh_cover_path(&mut self, root: &std::path::Path, id: Uuid) {
+        let path = self
+            .titles
+            .get(&id)
+            .filter(|title| title.cover && !self.catalog.trash.contains(&id))
+            .and_then(|title| {
+                cover_paths(root, id, false, title.cover_digest.as_deref())
+                    .find(|path| path.is_file())
+            })
+            .filter(|path| path.is_file());
+        if let Some(path) = path {
+            self.cover_paths.insert(id, path);
+        } else {
+            self.cover_paths.remove(&id);
+        }
+    }
+
     pub fn active_titles(&self) -> impl Iterator<Item = &Title> {
         self.titles
             .values()
@@ -260,18 +324,15 @@ impl Cinema {
     }
     pub fn visible_parts(&self, id: Uuid) -> Vec<Uuid> {
         self.parts(id)
-            .iter()
-            .copied()
+            .into_iter()
             .filter(|id| !self.catalog.trash.contains(id))
             .collect()
     }
-    pub fn parts(&self, id: Uuid) -> &[Uuid] {
-        self.catalog
-            .groups
-            .iter()
-            .find(|g| g.contains(&id))
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+    pub fn parts(&self, id: Uuid) -> Vec<Uuid> {
+        self.links()
+            .find(id)
+            .map(|(c, w)| c.ordered_parts(w).collect())
+            .unwrap_or_default()
     }
     pub fn release_label(&self, t: &Title, today: NaiveDate) -> String {
         if t.film {
@@ -279,10 +340,22 @@ impl Cinema {
         }
         let mut members = vec![t];
         let key = crate::domain::model::name_key(&t.series);
-        if key.is_empty() {
+        let linked = self.links().find(t.id);
+        if let Some((chronology, work)) =
+            linked.filter(|(_, work)| !self.needs_link_upgrade() && !work.unresolved)
+        {
             members.extend(
-                self.parts(t.id)
-                    .iter()
+                chronology
+                    .ordered_parts(work)
+                    .filter(|id| *id != t.id && !self.catalog.trash.contains(id))
+                    .filter_map(|id| self.titles.get(&id))
+                    .filter(|other| !other.film),
+            );
+        } else if key.is_empty() {
+            members.extend(
+                linked
+                    .into_iter()
+                    .flat_map(|(chronology, _)| chronology.order.iter())
                     .filter_map(|id| self.titles.get(id))
                     .filter(|other| {
                         other.id != t.id
@@ -330,23 +403,11 @@ impl Cinema {
         "Состояние выпуска не указано".into()
     }
     pub fn join(&mut self, anchor: Uuid, other: Uuid) {
-        if anchor == other || self.parts(anchor).contains(&other) {
-            return;
-        }
-        let mut group = self.parts(anchor).to_vec();
-        if group.is_empty() {
-            group.push(anchor)
-        }
-        let mut added = self.parts(other).to_vec();
-        if added.is_empty() {
-            added.push(other)
-        }
-        self.catalog
-            .groups
-            .retain(|g| !g.contains(&anchor) && !g.contains(&other));
-        let i = group.iter().position(|x| *x == anchor).unwrap() + 1;
-        group.splice(i..i, added);
-        self.catalog.groups.push(group);
+        let name = self
+            .titles
+            .get(&anchor)
+            .map_or("Произведение", |title| title.name.as_str());
+        self.catalog.links.add_part(anchor, name, other);
     }
     fn validate(&self) -> Result<()> {
         let c = &self.catalog;
@@ -354,12 +415,19 @@ impl Cinema {
         let mut members = HashSet::new();
         if c.trash.iter().any(|id| !ids.contains(id))
             || c.trash.iter().collect::<HashSet<_>>().len() != c.trash.len()
-            || c.version != 1
             || ids.len() != c.ids.len()
             || ids.len() != self.titles.len()
-            || c.groups
-                .iter()
-                .any(|g| g.len() < 2 || g.iter().any(|id| !ids.contains(id) || !members.insert(id)))
+            || match c.version {
+                1 => {
+                    !c.links.is_empty()
+                        || c.legacy_groups.iter().any(|g| {
+                            g.len() < 2
+                                || g.iter().any(|id| !ids.contains(id) || !members.insert(id))
+                        })
+                }
+                2 => !c.legacy_groups.is_empty() || !c.links.valid(&ids),
+                _ => true,
+            }
         {
             return Err("Некорректный каталог кинотеки".into());
         }
@@ -373,6 +441,26 @@ impl Cinema {
         Ok(())
     }
 }
+pub(super) fn cover_paths(
+    root: &std::path::Path,
+    id: Uuid,
+    trash: bool,
+    digest: Option<&str>,
+) -> impl Iterator<Item = std::path::PathBuf> {
+    let dir = title_dir(id, trash);
+    let paths = match digest {
+        Some(digest) => [
+            Some(format!("{dir}/cover-{digest}.webp")),
+            Some(format!("{dir}/cover-{digest}.png")),
+        ],
+        None => [Some(format!("{dir}/cover.png")), None],
+    };
+    paths
+        .into_iter()
+        .flatten()
+        .filter_map(move |path| checked_path(root, &path).ok())
+}
+
 fn title_dir(id: Uuid, trash: bool) -> String {
     format!(
         "{}/{id}",
@@ -440,7 +528,7 @@ impl Library {
         }
         let bytes = fs::read(path)?;
         data.catalog = serde_json::from_slice(&bytes)?;
-        if data.catalog.version != 1 {
+        if !matches!(data.catalog.version, 1 | 2) {
             return Err("Неизвестная версия кинотеки".into());
         }
         data.hashes
@@ -452,14 +540,118 @@ impl Library {
             data.hashes.insert(rel, Some(transaction::hash(&bytes)));
         }
         data.validate()?;
+        if data.catalog.version == 1 {
+            if data.catalog.legacy_groups.is_empty() {
+                data.catalog.version = 2;
+            } else {
+                data.legacy_preview = Links::legacy(&data.catalog.legacy_groups, &data.titles);
+            }
+        }
+        for id in data.catalog.ids.clone() {
+            data.refresh_cover_path(self.root(), id);
+        }
         Ok(data)
     }
+    pub fn migrate_cinema_links(&self, old: &Cinema) -> Result<Cinema> {
+        transaction::recover(self.root(), |_| {})?;
+        self.ensure_readable()?;
+        self.finish_title_move()?;
+        let fresh = self.cinema()?;
+        if !old.needs_link_upgrade() || fresh.hashes != old.hashes {
+            return Err("Каталог Кинотеки изменился. Откройте библиотеку заново.".into());
+        }
+        let catalog_path = checked_path(self.root(), CATALOG)?;
+        let original = fs::read(catalog_path)?;
+        let expected = old
+            .hashes
+            .get(CATALOG)
+            .cloned()
+            .flatten()
+            .ok_or("Каталог отсутствует")?;
+        if transaction::hash(&original) != expected {
+            return Err("Каталог Кинотеки изменился во время обновления.".into());
+        }
+        let mut next = fresh;
+        next.catalog.version = 2;
+        next.catalog.links = std::mem::take(&mut next.legacy_preview);
+        if !next
+            .catalog
+            .legacy_groups
+            .iter()
+            .zip(&next.catalog.links.chronologies)
+            .all(|(old, new)| *old == new.order)
+            || next.catalog.legacy_groups.len() != next.catalog.links.chronologies.len()
+        {
+            return Err("Порядок старых связей не удалось сохранить.".into());
+        }
+        next.catalog.legacy_groups.clear();
+        next.validate()?;
+        let updated = serde_json::to_vec_pretty(&next.catalog)?;
+        next.hashes
+            .insert(CATALOG.into(), Some(transaction::hash(&updated)));
+        super::compatibility::archive_before_upgrade(self.root())?;
+        transaction::commit_checked(
+            self.root(),
+            vec![
+                WriteFile {
+                    path: LINKS_BACKUP.into(),
+                    bytes: original,
+                },
+                WriteFile {
+                    path: CATALOG.into(),
+                    bytes: updated,
+                },
+            ],
+            &HashMap::from([
+                (LINKS_BACKUP.into(), None),
+                (CATALOG.into(), Some(expected)),
+            ]),
+            |_| {},
+        )?;
+        Ok(next)
+    }
+
+    pub fn copy_and_upgrade_cinema(
+        &self,
+        old: &Cinema,
+        parent: &std::path::Path,
+    ) -> Result<std::path::PathBuf> {
+        transaction::recover(self.root(), |_| {})?;
+        self.ensure_readable()?;
+        if !old.needs_link_upgrade() || self.cinema()?.hashes != old.hashes {
+            return Err("Каталог Кинотеки изменился. Откройте библиотеку заново.".into());
+        }
+        let parent = fs::canonicalize(parent)?;
+        if !parent.is_dir() || parent.starts_with(self.root()) {
+            return Err("Выберите папку вне текущей библиотеки.".into());
+        }
+        let name = self
+            .root()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("DreamList");
+        super::compatibility::publish_copy(
+            self.root(),
+            &parent,
+            &format!("{name} — копия"),
+            true,
+            |stage| {
+                let library = Library::open_for_ui(stage)?;
+                library.migrate_cinema_links(old)?;
+                Ok(())
+            },
+        )
+    }
+
     pub fn save_cinema(
         &self,
         old: &Cinema,
         mut next: Cinema,
         cover: Option<(Uuid, Vec<u8>)>,
     ) -> Result<Cinema> {
+        if old.needs_link_upgrade() || next.needs_link_upgrade() {
+            return Err("Подтвердите обновление связей в Кинотеке.".into());
+        }
         let current: crate::domain::model::LibraryManifest =
             serde_json::from_slice(&fs::read(checked_path(self.root(), "library.json")?)?)?;
         if current.id != self.manifest().id || current.version != self.manifest().version {
@@ -468,14 +660,28 @@ impl Library {
         transaction::recover(self.root(), |_| {})?;
         self.ensure_readable()?;
         self.finish_title_move()?;
+        let cover_id = cover.as_ref().map(|(id, _)| *id);
         let attachment = if let Some((id, bytes)) = cover {
             let digest = transaction::hash(&bytes);
             let title = next.titles.get_mut(&id).ok_or("Не найден тайтл обложки")?;
+            title.cover = true;
             title.cover_digest = Some(digest.clone());
-            Some(WriteFile {
-                path: format!("titles/{id}/cover-{digest}.png"),
-                bytes,
-            })
+            let dir = title_dir(id, next.catalog.trash.contains(&id));
+            let extension = if matches!(image::guess_format(&bytes), Ok(image::ImageFormat::WebP)) {
+                "webp"
+            } else {
+                "png"
+            };
+            let path = format!("{dir}/cover-{digest}.{extension}");
+            let target = checked_path(self.root(), &path)?;
+            if target.try_exists()? {
+                if transaction::hash_file(&target)? != digest {
+                    return Err("Файл обложки изменён извне; перезапись запрещена".into());
+                }
+                None
+            } else {
+                Some(WriteFile { path, bytes })
+            }
         } else {
             None
         };
@@ -500,6 +706,7 @@ impl Library {
             }
         }
         if let Some(file) = attachment {
+            expected.insert(file.path.clone(), None);
             files.push(file)
         }
         let moves: Vec<_> = next
@@ -551,17 +758,37 @@ impl Library {
                         .get(id)
                         .is_some_and(|t| t.cover_digest.as_ref() != Some(digest))
                 {
-                    let relative = format!(
-                        "{}/cover-{digest}.png",
-                        title_dir(*id, next.catalog.trash.contains(id))
-                    );
-                    if let Ok(path) = checked_path(self.root(), &relative)
-                        && transaction::hash_file(&path).ok().as_ref() == Some(digest)
-                    {
-                        let _ = fs::remove_file(path);
+                    for path in cover_paths(
+                        self.root(),
+                        *id,
+                        next.catalog.trash.contains(id),
+                        Some(digest),
+                    ) {
+                        if transaction::hash_file(&path).ok().as_ref() == Some(digest) {
+                            let _ = fs::remove_file(path);
+                        }
                     }
                 }
             }
+        }
+        next.cover_paths.clone_from(&old.cover_paths);
+        next.cover_paths
+            .retain(|id, _| next.titles.get(id).is_some_and(|title| title.cover));
+        let changed_covers: Vec<_> = next
+            .titles
+            .iter()
+            .filter(|(id, title)| {
+                title.cover
+                    && (cover_id == Some(**id)
+                        || moves.contains(id)
+                        || old.titles.get(id).is_none_or(|previous| {
+                            !previous.cover || previous.cover_digest != title.cover_digest
+                        }))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in changed_covers {
+            next.refresh_cover_path(self.root(), id);
         }
         Ok(next)
     }

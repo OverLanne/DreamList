@@ -121,7 +121,7 @@ fn ordered_seasons_share_release_dates_but_keep_personal_status() {
     }
     data.join(a.id, b.id);
     data.join(b.id, c.id);
-    assert_eq!(data.parts(a.id), &[a.id, b.id, c.id]);
+    assert_eq!(data.parts(a.id), [a.id, b.id, c.id]);
     assert_eq!(data.parts(a.id), data.parts(c.id));
     let anniversary = "2026-11-25".parse().unwrap();
     assert!(!data.release_label(&a, anniversary).contains("Завершён"));
@@ -155,6 +155,242 @@ fn ordered_seasons_share_release_dates_but_keep_personal_status() {
         a.ratings = ratings;
         assert_eq!(a.score(), expected)
     }
+}
+
+#[test]
+fn chronology_upgrade_preserves_interleaving_and_can_migrate_a_separate_copy() {
+    use dreamlist::storage::cinema::LINKS_BACKUP;
+    use serde_json::json;
+    use std::fs;
+    let root = tempfile::tempdir().unwrap();
+    let copies = tempfile::tempdir().unwrap();
+    let library = Library::create_for_ui(root.path()).unwrap();
+    let empty = library.cinema().unwrap();
+    let mut seed = empty.clone();
+    for (name, series) in [
+        ("Аанг — книга 1", "Аанг"),
+        ("Фильм", ""),
+        ("Аанг — книга 2", "Аанг"),
+        ("Другой сериал", ""),
+    ] {
+        let mut title = Title::new("Аниме".into());
+        title.name = name.into();
+        title.series = series.into();
+        title.film = name == "Фильм";
+        seed.catalog.ids.push(title.id);
+        seed.titles.insert(title.id, title);
+    }
+    let expected_order = seed.catalog.ids.clone();
+    let [first, film, second, unresolved] = expected_order[..] else {
+        unreachable!()
+    };
+    let saved = library.save_cinema(&empty, seed, None).unwrap();
+    let catalog_path = root.path().join(".dreamlist/titles-catalog.json");
+    let legacy = serde_json::to_vec_pretty(&json!({
+        "version": 1, "categories": saved.catalog.categories,
+        "ids": expected_order, "groups": [expected_order], "trash": [unresolved],
+    }))
+    .unwrap();
+    // Put the last title in the legacy trash directory before loading this fixture.
+    let trash = root.path().join(".dreamlist/trash/titles");
+    fs::create_dir_all(&trash).unwrap();
+    fs::rename(
+        root.path().join("titles").join(unresolved.to_string()),
+        trash.join(unresolved.to_string()),
+    )
+    .unwrap();
+    fs::write(&catalog_path, &legacy).unwrap();
+    let old = library.cinema().unwrap();
+    assert!(old.needs_link_upgrade());
+    assert!(library.save_cinema(&old, old.clone(), None).is_err());
+
+    let copied = library
+        .copy_and_upgrade_cinema(&old, copies.path())
+        .unwrap();
+    let copy = Library::open_for_ui(&copied).unwrap();
+    let newer = copy.cinema().unwrap();
+    assert_eq!(fs::read(&catalog_path).unwrap(), legacy);
+    assert_eq!(fs::read(copied.join(LINKS_BACKUP)).unwrap(), legacy);
+    assert!(!root.path().join(LINKS_BACKUP).exists());
+    assert_eq!(newer.titles, old.titles);
+    assert!(!newer.needs_link_upgrade());
+    let (chronology, work) = newer.links().find(first).unwrap();
+    assert_eq!(chronology.order, expected_order);
+    assert_eq!(
+        chronology.ordered_parts(work).collect::<Vec<_>>(),
+        [first, second]
+    );
+    assert_eq!(
+        chronology
+            .runs(|id| id != unresolved)
+            .iter()
+            .map(|(_, id)| *id)
+            .collect::<Vec<_>>(),
+        [first, film, second]
+    );
+    assert!(newer.links().find(unresolved).unwrap().1.unresolved);
+    assert!(newer.catalog.trash.contains(&unresolved));
+    let mut edited_legacy = legacy.clone();
+    edited_legacy.push(b'\n');
+    fs::write(&catalog_path, &edited_legacy).unwrap();
+    assert!(library.migrate_cinema_links(&old).is_err());
+    assert!(!root.path().join(LINKS_BACKUP).exists());
+    let fresh = library.cinema().unwrap();
+    let changed = library.migrate_cinema_links(&fresh).unwrap();
+    assert!(!changed.needs_link_upgrade());
+    assert_eq!(
+        fs::read(root.path().join(LINKS_BACKUP)).unwrap(),
+        edited_legacy
+    );
+    assert_eq!(library.cinema().unwrap().links(), changed.links());
+}
+
+#[test]
+fn newer_format_offers_a_compatible_archive_without_overwriting_current_data() {
+    use dreamlist::app::session::{LibraryOpen, Session};
+    use dreamlist::storage::compatibility::{Format, restore_copy};
+    use std::fs;
+
+    let holder = tempfile::tempdir().unwrap();
+    let settings = tempfile::tempdir().unwrap();
+    let root = holder.path().join("DreamList");
+    let mut library = Library::create_for_ui(&root).unwrap();
+    let mut draft = DraftCard::new("2026-11-25T08:00:00+03:00".parse().unwrap());
+    draft.note = "Архивная заметка".into();
+    let id = draft.id;
+    let media_id = dreamlist::domain::ids::MediaId::new();
+    let media = dreamlist::domain::model::Media {
+        id: media_id,
+        path: format!("media/{media_id}.png"),
+        original_name: "cover.png".into(),
+        kind: dreamlist::domain::model::MediaKind::Photo,
+        width: 1,
+        height: 1,
+        duration_ms: None,
+    };
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(1, 1))
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    let bytes = bytes.into_inner();
+    draft.media.push(media.clone());
+    draft.cover = Some(media_id);
+    library
+        .save_new(&draft, &[], &HashMap::from([(media_id, bytes.clone())]))
+        .unwrap();
+    let cache = root.join(format!("notes/{id}/previews"));
+    fs::create_dir(&cache).unwrap();
+    fs::write(cache.join(format!("{media_id}.png")), &bytes).unwrap();
+    fs::write(cache.join("user-file.txt"), "must survive").unwrap();
+    let archive = library.archive_before_schema_upgrade().unwrap();
+    let mut zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
+    assert!(zip.by_name(&format!("notes/{id}/note.txt")).is_ok());
+    assert!(
+        !zip.file_names()
+            .any(|name| name.starts_with(".dreamlist/archives"))
+    );
+    assert!(
+        zip.by_name(&format!("notes/{id}/previews/{media_id}.png"))
+            .is_err()
+    );
+    assert!(
+        zip.by_name(&format!("notes/{id}/previews/user-file.txt"))
+            .is_ok()
+    );
+    assert!(zip.by_name(&format!("notes/{id}/{}", media.path)).is_ok());
+    let newer_archive = library.archive_before_schema_upgrade().unwrap();
+    fs::write(newer_archive, b"broken").unwrap();
+    fs::write(
+        root.join("notes").join(id.to_string()).join("note.txt"),
+        "Новые данные",
+    )
+    .unwrap();
+    drop(library);
+    let manifest = root.join("library.json");
+    let mut newer: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    newer["version"] = 3.into();
+    fs::write(&manifest, serde_json::to_vec(&newer).unwrap()).unwrap();
+    let LibraryOpen::Restore(offer) =
+        Session::open_with_consent(settings.path(), &root, false, false, None).unwrap()
+    else {
+        panic!("expected compatible archive offer")
+    };
+    assert_eq!(
+        offer.archive.format,
+        Format {
+            layout: 2,
+            cinema: 0
+        }
+    );
+    assert_eq!(
+        archive.file_stem().unwrap().to_string_lossy(),
+        offer.archive.id.to_string()
+    );
+    let restored = restore_copy(&offer).unwrap();
+    assert_ne!(root, restored);
+    assert_eq!(
+        fs::read(restored.join(format!("notes/{id}/{}", media.path))).unwrap(),
+        bytes
+    );
+    assert!(
+        !restored
+            .join(format!("notes/{id}/previews/{media_id}.png"))
+            .exists()
+    );
+    let rebuilt = Library::open_for_ui(&restored).unwrap();
+    assert_eq!(
+        rebuilt.read_card(id).unwrap().card().note,
+        "Архивная заметка"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("notes").join(id.to_string()).join("note.txt")).unwrap(),
+        "Новые данные"
+    );
+
+    // A future cinema catalog can be incompatible even if the folder layout is still readable.
+    newer["version"] = 2.into();
+    fs::write(&manifest, serde_json::to_vec(&newer).unwrap()).unwrap();
+    fs::write(
+        root.join(".dreamlist/titles-catalog.json"),
+        br#"{"version":3}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        Session::open_with_consent(settings.path(), &root, false, false, None).unwrap(),
+        LibraryOpen::Restore(_)
+    ));
+}
+
+#[test]
+fn chronology_unlink_and_rename_are_shared_without_changing_card_identity() {
+    use dreamlist::storage::cinema::Links;
+    let mut links = Links::default();
+    let [a1, a2, film, p1, p2] = [1, 2, 3, 4, 5].map(uuid::Uuid::from_u128);
+    assert!(links.add_part(a1, "Аватар", a2));
+    assert!(links.add_work(a1, "Аватар", film));
+    assert!(links.add_work(a1, "Аватар", p1));
+    assert!(links.add_part(p1, "Пави", p2));
+    assert!(links.set_short(a2, "Аанг", "  Аанг   "));
+    assert_eq!(links.find(a1).unwrap().1.short, "Аанг");
+    let original_id = links.find(a1).unwrap().0.id;
+    let pavi_work = links.find(p1).unwrap().1.id;
+    assert!(links.unlink_part(a1, p2));
+    assert!(links.find(p2).is_none());
+    assert_eq!(links.find(p1).unwrap().0.order, [a1, a2, film, p1]);
+    assert!(links.add_part(p1, "Пави", p2));
+    assert!(links.unlink_work(a1, pavi_work, "Пави"));
+    assert_eq!(links.find(p2).unwrap().0.order, [p1, p2]);
+    assert_eq!(links.find(p2).unwrap().1.id, pavi_work);
+    assert_eq!(links.find(a2).unwrap().0.order, [a1, a2, film]);
+    assert!(links.rename(a2, "  ААНГ ").is_ok());
+    let aang_work = links.find(a2).unwrap().1.id;
+    assert!(links.unlink_work(a2, aang_work, "Аанг"));
+    assert_eq!(links.find(a1).unwrap().0.name, "Аанг (2)");
+    assert_eq!(links.find(a2).unwrap().0.order, [a1, a2]);
+    assert_eq!(links.find(film).unwrap().0.id, original_id);
+    assert_eq!(links.find(film).unwrap().0.order, [film]);
+    assert!(links.rename(a2, "  паВи ").is_err());
 }
 
 #[test]

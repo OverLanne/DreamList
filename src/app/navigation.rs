@@ -79,6 +79,7 @@ pub enum Dialog {
     Calendar,
     Catalog,
     Trash,
+    Storage,
     ConfirmLeave,
     Error,
 }

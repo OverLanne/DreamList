@@ -1,6 +1,6 @@
 use dreamlist::{
     app::{card_session::CardSession, import_staging::ImportJob, media_decode::decode},
-    storage::{card::MediaPayload, library::Library},
+    storage::{card::MediaPayload, library::Library, trash::Action},
 };
 use std::{collections::HashMap, fs, sync::atomic::AtomicBool};
 #[test]
@@ -17,7 +17,9 @@ fn prepared_original_survives_job_cleanup_and_reopens_with_card() {
         .copy_source(&path, &AtomicBool::new(false), |_, _| {})
         .unwrap()
         .clone();
-    let media = decode(&prepared).unwrap().media;
+    let decoded = decode(&prepared).unwrap();
+    let media = decoded.media;
+    let poster = decoded.poster.unwrap();
     let mut editor = CardSession::new("2026-11-18T12:00:00+03:00".parse().unwrap(), None);
     editor.draft_mut().unwrap().media.push(media.clone());
     editor.draft_mut().unwrap().note = "Attachment regression fixture".into();
@@ -26,6 +28,7 @@ fn prepared_original_survives_job_cleanup_and_reopens_with_card() {
         source: prepared.path,
         sha256: prepared.sha256,
         bytes: prepared.bytes,
+        preview: Some(poster.clone()),
     };
     editor
         .save_payloads(&mut library, &HashMap::from([(media.id, payload)]))
@@ -36,7 +39,19 @@ fn prepared_original_survives_job_cleanup_and_reopens_with_card() {
         .path()
         .join(card.manifest.id.to_string())
         .join(&media.path);
+    let preview = root
+        .path()
+        .join(card.manifest.id.to_string())
+        .join(format!("previews/{}.webp", media.id));
     assert_eq!(fs::read(&stored).unwrap(), fs::read(&path).unwrap());
+    assert_eq!(fs::read(&preview).unwrap(), poster);
+    library.move_card(card.manifest.id, Action::Trash).unwrap();
+    assert!(!stored.exists() && !preview.exists());
+    library
+        .move_card(card.manifest.id, Action::Restore)
+        .unwrap();
+    assert_eq!(fs::read(&stored).unwrap(), fs::read(&path).unwrap());
+    assert_eq!(fs::read(&preview).unwrap(), poster);
     drop(library);
     let mut library = Library::open(root.path()).unwrap();
     let mut reopened = CardSession::open(&library, card.manifest.id).unwrap();
@@ -52,14 +67,6 @@ fn prepared_original_survives_job_cleanup_and_reopens_with_card() {
     );
     assert!(stored.exists());
     // Saving the same removal retires both the original and its derived preview.
-    let preview = stored
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join(format!("previews/{}.png", media.id));
-    fs::create_dir_all(preview.parent().unwrap()).unwrap();
-    fs::write(&preview, b"derived preview").unwrap();
     reopened.begin_edit();
     reopened.draft_mut().unwrap().media.clear();
     reopened.draft_mut().unwrap().cover = None;

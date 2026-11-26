@@ -74,6 +74,10 @@ impl Library {
                     path: ".dreamlist/catalog.json".into(),
                     bytes: serde_json::to_vec_pretty(&catalog)?,
                 },
+                WriteFile {
+                    path: ".dreamlist/compatibility.json".into(),
+                    bytes: super::compatibility::INITIAL_HISTORY.to_vec(),
+                },
             ],
             |_| {},
         )?;
@@ -140,6 +144,9 @@ impl Library {
         }
         super::trash::recover(&root, manifest.id)?;
         if reuse_index || manifest.version == 2 || super::layout::pending(&root)? {
+            if manifest.version == 1 && !super::layout::pending(&root)? {
+                super::compatibility::archive_before_upgrade(&root)?;
+            }
             super::layout::migrate(&root, &mut manifest)?;
         }
         let catalog: Catalog =
@@ -168,7 +175,13 @@ impl Library {
         ));
         Ok(library)
     }
-    fn lock(root: &Path) -> Result<File> {
+    /// Preserve a complete snapshot before a caller changes the storage schema.
+    pub fn archive_before_schema_upgrade(&self) -> Result<PathBuf> {
+        transaction::recover(self.root(), |_| {})?;
+        self.ensure_readable()?;
+        super::compatibility::archive_before_upgrade(self.root())
+    }
+    pub(super) fn lock(root: &Path) -> Result<File> {
         let service = checked_path(root, ".dreamlist")?;
         if !service.exists() {
             fs::create_dir(&service)?;

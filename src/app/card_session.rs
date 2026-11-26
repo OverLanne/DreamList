@@ -26,7 +26,6 @@ pub struct CardSession {
 pub struct SaveNotice {
     pub cleanup_pending: bool,
     pub index_error: Option<String>,
-    pub media_warning: Option<String>,
 }
 impl CardSession {
     pub fn open(library: &Library, id: CardId) -> Result<Self, String> {
@@ -230,7 +229,6 @@ impl CardSession {
         let notice = SaveNotice {
             cleanup_pending: outcome.cleanup_pending,
             index_error: outcome.index_error,
-            media_warning: None,
         };
         self.mode = Mode::View(outcome.snapshot);
         Ok((notice, outcome.updated_links))

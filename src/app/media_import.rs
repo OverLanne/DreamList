@@ -158,6 +158,63 @@ mod tests {
         assert!(photo.exists() && broken.exists());
     }
     #[test]
+    fn reusing_a_source_path_keeps_distinct_note_attachments_and_previews() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let source = sources.path().join("600x900.png");
+        let mut state = super::super::media_state::MediaState::default();
+        let mut snapshots = Vec::new();
+        for color in [[12, 24, 48, 255], [48, 24, 12, 255]] {
+            image::RgbaImage::from_pixel(4, 3, image::Rgba(color))
+                .save(&source)
+                .unwrap();
+            let report = prepare(
+                root.path(),
+                state.items.len(),
+                vec![source.clone()],
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .unwrap();
+            assert!(state.apply(report).is_empty());
+            snapshots.push(fs::read(&source).unwrap());
+        }
+        fs::remove_file(&source).unwrap();
+        let [first, second] = state.items.as_slice() else {
+            panic!("both attachments must be present");
+        };
+        assert_eq!(first.original_name, second.original_name);
+        assert_ne!(first.id, second.id);
+        assert_ne!(first.path, second.path);
+        assert_ne!(
+            state.posters[&first.id].id(),
+            state.posters[&second.id].id()
+        );
+        for (item, expected) in state.items.iter().zip(snapshots) {
+            let crate::storage::card::MediaPayload::File {
+                source, preview, ..
+            } = &state.payloads[&item.id]
+            else {
+                panic!("the original must be staged");
+            };
+            assert_eq!(fs::read(source).unwrap(), expected);
+            let preview = image::load_from_memory(preview.as_ref().unwrap())
+                .unwrap()
+                .into_rgba8();
+            let expected = image::load_from_memory(&expected).unwrap().into_rgba8();
+            assert_eq!(preview.dimensions(), expected.dimensions());
+            assert!(
+                preview
+                    .as_raw()
+                    .iter()
+                    .zip(expected.as_raw())
+                    .all(|(actual, expected)| actual.abs_diff(*expected) <= 5),
+                "preview colors must match the selected original within WebP quantization"
+            );
+        }
+    }
+
+    #[test]
     fn cancelling_during_copy_discards_whole_operation_and_limit_rejects_before_copy() {
         let root = tempfile::tempdir().unwrap();
         let sources = tempfile::tempdir().unwrap();

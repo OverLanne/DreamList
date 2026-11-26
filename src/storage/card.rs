@@ -5,9 +5,12 @@ use super::{
 };
 use crate::domain::{
     ids::{CardId, LibraryId},
-    model::{CardManifest, SavedCard},
+    model::{CardManifest, Media, SavedCard},
 };
-use std::{collections::BTreeMap, fs};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+};
 #[derive(Debug, Clone)]
 pub enum MediaPayload {
     Bytes(Vec<u8>),
@@ -15,6 +18,7 @@ pub enum MediaPayload {
         source: std::path::PathBuf,
         sha256: String,
         bytes: u64,
+        preview: Option<Vec<u8>>,
     },
 }
 impl MediaPayload {
@@ -26,20 +30,45 @@ impl MediaPayload {
     }
     fn enqueue(
         &self,
-        path: String,
+        card: CardId,
+        item: &Media,
         files: &mut Vec<super::transaction::WriteFile>,
         sources: &mut Vec<super::transaction::SourceFile>,
+        expected: &mut HashMap<String, Option<String>>,
     ) {
+        let path = format!("{card}/{}", item.path);
+        expected.insert(path.clone(), None);
         match self {
             Self::Bytes(bytes) => files.push(super::transaction::WriteFile {
                 path,
                 bytes: bytes.clone(),
             }),
-            Self::File { source, sha256, .. } => sources.push(super::transaction::SourceFile {
-                path,
-                source: source.clone(),
-                expected_hash: sha256.clone(),
-            }),
+            Self::File {
+                source,
+                sha256,
+                preview,
+                ..
+            } => {
+                sources.push(super::transaction::SourceFile {
+                    path,
+                    source: source.clone(),
+                    expected_hash: sha256.clone(),
+                });
+                if let Some(bytes) = preview {
+                    let extension =
+                        if matches!(image::guess_format(bytes), Ok(image::ImageFormat::WebP)) {
+                            "webp"
+                        } else {
+                            "png"
+                        };
+                    let path = format!("{card}/previews/{}.{extension}", item.id);
+                    expected.insert(path.clone(), None);
+                    files.push(super::transaction::WriteFile {
+                        path,
+                        bytes: bytes.clone(),
+                    });
+                }
+            }
         }
     }
 }
@@ -313,9 +342,7 @@ impl Library {
             .collect();
         for item in &card.manifest.media {
             if let Some(bytes) = media.get(&item.id) {
-                let path = format!("{}/{}", draft.id, item.path);
-                expected.insert(path.clone(), None);
-                bytes.enqueue(path, &mut files, &mut sources);
+                bytes.enqueue(draft.id, item, &mut files, &mut sources, &mut expected);
             }
         }
         let removed: Vec<_> = base
@@ -473,14 +500,10 @@ impl Library {
                 bytes,
             })
             .collect();
-        for item in &card.manifest.media {
-            media[&item.id].enqueue(
-                format!("{}/{}", draft.id, item.path),
-                &mut files,
-                &mut sources,
-            );
-        }
         let mut expected = std::collections::HashMap::new();
+        for item in &card.manifest.media {
+            media[&item.id].enqueue(draft.id, item, &mut files, &mut sources, &mut expected);
+        }
         expected.insert(".dreamlist/catalog.json".into(), Some(hash(&catalog_bytes)));
         if !new_tags.is_empty() {
             files.push(WriteFile {

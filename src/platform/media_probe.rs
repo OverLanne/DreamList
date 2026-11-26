@@ -80,6 +80,14 @@ pub(super) unsafe fn mp4_asset(path: &Path) -> *mut AnyObject {
     }
 }
 pub fn video(path: &Path) -> Result<VideoInfo, String> {
+    inspect(path, true)
+}
+
+pub fn validate_video(path: &Path) -> Result<(), String> {
+    inspect(path, false).map(|_| ())
+}
+
+fn inspect(path: &Path, with_poster: bool) -> Result<VideoInfo, String> {
     // SAFETY: worker owns its autorelease pool; AVFoundation decoding is off the UI thread.
     unsafe {
         let pool: *mut AnyObject = msg_send![class!(NSAutoreleasePool), new];
@@ -118,36 +126,14 @@ pub fn video(path: &Path) -> Result<VideoInfo, String> {
                 return Err("Некорректные размеры видео".into());
             }
             let (width, height) = (width as u32, height as u32);
-            let generator: *mut AnyObject =
-                msg_send![class!(AVAssetImageGenerator), assetImageGeneratorWithAsset: asset];
-            let _: () = msg_send![generator, setAppliesPreferredTrackTransform: true];
-            let _: () =
-                msg_send![generator, setMaximumSize: objc2_foundation::NSSize::new(512., 512.)];
-            let mut error: *mut AnyObject = std::ptr::null_mut();
-            let image: *const CGImage = msg_send![generator, copyCGImageAtTime: Time { value: 0, scale: 600, flags: 1, epoch: 0 }, actualTime: std::ptr::null_mut::<Time>(), error: &mut error];
-            let poster = if image.is_null() {
-                None
-            } else {
-                let image = ImageOwner(image);
-                let bitmap: *mut AnyObject = msg_send![class!(NSBitmapImageRep), alloc];
-                let bitmap: *mut AnyObject = msg_send![bitmap, initWithCGImage: image.0];
-                if let Some(bitmap) = Retained::from_raw(bitmap) {
-                    let properties: *mut AnyObject = msg_send![class!(NSDictionary), dictionary];
-                    let data: *mut AnyObject = msg_send![&*bitmap, representationUsingType: 4usize, properties: properties];
-                    if data.is_null() {
-                        None
-                    } else {
-                        let length: usize = msg_send![data, length];
-                        let bytes: *const c_void = msg_send![data, bytes];
-                        Some(std::slice::from_raw_parts(bytes.cast::<u8>(), length).to_vec())
-                    }
-                } else {
-                    None
-                }
-            };
             if width == 0 || height == 0 {
                 return Err("Некорректные размеры видео".into());
             }
+            let poster = if with_poster {
+                video_poster(asset)
+            } else {
+                None
+            };
             Ok(VideoInfo {
                 width,
                 height,
@@ -157,5 +143,37 @@ pub fn video(path: &Path) -> Result<VideoInfo, String> {
         })();
         let _: () = msg_send![pool, drain];
         result
+    }
+}
+
+unsafe fn video_poster(asset: *mut AnyObject) -> Option<Vec<u8>> {
+    unsafe {
+        let generator: *mut AnyObject =
+            msg_send![class!(AVAssetImageGenerator), assetImageGeneratorWithAsset: asset];
+        let _: () = msg_send![generator, setAppliesPreferredTrackTransform: true];
+        let _: () = msg_send![generator, setMaximumSize: objc2_foundation::NSSize::new(512., 512.)];
+        let mut error: *mut AnyObject = std::ptr::null_mut();
+        let image: *const CGImage = msg_send![generator, copyCGImageAtTime: Time { value: 0, scale: 600, flags: 1, epoch: 0 }, actualTime: std::ptr::null_mut::<Time>(), error: &mut error];
+        if image.is_null() {
+            None
+        } else {
+            let image = ImageOwner(image);
+            let bitmap: *mut AnyObject = msg_send![class!(NSBitmapImageRep), alloc];
+            let bitmap: *mut AnyObject = msg_send![bitmap, initWithCGImage: image.0];
+            if let Some(bitmap) = Retained::from_raw(bitmap) {
+                let properties: *mut AnyObject = msg_send![class!(NSDictionary), dictionary];
+                let data: *mut AnyObject =
+                    msg_send![&*bitmap, representationUsingType: 4usize, properties: properties];
+                if data.is_null() {
+                    None
+                } else {
+                    let length: usize = msg_send![data, length];
+                    let bytes: *const c_void = msg_send![data, bytes];
+                    Some(std::slice::from_raw_parts(bytes.cast::<u8>(), length).to_vec())
+                }
+            } else {
+                None
+            }
+        }
     }
 }

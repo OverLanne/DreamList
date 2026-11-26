@@ -2,7 +2,7 @@
 use super::*;
 use iced::advanced::{Layout, layout::Limits, widget::Tree};
 #[derive(Default)]
-struct Bounds(std::collections::HashMap<&'static str, iced::Rectangle>);
+pub(super) struct Bounds(std::collections::HashMap<&'static str, iced::Rectangle>);
 impl iced::advanced::widget::Operation for Bounds {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
         operate(self);
@@ -47,10 +47,13 @@ impl iced::advanced::widget::Operation for Bounds {
             "tile-empty-gradient",
             "quick-theme-button",
             "cinema-tile-preview",
+            "cinema-filter-options",
+            "cinema-filter-statuses",
             "photo-content",
             "cinema-downloaded",
             "filter-options",
             "filter-tags",
+            "notes-sort",
             "catalog-editor",
             "catalog-tabs",
             "link-existing",
@@ -62,7 +65,32 @@ impl iced::advanced::widget::Operation for Bounds {
         }
     }
 }
-fn render(shell: &Shell, name: &str) -> Bounds {
+
+#[derive(Default)]
+struct TestClipboard(Option<String>);
+
+impl iced::advanced::Clipboard for TestClipboard {
+    fn read(&self, _: iced::advanced::clipboard::Kind) -> Option<String> {
+        self.0.clone()
+    }
+
+    fn write(&mut self, _: iced::advanced::clipboard::Kind, text: String) {
+        self.0 = Some(text);
+    }
+}
+
+pub(super) fn render(shell: &Shell, name: &str) -> Bounds {
+    render_with_scroll_offset(shell, name, None)
+}
+
+pub(super) fn render_with_scroll_offset(
+    shell: &Shell,
+    name: &str,
+    offset: Option<(
+        iced::widget::Id,
+        iced::advanced::widget::operation::scrollable::AbsoluteOffset<Option<f32>>,
+    )>,
+) -> Bounds {
     for font in [
         crate::ui::fonts::REGULAR,
         crate::ui::fonts::BOLD,
@@ -84,14 +112,29 @@ fn render(shell: &Shell, name: &str) -> Bounds {
         element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, shell.size));
-    let input = match shell.focus {
+    if let Some((id, offset)) = offset {
+        let mut operation =
+            iced::advanced::widget::operation::scrollable::scroll_to::<()>(id, offset);
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut operation);
+    }
+    let copy = match name {
+        "cinema-selected-title" => Some(("cinema-view-title", "Орбита тишины")),
+        "cinema-selected-description" => Some((
+            "cinema-view-description",
+            "Экипаж орбитальной станции принимает сигнал из сектора, который считался пустым.",
+        )),
+        _ => None,
+    };
+    let input = copy.map(|(id, _)| id).or(match shell.focus {
         Some(Focus::Search) => Some("search"),
         Some(Focus::Title) => Some("title"),
         Some(Focus::Date) => Some("date"),
         Some(Focus::TagInput) => Some("tag-input"),
         Some(Focus::CatalogName) => Some("catalog-name"),
         _ => None,
-    };
+    });
     if let Some(id) = input {
         let mut operation = iced::advanced::widget::operation::focusable::focus::<()>(
             iced::advanced::widget::Id::new(id),
@@ -106,6 +149,31 @@ fn render(shell: &Shell, name: &str) -> Bounds {
         .operate(&mut tree, Layout::new(&node), &renderer, &mut measured);
     let bounds = iced::Rectangle::with_size(shell.size);
     assert_eq!(node.size(), shell.size);
+    if let Some((_, expected)) = copy {
+        use iced::keyboard::{Key, Location, Modifiers, key};
+        let key = Key::Character("c".into());
+        let event = iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: key::Physical::Code(key::Code::KeyC),
+            location: Location::Standard,
+            modifiers: Modifiers::COMMAND,
+            text: None,
+            repeat: false,
+        });
+        let mut clipboard = TestClipboard::default();
+        element.as_widget_mut().update(
+            &mut tree,
+            &event,
+            Layout::new(&node),
+            iced::mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard,
+            &mut iced::advanced::Shell::new(&mut Vec::new()),
+            &bounds,
+        );
+        assert_eq!(clipboard.0.as_deref(), Some(expected));
+    }
     if name == "card-view" {
         let panel = measured.0["card-panel"];
         for (point, closes) in [(iced::Point::new(4., 4.), true), (panel.center(), false)] {
@@ -129,17 +197,73 @@ fn render(shell: &Shell, name: &str) -> Bounds {
         }
     }
     let theme = shell.theme();
+    let style = iced::advanced::renderer::Style {
+        text_color: theme.palette().text,
+    };
+    let sort = (name == "notes-sort-menu").then(|| measured.0["notes-sort"]);
+    let mut messages = Vec::new();
+    let mut clipboard = iced::advanced::clipboard::Null;
+    let press = iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left));
+    let cursor = sort.map_or(iced::mouse::Cursor::Unavailable, |rect| {
+        iced::mouse::Cursor::Available(rect.center())
+    });
+    if sort.is_some() {
+        element.as_widget_mut().update(
+            &mut tree,
+            &press,
+            Layout::new(&node),
+            cursor,
+            &renderer,
+            &mut clipboard,
+            &mut iced::advanced::Shell::new(&mut messages),
+            &bounds,
+        );
+    }
     element.as_widget().draw(
         &tree,
         &mut renderer,
         &theme,
-        &iced::advanced::renderer::Style {
-            text_color: theme.palette().text,
-        },
+        &style,
         Layout::new(&node),
-        iced::mouse::Cursor::Unavailable,
+        cursor,
         &bounds,
     );
+    if let Some(sort) = sort {
+        let overlay = element
+            .as_widget_mut()
+            .overlay(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &bounds,
+                iced::Vector::ZERO,
+            )
+            .expect("sort menu opens");
+        let mut overlay = iced::advanced::overlay::Nested::new(overlay);
+        let menu = overlay.layout(&renderer, shell.size);
+        overlay.draw(&mut renderer, &theme, &style, Layout::new(&menu), cursor);
+
+        let option = iced::Point::new(sort.center_x(), sort.y + sort.height * 5.5);
+        for event in [
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: option }),
+            press,
+        ] {
+            overlay.update(
+                &event,
+                Layout::new(&menu),
+                iced::mouse::Cursor::Available(option),
+                &renderer,
+                &mut clipboard,
+                &mut iced::advanced::Shell::new(&mut messages),
+            );
+        }
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, Message::Sort(SortBy::Title))),
+            "clicking «Название» should select it directly"
+        );
+    }
     let mut pixmap =
         tiny_skia::Pixmap::new(shell.size.width as u32, shell.size.height as u32).unwrap();
     let mut mask = tiny_skia::Mask::new(shell.size.width as u32, shell.size.height as u32).unwrap();
@@ -257,6 +381,32 @@ fn resize(shell: &mut Shell, width: f32, height: f32) {
         true,
     );
 }
+
+#[test]
+#[ignore = "render and select an option in the Notes sort menu"]
+fn render_notes_sort_menu() {
+    let mut shell = Shell::with_demo(true);
+    shell.tags = ["Идеи", "Лунный берег", "Сценарий"]
+        .into_iter()
+        .map(|name| Tag {
+            id: TagId::new(),
+            key: crate::domain::model::name_key(name),
+            name: name.into(),
+            color: None,
+        })
+        .collect();
+    let _ = shell.update(Message::Navigate(Intent::Page(Page::List)));
+    let _ = shell.update(Message::Filters);
+    for (width, height) in [(900., 640.), (1280., 850.)] {
+        resize(&mut shell, width, height);
+        let layout = render(&shell, "notes-sort-menu");
+        let options = layout.0["filter-options"];
+        let sort = layout.0["notes-sort"];
+        assert!(sort.x > options.x && sort.x + sort.width < options.x + options.width);
+        assert_eq!(options.height, layout.0["filter-tags"].height);
+    }
+}
+
 #[test]
 #[ignore = "generate and inspect offscreen visual artifacts explicitly; native editor/player excluded"]
 fn render_visual_fixtures() {
@@ -647,6 +797,57 @@ fn render_cinema_fixtures() {
     render(&shell, "cinema-view");
     let _ = shell.update(Message::Cinema(Action::Edit));
     render(&shell, "cinema-edit");
+}
+
+#[test]
+#[ignore = "render the cinema filter with multiple statuses excluded"]
+fn render_cinema_status_exclusions() {
+    use crate::storage::cinema::{PLANNED, WATCHED};
+    use cinema::Action;
+
+    let mut shell = Shell::with_demo(true);
+    let _ = shell.update(Message::Navigate(Intent::Page(Page::Cinema)));
+    let _ = shell.update(Message::Cinema(Action::ToggleFilters));
+    let _ = shell.update(Message::Cinema(Action::StatusExclusion(true)));
+    let _ = shell.update(Message::Cinema(Action::Filter(Some(WATCHED))));
+    let _ = shell.update(Message::Cinema(Action::Filter(Some(PLANNED))));
+    for (width, height) in [(900., 640.), (1280., 850.)] {
+        resize(&mut shell, width, height);
+        let layout = render(&shell, "cinema-filter-two-columns");
+        let options = layout.0["cinema-filter-options"];
+        let statuses = layout.0["cinema-filter-statuses"];
+        assert!((statuses.x - options.x - options.width - 10.).abs() < 0.1);
+        assert!((options.y - statuses.y).abs() < 0.1);
+        assert!((options.height - statuses.height).abs() < 0.1);
+        assert!(statuses.width > options.width);
+        assert!(statuses.x + statuses.width < width);
+    }
+    let _ = shell.update(Message::Cinema(Action::ToggleFilters));
+    render(&shell, "cinema-exclude-chips");
+}
+
+#[test]
+#[ignore = "render and copy both read-only fields in a cinema card"]
+fn render_cinema_selectable_text() {
+    use cinema::{Action, ViewText};
+    use iced::widget::text_editor;
+    let mut shell = Shell::with_demo(true);
+    let _ = shell.update(Message::Navigate(Intent::Page(Page::Cinema)));
+    let _ = shell.update(Message::Cinema(Action::Open(uuid::Uuid::from_u128(100))));
+    for (field, name) in [
+        (ViewText::Title, "cinema-selected-title"),
+        (ViewText::Description, "cinema-selected-description"),
+    ] {
+        let _ = shell.update(Message::Cinema(Action::SelectText(
+            field,
+            text_editor::Action::SelectAll,
+        )));
+        let _ = shell.update(Message::Cinema(Action::SelectText(
+            field,
+            text_editor::Action::Edit(text_editor::Edit::Insert('!')),
+        )));
+        render(&shell, name);
+    }
 }
 
 #[test]

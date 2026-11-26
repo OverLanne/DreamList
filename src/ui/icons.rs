@@ -7,6 +7,10 @@ pub enum Icon {
     Sun,
     Moon,
     Calendar,
+    Clock,
+    Play,
+    Check,
+    Pause,
     Sort,
     Direction,
     DirectionReverse,
@@ -41,6 +45,7 @@ pub enum Icon {
     Eye,
     ChevronUp,
     ChevronDown,
+    ChevronRight,
     ZoomIn,
     ZoomOut,
 }
@@ -50,6 +55,10 @@ impl Icon {
             Self::Calendar => {
                 r#"<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18m-13 5h2m4 0h2"/>"#
             }
+            Self::Clock => r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>"#,
+            Self::Play => r##"<path d="M8 5v14l10-7Z" fill="#dedce6"/>"##,
+            Self::Check => r#"<path d="m5 12 4 4 10-8"/>"#,
+            Self::Pause => r#"<path d="M9 6v12m6-12v12"/>"#,
             Self::Sort => r#"<path d="M4 5h16M4 12h11M4 19h6"/>"#,
             Self::DirectionReverse => r#"<path d="M8 21V3m-4 4 4-4 4 4M17 3v18m-4-4 4 4 4-4"/>"#,
             Self::Direction => r#"<path d="M8 3v18m-4-4 4 4 4-4M17 21V3m-4 4 4-4 4 4"/>"#,
@@ -96,6 +105,7 @@ impl Icon {
             Self::Next => r#"<path d="m10 5 7 7-7 7M17 12H3"/>"#,
             Self::ChevronUp => r#"<path d="m6 15 6-6 6 6"/>"#,
             Self::ChevronDown => r#"<path d="m6 9 6 6 6-6"/>"#,
+            Self::ChevronRight => r#"<path d="m9 6 6 6-6 6"/>"#,
             Self::Eye => {
                 r#"<path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.5"/>"#
             }

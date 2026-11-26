@@ -1,10 +1,15 @@
 use super::*;
+use crate::domain::query::Direction;
 use crate::storage::cinema::{
-    CRITERIA, Cinema, DEFAULT_CATEGORIES, PLANNED, ProjectStyle, STATUSES, Title, WATCHED,
+    CRITERIA, Cinema, DEFAULT_CATEGORIES, Links, PLANNED, ProjectStyle, STATUSES, Title, WATCHED,
+    neighbor,
 };
 use crate::ui::icons::Icon;
 use chrono::{Datelike, Local, NaiveDate};
-use iced::widget::{Space, column, pick_list, tooltip};
+use iced::{
+    advanced::graphics::core::Bytes,
+    widget::{Space, column, image::Handle, pick_list, text_editor, tooltip},
+};
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -40,6 +45,8 @@ pub enum Action {
     New,
     Open(Uuid),
     Hover(Uuid, bool),
+    RevealSeason(Uuid, f32),
+    ListScrolled(f32, f32),
     Close,
     Back,
     Edit,
@@ -47,10 +54,28 @@ pub enum Action {
     Discard,
     Stay,
     Links,
+    FinishLinks(bool),
+    ExpandWork(Uuid),
+    ShortName(String),
+    ChronologyName(String),
+    LinkFinder(Option<LinkTarget>),
+    AddLink(Uuid),
+    MoveWork(Uuid, bool),
+    MovePart(Uuid, bool),
+    UnlinkWork(Uuid),
+    UnlinkPart(Uuid),
+    ShowLinkUpgrade(bool),
+    UpgradeLinks,
+    PickUpgradeCopy,
+    UpgradeCopy(Option<PathBuf>),
+    UpgradeCopyReady(Result<Box<super::super::session::Session>, String>),
+    OpenOtherLibrary,
     Cover,
     Attach,
-    Picked(Option<PathBuf>),
+    Picked(Uuid, Option<PathBuf>),
+    CoverPrepared(Uuid, Result<DraftCover, String>),
     RemoveCover,
+    SelectText(ViewText, text_editor::Action),
     Field(Field, String),
     Calendar(ReleaseDate),
     CalendarMonth(bool),
@@ -65,16 +90,58 @@ pub enum Action {
     Query(String),
     Category(Option<String>),
     Filter(Option<usize>),
+    StatusExclusion(bool),
     FilterDownloaded(bool),
     FilterAnnounced(bool),
+    Sort(CinemaSort),
+    ReverseSort,
     ToggleFilters,
     ResetFilters,
     LinkQuery(String),
-    Join(Uuid),
-    Move(Uuid, bool),
-    Unlink(Uuid),
     Trash(Uuid, bool),
     Saved(Result<Box<Cinema>, String>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkTarget {
+    Chronology,
+    Parts(Uuid),
+}
+
+struct LinkSettings {
+    original: Links,
+    changed: bool,
+    expanded: std::collections::HashSet<Uuid>,
+    target: Option<LinkTarget>,
+    query: String,
+    name: String,
+    error: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ViewText {
+    Title,
+    Description,
+}
+
+#[derive(Debug, Clone)]
+pub struct DraftCover {
+    bytes: Bytes,
+    preview: Handle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoverRequest {
+    Picking(Uuid),
+    Loading(Uuid),
+}
+
+impl DraftCover {
+    fn read(path: &std::path::Path) -> Result<Self, String> {
+        let bytes = Bytes::from(crate::storage::media_assets::compact_cover(path)?);
+        let preview = Handle::from_bytes(bytes.clone());
+        Ok(Self { bytes, preview })
+    }
 }
 pub(super) enum CatalogCommand {
     Name { index: Option<usize>, name: String },
@@ -92,16 +159,120 @@ pub struct CatalogUpdate {
 fn msg(a: Action) -> Message {
     Message::Cinema(a)
 }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CinemaSort {
+    #[default]
+    Updated,
+    Premiere,
+    Rating,
+    Title,
+}
+
+impl CinemaSort {
+    const ALL: [Self; 4] = [Self::Updated, Self::Premiere, Self::Rating, Self::Title];
+
+    fn default_direction(self) -> Direction {
+        match self {
+            Self::Title => Direction::Ascending,
+            _ => Direction::Descending,
+        }
+    }
+
+    fn sort(self, titles: &mut [&Title], direction: Direction) {
+        match self {
+            Self::Updated => sort_titles_by(titles, direction, |t| Some(t.updated)),
+            Self::Premiere => sort_titles_by(titles, direction, Title::premiere_date),
+            Self::Rating => sort_titles_by(titles, direction, Title::score),
+            Self::Title => sort_titles_by(titles, direction, |t| {
+                Some(crate::domain::model::name_key(&t.name))
+            }),
+        }
+    }
+}
+
+impl std::fmt::Display for CinemaSort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Updated => "Дата изменения",
+            Self::Premiere => "Премьера",
+            Self::Rating => "Рейтинг",
+            Self::Title => "Название",
+        })
+    }
+}
+
+fn sort_titles_by<K: Ord>(
+    titles: &mut [&Title],
+    direction: Direction,
+    key: impl Fn(&Title) -> Option<K>,
+) {
+    use std::cmp::Reverse;
+    match direction {
+        Direction::Ascending => titles.sort_by_cached_key(|t| {
+            let value = key(t);
+            (value.is_none(), value)
+        }),
+        Direction::Descending => titles.sort_by_cached_key(|t| {
+            let value = key(t);
+            (value.is_none(), Reverse(value))
+        }),
+    }
+}
+
+#[derive(Default)]
+struct StatusFilter {
+    only: Option<usize>,
+    excluded: [bool; STATUSES.len()],
+    excluding: bool,
+}
+
+impl StatusFilter {
+    fn selected(&self, status: usize) -> bool {
+        if self.excluding {
+            self.excluded[status]
+        } else {
+            self.only == Some(status)
+        }
+    }
+
+    fn matches(&self, status: usize) -> bool {
+        if self.excluding {
+            !self.selected(status)
+        } else {
+            self.only.is_none() || self.selected(status)
+        }
+    }
+
+    fn select(&mut self, status: Option<usize>) {
+        match (self.excluding, status) {
+            (true, Some(i)) => self.excluded[i] = !self.excluded[i],
+            (true, None) => self.excluded.fill(false),
+            (false, status) => self.only = status,
+        }
+    }
+
+    fn has_selection(&self) -> bool {
+        (0..STATUSES.len()).any(|status| self.selected(status))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State {
     data: Cinema,
+    ordered_ids: std::cell::OnceCell<Vec<Uuid>>,
+    counts: std::cell::OnceCell<HashMap<String, usize>>,
     pub(super) load_error: String,
     query: String,
     category: Option<String>,
-    filter: Option<usize>,
+    filter: StatusFilter,
     downloaded_only: bool,
     announced_only: bool,
+    sort: CinemaSort,
+    sort_direction: Direction,
     filters_open: bool,
+    list_offset: f32,
+    list_header_height: f32,
     suggestion_seed: u128,
     #[cfg(test)]
     pub(super) header_save_preview: bool,
@@ -110,14 +281,19 @@ pub(super) struct State {
     current: Option<Uuid>,
     trail: Vec<Uuid>,
     draft: Option<Title>,
-    groups: Vec<Vec<Uuid>>,
+    viewed_title: text_editor::Content,
+    viewed_description: text_editor::Content,
+    draft_links: Links,
+    short_name: String,
     seen: String,
     total: String,
     dates: [String; 2],
     calendar: Option<(ReleaseDate, NaiveDate)>,
-    cover_source: Option<PathBuf>,
-    links: bool,
-    link_query: String,
+    draft_cover: Option<DraftCover>,
+    cover_request: Option<CoverRequest>,
+    link_settings: Option<LinkSettings>,
+    upgrade_prompt: bool,
+    upgrade_error: String,
     pending_exit: Option<Intent>,
     dirty: bool,
     film_watched: bool,
@@ -125,6 +301,166 @@ pub(super) struct State {
     pub(super) saving: bool,
 }
 impl State {
+    fn filtered_titles(&self) -> impl Iterator<Item = &Title> {
+        let needle = crate::domain::model::name_key(&self.query);
+        self.data.active_titles().filter(move |t| {
+            self.filter.matches(t.status)
+                && (!self.downloaded_only || t.downloaded)
+                && (!self.announced_only || (!t.film && t.announced))
+                && self.category.as_ref().is_none_or(|cat| cat == &t.category)
+                && (needle.is_empty() || crate::domain::model::name_key(&t.name).contains(&needle))
+        })
+    }
+
+    fn sorted_ids(&self) -> &[Uuid] {
+        self.ordered_ids.get_or_init(|| {
+            let mut titles = self.filtered_titles().collect::<Vec<_>>();
+            self.sort.sort(&mut titles, self.sort_direction);
+            titles.into_iter().map(|title| title.id).collect()
+        })
+    }
+
+    fn category_counts(&self) -> &HashMap<String, usize> {
+        self.counts.get_or_init(|| {
+            let mut counts = HashMap::new();
+            for title in self.data.active_titles() {
+                *counts.entry(title.category.clone()).or_default() += 1;
+            }
+            counts
+        })
+    }
+
+    pub(super) fn replace_data(&mut self, data: Cinema) {
+        self.data = data;
+        self.ordered_ids.take();
+        self.counts.take();
+    }
+    fn sort_controls(&self) -> Element<'static, Message> {
+        let ascending = matches!(self.sort_direction, Direction::Ascending);
+        row![
+            pick_list(CinemaSort::ALL, Some(self.sort), |sort| msg(Action::Sort(
+                sort
+            )))
+            .style(tokens::dropdown)
+            .menu_style(tokens::dropdown_menu)
+            .text_size(13)
+            .padding([6, 10]),
+            icon(
+                if ascending {
+                    "По возрастанию"
+                } else {
+                    "По убыванию"
+                },
+                if ascending {
+                    Icon::DirectionReverse
+                } else {
+                    Icon::Direction
+                },
+                Action::ReverseSort,
+            ),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center)
+        .into()
+    }
+
+    fn status_mode(&self) -> Element<'static, Message> {
+        container(
+            row![
+                btn(
+                    "Показать",
+                    Action::StatusExclusion(false),
+                    !self.filter.excluding
+                ),
+                btn(
+                    "Исключить",
+                    Action::StatusExclusion(true),
+                    self.filter.excluding
+                ),
+            ]
+            .spacing(2),
+        )
+        .padding(3)
+        .style(tokens::card_frame)
+        .into()
+    }
+
+    fn status_choices(&self) -> Element<'static, Message> {
+        STATUSES
+            .iter()
+            .enumerate()
+            .fold(row![].spacing(8), |choices, (i, label)| {
+                choices.push(btn(
+                    *label,
+                    Action::Filter(Some(i)),
+                    self.filter.selected(i),
+                ))
+            })
+            .wrap()
+            .into()
+    }
+
+    fn flag_controls(&self) -> Element<'static, Message> {
+        row![
+            btn(
+                "Скачано",
+                Action::FilterDownloaded(!self.downloaded_only),
+                self.downloaded_only
+            ),
+            btn(
+                "С анонсом сезона",
+                Action::FilterAnnounced(!self.announced_only),
+                self.announced_only
+            ),
+        ]
+        .spacing(8)
+        .into()
+    }
+
+    fn filter_panel(&self) -> Element<'static, Message> {
+        let options_width = iced::Length::FillPortion(2);
+        let statuses_width = iced::Length::FillPortion(3);
+        let options = container(
+            column![
+                filter_line("Сортировка", self.sort_controls()),
+                iced::widget::rule::horizontal(1),
+                filter_line("Отметки", self.flag_controls()),
+            ]
+            .spacing(10),
+        )
+        .padding(12)
+        .width(options_width);
+        let statuses = container(
+            column![
+                filter_line("Статусы", self.status_mode()),
+                self.status_choices()
+            ]
+            .spacing(10),
+        )
+        .padding(12)
+        .width(statuses_width);
+        // The taller column sets the height of both frames, including when statuses wrap.
+        let frames = row![
+            container(Space::new())
+                .id("cinema-filter-options")
+                .width(options_width)
+                .height(Fill)
+                .style(tokens::panel),
+            container(Space::new())
+                .id("cinema-filter-statuses")
+                .width(statuses_width)
+                .height(Fill)
+                .style(tokens::panel),
+        ]
+        .height(Fill)
+        .spacing(10);
+        container(stack![row![options, statuses].spacing(10)].push_under(frames))
+            .padding(16)
+            .width(Fill)
+            .style(tokens::panel)
+            .into()
+    }
+
     fn change_catalog(&self, command: CatalogCommand) -> Result<CatalogUpdate, String> {
         use crate::domain::model::{name_key, normalized_name};
 
@@ -310,9 +646,9 @@ impl State {
             data.catalog.ids.push(t.id);
             data.titles.insert(t.id, t);
         }
-        data.catalog
-            .groups
-            .push([105, 100, 106].map(Uuid::from_u128).to_vec());
+        let [previous, current, next] = [105, 100, 106].map(Uuid::from_u128);
+        data.join(previous, current);
+        data.join(current, next);
         Self {
             data,
             suggestion_seed: Uuid::new_v4().as_u128(),
@@ -324,6 +660,7 @@ impl State {
         match data {
             Ok(data) => Self {
                 data: data.clone(),
+                upgrade_prompt: data.needs_link_upgrade(),
                 suggestion_seed: Uuid::new_v4().as_u128(),
                 ..Default::default()
             },
@@ -333,6 +670,13 @@ impl State {
             },
         }
     }
+    fn show(&mut self, id: Uuid) {
+        self.current = Some(id);
+        let title = &self.data.titles[&id];
+        self.viewed_title = text_editor::Content::with_text(&title.name);
+        self.viewed_description = text_editor::Content::with_text(&title.description);
+    }
+
     fn edit(&mut self, t: Title) {
         self.current = Some(t.id);
         self.format_motion
@@ -347,10 +691,15 @@ impl State {
         self.dates = [&t.premiere, &t.end].map(|value| {
             parse_release_day(value).map_or_else(|| value.clone(), format_release_day)
         });
-        self.link_query.clear();
-        self.groups = self.data.catalog.groups.clone();
+        self.draft_links = self.data.catalog.links.clone();
+        self.short_name = self
+            .draft_links
+            .find(t.id)
+            .map_or(String::new(), |(_, w)| w.short.clone());
+        self.link_settings = None;
         self.draft = Some(t);
-        self.cover_source = None;
+        self.draft_cover = None;
+        self.cover_request = None;
         self.dirty = false;
         self.error.clear();
     }
@@ -360,11 +709,143 @@ impl State {
         self.format_motion = Transition::default();
         self.calendar = None;
         self.trail.clear();
-        self.links = false;
-        self.cover_source = None;
+        self.link_settings = None;
+        self.draft_cover = None;
+        self.cover_request = None;
         self.dirty = false;
         self.error.clear();
         self.pending_exit = None;
+    }
+
+    fn title_for_links(&self, id: Uuid) -> Option<&Title> {
+        self.draft
+            .as_ref()
+            .filter(|title| title.id == id)
+            .or_else(|| self.data.titles.get(&id))
+    }
+
+    fn link_candidates(&self, anchor: Uuid, target: LinkTarget, query: &str) -> Vec<&Title> {
+        use crate::domain::model::name_key;
+        let needle = name_key(query);
+        let current = self.draft_links.find(anchor).map(|(c, _)| c);
+        let part_anchor = match target {
+            LinkTarget::Chronology => None,
+            LinkTarget::Parts(id) => current.and_then(|c| {
+                c.works
+                    .iter()
+                    .find(|work| work.id == id)
+                    .and_then(|work| c.ordered_parts(work).next())
+            }),
+        };
+        let mut candidates: Vec<_> = self
+            .data
+            .active_titles()
+            .filter(|title| {
+                if !name_key(&title.name).contains(&needle) || title.id == anchor {
+                    return false;
+                }
+                let existing = self.draft_links.find(title.id);
+                match target {
+                    LinkTarget::Chronology => existing.is_none_or(|(c, work)| {
+                        current.is_none_or(|own| c.id != own.id)
+                            && c.ordered_parts(work)
+                                .find(|id| !self.data.catalog.trash.contains(id))
+                                == Some(title.id)
+                    }),
+                    LinkTarget::Parts(_) => part_anchor.is_some_and(|first| {
+                        self.title_for_links(first)
+                            .is_some_and(|part| part.film == title.film)
+                            && self.draft_links.can_add_part(first, title.id)
+                    }),
+                }
+            })
+            .collect();
+        candidates.sort_by_cached_key(|title| name_key(&title.name));
+        candidates
+    }
+
+    fn change_links(&mut self, action: Action) {
+        let (Some(id), Some(settings)) = (self.current, self.link_settings.as_ref()) else {
+            return;
+        };
+        if !settings.error.is_empty() {
+            return;
+        }
+        let target = settings.target;
+        let changed = match action {
+            Action::MoveWork(work, up) => self.draft_links.move_work(id, work, up),
+            Action::MovePart(part, up) => self.draft_links.move_part(id, part, up),
+            Action::UnlinkWork(work) => {
+                let name = self
+                    .draft_links
+                    .find(id)
+                    .and_then(|(c, _)| {
+                        c.works
+                            .iter()
+                            .find(|w| w.id == work)
+                            .map(|w| self.data.work_name(c, w).to_owned())
+                    })
+                    .unwrap_or_default();
+                self.draft_links.unlink_work(id, work, &name)
+            }
+            Action::UnlinkPart(part) => {
+                let name = self
+                    .title_for_links(part)
+                    .map(|title| title.name.clone())
+                    .unwrap_or_default();
+                let changed = self.draft_links.unlink_part(id, part);
+                if changed {
+                    self.draft_links.prepare(part, &name);
+                }
+                changed
+            }
+            Action::AddLink(other) => {
+                let Some(target) = target else { return };
+                if !self
+                    .link_candidates(id, target, &settings.query)
+                    .iter()
+                    .any(|title| title.id == other)
+                {
+                    return;
+                }
+                let anchor = match target {
+                    LinkTarget::Chronology => id,
+                    LinkTarget::Parts(work) => self
+                        .draft_links
+                        .find(id)
+                        .and_then(|(c, _)| {
+                            c.works
+                                .iter()
+                                .find(|w| w.id == work)
+                                .and_then(|w| c.ordered_parts(w).next())
+                        })
+                        .unwrap_or(id),
+                };
+                let name = self
+                    .title_for_links(anchor)
+                    .map(|title| title.name.clone())
+                    .unwrap_or_default();
+                match target {
+                    LinkTarget::Chronology => self.draft_links.add_work(anchor, &name, other),
+                    LinkTarget::Parts(work) => {
+                        self.link_settings.as_mut().unwrap().expanded.insert(work);
+                        self.draft_links.add_part(anchor, &name, other)
+                    }
+                }
+            }
+            _ => false,
+        };
+        if changed {
+            let settings = self.link_settings.as_mut().unwrap();
+            settings.changed = true;
+            settings.name = self.draft_links.find(id).unwrap().0.name.clone();
+            if matches!(
+                action,
+                Action::UnlinkWork(_) | Action::UnlinkPart(_) | Action::AddLink(_)
+            ) {
+                settings.target = None;
+            }
+        }
     }
 }
 fn btn(label: impl Into<String>, a: Action, active: bool) -> Element<'static, Message> {
@@ -374,24 +855,26 @@ fn btn(label: impl Into<String>, a: Action, active: bool) -> Element<'static, Me
         .style(move |t, s| tokens::control(t, s, active, false))
         .into()
 }
-fn icon(label: &'static str, glyph: Icon, a: Action) -> Element<'static, Message> {
-    tooltip(
-        button(container(glyph.view().width(17).height(17)).center(32))
-            .padding(0)
-            .on_press(msg(a))
-            .style(|theme, status| {
-                let mut style = tokens::control(theme, status, true, false);
-                style.border.color = tokens::panel(theme).border.color;
-                style
-            }),
-        text(label),
-        tooltip::Position::Bottom,
-    )
-    .into()
+
+fn filter_line(
+    label: &'static str,
+    controls: Element<'static, Message>,
+) -> Element<'static, Message> {
+    row![text(label).size(13), Space::new().width(Fill), controls]
+        .spacing(8)
+        .align_y(iced::Alignment::Center)
+        .into()
 }
+
+fn icon(label: &'static str, glyph: Icon, a: Action) -> Element<'static, Message> {
+    framed_icon(label, glyph, Some(msg(a)), false)
+}
+const PART_BUTTON_SIZE: f32 = 26.;
+const PART_BUTTON_GAP: f32 = 3.;
+
 fn part_button(position: usize, id: Uuid, current: Uuid) -> Element<'static, Message> {
     let selected = id == current;
-    button(container(text(position.to_string()).size(13)).center(26))
+    button(container(text(position.to_string()).size(13)).center(PART_BUTTON_SIZE))
         .padding(0)
         .on_press(msg(Action::Open(id)))
         .style(move |theme, status| {
@@ -411,6 +894,193 @@ fn part_button(position: usize, id: Uuid, current: Uuid) -> Element<'static, Mes
         })
         .into()
 }
+
+fn link_hint<'a>(content: impl Into<Element<'a, Message>>, label: String) -> Element<'a, Message> {
+    tooltip(
+        content,
+        container(
+            text(label)
+                .size(13)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+        )
+        .max_width(280)
+        .padding([6, 10])
+        .style(tokens::panel),
+        tooltip::Position::Top,
+    )
+    .gap(6)
+    .snap_within_viewport(true)
+    .delay(std::time::Duration::from_millis(250))
+    .into()
+}
+
+fn season_strip_id(id: Uuid) -> iced::widget::Id {
+    iced::widget::Id::from(format!("cinema-seasons-{id}"))
+}
+
+fn season_strip(data: &Cinema, current: Uuid, parts: &[Uuid]) -> Element<'static, Message> {
+    let chips = parts
+        .iter()
+        .enumerate()
+        .fold(row![].spacing(PART_BUTTON_GAP), |chips, (i, id)| {
+            let label = if *id == current {
+                "Текущая карточка".into()
+            } else {
+                data.titles[id].name.clone()
+            };
+            chips.push(link_hint(part_button(i + 1, *id, current), label))
+        });
+    let strip = iced::widget::scrollable(chips)
+        .id(season_strip_id(current))
+        .direction(iced::widget::scrollable::Direction::Horizontal(
+            iced::widget::scrollable::Scrollbar::hidden(),
+        ))
+        .width(Fill)
+        .height(PART_BUTTON_SIZE);
+    let total = parts.len() as f32 * (PART_BUTTON_SIZE + PART_BUTTON_GAP) - PART_BUTTON_GAP;
+    let index = parts.iter().position(|id| *id == current).unwrap_or(0);
+    let center = index as f32 * (PART_BUTTON_SIZE + PART_BUTTON_GAP) + PART_BUTTON_SIZE / 2.;
+    iced::widget::sensor(strip)
+        .key((current, index, parts.len()))
+        .on_show(move |size| {
+            msg(Action::RevealSeason(
+                current,
+                (center - size.width / 2.).clamp(0., (total - size.width).max(0.)),
+            ))
+        })
+        .into()
+}
+
+type ChronologyRuns<'a> = (
+    &'a crate::storage::cinema::Chronology,
+    Vec<(&'a crate::storage::cinema::Work, Uuid)>,
+    usize,
+);
+
+fn chronology_runs(data: &Cinema, current: Uuid) -> Option<ChronologyRuns<'_>> {
+    let (chronology, _) = data.links().find(current)?;
+    let runs = chronology.runs(|id| !data.catalog.trash.contains(&id));
+    let active = chronology.order.iter().position(|id| *id == current)?;
+    let index = runs.iter().rposition(|(_, first)| {
+        chronology
+            .order
+            .iter()
+            .position(|id| id == first)
+            .is_some_and(|i| i <= active)
+    })?;
+    Some((chronology, runs, index))
+}
+
+fn link_chip(label: String, current: Uuid, hint: String) -> Element<'static, Message> {
+    link_hint(
+        button(text(label).size(11))
+            .padding([4, 7])
+            .on_press(msg(Action::Open(current)))
+            .style(|theme, status| {
+                let mut style = tokens::note_card(theme, status);
+                style.border = tokens::panel(theme).border.rounded(20);
+                style.border.color = tokens::MUTED;
+                style.text_color = iced::Color::from_rgb8(239, 239, 241);
+                style.background = Some(iced::Color::from_rgba(0.06, 0.06, 0.07, 0.78).into());
+                style
+            }),
+        hint,
+    )
+}
+
+fn tile_link_counts(data: &Cinema, title: &Title) -> Element<'static, Message> {
+    let mut labels = row![].spacing(5);
+    if let Some((chronology, runs, position)) = chronology_runs(data, title.id) {
+        let (_, work) = data.links().find(title.id).unwrap();
+        let parts = data.visible_parts(title.id);
+        if parts.len() > 1
+            && let Some(index) = parts.iter().position(|id| *id == title.id)
+        {
+            let label = if title.film {
+                "Часть"
+            } else {
+                "Сезон"
+            };
+            labels = labels.push(link_chip(
+                format!("{label} {}/{}", index + 1, parts.len()),
+                title.id,
+                data.work_name(chronology, work).to_owned(),
+            ));
+        }
+        labels = labels.push(link_chip(
+            format!("Хронология {}/{}", position + 1, runs.len()),
+            title.id,
+            if chronology.name.is_empty() {
+                "Хронология".into()
+            } else {
+                chronology.name.clone()
+            },
+        ));
+    }
+    container(labels).height(38).align_bottom(38).into()
+}
+
+fn number_label(n: usize) -> String {
+    let end = n % 10;
+    if (11..=14).contains(&(n % 100)) {
+        "сезонов".into()
+    } else if end == 1 {
+        "сезон".into()
+    } else if (2..=4).contains(&end) {
+        "сезона".into()
+    } else {
+        "сезонов".into()
+    }
+}
+
+fn work_subtitle(film: bool, parts: usize, current: bool, unresolved: bool) -> String {
+    match (film, parts, current, unresolved) {
+        (_, 0..=1, true, _) => "Текущая карточка".into(),
+        (_, 0..=1, _, true) => "Уточнить принадлежность".into(),
+        (true, 0..=1, _, _) => "Фильм".into(),
+        (false, 0..=1, _, _) => "Отдельный тайтл".into(),
+        (true, n, _, _) => {
+            let ending = match number_label(n).as_str() {
+                "сезон" => "часть",
+                "сезона" => "части",
+                _ => "частей",
+            };
+            format!("{n} {ending}")
+        }
+        (false, n, _, _) => format!("{n} {}", number_label(n)),
+    }
+}
+
+fn link_icon(
+    label: &'static str,
+    glyph: Icon,
+    action: Option<Action>,
+    size: f32,
+) -> Element<'static, Message> {
+    let enabled = action.is_some();
+    let glyph = glyph
+        .view()
+        .width(15)
+        .height(15)
+        .style(move |theme, _| iced::widget::svg::Style {
+            color: (!enabled).then(|| theme.palette().text.scale_alpha(0.36)),
+        });
+    link_hint(
+        button(container(glyph).center(size))
+            .padding(0)
+            .on_press_maybe(action.map(msg))
+            .style(|theme, status| {
+                let mut style = tokens::control(theme, status, true, false);
+                style.border.color = tokens::panel(theme).border.color;
+                if matches!(status, button::Status::Disabled) {
+                    style.text_color = style.text_color.scale_alpha(0.36);
+                }
+                style
+            }),
+        label.into(),
+    )
+}
+
 fn score(t: &Title) -> Element<'static, Message> {
     let numeral = |label: String| {
         text(label).size(33).font(iced::Font {
@@ -500,16 +1170,73 @@ fn status_colors(i: usize) -> (iced::Color, iced::Color) {
         ),
     }
 }
+
+fn release_badge(label: String, light: bool) -> Element<'static, Message> {
+    use iced::Color;
+    let color = match (label.as_str(), light) {
+        ("Продолжается", true) => Color::from_rgb8(68, 69, 80),
+        ("Продолжается", false) => Color::from_rgb8(196, 197, 204),
+        ("Завершён" | "Завершён · по давности", true) => {
+            Color::from_rgb8(148, 42, 64)
+        }
+        ("Завершён" | "Завершён · по давности", false) => {
+            Color::from_rgb8(248, 158, 172)
+        }
+        ("Прекращён", true) => Color::from_rgb8(120, 68, 9),
+        ("Прекращён", false) => Color::from_rgb8(245, 195, 122),
+        ("Анонсирован сезон", _) => tokens::accent(light),
+        _ => tokens::muted(light),
+    };
+    container(
+        text(label)
+            .size(13)
+            .font(iced::Font {
+                weight: iced::font::Weight::Semibold,
+                ..crate::ui::fonts::FAMILY
+            })
+            .color(color),
+    )
+    .padding([2, 8])
+    .style(move |_| container::Style {
+        background: Some(color.scale_alpha(if light { 0.10 } else { 0.15 }).into()),
+        border: iced::Border::default().rounded(12),
+        ..Default::default()
+    })
+    .into()
+}
+
+const STATUS_ICON_SIZE: f32 = 12.;
+const STATUS_ICON_GAP: f32 = 5.;
+
+fn status_icon(i: usize, color: iced::Color) -> iced::widget::Svg<'static> {
+    let icons: [Icon; STATUSES.len()] = [
+        Icon::Clock,
+        Icon::Play,
+        Icon::Check,
+        Icon::Pause,
+        Icon::Close,
+    ];
+    icons[i]
+        .view()
+        .width(STATUS_ICON_SIZE)
+        .height(STATUS_ICON_SIZE)
+        .style(move |_, _| iced::widget::svg::Style { color: Some(color) })
+}
+
 fn status_badge(i: usize) -> Element<'static, Message> {
     let (fg, bg) = status_colors(i);
-    container(text(status_label(i)).size(13).color(fg))
-        .padding([3, 9])
-        .style(move |_| container::Style {
-            background: Some(bg.into()),
-            border: iced::Border::default().rounded(16),
-            ..Default::default()
-        })
-        .into()
+    container(
+        row![status_icon(i, fg), text(STATUSES[i]).size(13).color(fg),]
+            .spacing(STATUS_ICON_GAP)
+            .align_y(iced::Alignment::Center),
+    )
+    .padding([3, 9])
+    .style(move |_| container::Style {
+        background: Some(bg.into()),
+        border: iced::Border::default().rounded(16),
+        ..Default::default()
+    })
+    .into()
 }
 fn downloaded_badge() -> Element<'static, Message> {
     let (foreground, background) = status_colors(0);
@@ -537,51 +1264,90 @@ fn downloaded_badge() -> Element<'static, Message> {
     )
     .into()
 }
-fn dropdown_style(theme: &iced::Theme, status: pick_list::Status) -> pick_list::Style {
-    let panel = tokens::panel(theme);
-    pick_list::Style {
-        border: panel.border.rounded(10),
-        background: tokens::control(theme, button::Status::Active, true, false)
-            .background
-            .unwrap_or_else(|| tokens::surface(theme).into()),
-        ..pick_list::default(theme, status)
-    }
-}
-
-fn dropdown_menu(theme: &iced::Theme) -> iced::widget::overlay::menu::Style {
-    use iced::widget::overlay::menu;
-    menu::Style {
-        border: tokens::panel(theme).border.rounded(10),
-        background: tokens::surface(theme).into(),
-        selected_background: theme.palette().primary.scale_alpha(0.18).into(),
-        selected_text_color: theme.palette().text,
-        ..menu::default(theme)
-    }
-}
-
 fn status_picker(i: usize) -> Element<'static, Message> {
-    let labels: Vec<_> = (0..STATUSES.len()).map(status_label).collect();
+    const INSET: f32 = 10.;
     let (fg, bg) = status_colors(i);
-    pick_list(labels, Some(status_label(i)), |v| {
-        (0..STATUSES.len())
-            .find(|n| status_label(*n) == v)
+    let picker = pick_list(STATUSES, Some(STATUSES[i]), |label| {
+        STATUSES
+            .iter()
+            .position(|status| *status == label)
             .map_or(Message::Noop, |n| msg(Action::Status(n)))
     })
     .text_size(13)
-    .menu_style(dropdown_menu)
-    .padding([4, 10])
+    .menu_style(tokens::dropdown_menu)
+    .padding(iced::Padding {
+        left: INSET + STATUS_ICON_SIZE + STATUS_ICON_GAP,
+        ..[4, 10].into()
+    })
     .style(move |theme, status| pick_list::Style {
         text_color: fg,
         handle_color: fg,
         background: bg.into(),
         border: iced::Border::default().rounded(16),
         ..pick_list::default(theme, status)
-    })
+    });
+    stack![
+        picker,
+        container(status_icon(i, fg))
+            .height(Fill)
+            .align_y(iced::alignment::Vertical::Center)
+            .padding(iced::Padding {
+                left: INSET,
+                ..iced::Padding::ZERO
+            }),
+    ]
     .into()
 }
-fn status_label(status: usize) -> String {
-    format!("{} {}", ["◷", "▶", "✓", "Ⅱ", "×"][status], STATUSES[status])
+
+fn selectable_text(content: &text_editor::Content, field: ViewText) -> Element<'_, Message> {
+    use text_editor::Binding;
+    let title = matches!(field, ViewText::Title);
+    text_editor(content)
+        .id(if title {
+            "cinema-view-title"
+        } else {
+            "cinema-view-description"
+        })
+        .font(iced::Font {
+            weight: if title {
+                iced::font::Weight::Bold
+            } else {
+                iced::font::Weight::Normal
+            },
+            ..crate::ui::fonts::FAMILY
+        })
+        .size(if title { 30. } else { 15. })
+        .line_height(if title {
+            Default::default()
+        } else {
+            iced::widget::text::LineHeight::Relative(1.55)
+        })
+        .padding(0)
+        .style(|theme: &iced::Theme, _| text_editor::Style {
+            background: iced::Color::TRANSPARENT.into(),
+            border: iced::Border::default(),
+            placeholder: iced::Color::TRANSPARENT,
+            value: theme.palette().text,
+            selection: theme.palette().primary.scale_alpha(0.42),
+        })
+        .key_binding(|event| {
+            Binding::from_key_press(event).filter(|binding| {
+                matches!(
+                    binding,
+                    Binding::Unfocus
+                        | Binding::Copy
+                        | Binding::Move(_)
+                        | Binding::Select(_)
+                        | Binding::SelectWord
+                        | Binding::SelectLine
+                        | Binding::SelectAll
+                )
+            })
+        })
+        .on_action(move |action| msg(Action::SelectText(field, action)))
+        .into()
 }
+
 fn parse_release_day(value: &str) -> Option<NaiveDate> {
     ["%d.%m.%Y", "%Y-%m-%d"]
         .into_iter()
@@ -654,8 +1420,8 @@ impl Shell {
         self.cinema.close();
         false
     }
-    fn persist_cinema(&mut self, next: Cinema, cover: Option<PathBuf>) -> Task<Message> {
-        if self.cinema.saving {
+    fn persist_cinema(&mut self, next: Cinema, cover: Option<Bytes>) -> Task<Message> {
+        if self.cinema.saving || self.cinema.data.needs_link_upgrade() {
             return Task::none();
         }
         if !matches!(self.loader.state, LoadState::Ready(_)) {
@@ -671,7 +1437,7 @@ impl Shell {
     fn write_cinema(
         &self,
         next: Cinema,
-        cover: Option<PathBuf>,
+        cover: Option<Bytes>,
         complete: impl Fn(Result<Box<Cinema>, String>) -> Message + Send + 'static,
     ) -> Task<Message> {
         let LoadState::Ready(session) = &self.loader.state else {
@@ -682,21 +1448,10 @@ impl Shell {
         let old = self.cinema.data.clone();
         super::super::worker::run(
             move || {
-                let cover = cover
-                    .map(|path| -> Result<_, String> {
-                        let image = image::ImageReader::open(path)
-                            .map_err(|e| e.to_string())?
-                            .with_guessed_format()
-                            .map_err(|e| e.to_string())?
-                            .decode()
-                            .map_err(|e| e.to_string())?;
-                        let mut png = std::io::Cursor::new(Vec::new());
-                        image
-                            .write_to(&mut png, image::ImageFormat::Png)
-                            .map_err(|e| e.to_string())?;
-                        Ok((id.ok_or("Карточка закрыта")?, png.into_inner()))
-                    })
-                    .transpose()?;
+                let cover = match cover {
+                    Some(png) => Some((id.ok_or("Карточка закрыта")?, png.to_vec())),
+                    None => None,
+                };
                 lib.lock()
                     .map_err(|_| "Библиотека недоступна")?
                     .save_cinema(&old, next, cover)
@@ -714,6 +1469,10 @@ impl Shell {
             || !self.cinema.load_error.is_empty()
             || !matches!(self.loader.state, LoadState::Ready(_))
         {
+            return Task::none();
+        }
+        if self.cinema.data.needs_link_upgrade() {
+            self.fail_catalog_change("Сначала обновите связи в Кинотеке.".into());
             return Task::none();
         }
         let update = match self.cinema.change_catalog(command) {
@@ -740,15 +1499,31 @@ impl Shell {
     }
 
     pub(super) fn apply_cinema_catalog(&mut self, update: CatalogUpdate) -> Option<usize> {
-        self.cinema.data = *update.data;
+        self.cinema.replace_data(*update.data);
         self.cinema.category = update.category;
         update.selection
     }
 
     pub(super) fn cinema_update(&mut self, a: Action) -> Task<Message> {
         let c = &mut self.cinema;
-        if c.saving && !matches!(a, Action::Saved(_)) {
+        if c.saving && !matches!(a, Action::Saved(_) | Action::UpgradeCopyReady(_)) {
             return Task::none();
+        }
+        let reset_scroll = matches!(
+            a,
+            Action::Query(_)
+                | Action::Category(_)
+                | Action::Filter(_)
+                | Action::StatusExclusion(_)
+                | Action::FilterDownloaded(_)
+                | Action::FilterAnnounced(_)
+                | Action::Sort(_)
+                | Action::ReverseSort
+                | Action::ResetFilters
+        );
+        if reset_scroll {
+            c.ordered_ids.take();
+            c.list_offset = 0.;
         }
         if matches!(
             a,
@@ -757,14 +1532,27 @@ impl Shell {
                 | Action::Query(_)
                 | Action::Category(_)
                 | Action::Filter(_)
+                | Action::StatusExclusion(_)
                 | Action::FilterDownloaded(_)
                 | Action::FilterAnnounced(_)
+                | Action::Sort(_)
+                | Action::ReverseSort
                 | Action::ToggleFilters
                 | Action::ResetFilters
         ) {
             c.clear_tile_hover();
         }
         match a {
+            Action::ListScrolled(offset, header) => {
+                c.list_offset = offset;
+                c.list_header_height = header;
+            }
+            Action::RevealSeason(id, offset) => {
+                return iced::widget::operation::scroll_to(
+                    season_strip_id(id),
+                    iced::widget::scrollable::AbsoluteOffset { x: offset, y: 0. },
+                );
+            }
             Action::Hover(id, hovered) => {
                 if self.nav.page == Page::Cinema
                     && self.nav.overlay.is_none()
@@ -778,17 +1566,23 @@ impl Shell {
                 c.saving = false;
                 match result {
                     Ok(next) => {
-                        c.data = *next;
+                        c.replace_data(*next);
+                        c.upgrade_prompt = false;
+                        c.upgrade_error.clear();
                         if c.current
                             .is_some_and(|id| c.data.catalog.trash.contains(&id))
                         {
                             c.close()
                         }
+                        if let Some(id) = c.current {
+                            c.show(id);
+                        }
                         c.draft = None;
                         c.format_motion = Transition::default();
                         c.calendar = None;
-                        c.cover_source = None;
-                        c.links = false;
+                        c.draft_cover = None;
+                        c.cover_request = None;
+                        c.link_settings = None;
                         c.dirty = false;
                         c.error.clear();
                         if let Some(intent) = c.pending_exit.take() {
@@ -800,12 +1594,98 @@ impl Shell {
                     }
                     Err(e) => {
                         c.pending_exit = None;
-                        c.error = e;
+                        if c.upgrade_prompt {
+                            c.upgrade_error = e;
+                        } else {
+                            c.error = e;
+                        }
                     }
                 }
             }
+            Action::ShowLinkUpgrade(show) => {
+                c.upgrade_prompt = show && c.data.needs_link_upgrade();
+                c.upgrade_error.clear();
+            }
+            Action::OpenOtherLibrary => {
+                c.upgrade_prompt = false;
+                return Task::done(Message::ChooseLibrary(false));
+            }
+            Action::UpgradeLinks => {
+                if !c.upgrade_prompt || !c.data.needs_link_upgrade() {
+                    return Task::none();
+                }
+                let LoadState::Ready(session) = &self.loader.state else {
+                    return Task::none();
+                };
+                let library = session.library.clone();
+                let old = c.data.clone();
+                c.saving = true;
+                return super::super::worker::run(
+                    move || {
+                        library
+                            .lock()
+                            .map_err(|_| "Библиотека недоступна")?
+                            .migrate_cinema_links(&old)
+                            .map(Box::new)
+                            .map_err(|e| e.to_string())
+                    },
+                    |result| msg(Action::Saved(result)),
+                );
+            }
+            Action::PickUpgradeCopy => {
+                if c.upgrade_prompt && c.data.needs_link_upgrade() && !self.demo {
+                    return Self::on_window(move |_| {
+                        msg(Action::UpgradeCopy(
+                            crate::platform::macos::pick_library_directory(
+                                objc2::MainThreadMarker::new().expect("window thread"),
+                                true,
+                            ),
+                        ))
+                    });
+                }
+            }
+            Action::UpgradeCopy(parent) => {
+                let Some(parent) =
+                    parent.filter(|_| c.upgrade_prompt && c.data.needs_link_upgrade())
+                else {
+                    return Task::none();
+                };
+                let LoadState::Ready(session) = &self.loader.state else {
+                    return Task::none();
+                };
+                let Some(settings) = self.settings_dir.clone() else {
+                    c.upgrade_error = "Папка настроек недоступна.".into();
+                    return Task::none();
+                };
+                let library = session.library.clone();
+                let old = c.data.clone();
+                let reduce = self.reduce;
+                c.saving = true;
+                return super::super::worker::run(
+                    move || {
+                        let path = library
+                            .lock()
+                            .map_err(|_| "Библиотека недоступна")?
+                            .copy_and_upgrade_cinema(&old, &parent)
+                            .map_err(|e| e.to_string())?;
+                        super::super::session::Session::connect(&settings, &path, false, reduce)
+                            .map(Box::new)
+                    },
+                    |result| msg(Action::UpgradeCopyReady(result)),
+                );
+            }
+            Action::UpgradeCopyReady(result) => {
+                c.saving = false;
+                match result {
+                    Ok(session) => return self.update(Message::Connected(Ok(*session))),
+                    Err(error) => c.upgrade_error = error,
+                }
+            }
             Action::New => {
-                if !self.can_create() || !self.cinema.load_error.is_empty() {
+                if !self.can_create()
+                    || !self.cinema.load_error.is_empty()
+                    || self.cinema.data.needs_link_upgrade()
+                {
                     return Task::none();
                 }
                 let c = &mut self.cinema;
@@ -825,11 +1705,15 @@ impl Shell {
                 c.dates[ReleaseDate::End.index()] = c.dates[ReleaseDate::Premiere.index()].clone();
             }
             Action::Open(id) => {
-                if c.data.titles.contains_key(&id) && c.current != Some(id) {
+                if c.draft.is_none()
+                    && c.data.titles.contains_key(&id)
+                    && !c.data.catalog.trash.contains(&id)
+                    && c.current != Some(id)
+                {
                     if let Some(old) = c.current {
                         c.trail.push(old)
                     }
-                    c.current = Some(id);
+                    c.show(id);
                     c.error.clear();
                 }
             }
@@ -840,8 +1724,12 @@ impl Shell {
                 if c.calendar.take().is_some() {
                     return Task::none();
                 }
-                if c.links {
-                    c.links = false
+                if let Some(settings) = c.link_settings.take() {
+                    c.draft_links = settings.original;
+                    c.short_name = c
+                        .current
+                        .and_then(|id| c.draft_links.find(id))
+                        .map_or(String::new(), |(_, work)| work.short.clone());
                 } else if c.dirty {
                     c.pending_exit = Some(Intent::Close)
                 } else {
@@ -858,41 +1746,153 @@ impl Shell {
             Action::Stay => c.pending_exit = None,
             Action::Back => {
                 if let Some(prev) = c.trail.pop() {
-                    c.current = Some(prev)
+                    c.show(prev);
                 }
             }
-            Action::Edit | Action::Links => {
-                if c.draft.is_none()
+            Action::Edit => {
+                if !c.data.needs_link_upgrade()
+                    && c.draft.is_none()
                     && let Some(t) = c.current.and_then(|id| c.data.titles.get(&id)).cloned()
                 {
                     c.edit(t)
                 }
-                c.links = matches!(a, Action::Links)
             }
-            Action::Cover => return self.open_cinema_cover(),
-            Action::Attach => {
-                if !self.demo && c.draft.is_some() {
-                    return Self::on_window(|_| {
-                        msg(Action::Picked(crate::platform::macos::pick_cover(
-                            objc2::MainThreadMarker::new().expect("window thread"),
-                        )))
+            Action::Links => {
+                if let Some(title) = &c.draft
+                    && c.link_settings.is_none()
+                {
+                    let original = c.draft_links.clone();
+                    c.draft_links.prepare(title.id, &title.name);
+                    let (chronology, work) = c.draft_links.find(title.id).unwrap();
+                    c.link_settings = Some(LinkSettings {
+                        original,
+                        changed: false,
+                        expanded: [work.id].into(),
+                        target: None,
+                        query: String::new(),
+                        name: chronology.name.clone(),
+                        error: String::new(),
                     });
                 }
             }
-            Action::Picked(Some(path)) => {
-                if let Some(t) = &mut c.draft {
-                    t.cover = true;
-                    c.cover_source = Some(path);
-                    c.dirty = true
+            Action::FinishLinks(apply) => {
+                if c.link_settings
+                    .as_ref()
+                    .is_some_and(|settings| !apply || settings.error.is_empty())
+                {
+                    let settings = c.link_settings.take().unwrap();
+                    if !apply || !settings.changed {
+                        c.draft_links = settings.original;
+                    } else {
+                        c.dirty |= c.draft_links != settings.original;
+                    }
+                    c.short_name = c
+                        .current
+                        .and_then(|id| c.draft_links.find(id))
+                        .map_or(String::new(), |(_, work)| work.short.clone());
                 }
             }
-            Action::Picked(None) => {}
+            Action::ShortName(value) => {
+                if let Some(title) = &c.draft {
+                    c.short_name = value.chars().take(64).collect();
+                    c.dirty |= c
+                        .draft_links
+                        .set_short(title.id, &title.name, &c.short_name);
+                }
+            }
+            Action::ChronologyName(value) => {
+                if let (Some(id), Some(settings)) = (c.current, &mut c.link_settings) {
+                    settings.name = value.chars().take(96).collect();
+                    let before = c
+                        .draft_links
+                        .find(id)
+                        .map(|(chrono, _)| chrono.name.clone());
+                    match c.draft_links.rename(id, &settings.name) {
+                        Ok(()) => {
+                            settings.error.clear();
+                            settings.changed |= before.as_deref()
+                                != c.draft_links
+                                    .find(id)
+                                    .map(|(chrono, _)| chrono.name.as_str());
+                        }
+                        Err(error) => settings.error = error.into(),
+                    }
+                }
+            }
+            Action::ExpandWork(work) => {
+                if let Some(settings) = &mut c.link_settings
+                    && !settings.expanded.remove(&work)
+                {
+                    settings.expanded.insert(work);
+                }
+            }
+            Action::LinkFinder(target) => {
+                if let Some(settings) = &mut c.link_settings {
+                    settings.target = target.filter(|_| settings.target != target);
+                    settings.query.clear();
+                }
+            }
+            Action::Cover => return self.open_cinema_cover(),
+            Action::Attach => {
+                if !self.demo && c.draft.is_some() && c.cover_request.is_none() {
+                    let request = Uuid::new_v4();
+                    c.cover_request = Some(CoverRequest::Picking(request));
+                    return Self::on_window(move |_| {
+                        msg(Action::Picked(
+                            request,
+                            crate::platform::macos::pick_cover(
+                                objc2::MainThreadMarker::new().expect("window thread"),
+                            ),
+                        ))
+                    });
+                }
+            }
+            Action::Picked(request, path) => {
+                if c.cover_request == Some(CoverRequest::Picking(request)) {
+                    c.cover_request = None;
+                    let Some(path) = path else {
+                        return Task::none();
+                    };
+                    c.cover_request = Some(CoverRequest::Loading(request));
+                    c.error.clear();
+                    return super::super::worker::run(
+                        move || DraftCover::read(&path),
+                        move |result| msg(Action::CoverPrepared(request, result)),
+                    );
+                }
+            }
+            Action::CoverPrepared(request, result) => {
+                if c.cover_request == Some(CoverRequest::Loading(request))
+                    && let Some(draft) = &mut c.draft
+                {
+                    c.cover_request = None;
+                    match result {
+                        Ok(cover) => {
+                            draft.cover = true;
+                            c.draft_cover = Some(cover);
+                            c.dirty = true;
+                            c.error.clear();
+                        }
+                        Err(error) => c.error = format!("Не удалось загрузить обложку: {error}"),
+                    }
+                }
+            }
             Action::RemoveCover => {
                 if let Some(t) = &mut c.draft {
                     t.cover = false;
                     t.cover_digest = None;
-                    c.cover_source = None;
+                    c.draft_cover = None;
+                    c.cover_request = None;
                     c.dirty = true
+                }
+            }
+            Action::SelectText(field, action) => {
+                if c.current.is_some() && c.draft.is_none() && !action.is_edit() {
+                    match field {
+                        ViewText::Title => &mut c.viewed_title,
+                        ViewText::Description => &mut c.viewed_description,
+                    }
+                    .perform(action);
                 }
             }
             Action::Field(key, value) => {
@@ -1031,48 +2031,42 @@ impl Shell {
             }
             Action::Query(q) => c.query = q,
             Action::Category(cat) => c.category = cat,
-            Action::Filter(f) => c.filter = f,
+            Action::Filter(status) => c.filter.select(status),
+            Action::StatusExclusion(excluding) => c.filter.excluding = excluding,
             Action::FilterDownloaded(v) => c.downloaded_only = v,
             Action::FilterAnnounced(v) => c.announced_only = v,
+            Action::Sort(sort) => {
+                if c.sort != sort {
+                    c.sort = sort;
+                    c.sort_direction = sort.default_direction();
+                }
+            }
+            Action::ReverseSort => {
+                c.sort_direction = match c.sort_direction {
+                    Direction::Ascending => Direction::Descending,
+                    Direction::Descending => Direction::Ascending,
+                };
+            }
             Action::ToggleFilters => c.filters_open = !c.filters_open,
             Action::ResetFilters => {
                 c.query.clear();
-                c.filter = None;
+                c.filter = StatusFilter::default();
                 c.downloaded_only = false;
                 c.announced_only = false;
             }
 
-            Action::LinkQuery(v) => c.link_query = v,
-            Action::Join(other) => {
-                if let Some(id) = c.current {
-                    let mut work = Cinema::default();
-                    work.catalog.groups = std::mem::take(&mut c.groups);
-                    work.join(id, other);
-                    c.groups = work.catalog.groups;
-                    c.dirty = true
+            Action::LinkQuery(v) => {
+                if let Some(settings) = &mut c.link_settings {
+                    settings.query = v;
                 }
             }
-            Action::Move(id, up) => {
-                if let Some(g) = c.groups.iter_mut().find(|g| g.contains(&id)) {
-                    let i = g.iter().position(|v| *v == id).unwrap();
-                    let j = if up {
-                        i.saturating_sub(1)
-                    } else {
-                        (i + 1).min(g.len() - 1)
-                    };
-                    g.swap(i, j);
-                    c.dirty = true
-                }
-            }
-            Action::Unlink(id) => {
-                for g in &mut c.groups {
-                    g.retain(|v| *v != id)
-                }
-                c.groups.retain(|g| g.len() > 1);
-                c.dirty = true
-            }
+            action @ (Action::AddLink(_)
+            | Action::MoveWork(_, _)
+            | Action::MovePart(_, _)
+            | Action::UnlinkWork(_)
+            | Action::UnlinkPart(_)) => c.change_links(action),
             Action::Save => {
-                if c.calendar.is_some() {
+                if c.calendar.is_some() || c.cover_request.is_some() || c.link_settings.is_some() {
                     return Task::none();
                 }
                 let Some(mut t) = c.draft.clone() else {
@@ -1129,8 +2123,8 @@ impl Shell {
                     next.catalog.ids.push(t.id)
                 }
                 next.titles.insert(t.id, t);
-                next.catalog.groups = c.groups.clone();
-                let cover = c.cover_source.clone();
+                next.catalog.links = c.draft_links.clone();
+                let cover = c.draft_cover.as_ref().map(|cover| cover.bytes.clone());
                 return self.persist_cinema(next, cover);
             }
             Action::Trash(id, trash) => {
@@ -1146,7 +2140,14 @@ impl Shell {
                 return self.persist_cinema(next, None);
             }
         }
-        Task::none()
+        if reset_scroll {
+            iced::widget::operation::snap_to(
+                iced::widget::Id::new("cinema-list"),
+                iced::widget::scrollable::RelativeOffset::START,
+            )
+        } else {
+            Task::none()
+        }
     }
     fn cinema_title(&self) -> Option<&Title> {
         let cinema = &self.cinema;
@@ -1162,14 +2163,14 @@ impl Shell {
             .filter(|name| !name.is_empty())
     }
 
-    fn selected_cover(&self, title: &Title) -> Option<&std::path::Path> {
+    fn selected_cover(&self, title: &Title) -> Option<&Handle> {
         (title.cover
             && self
                 .cinema
                 .draft
                 .as_ref()
                 .is_some_and(|draft| draft.id == title.id))
-        .then_some(self.cinema.cover_source.as_deref())
+        .then_some(self.cinema.draft_cover.as_ref().map(|cover| &cover.preview))
         .flatten()
     }
 
@@ -1180,16 +2181,8 @@ impl Shell {
         if !title.cover {
             return None;
         }
-        let file = title.cover_digest.as_ref().map_or_else(
-            || "cover.png".to_owned(),
-            |hash| format!("cover-{hash}.png"),
-        );
-        let path = crate::storage::transaction::checked_path(
-            &session.path,
-            &format!("titles/{}/{file}", title.id),
-        )
-        .ok()?;
-        Some((&session.path, path))
+        let path = self.cinema.data.cover_path(title.id)?;
+        Some((&session.path, path.to_path_buf()))
     }
 
     fn open_cinema_cover(&mut self) -> Task<Message> {
@@ -1200,14 +2193,15 @@ impl Shell {
             return Task::none();
         };
         let id = title.id;
-        let selected = self.selected_cover(title).map(std::path::Path::to_owned);
+        let selected = self.selected_cover(title).cloned();
         let stored = self
             .stored_cover(title)
             .map(|(root, path)| (root.to_owned(), path));
-        let generation = self.begin_media_view(None, false);
+        let generation = self.begin_media_view(None);
         use super::super::photo_loader;
-        let load = if let Some(path) = selected {
-            photo_loader::load_selected_photo(path)
+        let load = if let Some(handle) = selected {
+            self.viewer_photo = Some(handle);
+            return Task::none();
         } else if let Some((root, path)) = stored {
             photo_loader::load(
                 root,
@@ -1238,14 +2232,12 @@ impl Shell {
     }
 
     fn poster(&self, title: &Title, w: f32, h: f32, radius: f32) -> Element<'static, Message> {
-        let handle = self
-            .selected_cover(title)
-            .map(std::path::Path::to_owned)
-            .or_else(|| self.stored_cover(title).map(|(_, path)| path))
-            .map_or_else(
+        let handle = self.selected_cover(title).cloned().unwrap_or_else(|| {
+            self.stored_cover(title).map_or_else(
                 || Self::default_poster(title.id),
-                iced::widget::image::Handle::from_path,
-            );
+                |(_, path)| Handle::from_path(path),
+            )
+        });
         crate::ui::poster::Poster {
             handle,
             size: Size::new(w, h),
@@ -1380,10 +2372,7 @@ impl Shell {
             c.category.is_none()
         )]
         .spacing(8);
-        let mut counts = std::collections::HashMap::new();
-        for title in c.data.active_titles() {
-            *counts.entry(title.category.as_str()).or_insert(0usize) += 1;
-        }
+        let counts = c.category_counts();
         for (index, name) in c.data.catalog.categories.iter().enumerate() {
             let count = counts.get(name.as_str()).copied().unwrap_or_default();
             cats = cats.push(self.action(
@@ -1403,7 +2392,7 @@ impl Shell {
         ]
         .spacing(tokens::SECTION_GAP)
         .align_y(iced::Alignment::Center);
-        if self.can_create() && c.load_error.is_empty() {
+        if self.can_create() && c.load_error.is_empty() && !c.data.needs_link_upgrade() {
             heading =
                 heading.push(self.action("Добавить тайтл", Focus::New, msg(Action::New), false));
         }
@@ -1413,20 +2402,7 @@ impl Shell {
             tokens::PAGE_PADDING
         };
         let (columns, gap) = crate::ui::card_layout::grid(self.size.width - 2. * pad, tokens::GAP);
-        let needle = crate::domain::model::name_key(&c.query);
-        let mut titles = c
-            .data
-            .active_titles()
-            .filter(|t| {
-                c.filter.is_none_or(|i| t.status == i)
-                    && (!c.downloaded_only || t.downloaded)
-                    && (!c.announced_only || (!t.film && t.announced))
-                    && c.category.as_ref().is_none_or(|cat| cat == &t.category)
-                    && (needle.is_empty()
-                        || crate::domain::model::name_key(&t.name).contains(&needle))
-            })
-            .collect::<Vec<_>>();
-        titles.sort_by_key(|t| std::cmp::Reverse(t.updated));
+        let titles = c.sorted_ids();
         let mut controls = column![
             row![
                 self.action(
@@ -1456,43 +2432,23 @@ impl Shell {
             .align_y(iced::Alignment::Center)
         ]
         .spacing(10);
+        let ordered =
+            c.sort != CinemaSort::Updated || matches!(c.sort_direction, Direction::Ascending);
         if c.filters_open {
-            let mut filters = row![
-                text("Статус").size(13),
-                btn("Все", Action::Filter(None), c.filter.is_none())
-            ]
-            .spacing(8)
-            .align_y(iced::Alignment::Center);
-            for (i, label) in STATUSES.iter().enumerate() {
-                filters = filters.push(btn(*label, Action::Filter(Some(i)), c.filter == Some(i)));
-            }
-            let flags = row![
-                btn(
-                    "Скачано",
-                    Action::FilterDownloaded(!c.downloaded_only),
-                    c.downloaded_only
-                ),
-                btn(
-                    "С анонсом сезона",
-                    Action::FilterAnnounced(!c.announced_only),
-                    c.announced_only
-                ),
-            ]
-            .spacing(8);
-            controls = controls.push(
-                container(column![filters, flags].spacing(8))
-                    .padding(12)
-                    .width(Fill)
-                    .style(tokens::panel),
-            );
-        } else if c.filter.is_some() || c.downloaded_only || c.announced_only {
+            controls = controls.push(c.filter_panel());
+        } else if c.filter.has_selection() || c.downloaded_only || c.announced_only || ordered {
             let mut chips = row![].spacing(8);
-            if let Some(i) = c.filter {
-                chips = chips.push(btn(
-                    format!("{}  ×", STATUSES[i]),
-                    Action::Filter(None),
-                    true,
-                ));
+            for (i, label) in STATUSES
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| c.filter.selected(*i))
+            {
+                let (label, action) = if c.filter.excluding {
+                    (format!("Кроме «{label}»  ×"), Action::Filter(Some(i)))
+                } else {
+                    (format!("{label}  ×"), Action::Filter(None))
+                };
+                chips = chips.push(btn(label, action, true));
             }
             if c.downloaded_only {
                 chips = chips.push(btn("Скачано  ×", Action::FilterDownloaded(false), true));
@@ -1504,7 +2460,19 @@ impl Shell {
                     true,
                 ));
             }
-            controls = controls.push(chips);
+            if ordered {
+                let direction = if matches!(c.sort_direction, Direction::Ascending) {
+                    "↑"
+                } else {
+                    "↓"
+                };
+                chips = chips.push(btn(
+                    format!("{} {direction}", c.sort),
+                    Action::ToggleFilters,
+                    false,
+                ));
+            }
+            controls = controls.push(chips.wrap());
         }
         let mut page = column![heading].spacing(tokens::SECTION_GAP);
         if self.demo {
@@ -1513,6 +2481,13 @@ impl Shell {
                     .size(13)
                     .color(tokens::muted(self.light_theme)),
             );
+        }
+        if c.data.needs_link_upgrade() {
+            page = page.push(container(row![
+                text("Кинотека открыта для просмотра. Обновите связи, чтобы редактировать карточки.").width(Fill),
+                btn("Обновить связи", Action::ShowLinkUpgrade(true), true),
+            ].spacing(12).align_y(iced::Alignment::Center))
+                .padding(12).width(Fill).style(tokens::panel));
         }
         page = page.push(controls);
         if titles.is_empty() {
@@ -1526,32 +2501,61 @@ impl Shell {
                 "Тайтлы по этим фильтрам не найдены."
             }))
         }
-        for chunk in titles.chunks(columns) {
-            let mut r = row![].spacing(gap);
-            for t in chunk {
-                r = r.push(self.cinema_tile(t))
+        let row_count = titles.len().div_ceil(columns);
+        let stride = self.cinema_tile_height() + tokens::SECTION_GAP;
+        let grid_height = (row_count as f32 * stride - tokens::SECTION_GAP).max(0.);
+        if row_count > 0 {
+            let offset = c.list_offset.min(c.list_header_height + grid_height);
+            let rows = crate::ui::virtual_rows::visible(
+                row_count,
+                c.list_header_height,
+                offset,
+                self.size.height,
+                stride,
+            );
+            // Spacers preserve the full scroll range. Only nearby cards need widgets and images.
+            let mut grid = column![].spacing(0);
+            if rows.start > 0 {
+                grid = grid.push(Space::new().height(rows.before));
             }
-            page = page.push(r)
+            for row_index in rows.start..rows.end {
+                let start = row_index * columns;
+                let mut r = row![].spacing(gap);
+                for id in &titles[start..(start + columns).min(titles.len())] {
+                    r = r.push(self.cinema_tile(&c.data.titles[id]));
+                }
+                grid = grid.push(container(r).height(if row_index + 1 == row_count {
+                    self.cinema_tile_height()
+                } else {
+                    stride
+                }));
+            }
+            if rows.end < row_count {
+                grid = grid.push(Space::new().height(rows.after - tokens::SECTION_GAP));
+            }
+            page = page.push(grid);
         }
         scrollable(container(page).width(Fill).padding(pad))
+            .id("cinema-list")
+            .on_scroll(move |viewport| {
+                let header = (viewport.content_bounds().height - pad - grid_height).max(0.);
+                msg(Action::ListScrolled(viewport.absolute_offset().y, header))
+            })
             .height(Fill)
             .into()
     }
+
+    fn cinema_tile_height(&self) -> f32 {
+        crate::ui::card_layout::CARD_WIDTH * (2.5 - 0.9 * self.density.value())
+    }
     fn cinema_tile<'a>(&self, t: &'a Title) -> Element<'a, Message> {
         let w = crate::ui::card_layout::CARD_WIDTH;
-        let h = w * (2.5 - 0.9 * self.density.value());
+        let h = self.cinema_tile_height();
         let hover = self
             .cinema
             .tile_motion
             .get(&t.id)
             .map_or(0., Transition::value);
-        let parts = self.cinema.data.visible_parts(t.id);
-        let mut chips = row![].spacing(3);
-        for (i, id) in parts.iter().enumerate().filter(|(i, _)| {
-            parts.len() < 7 || i.abs_diff(parts.iter().position(|v| *v == t.id).unwrap_or(0)) <= 2
-        }) {
-            chips = chips.push(part_button(i + 1, *id, t.id));
-        }
         let mut badges =
             row![status_badge(t.status), Space::new().width(Fill)].align_y(iced::Alignment::Center);
         if t.downloaded {
@@ -1572,10 +2576,7 @@ impl Shell {
                 progress(t)
             ))
             .size(13),
-            container(chips).height(38).padding(iced::Padding {
-                top: 10.,
-                ..iced::Padding::ZERO
-            })
+            tile_link_counts(&self.cinema.data, t),
         ]
         .spacing(5);
         if hover > 0. && !t.description.trim().is_empty() {
@@ -1649,6 +2650,386 @@ impl Shell {
             .on_exit(msg(Action::Hover(t.id, false)))
             .into()
     }
+    pub(super) fn cinema_upgrade_overlay(&self) -> Option<Element<'_, Message>> {
+        let c = &self.cinema;
+        if !c.upgrade_prompt || self.nav.dialog.is_some() || self.nav.overlay.is_some() {
+            return None;
+        }
+        let count = c.data.links().chronologies.len();
+        let unresolved: usize = c
+            .data
+            .links()
+            .chronologies
+            .iter()
+            .map(|chronology| {
+                chronology
+                    .works
+                    .iter()
+                    .filter(|work| work.unresolved)
+                    .count()
+            })
+            .sum();
+        let mut body = column![
+            text("Обновить связи Кинотеки?").size(23),
+            text(format!("Найдено цепочек: {count}. DreamList сначала сохранит архив библиотеки, затем разделит сезоны и произведения, сохранив их порядок.")),
+            text("После обновления для редактирования Кинотеки потребуется новая версия DreamList.").size(13),
+        ].spacing(12);
+        if unresolved != 0 {
+            body = body.push(
+                text(format!(
+                    "Тайтлов, для которых понадобится уточнить группу: {unresolved}."
+                ))
+                .size(13),
+            );
+        }
+        if !c.upgrade_error.is_empty() {
+            body = body.push(text(&c.upgrade_error).color(iced::Color::from_rgb8(245, 150, 140)));
+        }
+        let actions = if c.saving {
+            row![text("Обновляем каталог…")].wrap()
+        } else {
+            row![
+                btn("Обновить здесь", Action::UpgradeLinks, true),
+                btn("Создать обновлённую копию", Action::PickUpgradeCopy, false),
+                btn("Открыть другую библиотеку", Action::OpenOtherLibrary, false),
+                btn("Позже", Action::ShowLinkUpgrade(false), false),
+            ]
+            .spacing(8)
+            .wrap()
+        };
+        Some(
+            self.backdrop_with(
+                container(body.push(actions))
+                    .width(690)
+                    .padding(24)
+                    .style(tokens::panel)
+                    .into(),
+                Message::Noop,
+            ),
+        )
+    }
+
+    pub(super) fn cinema_upgrade_prompt(&self) -> bool {
+        self.cinema.upgrade_prompt && self.nav.dialog.is_none() && self.nav.overlay.is_none()
+    }
+
+    fn cinema_link_editor<'a>(
+        &'a self,
+        title: &'a Title,
+        settings: &'a LinkSettings,
+    ) -> Element<'a, Message> {
+        let c = &self.cinema;
+        let (chronology, _) = c.draft_links.find(title.id).unwrap();
+        let editable = settings.error.is_empty();
+        let independent = chronology.works.len() == 1;
+        let close = msg(Action::FinishLinks(false));
+        let finder = |target: LinkTarget| {
+            let mut results = column![
+                row![
+                    text(match target {
+                        LinkTarget::Chronology => "Добавить произведение в хронологию",
+                        LinkTarget::Parts(_) => "Добавить сезон или часть к этому произведению",
+                    })
+                    .size(13)
+                    .width(Fill),
+                    link_icon(
+                        "Закрыть поиск",
+                        Icon::Close,
+                        Some(Action::LinkFinder(None)),
+                        26.
+                    ),
+                ]
+                .align_y(iced::Alignment::Center),
+                text_input("Найти по названию в Кинотеке", &settings.query)
+                    .size(13)
+                    .on_input(|value| msg(Action::LinkQuery(value)))
+                    .padding([6, 8])
+                    .style(tokens::input),
+            ]
+            .spacing(6);
+            let candidates = c.link_candidates(title.id, target, &settings.query);
+            if candidates.is_empty() {
+                results = results.push(text("Подходящих карточек нет").size(12));
+            }
+            for candidate in candidates.into_iter().take(40) {
+                let mut label = format!("＋ {}", candidate.name);
+                if let Some((other, _)) = c.draft_links.find(candidate.id)
+                    && other.id != chronology.id
+                    && other.works.len() > 1
+                {
+                    label.push_str(&format!("  ·  из «{}»", other.name));
+                }
+                results = results.push(
+                    button(
+                        text(label)
+                            .size(13)
+                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                    )
+                    .width(Fill)
+                    .padding([5, 8])
+                    .style(|theme, status| tokens::control(theme, status, false, false))
+                    .on_press_maybe(editable.then(|| msg(Action::AddLink(candidate.id)))),
+                );
+            }
+            container(results)
+                .width(Fill)
+                .padding(8)
+                .style(tokens::card_frame)
+        };
+        let name = column![
+            text("Название хронологии").size(12),
+            text_input("Введите название", &settings.name)
+                .on_input(|value| msg(Action::ChronologyName(value)))
+                .size(14)
+                .padding([7, 9])
+                .style(tokens::input),
+        ]
+        .spacing(4)
+        .width(iced::Length::FillPortion(3));
+        let mut entries = column![
+            row![
+                name,
+                Space::new().width(Fill),
+                btn(
+                    "＋ Добавить произведение",
+                    Action::LinkFinder(Some(LinkTarget::Chronology)),
+                    settings.target == Some(LinkTarget::Chronology)
+                ),
+            ]
+            .spacing(10)
+            .align_y(iced::Alignment::End)
+        ]
+        .spacing(8);
+        if !settings.error.is_empty() {
+            entries = entries.push(
+                text(&settings.error)
+                    .size(13)
+                    .color(iced::Color::from_rgb8(245, 150, 140)),
+            );
+        }
+        if settings.target == Some(LinkTarget::Chronology) {
+            entries = entries.push(finder(LinkTarget::Chronology));
+        }
+        let work_count = chronology.works.len();
+        for (position, work) in chronology.ordered_works().enumerate() {
+            let parts: Vec<_> = chronology.ordered_parts(work).collect();
+            let expands = parts.len() > 1;
+            let expanded = settings.expanded.contains(&work.id);
+            let first = c.title_for_links(parts[0]).unwrap();
+            let name = if work.short.is_empty()
+                && first.id == title.id
+                && first.series.trim().is_empty()
+            {
+                &title.name
+            } else {
+                c.data.work_name(chronology, work)
+            };
+            let target = LinkTarget::Parts(work.id);
+            let expand: Element<'_, Message> = if expands {
+                link_hint(
+                    button(
+                        container(
+                            if expanded {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            }
+                            .view()
+                            .width(15)
+                            .height(15),
+                        )
+                        .center(24),
+                    )
+                    .padding(0)
+                    .style(|theme, status| tokens::control(theme, status, false, false))
+                    .on_press(msg(Action::ExpandWork(work.id))),
+                    if expanded {
+                        "Свернуть группу".into()
+                    } else {
+                        "Раскрыть группу".into()
+                    },
+                )
+            } else {
+                Space::new().width(24).into()
+            };
+            let mut block = column![
+                row![
+                    expand,
+                    container(text(format!("{}", position + 1)).size(12))
+                        .center(24)
+                        .style(tokens::card_frame),
+                    column![
+                        text(name)
+                            .size(14)
+                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                        text(work_subtitle(
+                            first.film,
+                            parts.len(),
+                            false,
+                            work.unresolved
+                        ))
+                        .size(12)
+                        .color(tokens::muted(self.light_theme)),
+                    ]
+                    .spacing(2)
+                    .width(Fill),
+                    link_icon(
+                        if first.film {
+                            "Добавить часть"
+                        } else {
+                            "Добавить сезон"
+                        },
+                        Icon::New,
+                        Some(Action::LinkFinder(Some(target))),
+                        32.
+                    ),
+                    link_icon(
+                        "Переместить произведение выше",
+                        Icon::Up,
+                        (editable && neighbor(position, work_count, true).is_some())
+                            .then_some(Action::MoveWork(work.id, true)),
+                        32.
+                    ),
+                    link_icon(
+                        "Переместить произведение ниже",
+                        Icon::Down,
+                        (editable && neighbor(position, work_count, false).is_some())
+                            .then_some(Action::MoveWork(work.id, false)),
+                        32.
+                    ),
+                    link_icon(
+                        if independent {
+                            "Уже отдельная хронология"
+                        } else {
+                            "Отвязать произведение"
+                        },
+                        Icon::Discard,
+                        (editable && !independent).then_some(Action::UnlinkWork(work.id)),
+                        32.
+                    ),
+                ]
+                .spacing(5)
+                .align_y(iced::Alignment::Center)
+            ]
+            .spacing(7);
+            if settings.target == Some(target) {
+                block = block.push(finder(target));
+            }
+            if expands && expanded {
+                let mut seasons = column![].spacing(2);
+                for (i, id) in parts.iter().enumerate() {
+                    let member = c.title_for_links(*id).unwrap();
+                    let selected = *id == title.id;
+                    let mut label = member.name.clone();
+                    if selected {
+                        label.push_str("  ·  текущий");
+                    }
+                    if c.data.catalog.trash.contains(id) {
+                        label.push_str("  ·  в корзине");
+                    }
+                    seasons = seasons.push(iced::widget::rule::horizontal(1)).push(
+                        row![
+                            container(text(format!("{}", i + 1)).size(12))
+                                .center(24)
+                                .style(move |theme| if selected {
+                                    tokens::cinema_category_chip(theme)
+                                } else {
+                                    container::Style::default()
+                                }),
+                            text(label)
+                                .size(13)
+                                .width(Fill)
+                                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                            link_icon(
+                                "Выше",
+                                Icon::Up,
+                                (editable && neighbor(i, parts.len(), true).is_some())
+                                    .then_some(Action::MovePart(*id, true)),
+                                26.
+                            ),
+                            link_icon(
+                                "Ниже",
+                                Icon::Down,
+                                (editable && neighbor(i, parts.len(), false).is_some())
+                                    .then_some(Action::MovePart(*id, false)),
+                                26.
+                            ),
+                            link_icon(
+                                if member.film {
+                                    "Отвязать часть"
+                                } else {
+                                    "Отвязать сезон"
+                                },
+                                Icon::Discard,
+                                editable.then_some(Action::UnlinkPart(*id)),
+                                26.
+                            ),
+                        ]
+                        .spacing(5)
+                        .align_y(iced::Alignment::Center),
+                    );
+                }
+                block = block.push(container(seasons).padding(iced::Padding {
+                    left: 27.,
+                    ..iced::Padding::ZERO
+                }));
+            }
+            entries = entries.push(
+                container(block)
+                    .padding(8)
+                    .width(Fill)
+                    .style(tokens::card_frame),
+            );
+        }
+        let mut heading = row![text("Настройки связей").size(17)]
+            .spacing(8)
+            .align_y(iced::Alignment::Center);
+        if independent {
+            heading = heading.push(
+                container(text("Независимая хронология").size(11))
+                    .padding([3, 7])
+                    .style(tokens::chip_surface),
+            );
+        }
+        let heading = heading.push(Space::new().width(Fill)).push(icon(
+            "Закрыть",
+            Icon::Close,
+            Action::FinishLinks(false),
+        ));
+        let done = button(text("Готово").size(14))
+            .padding([6, 10])
+            .on_press_maybe(editable.then(|| msg(Action::FinishLinks(true))))
+            .style(|theme, status| tokens::control(theme, status, true, false));
+        self.backdrop_with(
+            container(
+                column![
+                    heading,
+                    iced::widget::rule::horizontal(1),
+                    container(
+                        scrollable(entries)
+                            .height(iced::Length::Shrink)
+                            .width(Fill)
+                            .spacing(7)
+                    )
+                    .max_height((self.size.height - 222.).max(160.)),
+                    iced::widget::rule::horizontal(1),
+                    row![
+                        Space::new().width(Fill),
+                        btn("Отмена", Action::FinishLinks(false), false),
+                        done
+                    ]
+                    .spacing(8),
+                ]
+                .spacing(12),
+            )
+            .width(700)
+            .padding(20)
+            .style(tokens::panel)
+            .into(),
+            close,
+        )
+    }
+
     pub(super) fn cinema_overlay(&self) -> Element<'_, Message> {
         let c = &self.cinema;
         let t = c
@@ -1683,52 +3064,8 @@ impl Shell {
                 msg(Action::Stay),
             );
         }
-        if c.links {
-            let group = c
-                .groups
-                .iter()
-                .find(|g| g.contains(&t.id))
-                .cloned()
-                .unwrap_or_else(|| vec![t.id]);
-            let mut entries = column![text("Порядок произведений").size(21)].spacing(6);
-            for (i, id) in group.iter().enumerate() {
-                let name = c
-                    .data
-                    .titles
-                    .get(id)
-                    .map_or(t.name.as_str(), |x| x.name.as_str());
-                entries = entries.push(
-                    row![
-                        text(format!("{}  {name}", i + 1)).width(Fill),
-                        btn("↑", Action::Move(*id, true), false),
-                        btn("↓", Action::Move(*id, false), false),
-                        btn("Убрать", Action::Unlink(*id), false)
-                    ]
-                    .spacing(5),
-                )
-            }
-            entries = entries.push(
-                text_input("Найти произведение", &c.link_query)
-                    .style(tokens::input)
-                    .on_input(|v| msg(Action::LinkQuery(v))),
-            );
-            let needle = crate::domain::model::name_key(&c.link_query);
-            for x in c.data.active_titles().filter(|x| {
-                !group.contains(&x.id) && crate::domain::model::name_key(&x.name).contains(&needle)
-            }) {
-                entries = entries.push(btn(format!("＋ {}", x.name), Action::Join(x.id), false))
-            }
-            let panel =
-                column![scrollable(entries), btn("Готово", Action::Close, true)].spacing(10);
-            return self.backdrop_with(
-                container(panel)
-                    .width(540)
-                    .max_height(self.size.height - 110.)
-                    .padding(18)
-                    .style(tokens::panel)
-                    .into(),
-                close,
-            );
+        if let Some(settings) = &c.link_settings {
+            return self.cinema_link_editor(t, settings);
         }
         let editing = c.draft.is_some();
         let header_save = cfg!(test) && {
@@ -1757,30 +3094,31 @@ impl Shell {
             396.
         })
         .min(height - 84.);
-        let parts = c.data.visible_parts(t.id);
+        let read_only = c.data.needs_link_upgrade();
+        let has_rail = editing || c.data.links().find(t.id).is_some();
         let mut head = row![].spacing(10).align_y(iced::Alignment::Center);
         if !editing && !c.trail.is_empty() {
             head = head.push(icon("Назад", Icon::Earlier, Action::Back))
         }
-        head = head
-            .push(
-                text(if editing {
-                    "Редактирование тайтла"
-                } else {
-                    "Карточка тайтла"
-                })
-                .font(iced::Font {
-                    weight: iced::font::Weight::Bold,
-                    ..crate::ui::fonts::FAMILY
-                })
-                .width(Fill),
-            )
-            .push(icon("Связи", Icon::Links, Action::Links));
-        if !editing {
-            head = head.push(icon("Редактировать", Icon::Edit, Action::Edit))
-        }
+        head = head.push(
+            text(if editing {
+                "Редактирование тайтла"
+            } else {
+                "Карточка тайтла"
+            })
+            .font(iced::Font {
+                weight: iced::font::Weight::Bold,
+                ..crate::ui::fonts::FAMILY
+            })
+            .width(Fill),
+        );
         if editing && header_save {
             head = head.push(btn("Сохранить", Action::Save, true));
+        }
+        if editing {
+            head = head.push(icon("Настроить связи", Icon::Links, Action::Links));
+        } else if !read_only {
+            head = head.push(icon("Редактировать", Icon::Edit, Action::Edit));
         }
         head = head.push(icon("Закрыть", Icon::Close, Action::Close));
         let header: Element<'_, Message> = if editing {
@@ -1812,8 +3150,8 @@ impl Shell {
                         pick_list(ProjectStyle::ALL, Some(t.project_style()), |style| msg(
                             Action::Style(style)
                         ),)
-                        .style(dropdown_style)
-                        .menu_style(dropdown_menu)
+                        .style(tokens::dropdown)
+                        .menu_style(tokens::dropdown_menu)
                         .text_size(13)
                         .padding([6, 10])
                     ]
@@ -1876,8 +3214,8 @@ impl Shell {
                     } else {
                         &t.category
                     })
-                    .style(dropdown_style)
-                    .menu_style(dropdown_menu)
+                    .style(tokens::dropdown)
+                    .menu_style(tokens::dropdown_menu)
                     .text_size(13)
                     .padding([6, 10])
                 ]
@@ -1928,8 +3266,8 @@ impl Shell {
                     Some(t.release.as_str()),
                     |v| msg(Action::Field(Field::Release, v.into())),
                 )
-                .style(dropdown_style)
-                .menu_style(dropdown_menu)
+                .style(tokens::dropdown)
+                .menu_style(tokens::dropdown_menu)
                 .text_size(13)
                 .padding([6, 10]);
                 let announcement = btn(
@@ -1977,13 +3315,14 @@ impl Shell {
                 badges = badges.push(category_badge(&t.category));
             }
             fields = fields
-                .push(text(&t.name).size(30).font(iced::Font {
-                    weight: iced::font::Weight::Bold,
-                    ..crate::ui::fonts::FAMILY
-                }))
+                .push(selectable_text(&c.viewed_title, ViewText::Title))
                 .push(
                     badges
-                        .push(status_picker(t.status))
+                        .push(if read_only {
+                            status_badge(t.status)
+                        } else {
+                            status_picker(t.status)
+                        })
                         .spacing(10)
                         .align_y(iced::Alignment::Center),
                 );
@@ -1996,7 +3335,7 @@ impl Shell {
             };
             let count = format!("{} {}", progress(t), if t.film { "фильм" } else { "серий" });
             let muted = tokens::muted(self.light_theme);
-            let width = if parts.is_empty() { 526. } else { 464. };
+            let width = if has_rail { 426. } else { 530. };
             let title_height = paragraph_height(
                 &t.name,
                 width,
@@ -2011,13 +3350,16 @@ impl Shell {
                 1.55.into(),
                 iced::font::Weight::Normal,
             );
-            let fixed_height = if t.film { 247. } else { 275. };
+            let fixed_height = if t.film { 247. } else { 279. };
             let gap =
                 (cover_height + cover_top - 83. - fixed_height - title_height - description_height)
                     .max(0.);
             fields = fields
                 .push(Space::new().height(4))
-                .push(text(&t.description).size(15).line_height(1.55))
+                .extend(
+                    (!t.description.is_empty())
+                        .then(|| selectable_text(&c.viewed_description, ViewText::Description)),
+                )
                 .push(Space::new().height(gap))
                 .push(
                     row![
@@ -2038,34 +3380,44 @@ impl Shell {
                         ]
                         .spacing(3),
                         Space::new().width(Fill),
-                        btn("Скачано", Action::Downloaded(!t.downloaded), t.downloaded),
+                        if read_only {
+                            if t.downloaded {
+                                downloaded_badge()
+                            } else {
+                                Space::new().into()
+                            }
+                        } else {
+                            btn("Скачано", Action::Downloaded(!t.downloaded), t.downloaded)
+                        },
                     ]
                     .spacing(14)
                     .align_y(iced::Alignment::Center),
                 );
             if !t.film {
+                let release = c.data.release_label(t, chrono::Local::now().date_naive());
                 fields = fields.push(
-                    text(format!(
-                        "Выпуск сериала   ·   {}",
-                        c.data.release_label(t, chrono::Local::now().date_naive())
-                    ))
-                    .size(13)
-                    .color(muted),
+                    row![
+                        text("Выпуск сериала").size(13).color(muted),
+                        release_badge(release, self.light_theme),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Alignment::Center),
                 );
             }
             fields = fields
                 .push(iced::widget::rule::horizontal(1))
                 .push(rating_panel(t));
         }
-        if !c.error.is_empty() {
+        if matches!(c.cover_request, Some(CoverRequest::Loading(_))) {
+            fields = fields.push(text("Загружаем обложку…").size(13));
+        } else if !c.error.is_empty() {
             fields = fields.push(text(&c.error).color(iced::Color::from_rgb8(245, 150, 140)))
         }
-        let fields_scroll = scrollable(fields).width(Fill).height(Fill);
-        let fields_scroll = if editing {
-            fields_scroll.spacing(10)
-        } else {
-            fields_scroll
-        };
+        let fields_scroll = scrollable(fields)
+            .id("cinema-card-fields")
+            .width(Fill)
+            .height(Fill)
+            .spacing(if editing { 10 } else { 8 });
         let mut article = column![fields_scroll].spacing(6);
         if editing {
             let mut footer = row![].spacing(8).align_y(iced::Alignment::Center);
@@ -2088,44 +3440,131 @@ impl Shell {
                 )
                 .push(footer);
         }
-        let mut body = row![article.width(Fill)].spacing(8);
-        if !editing && !parts.is_empty() {
-            let mut rail = column![text(if t.film { "Части" } else { "Сезоны" }).size(12)]
-                .spacing(4)
-                .align_x(iced::Alignment::Center)
-                .width(Fill);
-            for (i, id) in parts.into_iter().enumerate() {
-                let button = part_button(i + 1, id, t.id);
-                let label = if id == t.id {
-                    Some(if t.film {
-                        "Текущая часть"
-                    } else {
-                        "Текущий сезон"
-                    })
+        let mut body = row![article.width(Fill)].spacing(10);
+        let muted = tokens::muted(self.light_theme);
+        if editing {
+            let mut rail = column![
+                text("Связи").size(13),
+                text("Короткое название").size(12).color(muted),
+                text_input("Для хронологии", &c.short_name)
+                    .size(12)
+                    .style(tokens::input)
+                    .padding([6, 7])
+                    .on_input(|value| msg(Action::ShortName(value))),
+            ]
+            .spacing(6)
+            .width(134);
+            if let Some((chronology, work)) = c.draft_links.find(t.id) {
+                let positions: Vec<_> = chronology
+                    .ordered_parts(work)
+                    .filter(|id| !c.data.catalog.trash.contains(id))
+                    .collect();
+                if positions.len() > 1
+                    && let Some(i) = positions.iter().position(|id| *id == t.id)
+                {
+                    rail = rail.push(
+                        text(format!(
+                            "{} {} из {}",
+                            if t.film { "Часть" } else { "Сезон" },
+                            i + 1,
+                            positions.len()
+                        ))
+                        .size(12)
+                        .color(muted),
+                    );
+                }
+                let name = if chronology.name.is_empty() {
+                    "Хронология".into()
                 } else {
-                    c.data.titles.get(&id).map(|part| part.name.as_str())
+                    format!("Хронология «{}»", chronology.name)
                 };
-                rail = rail.push(match label {
-                    Some(label) => tooltip(
-                        button,
-                        container(
-                            text(label)
-                                .size(13)
-                                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-                        )
-                        .max_width(280)
-                        .padding([6, 10])
-                        .style(tokens::panel),
-                        tooltip::Position::Left,
-                    )
-                    .gap(8)
-                    .snap_within_viewport(true)
-                    .delay(std::time::Duration::from_millis(250))
-                    .into(),
-                    None => button,
-                });
+                rail = rail.push(
+                    text(name)
+                        .size(12)
+                        .color(muted)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                );
             }
-            body = body.push(scrollable(rail).width(54).height(Fill));
+            body = body.push(rail);
+        } else if let Some((chronology, runs, selected)) = chronology_runs(&c.data, t.id) {
+            let mut rail = column![].spacing(8).width(134).height(Fill);
+            let parts = c.data.visible_parts(t.id);
+            if parts.len() > 1 {
+                rail = rail
+                    .push(
+                        text(if t.film { "Части" } else { "Сезоны" })
+                            .size(12)
+                            .color(muted),
+                    )
+                    .push(season_strip(&c.data, t.id, &parts))
+                    .push(iced::widget::rule::horizontal(1));
+            }
+            rail = rail.push(text("Хронология").size(12).color(muted));
+            if !chronology.name.is_empty() {
+                rail = rail.push(
+                    text(&chronology.name)
+                        .size(13)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                );
+            }
+            let mut works = column![].spacing(4).width(Fill);
+            for (i, (work, first)) in runs.into_iter().enumerate() {
+                let active = i == selected;
+                let name = c.data.work_name(chronology, work);
+                let count = chronology
+                    .ordered_parts(work)
+                    .filter(|id| !c.data.catalog.trash.contains(id))
+                    .count();
+                let subtitle =
+                    work_subtitle(c.data.titles[&first].film, count, active, work.unresolved);
+                let item = button(
+                    row![
+                        container(text((i + 1).to_string()).size(11))
+                            .center(18)
+                            .style(tokens::card_frame),
+                        column![
+                            text(name)
+                                .size(12)
+                                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                            text(subtitle)
+                                .size(11)
+                                .color(muted)
+                                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                        ]
+                        .spacing(2)
+                        .width(Fill)
+                    ]
+                    .spacing(6)
+                    .align_y(iced::Alignment::Center),
+                )
+                .width(Fill)
+                .padding([5, 6])
+                .on_press_maybe((!active).then(|| msg(Action::Open(first))))
+                .style(move |theme, status| {
+                    let mut style = tokens::control(theme, status, active, false);
+                    style.border = tokens::panel(theme).border.rounded(8);
+                    if active {
+                        style.border.color = theme.palette().primary.scale_alpha(0.5);
+                        style.background = Some(theme.palette().primary.scale_alpha(0.16).into());
+                        style.text_color = theme.palette().primary;
+                    }
+                    style
+                });
+                let hint = if active {
+                    "Текущее произведение".into()
+                } else {
+                    c.data.titles[&first].name.clone()
+                };
+                works = works.push(link_hint(item, hint));
+            }
+            body = body.push(
+                rail.push(
+                    scrollable(works)
+                        .id("cinema-card-links")
+                        .width(Fill)
+                        .height(Fill),
+                ),
+            );
         }
         let panel = container(
             column![
@@ -2136,7 +3575,7 @@ impl Shell {
             .spacing(14),
         )
         .padding(22)
-        .width(704)
+        .width(if has_rail { 742 } else { 704 })
         .height(height)
         .style(tokens::panel);
         let h = cover_height;
@@ -2276,6 +3715,777 @@ pub(super) fn tile_label<'a>(title: &'a str, width: f32) -> Element<'a, Message>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced::advanced::{
+        Layout,
+        layout::Limits,
+        widget::{Id, Operation, Tree},
+    };
+
+    #[derive(Default)]
+    struct ScrollGeometry {
+        target: Option<Id>,
+        viewport: iced::Rectangle,
+        content: iced::Rectangle,
+        offset: iced::Vector,
+    }
+
+    impl Operation for ScrollGeometry {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+
+        fn scrollable(
+            &mut self,
+            id: Option<&Id>,
+            viewport: iced::Rectangle,
+            content: iced::Rectangle,
+            offset: iced::Vector,
+            _state: &mut dyn iced::advanced::widget::operation::Scrollable,
+        ) {
+            if self.target.as_ref().is_none_or(|target| Some(target) == id) {
+                self.viewport = viewport;
+                self.content = content;
+                self.offset = offset;
+            }
+        }
+    }
+
+    #[test]
+    fn cinema_seasons_scroll_horizontally_to_the_last_clickable_part() {
+        let parts: Vec<_> = (1..=12).map(Uuid::from_u128).collect();
+        let width = 134.;
+        let mut data = Cinema::default();
+        for id in &parts {
+            let mut title = Title::new("Аниме".into());
+            title.id = *id;
+            title.name = format!("Сезон {}", id.as_u128());
+            data.titles.insert(*id, title);
+        }
+        let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            crate::ui::fonts::FAMILY,
+            iced::Pixels(16.),
+        ));
+        let viewport = iced::Rectangle::with_size(Size::new(width, 38.));
+        let mut strip = season_strip(&data, parts[0], &parts);
+        let mut tree = Tree::new(strip.as_widget());
+        let node = strip.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &Limits::new(Size::ZERO, viewport.size()),
+        );
+        let layout = Layout::new(&node);
+        let mut bounds = ScrollGeometry::default();
+        strip
+            .as_widget_mut()
+            .operate(&mut tree, layout, &renderer, &mut bounds);
+        assert_eq!(bounds.viewport.width, width);
+        assert_eq!(
+            bounds.content.width,
+            PART_BUTTON_SIZE * 12. + PART_BUTTON_GAP * 11.
+        );
+        assert_eq!(bounds.offset.x, 0.);
+
+        let mut messages = Vec::new();
+        let mut dispatch = |strip: &mut Element<'_, Message>, tree: &mut Tree, event, point| {
+            strip.as_widget_mut().update(
+                tree,
+                &iced::Event::Mouse(event),
+                layout,
+                iced::mouse::Cursor::Available(point),
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut iced::advanced::Shell::new(&mut messages),
+                &viewport,
+            );
+        };
+        dispatch(
+            &mut strip,
+            &mut tree,
+            iced::mouse::Event::WheelScrolled {
+                delta: iced::mouse::ScrollDelta::Pixels { x: -1000., y: 0. },
+            },
+            bounds.viewport.center(),
+        );
+        strip
+            .as_widget_mut()
+            .operate(&mut tree, layout, &renderer, &mut bounds);
+        assert_eq!(
+            bounds.offset.x,
+            bounds.content.width - bounds.viewport.width
+        );
+        let last = iced::Point::new(
+            bounds.viewport.width - PART_BUTTON_SIZE / 2.,
+            bounds.viewport.center_y(),
+        );
+        for event in [
+            iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left),
+            iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left),
+        ] {
+            dispatch(&mut strip, &mut tree, event, last);
+        }
+        assert!(
+            messages
+                .iter()
+                .any(|m| matches!(m, Message::Cinema(Action::Open(id)) if *id == parts[11]))
+        );
+    }
+
+    #[test]
+    fn cinema_link_editor_commits_only_with_the_card_and_restores_drafts_on_cancel() {
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::Cinema;
+        let [a1, a2, p1, p2] = [105, 100, 101, 104].map(Uuid::from_u128);
+        let data = &mut shell.cinema.data;
+        data.catalog.links.add_work(a1, "Аватар", p1);
+        data.catalog.links.add_part(p1, "Пави", p2);
+        let baseline = data.catalog.links.clone();
+        let _ = shell.update(msg(Action::Open(a2)));
+        let _ = shell.update(msg(Action::Links));
+        assert!(shell.cinema.link_settings.is_none());
+        let _ = shell.update(msg(Action::Edit));
+        let _ = shell.update(msg(Action::ShortName("Аанг".into())));
+        let _ = shell.update(msg(Action::Links));
+        let pavi = shell.cinema.draft_links.find(p1).unwrap().1.id;
+        let _ = shell.update(msg(Action::UnlinkWork(pavi)));
+        assert_eq!(shell.cinema.draft_links.find(p2).unwrap().0.order, [p1, p2]);
+        let _ = shell.update(msg(Action::FinishLinks(false)));
+        assert_eq!(
+            shell.cinema.draft_links.find(a2).unwrap().0.id,
+            shell.cinema.draft_links.find(p1).unwrap().0.id
+        );
+        assert_eq!(shell.cinema.draft_links.find(a2).unwrap().1.short, "Аанг");
+        let _ = shell.update(msg(Action::Links));
+        let _ = shell.update(msg(Action::UnlinkPart(p2)));
+        let _ = shell.update(msg(Action::FinishLinks(true)));
+        assert_eq!(shell.cinema.data.catalog.links, baseline);
+        let _ = shell.update(msg(Action::Save));
+        assert_eq!(shell.cinema.data.visible_parts(p1), [p1]);
+        assert_eq!(shell.cinema.data.visible_parts(p2), [p2]);
+        assert_eq!(shell.cinema.data.links().find(a2).unwrap().1.short, "Аанг");
+        assert!(shell.cinema.data.titles.contains_key(&p2));
+    }
+
+    #[test]
+    fn cinema_chronology_scrolls_vertically_to_work_22() {
+        use iced::mouse::{Button, Cursor, Event as Mouse, ScrollDelta};
+
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::Cinema;
+        let mut data = Cinema::default();
+        let ids: Vec<_> = (1..=22).map(Uuid::from_u128).collect();
+        for id in &ids {
+            let mut title = Title::new("Аниме".into());
+            title.id = *id;
+            title.name = format!("Тестовая связь {}", id.as_u128());
+            title.film = false;
+            data.titles.insert(*id, title);
+        }
+        data.catalog.ids.clone_from(&ids);
+        for &id in &ids[1..] {
+            data.catalog
+                .links
+                .add_work(ids[0], "Длинная хронология", id);
+        }
+        shell.cinema.data = data;
+        let _ = shell.update(msg(Action::Open(ids[0])));
+
+        let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            crate::ui::fonts::FAMILY,
+            iced::Pixels(16.),
+        ));
+        for size in [Size::new(900., 640.), Size::new(1280., 880.)] {
+            shell.size = size;
+            let viewport = iced::Rectangle::with_size(size);
+            let mut viewer = shell.view();
+            let mut tree = Tree::new(viewer.as_widget());
+            let node =
+                viewer
+                    .as_widget_mut()
+                    .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));
+            let layout = Layout::new(&node);
+            let mut rail = ScrollGeometry {
+                target: Some(Id::new("cinema-card-links")),
+                ..ScrollGeometry::default()
+            };
+            viewer
+                .as_widget_mut()
+                .operate(&mut tree, layout, &renderer, &mut rail);
+            assert!(rail.content.height >= 22. * PART_BUTTON_SIZE);
+            let limit = rail.content.height - rail.viewport.height;
+            assert!(limit > 0.);
+
+            let mut messages = Vec::new();
+            let mut dispatch =
+                |viewer: &mut Element<'_, Message>, tree: &mut Tree, event, point| {
+                    viewer.as_widget_mut().update(
+                        tree,
+                        &iced::Event::Mouse(event),
+                        layout,
+                        Cursor::Available(point),
+                        &renderer,
+                        &mut iced::advanced::clipboard::Null,
+                        &mut iced::advanced::Shell::new(&mut messages),
+                        &viewport,
+                    );
+                };
+            dispatch(
+                &mut viewer,
+                &mut tree,
+                Mouse::WheelScrolled {
+                    delta: ScrollDelta::Pixels { x: 0., y: -10000. },
+                },
+                rail.viewport.center(),
+            );
+            viewer
+                .as_widget_mut()
+                .operate(&mut tree, layout, &renderer, &mut rail);
+            assert!(
+                (rail.offset.y - limit).abs() <= 1.,
+                "window {size:?}, viewport {:?}, content {:?}, offset {:?}, expected {limit}",
+                rail.viewport,
+                rail.content,
+                rail.offset,
+            );
+
+            let last = iced::Point::new(
+                rail.viewport.center_x(),
+                rail.viewport.y + rail.viewport.height - PART_BUTTON_SIZE / 2.,
+            );
+            dispatch(
+                &mut viewer,
+                &mut tree,
+                Mouse::ButtonPressed(Button::Left),
+                last,
+            );
+            dispatch(
+                &mut viewer,
+                &mut tree,
+                Mouse::ButtonReleased(Button::Left),
+                last,
+            );
+            assert!(
+                matches!(messages.as_slice(), [Message::Cinema(Action::Open(id))] if *id == ids[21])
+            );
+        }
+    }
+
+    #[test]
+    fn cinema_virtualizes_a_1200_title_grid_with_equal_scroll_extent() {
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::Cinema;
+        shell.size = Size::new(1280., 880.);
+        shell.cinema.data = Cinema::default();
+        for index in 0..1200 {
+            let mut title = Title::new("Аниме".into());
+            title.name = format!("Тайтл {index:04}");
+            shell.cinema.data.catalog.ids.push(title.id);
+            shell.cinema.data.titles.insert(title.id, title);
+        }
+        let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            crate::ui::fonts::FAMILY,
+            iced::Pixels(16.),
+        ));
+        let layout_height = |shell: &Shell| {
+            let mut view = shell.view();
+            let mut tree = Tree::new(view.as_widget());
+            let layout = view.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &Limits::new(Size::ZERO, shell.size),
+            );
+            let mut geometry = ScrollGeometry {
+                target: Some(Id::new("cinema-list")),
+                ..Default::default()
+            };
+            view.as_widget_mut()
+                .operate(&mut tree, Layout::new(&layout), &renderer, &mut geometry);
+            (geometry.content.height, geometry.viewport.height)
+        };
+        let stride = shell.cinema_tile_height() + tokens::SECTION_GAP;
+        let columns =
+            crate::ui::card_layout::grid(shell.size.width - 2. * tokens::PAGE_PADDING, tokens::GAP)
+                .0;
+        let rows = 1200_usize.div_ceil(columns);
+        let first = crate::ui::virtual_rows::visible(rows, 0., 0., shell.size.height, stride);
+        assert!((first.end - first.start) * columns < 50);
+        let (height, viewport) = layout_height(&shell);
+        let header = height - tokens::PAGE_PADDING - (rows as f32 * stride - tokens::SECTION_GAP);
+        let last =
+            crate::ui::virtual_rows::visible(rows, header, height - viewport, viewport, stride);
+        assert_eq!(last.end, rows);
+        assert!((last.end - last.start) * columns < 50 && last.start > first.end);
+        let _ = shell.update(msg(Action::ListScrolled(height - viewport, header)));
+        assert_eq!(layout_height(&shell), (height, viewport));
+    }
+
+    #[test]
+    fn cinema_view_reserves_scrollbar_space_only_for_overflowing_content() {
+        let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            crate::ui::fonts::FAMILY,
+            iced::Pixels(16.),
+        ));
+        let measure = |shell: &Shell| {
+            let mut viewer = shell.view();
+            let mut tree = Tree::new(viewer.as_widget());
+            let node = viewer.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &Limits::new(Size::ZERO, shell.size),
+            );
+            let mut geometry = ScrollGeometry {
+                target: Some(Id::new("cinema-card-fields")),
+                ..ScrollGeometry::default()
+            };
+            viewer
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut geometry);
+            geometry
+        };
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::Cinema;
+        for size in [Size::new(900., 640.), Size::new(1280., 880.)] {
+            shell.size = size;
+            for id in [100, 101].map(Uuid::from_u128) {
+                shell.cinema.data.titles.get_mut(&id).unwrap().description =
+                    "Короткое описание.".into();
+                shell.cinema.show(id);
+                let short = measure(&shell);
+                assert!(short.viewport.width > 0.);
+                assert!(short.content.height <= short.viewport.height);
+                assert_eq!(short.viewport.width, short.content.width);
+
+                shell.cinema.data.titles.get_mut(&id).unwrap().description =
+                    "Длинное описание тайтла. ".repeat(80);
+                shell.cinema.show(id);
+                let long = measure(&shell);
+                assert!(long.content.height > long.viewport.height);
+                assert_eq!(long.viewport.width - long.content.width, 6. + 8.);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "render the configured library with the application widgets"]
+    fn render_cinema_chronology_library() {
+        use super::super::visual_tests::render;
+        let Some(path) = std::env::var_os("DREAMLIST_CHRONOLOGY_LIBRARY") else {
+            return;
+        };
+        let settings = tempfile::tempdir().unwrap();
+        let root = std::path::Path::new(&path);
+        if let Some(offer) = crate::storage::compatibility::recovery_offer(root).unwrap() {
+            let mut shell = Shell::with_demo(false);
+            shell.size = Size::new(1280., 880.);
+            let _ = shell.update(Message::LibraryOpened(Ok(
+                super::super::super::session::LibraryOpen::Restore(offer),
+            )));
+            render(&shell, "cinema-chronology-recovery");
+            return;
+        }
+        let session =
+            super::super::super::session::Session::connect(settings.path(), root, false, true)
+                .unwrap();
+        let mut shell = Shell::with_demo(false);
+        let _ = shell.update(Message::Connected(Ok(session)));
+        shell.size = Size::new(1280., 880.);
+        shell.nav.page = Page::Cinema;
+        if shell.cinema.data.needs_link_upgrade() {
+            render(&shell, "cinema-chronology-migration");
+            return;
+        }
+        let target = shell
+            .cinema
+            .data
+            .titles
+            .values()
+            .find(|title| title.name.contains("Аанге — книга 2"))
+            .unwrap()
+            .id;
+        let _ = shell.update(msg(Action::Query("Легенда об Аанге".into())));
+        let _ = shell.update(msg(Action::Sort(CinemaSort::Premiere)));
+        if std::env::var_os("DREAMLIST_LONG_DESCRIPTION_SCREENSHOT").is_some() {
+            shell.cinema.data.titles.get_mut(&target).unwrap().description = concat!(
+                "Аанг и его друзья продолжают путешествие по Царству Земли. Чтобы овладеть новой стихией, ",
+                "Аангу предстоит найти учителя, который научит его стоять на своём и чувствовать землю под ногами. ",
+                "На пути друзья встречают Тоф, которая соглашается стать его наставницей и отправиться с ними.\n\n",
+                "Вместе они добираются до Ба-Синг-Се. За стенами огромного города друзья пытаются предупредить ",
+                "его жителей о войне и найти пропавшего Аппу. Но у города свои правила, а ответы оказываются ",
+                "не там, где их искали. Каждому из героев приходится решить, кому можно доверять.\n\n",
+                "Пока Аанг учится управлять землёй, Зуко и Айро пытаются начать новую жизнь. Их пути пересекаются ",
+                "в самый неожиданный момент. Встреча заставляет героев вспомнить решения, которые привели их ",
+                "в город, и выбрать, куда идти дальше."
+            ).into();
+            let _ = shell.update(msg(Action::Open(target)));
+            render(&shell, "cinema-view-scrollbar-gap");
+            return;
+        }
+        render(&shell, "cinema-chronology-list");
+        let _ = shell.update(msg(Action::Open(target)));
+        render(&shell, "cinema-chronology-view");
+        let _ = shell.update(msg(Action::Edit));
+        render(&shell, "cinema-chronology-edit");
+        let _ = shell.update(msg(Action::Links));
+        let (chronology, work) = shell.cinema.draft_links.find(target).unwrap();
+        let work = work.id;
+        let korra = chronology
+            .works
+            .iter()
+            .find(|work| work.short == "Корра")
+            .map(|work| work.id);
+        if let Some(korra) = korra {
+            let _ = shell.update(msg(Action::ExpandWork(korra)));
+        }
+        render(&shell, "cinema-chronology-settings");
+        let _ = shell.update(msg(Action::UnlinkWork(work)));
+        render(&shell, "cinema-chronology-independent");
+        let _ = shell.update(msg(Action::FinishLinks(false)));
+        let _ = shell.update(msg(Action::Close));
+        let _ = shell.update(Message::Navigate(Intent::Open(Overlay::Settings)));
+        let _ = shell.update(Message::SettingsFrame(shell.settings_capture, None));
+        render(&shell, "cinema-chronology-version");
+    }
+
+    #[test]
+    fn cached_cinema_results_follow_persisted_edits_trash_and_catalog_changes() {
+        let mut shell = Shell::with_demo(true);
+        let id = Uuid::from_u128(100);
+        let original_category = shell.cinema.data.titles[&id].category.clone();
+        let original_count = shell.cinema.category_counts()[&original_category];
+        let _ = shell.update(msg(Action::Query("cache-regression".into())));
+        assert!(shell.cinema.sorted_ids().is_empty());
+
+        let mut data = shell.cinema.data.clone();
+        data.titles.get_mut(&id).unwrap().name = "Cache-regression".into();
+        let _ = shell.update(msg(Action::Saved(Ok(Box::new(data.clone())))));
+        assert_eq!(shell.cinema.sorted_ids(), &[id]);
+
+        data.catalog.trash.push(id);
+        let _ = shell.update(msg(Action::Saved(Ok(Box::new(data.clone())))));
+        assert!(shell.cinema.sorted_ids().is_empty());
+        assert_eq!(
+            shell
+                .cinema
+                .category_counts()
+                .get(&original_category)
+                .copied()
+                .unwrap_or_default(),
+            original_count - 1
+        );
+        data.catalog.trash.clear();
+        let _ = shell.update(msg(Action::Saved(Ok(Box::new(data.clone())))));
+        assert_eq!(shell.cinema.sorted_ids(), &[id]);
+
+        let category = "Новая коллекция".to_owned();
+        let _ = shell.update(msg(Action::Category(Some(category.clone()))));
+        assert!(shell.cinema.sorted_ids().is_empty());
+        data.catalog.categories.push(category.clone());
+        data.titles.get_mut(&id).unwrap().category = category.clone();
+        shell.apply_cinema_catalog(CatalogUpdate {
+            data: Box::new(data),
+            selection: None,
+            category: Some(category),
+        });
+        assert_eq!(shell.cinema.sorted_ids(), &[id]);
+        assert_eq!(shell.cinema.category_counts()["Новая коллекция"], 1);
+    }
+
+    #[test]
+    fn cinema_sort_defaults_to_recent_changes_and_reverses_without_promoting_missing_values() {
+        let mut shell = Shell::with_demo(true);
+        let ids = |shell: &Shell| {
+            shell
+                .cinema
+                .sorted_ids()
+                .iter()
+                .map(|id| id.as_u128())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&shell), [100, 101, 102, 103, 104, 105, 106]);
+        let _ = shell.update(msg(Action::ReverseSort));
+        assert_eq!(ids(&shell), [106, 105, 104, 103, 102, 101, 100]);
+
+        shell
+            .cinema
+            .data
+            .titles
+            .get_mut(&Uuid::from_u128(104))
+            .unwrap()
+            .premiere
+            .clear();
+        let _ = shell.update(msg(Action::Sort(CinemaSort::Premiere)));
+        assert_eq!(ids(&shell), [103, 106, 100, 101, 105, 102, 104]);
+        let _ = shell.update(msg(Action::ReverseSort));
+        assert_eq!(ids(&shell), [102, 105, 101, 100, 106, 103, 104]);
+
+        let _ = shell.update(msg(Action::Sort(CinemaSort::Rating)));
+        assert_eq!(ids(&shell)[0], 100);
+        assert_eq!(ids(&shell)[5..], [103, 106]);
+        let _ = shell.update(msg(Action::ReverseSort));
+        assert_eq!(ids(&shell)[0], 102);
+        assert_eq!(ids(&shell)[5..], [103, 106]);
+
+        let _ = shell.update(msg(Action::Sort(CinemaSort::Title)));
+        assert_eq!(ids(&shell)[0], 101);
+        let _ = shell.update(msg(Action::Filter(Some(WATCHED))));
+        assert_eq!(ids(&shell), [101, 105]);
+        let _ = shell.update(msg(Action::ResetFilters));
+        assert_eq!(shell.cinema.sort, CinemaSort::Title);
+        assert_eq!(ids(&shell).len(), 7);
+    }
+
+    #[test]
+    fn cinema_excludes_multiple_statuses_and_combines_with_the_other_filters() {
+        let mut shell = Shell::with_demo(true);
+        let statuses = |shell: &Shell| {
+            let mut statuses: Vec<_> = shell.cinema.filtered_titles().map(|t| t.status).collect();
+            statuses.sort_unstable();
+            statuses
+        };
+
+        let _ = shell.update(msg(Action::Filter(Some(WATCHED))));
+        assert_eq!(statuses(&shell), [WATCHED, WATCHED]);
+        let _ = shell.update(msg(Action::StatusExclusion(true)));
+        let _ = shell.update(msg(Action::Filter(Some(WATCHED))));
+        let _ = shell.update(msg(Action::Filter(Some(PLANNED))));
+        assert_eq!(statuses(&shell), [1, 3, 4]);
+
+        let _ = shell.update(msg(Action::StatusExclusion(false)));
+        assert_eq!(statuses(&shell), [WATCHED, WATCHED]);
+        let _ = shell.update(msg(Action::StatusExclusion(true)));
+        assert_eq!(statuses(&shell), [1, 3, 4]);
+
+        let first = Uuid::from_u128(100);
+        shell.cinema.data.titles.get_mut(&first).unwrap().downloaded = true;
+        let _ = shell.update(msg(Action::FilterDownloaded(true)));
+        let _ = shell.update(msg(Action::FilterAnnounced(true)));
+        let _ = shell.update(msg(Action::Category(Some("Аниме".into()))));
+        let _ = shell.update(msg(Action::Query("орбита".into())));
+        assert_eq!(
+            shell
+                .cinema
+                .filtered_titles()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            [first]
+        );
+
+        let _ = shell.update(msg(Action::ResetFilters));
+        let _ = shell.update(msg(Action::Category(None)));
+        assert!(!shell.cinema.filter.excluding);
+        assert!(!shell.cinema.filter.has_selection());
+        assert_eq!(statuses(&shell).len(), 7);
+    }
+
+    #[test]
+    fn every_status_icon_centers_in_the_list_and_the_interactive_picker() {
+        use iced::advanced::{Layout, layout::Limits, widget::Tree};
+
+        let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            crate::ui::fonts::FAMILY,
+            iced::Pixels(16.),
+        ));
+        let viewport = iced::Rectangle::with_size(Size::new(300., 300.));
+        let limits = Limits::new(Size::ZERO, viewport.size());
+
+        for (i, status) in STATUSES.iter().enumerate() {
+            let mut badge = status_badge(i);
+            let mut tree = Tree::new(badge.as_widget());
+            let node = badge.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            let badge_layout = Layout::new(&node);
+            let mut content = badge_layout.children().next().unwrap().children();
+            let icon = content.next().unwrap().bounds();
+            let label = content.next().unwrap().bounds();
+            assert!(
+                (icon.center_y() - label.center_y()).abs() < 0.01,
+                "{status}"
+            );
+
+            let mut picker = status_picker(i);
+            let mut tree = Tree::new(picker.as_widget());
+            let node = picker.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            let picker_layout = Layout::new(&node);
+            let icon = picker_layout
+                .children()
+                .nth(1)
+                .unwrap()
+                .children()
+                .next()
+                .unwrap()
+                .bounds();
+            assert!(
+                (icon.center_y() - picker_layout.bounds().center_y()).abs() < 0.01,
+                "{status}"
+            );
+
+            picker.as_widget_mut().update(
+                &mut tree,
+                &iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+                picker_layout,
+                iced::mouse::Cursor::Available(icon.center()),
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut iced::advanced::Shell::new(&mut Vec::new()),
+                &viewport,
+            );
+            assert!(
+                picker
+                    .as_widget_mut()
+                    .overlay(
+                        &mut tree,
+                        picker_layout,
+                        &renderer,
+                        &viewport,
+                        iced::Vector::ZERO,
+                    )
+                    .is_some(),
+                "{status}"
+            );
+        }
+    }
+
+    fn reused_cover_fixture() -> Shell {
+        let directory = tempfile::tempdir().unwrap();
+        let library_dir = tempfile::tempdir().unwrap();
+        let library = crate::storage::library::Library::create_for_ui(library_dir.path()).unwrap();
+        let source = directory.path().join("600x900.png");
+        let mut persisted = library.cinema().unwrap();
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::Cinema;
+        let mut previews = Vec::new();
+
+        for (id, photo) in [
+            (
+                100,
+                &include_bytes!("../../../assets/cinema/backgrounds/city.png")[..],
+            ),
+            (
+                101,
+                &include_bytes!("../../../assets/cinema/backgrounds/orbit.png")[..],
+            ),
+        ] {
+            let id = Uuid::from_u128(id);
+            let _ = shell.update(msg(Action::Open(id)));
+            let _ = shell.update(msg(Action::Edit));
+            std::fs::write(&source, photo).unwrap();
+            let prepared = DraftCover::read(&source).unwrap();
+            let request = Uuid::new_v4();
+            shell.cinema.cover_request = Some(CoverRequest::Loading(request));
+            let _ = shell.update(msg(Action::CoverPrepared(request, Ok(prepared.clone()))));
+            std::fs::remove_file(&source).unwrap();
+
+            let draft = shell.cinema.draft.as_ref().unwrap();
+            assert_eq!(shell.selected_cover(draft), Some(&prepared.preview));
+            let mut next = persisted.clone();
+            next.catalog.ids.push(id);
+            next.titles.insert(id, draft.clone());
+            persisted = library
+                .save_cinema(&persisted, next, Some((id, prepared.bytes.to_vec())))
+                .unwrap();
+            previews.push(prepared);
+            if id == Uuid::from_u128(100) {
+                let _ = shell.update(msg(Action::Discard));
+            }
+        }
+
+        assert_ne!(previews[0].preview.id(), previews[1].preview.id());
+        assert_ne!(previews[0].bytes, previews[1].bytes);
+        for (id, cover) in persisted.catalog.ids.iter().zip(&previews) {
+            let digest = persisted.titles[id].cover_digest.as_ref().unwrap();
+            let path = library
+                .root()
+                .join(format!("titles/{id}/cover-{digest}.webp"));
+            assert_eq!(persisted.cover_path(*id), Some(path.as_path()));
+            assert_eq!(std::fs::read(path).unwrap(), cover.bytes.as_ref(),);
+        }
+        shell
+    }
+
+    #[test]
+    fn reused_filename_keeps_preview_and_saved_cover_bound_to_selected_bytes() {
+        drop(reused_cover_fixture());
+    }
+
+    #[test]
+    fn saved_cover_path_follows_trash_and_restore() {
+        let root = tempfile::tempdir().unwrap();
+        let library = crate::storage::library::Library::create_for_ui(root.path()).unwrap();
+        let initial = library.cinema().unwrap();
+        let mut next = initial.clone();
+        let mut title = Title::new("Фильмы".into());
+        title.name = "Тест обложки".into();
+        let id = title.id;
+        next.catalog.ids.push(id);
+        next.titles.insert(id, title);
+        let png = include_bytes!("../../../assets/cinema/backgrounds/tide.png");
+        let saved = library
+            .save_cinema(&initial, next, Some((id, png.to_vec())))
+            .unwrap();
+        let path = saved.cover_path(id).unwrap().to_owned();
+        assert_eq!(
+            library.cinema().unwrap().cover_path(id),
+            Some(path.as_path())
+        );
+
+        let mut next = saved.clone();
+        next.catalog.trash.push(id);
+        let trashed = library.save_cinema(&saved, next, None).unwrap();
+        assert!(trashed.cover_path(id).is_none());
+        assert!(!path.exists());
+
+        let mut next = trashed.clone();
+        next.catalog.trash.clear();
+        let restored = library.save_cinema(&trashed, next, None).unwrap();
+        assert_eq!(restored.cover_path(id), Some(path.as_path()));
+        assert_eq!(std::fs::read(&path).unwrap(), png);
+
+        std::fs::write(&path, b"external replacement").unwrap();
+        assert!(
+            library
+                .save_cinema(&restored, restored.clone(), Some((id, png.to_vec())))
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"external replacement");
+        std::fs::remove_file(&path).unwrap();
+        assert!(library.cinema().unwrap().cover_path(id).is_none());
+    }
+
+    #[test]
+    fn late_picker_and_decoder_results_do_not_cross_cinema_drafts() {
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::Cinema;
+        let first = Uuid::from_u128(100);
+        let second = Uuid::from_u128(101);
+        let old_request = Uuid::new_v4();
+        let new_request = Uuid::new_v4();
+        let _ = shell.update(msg(Action::Open(first)));
+        let _ = shell.update(msg(Action::Edit));
+        shell.cinema.cover_request = Some(CoverRequest::Picking(old_request));
+        let _ = shell.update(msg(Action::Discard));
+        let _ = shell.update(msg(Action::Open(second)));
+        let _ = shell.update(msg(Action::Edit));
+        shell.cinema.cover_request = Some(CoverRequest::Picking(new_request));
+        let _ = shell.update(msg(Action::Picked(old_request, Some("old.png".into()))));
+        let _ = shell.update(msg(Action::CoverPrepared(
+            old_request,
+            Err("obsolete".into()),
+        )));
+        assert_eq!(shell.cinema.draft.as_ref().unwrap().id, second);
+        assert_eq!(
+            shell.cinema.cover_request,
+            Some(CoverRequest::Picking(new_request))
+        );
+        assert!(shell.cinema.draft_cover.is_none());
+        assert!(shell.cinema.error.is_empty());
+        let _ = shell.update(msg(Action::Picked(new_request, None)));
+        assert!(shell.cinema.cover_request.is_none());
+    }
+
+    #[test]
+    #[ignore = "render the second cover selected under a reused filename"]
+    fn render_reused_cover_filename() {
+        let shell = reused_cover_fixture();
+        super::super::visual_tests::render(&shell, "cinema-reused-cover");
+    }
 
     #[test]
     fn cover_uses_the_media_dialog_and_returns_to_the_same_draft() {

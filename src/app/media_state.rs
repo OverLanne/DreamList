@@ -3,24 +3,22 @@ use super::{import_staging::ImportJob, media_import::Report};
 use crate::{
     domain::{
         ids::{CardId, MediaId},
-        model::Media,
+        model::{Media, MediaKind},
     },
     storage::{card::MediaPayload, transaction::checked_path},
 };
+use iced::widget::image::Handle;
 use std::{
     collections::HashMap,
-    fs::{self, OpenOptions},
-    io::Write,
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 #[derive(Default)]
 pub struct MediaState {
     pub items: Vec<Media>,
     pub cover: Option<MediaId>,
     pub payloads: HashMap<MediaId, MediaPayload>,
-    pub posters: HashMap<MediaId, iced::widget::image::Handle>,
-    pub poster_bytes: HashMap<MediaId, Vec<u8>>,
+    pub posters: HashMap<MediaId, Handle>,
     pub jobs: Vec<Arc<ImportJob>>,
 }
 impl MediaState {
@@ -37,19 +35,18 @@ impl MediaState {
         }
         for attachment in report.attachments {
             let id = attachment.media.id;
+            if let Some(poster) = &attachment.poster {
+                self.posters.insert(id, Handle::from_bytes(poster.clone()));
+            }
             self.payloads.insert(
                 id,
                 MediaPayload::File {
                     source: attachment.source.path,
                     sha256: attachment.source.sha256,
                     bytes: attachment.source.bytes,
+                    preview: attachment.poster,
                 },
             );
-            if let Some(poster) = attachment.poster {
-                self.posters
-                    .insert(id, iced::widget::image::Handle::from_bytes(poster.clone()));
-                self.poster_bytes.insert(id, poster);
-            }
             self.items.push(attachment.media);
         }
         if self.cover.is_none() {
@@ -61,40 +58,84 @@ impl MediaState {
         self.items.retain(|m| m.id != id);
         self.payloads.remove(&id);
         self.posters.remove(&id);
-        self.poster_bytes.remove(&id);
         if self.cover == Some(id) {
             self.cover = self.items.first().map(|m| m.id);
         }
     }
 }
-pub fn cache_posters(
+pub fn stored_poster(
     root: &Path,
+    library: &Mutex<crate::storage::library::Library>,
     card: CardId,
-    posters: &HashMap<MediaId, Vec<u8>>,
-) -> Result<(), String> {
-    if posters.is_empty() {
-        return Ok(());
-    }
-    let directory = checked_path(root, &format!("{card}/previews")).map_err(|e| e.to_string())?;
-    fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-    for (id, bytes) in posters {
-        let target =
-            checked_path(root, &format!("{card}/previews/{id}.png")).map_err(|e| e.to_string())?;
-        let temporary = directory.join(format!(".preview-{}.tmp", uuid::Uuid::new_v4()));
-        let result = (|| -> std::io::Result<()> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            fs::rename(&temporary, &target)?;
-            std::fs::File::open(&directory)?.sync_all()
-        })();
-        if let Err(error) = result {
-            let _ = fs::remove_file(temporary);
-            return Err(error.to_string());
+    item: &Media,
+) -> Option<Handle> {
+    for ext in ["webp", "png"] {
+        if let Ok(path) = checked_path(root, &format!("{card}/previews/{}.{ext}", item.id))
+            && path.is_file()
+        {
+            return Some(Handle::from_path(path));
         }
     }
-    Ok(())
+    let original = checked_path(root, &format!("{card}/{}", item.path)).ok()?;
+    let bytes = match item.kind {
+        MediaKind::Photo => {
+            super::media_decode::encode_poster(super::photo_loader::decode_image(&original).ok()?)
+                .ok()?
+        }
+        MediaKind::Video => super::media_decode::video_poster(
+            &crate::platform::media_probe::video(&original)
+                .ok()?
+                .poster?,
+        )
+        .ok()?,
+    };
+    if let Ok(library) = library.lock()
+        && library.root() == root
+        && let Ok(card_data) = library.read_card(card)
+        && card_data.card().manifest.media.contains(item)
+        && let Ok(path) =
+            crate::storage::media_assets::cache_poster(root, card, item.id, &original, &bytes)
+    {
+        return Some(Handle::from_path(path));
+    }
+    Some(Handle::from_bytes(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_legacy_preview_is_rendered_from_its_own_original() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Mutex::new(crate::storage::library::Library::create(root.path()).unwrap());
+        let card = CardId::new();
+        let id = MediaId::new();
+        let item = Media {
+            id,
+            path: format!("media/{id}.png"),
+            original_name: "photo.png".into(),
+            kind: MediaKind::Photo,
+            width: 2,
+            height: 1,
+            duration_ms: None,
+        };
+        let original = root.path().join(card.to_string()).join(&item.path);
+        std::fs::create_dir_all(original.parent().unwrap()).unwrap();
+        let color = [21, 52, 91, 255];
+        image::RgbaImage::from_pixel(2, 1, image::Rgba(color))
+            .save(&original)
+            .unwrap();
+        let canonical = root.path().canonicalize().unwrap();
+        let handle = stored_poster(&canonical, &library, card, &item).unwrap();
+        let Handle::Bytes(_, bytes) = handle else {
+            panic!("unregistered source uses in-memory thumbnail");
+        };
+        let thumbnail = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        assert_eq!(thumbnail.dimensions(), (2, 1));
+        for (actual, expected) in thumbnail.get_pixel(0, 0).0.into_iter().zip(color) {
+            assert!(actual.abs_diff(expected) <= 5);
+        }
+        assert!(!root.path().join(card.to_string()).join("previews").exists());
+    }
 }

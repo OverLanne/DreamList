@@ -12,7 +12,7 @@ pub enum Loaded {
     Video { path: PathBuf },
 }
 struct Job {
-    root: Option<PathBuf>,
+    root: PathBuf,
     kind: MediaKind,
     path: PathBuf,
     _imports: Vec<Arc<ImportJob>>,
@@ -37,15 +37,10 @@ fn queue() -> &'static Arc<Queue> {
                 }
                 let job = pending.take().expect("pending job");
                 drop(pending);
-                let result =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job.root {
-                        Some(root) => open(&root, &job.path, job.kind),
-                        None => decode(&job.path).map(|handle| Loaded::Photo {
-                            path: job.path,
-                            handle,
-                        }),
-                    }))
-                    .unwrap_or_else(|_| Err("Не удалось открыть вложение".into()));
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    open(&job.root, &job.path, job.kind)
+                }))
+                .unwrap_or_else(|_| Err("Не удалось открыть вложение".into()));
                 let _ = job.reply.send(result);
             }
         });
@@ -69,12 +64,21 @@ fn open(root: &std::path::Path, path: &std::path::Path, kind: MediaKind) -> Resu
     match kind {
         MediaKind::Photo => decode(&path).map(|handle| Loaded::Photo { path, handle }),
         MediaKind::Video => {
-            crate::platform::media_probe::video(&path)?;
+            crate::platform::media_probe::validate_video(&path)?;
             Ok(Loaded::Video { path })
         }
     }
 }
 fn decode(path: &std::path::Path) -> Result<Handle, String> {
+    let image = decode_image(path)?;
+    Ok(Handle::from_rgba(
+        image.width(),
+        image.height(),
+        image.into_rgba8().into_raw(),
+    ))
+}
+
+pub(super) fn decode_image(path: &std::path::Path) -> Result<image::DynamicImage, String> {
     use image::ImageDecoder;
     let mut decoder = image::ImageReader::open(path)
         .map_err(|e| e.to_string())?
@@ -85,28 +89,10 @@ fn decode(path: &std::path::Path) -> Result<Handle, String> {
     let orientation = decoder.orientation().map_err(|e| e.to_string())?;
     let mut image = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
     image.apply_orientation(orientation);
-    Ok(Handle::from_rgba(
-        image.width(),
-        image.height(),
-        image.into_rgba8().into_raw(),
-    ))
+    Ok(image)
 }
 pub fn load(
     root: PathBuf,
-    path: PathBuf,
-    kind: MediaKind,
-    imports: Vec<Arc<ImportJob>>,
-) -> Task<Result<Loaded, String>> {
-    queue_load(Some(root), path, kind, imports)
-}
-
-/// The native file picker explicitly provides the source of a draft cover.
-pub fn load_selected_photo(path: PathBuf) -> Task<Result<Loaded, String>> {
-    queue_load(None, path, MediaKind::Photo, Vec::new())
-}
-
-fn queue_load(
-    root: Option<PathBuf>,
     path: PathBuf,
     kind: MediaKind,
     imports: Vec<Arc<ImportJob>>,

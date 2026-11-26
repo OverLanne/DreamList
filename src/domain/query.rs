@@ -1,7 +1,7 @@
 use super::{ids::*, model::*};
 use chrono::NaiveDate;
 use std::cmp::Ordering;
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortBy {
     DreamDate,
     Number,
@@ -9,6 +9,39 @@ pub enum SortBy {
     Updated,
     Title,
 }
+
+impl SortBy {
+    pub const ALL: [Self; 5] = [
+        Self::DreamDate,
+        Self::Number,
+        Self::Created,
+        Self::Updated,
+        Self::Title,
+    ];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::DreamDate => Self::Number,
+            Self::Number => Self::Created,
+            Self::Created => Self::Updated,
+            Self::Updated => Self::Title,
+            Self::Title => Self::DreamDate,
+        }
+    }
+}
+
+impl std::fmt::Display for SortBy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::DreamDate => "Дата записи",
+            Self::Number => "Номер",
+            Self::Created => "Создано",
+            Self::Updated => "Изменено",
+            Self::Title => "Название",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub enum Direction {
     Ascending,

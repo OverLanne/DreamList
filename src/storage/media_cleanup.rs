@@ -214,6 +214,7 @@ mod tests {
                             source: prepared.path,
                             sha256: prepared.sha256,
                             bytes: prepared.bytes,
+                            preview: None,
                         },
                     )]),
                 )

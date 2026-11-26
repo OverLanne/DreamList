@@ -33,7 +33,6 @@ fn main() {
     card.begin_edit();
     let mut job = dreamlist::app::import_staging::ImportJob::new(&root, 0, 2).unwrap();
     let mut payloads = std::collections::HashMap::new();
-    let mut posters = std::collections::HashMap::new();
     for file in ["photo.png", "video.mp4"] {
         let source = job
             .copy_source(
@@ -45,9 +44,6 @@ fn main() {
             .clone();
         let decoded = dreamlist::app::media_decode::decode(&source).unwrap();
         let id = decoded.media.id;
-        if let Some(poster) = decoded.poster {
-            posters.insert(id, poster);
-        }
         card.draft_mut().unwrap().media.push(decoded.media);
         payloads.insert(
             id,
@@ -55,12 +51,11 @@ fn main() {
                 source: source.path,
                 sha256: source.sha256,
                 bytes: source.bytes,
+                preview: decoded.poster,
             },
         );
     }
     card.save_payloads(&mut library, &payloads).unwrap();
-    dreamlist::app::media_state::cache_posters(&root, card.saved().unwrap().manifest.id, &posters)
-        .unwrap();
     let settings_path = std::env::var_os("DREAMLIST_QA_SETTINGS").map_or_else(
         || std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/media-test-settings"),
         std::path::PathBuf::from,

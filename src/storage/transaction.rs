@@ -220,7 +220,10 @@ fn validate_destination(path: &str) -> Result<()> {
         && (matches!(file, "title.json" | "cover.png")
             || file
                 .strip_prefix("cover-")
-                .and_then(|name| name.strip_suffix(".png"))
+                .and_then(|name| {
+                    name.strip_suffix(".png")
+                        .or_else(|| name.strip_suffix(".webp"))
+                })
                 .is_some_and(|hash| {
                     hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
                 }))
@@ -231,6 +234,8 @@ fn validate_destination(path: &str) -> Result<()> {
         "library.json",
         ".dreamlist/catalog.json",
         ".dreamlist/titles-catalog.json",
+        ".dreamlist/titles-catalog-v1.json",
+        ".dreamlist/compatibility.json",
         ".dreamlist/title-move.json",
         ".dreamlist/layout-migration.json",
         ".dreamlist/layout-v2",

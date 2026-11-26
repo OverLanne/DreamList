@@ -2,6 +2,7 @@
 use crate::{
     domain::model::{SavedCard, Tab, Tag},
     storage::{
+        compatibility::{self, RestoreOffer},
         library::{Library, MigrationRequired},
         settings::SettingsStore,
     },
@@ -40,6 +41,7 @@ pub struct BootState {
 pub enum LibraryOpen {
     Ready(Box<Session>),
     Confirm(MigrationRequired),
+    Restore(RestoreOffer),
     Unconfigured,
 }
 
@@ -117,6 +119,9 @@ impl Session {
         if create {
             return Self::connect(settings_dir, path, true, reduce_motion)
                 .map(|s| LibraryOpen::Ready(Box::new(s)));
+        }
+        if let Some(offer) = compatibility::recovery_offer(path).map_err(|e| e.to_string())? {
+            return Ok(LibraryOpen::Restore(offer));
         }
         let library = match Library::open_with_migration_consent(path, approved) {
             Ok(library) => library,

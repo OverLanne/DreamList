@@ -7,14 +7,30 @@ use crate::{
     },
 };
 use image::{ImageDecoder, ImageFormat, ImageReader};
-use std::{
-    fs::File,
-    io::{Cursor, Read},
-};
+use std::{fs::File, io::Read};
 pub struct DecodedMedia {
     pub media: Media,
     pub poster: Option<Vec<u8>>,
 }
+
+pub(super) fn photo_thumbnail(image: image::DynamicImage) -> image::DynamicImage {
+    if image.width() > 512 || image.height() > 512 {
+        image.thumbnail(512, 512)
+    } else {
+        image
+    }
+}
+
+pub(crate) fn encode_poster(image: image::DynamicImage) -> Result<Vec<u8>, String> {
+    crate::storage::media_assets::encode_webp(&photo_thumbnail(image), 83.)
+}
+
+pub(crate) fn video_poster(poster: &[u8]) -> Result<Vec<u8>, String> {
+    let image = image::load_from_memory_with_format(poster, ImageFormat::Png)
+        .map_err(|error| error.to_string())?;
+    encode_poster(image)
+}
+
 pub fn decode(file: &PreparedFile) -> Result<DecodedMedia, String> {
     let reader = ImageReader::open(&file.path)
         .map_err(|e| e.to_string())?
@@ -37,18 +53,13 @@ pub fn decode(file: &PreparedFile) -> Result<DecodedMedia, String> {
                 .map_err(|e| format!("Не удалось декодировать фото: {e}"))?;
             image.apply_orientation(orientation);
             let (width, height) = (image.width(), image.height());
-            let mut bytes = Cursor::new(Vec::new());
-            image
-                .thumbnail(512, 512)
-                .write_to(&mut bytes, ImageFormat::Png)
-                .map_err(|e| e.to_string())?;
             (
                 MediaKind::Photo,
                 extension,
                 width,
                 height,
                 None,
-                Some(bytes.into_inner()),
+                Some(encode_poster(image)?),
             )
         } else {
             let mut header = [0u8; 12];
@@ -69,7 +80,10 @@ pub fn decode(file: &PreparedFile) -> Result<DecodedMedia, String> {
                 video.width,
                 video.height,
                 Some(video.duration_ms),
-                video.poster,
+                video
+                    .poster
+                    .as_deref()
+                    .and_then(|poster| video_poster(poster).ok()),
             )
         };
     let media = Media {

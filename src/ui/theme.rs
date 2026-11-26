@@ -1,7 +1,7 @@
 //! Shared visual tokens from SPEC §3 (logical pixels).
 use iced::{
     Background, Border, Color, Theme,
-    widget::{button, container, toggler},
+    widget::{button, container, overlay::menu, pick_list, toggler},
 };
 pub const BACKGROUND: Color = Color::from_rgb(6. / 255., 6. / 255., 7. / 255.);
 pub const PANEL: Color = Color::from_rgb(10. / 255., 10. / 255., 10. / 255.);
@@ -191,6 +191,24 @@ pub fn control(theme: &Theme, status: button::Status, active: bool, focus: bool)
             radius: 8.into(),
         },
         ..Default::default()
+    }
+}
+
+pub fn dropdown(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
+    pick_list::Style {
+        border: panel(theme).border.rounded(10),
+        background: soft(theme).into(),
+        ..pick_list::default(theme, status)
+    }
+}
+
+pub fn dropdown_menu(theme: &Theme) -> menu::Style {
+    menu::Style {
+        border: panel(theme).border.rounded(10),
+        background: surface(theme).into(),
+        selected_background: theme.palette().primary.scale_alpha(0.18).into(),
+        selected_text_color: theme.palette().text,
+        ..menu::default(theme)
     }
 }
 

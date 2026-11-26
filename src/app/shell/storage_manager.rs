@@ -1,0 +1,547 @@
+use super::*;
+use crate::storage::{cinema::Cinema, compatibility::StorageInfo};
+use iced::widget::column;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    ClearPreviews,
+    Optimize,
+    Zip(Uuid),
+    Delete(Uuid),
+    ClearAll,
+    Confirm,
+    Cancel,
+}
+
+impl Control {
+    pub(super) fn action(self) -> Action {
+        match self {
+            Self::Confirm => Action::Confirm,
+            Self::Cancel => Action::Cancel,
+            other => Action::Request(other),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Action {
+    Open,
+    Request(Control),
+    Confirm,
+    Cancel,
+    Loaded(Result<Box<Refresh>, String>),
+}
+
+#[derive(Debug, Clone)]
+pub struct Refresh {
+    info: StorageInfo,
+    cinema: Option<Cinema>,
+    warning: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    info: Option<StorageInfo>,
+    confirmation: Option<Control>,
+    warning: Option<String>,
+    reload_previews: bool,
+    running: Option<Control>,
+}
+
+impl State {
+    pub(super) fn confirming_deletion(&self) -> bool {
+        matches!(
+            self.confirmation,
+            Some(Control::Delete(_) | Control::ClearAll)
+        )
+    }
+}
+
+impl Shell {
+    pub(super) fn update_storage(&mut self, action: Action) -> Task<Message> {
+        if self.nav.overlay != Some(Overlay::Settings) {
+            return Task::none();
+        }
+        match action {
+            Action::Open
+                if self.nav.dialog.is_none() && !self.nav.saving && !self.cinema.saving =>
+            {
+                self.storage = State::default();
+                self.nav.dialog = Some(Dialog::Storage);
+                self.storage_operation(None)
+            }
+            _ if self.nav.dialog != Some(Dialog::Storage) => Task::none(),
+            Action::Request(control) if !self.nav.saving && self.storage.confirmation.is_none() => {
+                let Some(info) = &self.storage.info else {
+                    return Task::none();
+                };
+                match control {
+                    Control::ClearPreviews if info.preview_bytes > 0 => {
+                        return self.storage_operation(Some(control));
+                    }
+                    Control::Zip(id)
+                        if info
+                            .archives
+                            .iter()
+                            .any(|a| a.id == id && a.available && !a.zip) =>
+                    {
+                        return self.storage_operation(Some(control));
+                    }
+                    Control::Delete(id) if info.archives.iter().any(|a| a.id == id) => {}
+                    Control::ClearAll if !info.archives.is_empty() => {}
+                    Control::Optimize => {}
+                    _ => return Task::none(),
+                }
+                self.storage.confirmation = Some(control);
+                self.focus = Some(Focus::StorageControl(Control::Cancel));
+                Task::none()
+            }
+            Action::Confirm if !self.nav.saving => {
+                let Some(control) = self.storage.confirmation.take() else {
+                    return Task::none();
+                };
+                self.focus = Some(Focus::Close);
+                self.storage_operation(Some(control))
+            }
+            Action::Cancel if !self.nav.saving => {
+                self.focus = self.storage.confirmation.take().map(Focus::StorageControl);
+                Task::none()
+            }
+            Action::Loaded(result) => {
+                self.nav.saving = false;
+                self.storage.running = None;
+                match result {
+                    Ok(refresh) => {
+                        self.storage.info = Some(refresh.info);
+                        self.storage.warning = refresh.warning;
+                        if let Some(cinema) = refresh.cinema {
+                            self.cinema.replace_data(cinema);
+                        }
+                    }
+                    Err(error) => self.storage.warning = Some(error),
+                }
+                Task::none()
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn storage_operation(&mut self, control: Option<Control>) -> Task<Message> {
+        let LoadState::Ready(session) = &self.loader.state else {
+            return Task::none();
+        };
+        let library = session.library.clone();
+        let archive_ids: Vec<_> = self
+            .storage
+            .info
+            .iter()
+            .flat_map(|info| &info.archives)
+            .map(|a| a.id)
+            .collect();
+        self.nav.saving = true;
+        self.storage.running = control;
+        self.storage.warning = None;
+        self.storage.reload_previews |=
+            matches!(control, Some(Control::ClearPreviews | Control::Optimize));
+        super::super::worker::run(
+            move || {
+                let library = library
+                    .lock()
+                    .map_err(|_| "Библиотека недоступна".to_string())?;
+                let result = match control {
+                    None => library.prepare_archive_management(),
+                    Some(Control::ClearPreviews) => library.clear_previews(),
+                    Some(Control::Optimize) => library.optimize_media_storage(),
+                    Some(Control::Zip(id)) => library.compress_library_archive(id),
+                    Some(Control::Delete(id)) => library.delete_library_archives(&[id]),
+                    Some(Control::ClearAll) => library.delete_library_archives(&archive_ids),
+                    Some(Control::Confirm | Control::Cancel) => unreachable!(),
+                };
+                let mut warning = result.err().map(|error| error.to_string());
+                let cinema = if control == Some(Control::Optimize) {
+                    match library.cinema() {
+                        Ok(data) => Some(data),
+                        Err(error) => {
+                            warning.get_or_insert_with(|| error.to_string());
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let info = library.storage_info().map_err(|error| error.to_string())?;
+                Ok(Box::new(Refresh {
+                    info,
+                    cinema,
+                    warning,
+                }))
+            },
+            |result| Message::Storage(Action::Loaded(result)),
+        )
+    }
+
+    pub(super) fn dismiss_storage(&mut self) -> Task<Message> {
+        if self.nav.saving {
+            return Task::none();
+        }
+        if self.storage.confirmation.is_some() {
+            return self.update_storage(Action::Cancel);
+        }
+        self.nav.dialog = None;
+        if std::mem::take(&mut self.storage.reload_previews) {
+            self.load_covers()
+        } else {
+            Task::none()
+        }
+    }
+
+    pub(super) fn storage_focus_targets(&self) -> Vec<Focus> {
+        if self.storage.confirmation.is_some() {
+            return vec![
+                Focus::StorageControl(Control::Cancel),
+                Focus::StorageControl(Control::Confirm),
+            ];
+        }
+        let mut targets = vec![Focus::Close];
+        if let Some(info) = &self.storage.info {
+            targets.push(Focus::StorageControl(Control::Optimize));
+            if info.preview_bytes > 0 {
+                targets.push(Focus::StorageControl(Control::ClearPreviews));
+            }
+            if !info.archives.is_empty() {
+                targets.push(Focus::StorageControl(Control::ClearAll));
+            }
+            for archive in &info.archives {
+                if archive.available && !archive.zip {
+                    targets.push(Focus::StorageControl(Control::Zip(archive.id)));
+                }
+                targets.push(Focus::StorageControl(Control::Delete(archive.id)));
+            }
+        }
+        targets
+    }
+
+    pub(super) fn storage_dialog(&self) -> Element<'_, Message> {
+        let control = |label, target, primary| {
+            self.action(
+                label,
+                Focus::StorageControl(target),
+                Message::Storage(target.action()),
+                primary,
+            )
+        };
+        let muted = tokens::muted(self.light_theme);
+        let bold = iced::Font {
+            weight: iced::font::Weight::Bold,
+            ..crate::ui::fonts::FAMILY
+        };
+        if let Some(action) = self.storage.confirmation {
+            let (title, summary, confirm) = match action {
+                Control::Optimize => (
+                    "Оптимизировать библиотеку?",
+                    "Превью будут пересозданы. PNG-вложения заметок сжимаются с сохранением пикселей и метаданных. Старые обложки Кинотеки могут быть заменены компактными копиями для просмотра.",
+                    "Оптимизировать",
+                ),
+                Control::Delete(_) => (
+                    "Удалить архив?",
+                    "Восстановить библиотеку из этого архива больше не получится.",
+                    "Удалить",
+                ),
+                Control::ClearAll => (
+                    "Удалить все архивы?",
+                    "Архивы отката будут удалены безвозвратно. Рабочая библиотека сохранится.",
+                    "Удалить все",
+                ),
+                _ => unreachable!(),
+            };
+            let panel = container(
+                column![
+                    text(title).size(22),
+                    text(summary).size(14).color(muted),
+                    row![
+                        iced::widget::Space::new().width(Fill),
+                        control("Отмена", Control::Cancel, false),
+                        control(confirm, Control::Confirm, true),
+                    ]
+                    .spacing(8),
+                ]
+                .spacing(18),
+            )
+            .padding(22)
+            .width((self.size.width - 48.).clamp(240., 458.))
+            .style(storage_panel);
+            return self.backdrop_with(panel.into(), Message::Dismiss);
+        }
+
+        let mut body = column![
+            row![
+                text("Хранилище").font(bold).size(20).width(Fill),
+                self.action("Закрыть", Focus::Close, Message::Dismiss, false),
+            ]
+            .align_y(iced::Alignment::Center),
+        ]
+        .spacing(14);
+        if self.nav.saving {
+            let status = match self.storage.running {
+                Some(Control::Optimize) => {
+                    "Сжимаем вложения и обложки. Это может занять несколько минут."
+                }
+                Some(Control::Zip(_)) => "Создаём и проверяем ZIP-архив…",
+                _ => "Подождите…",
+            };
+            body = body.push(text(status).size(13).color(muted));
+        }
+        if let Some(warning) = &self.storage.warning {
+            body = body.push(text(warning).size(13));
+        }
+
+        if let Some(info) = &self.storage.info {
+            let working = row![
+                column![
+                    text("Рабочая библиотека").size(14),
+                    text(format!("Кинотека · {}", size_text(info.cinema_bytes)))
+                        .size(12)
+                        .color(muted),
+                ]
+                .width(Fill)
+                .spacing(2),
+                text(size_text(info.library_bytes)).size(14),
+                control("Оптимизировать", Control::Optimize, false),
+            ]
+            .spacing(12)
+            .align_y(iced::Alignment::Center);
+            let mut previews = row![
+                column![
+                    text("Превью").size(14),
+                    text("Восстанавливаются из оригиналов")
+                        .size(12)
+                        .color(muted),
+                ]
+                .width(Fill)
+                .spacing(2),
+                text(size_text(info.preview_bytes)).size(14),
+            ]
+            .spacing(12)
+            .align_y(iced::Alignment::Center);
+            if info.preview_bytes > 0 {
+                previews = previews.push(control("Очистить превью", Control::ClearPreviews, false));
+            }
+            body = body.push(
+                container(column![
+                    container(working).padding([9, 12]),
+                    iced::widget::rule::horizontal(1),
+                    container(previews).padding([9, 12]),
+                ])
+                .width(Fill)
+                .style(storage_panel),
+            );
+            let archive_bytes = info
+                .archives
+                .iter()
+                .fold(0_u64, |sum, a| sum.saturating_add(a.bytes));
+            let mut header = row![
+                column![
+                    text("Архивы").font(bold).size(16),
+                    text(format!(
+                        "{} · {}",
+                        archive_count(info.archives.len()),
+                        size_text(archive_bytes)
+                    ))
+                    .size(12)
+                    .color(muted),
+                ]
+                .spacing(3)
+                .width(Fill),
+            ]
+            .align_y(iced::Alignment::Center);
+            if !info.archives.is_empty() {
+                header = header.push(control("Очистить все", Control::ClearAll, false));
+            }
+            body = body.push(header);
+            if info.archives.is_empty() {
+                body = body.push(
+                    text("Архивы появятся при обновлении формата библиотеки.")
+                        .size(13)
+                        .color(muted),
+                );
+            }
+            for archive in &info.archives {
+                let details = format!(
+                    "{} · DreamList {} · Формат {}.{}",
+                    archive
+                        .created_at
+                        .with_timezone(&chrono::Local)
+                        .format("%d.%m.%Y, %H:%M"),
+                    archive.created_with,
+                    archive.format.layout,
+                    archive.format.cinema,
+                );
+                let mut item = row![
+                    container(Icon::Archive.view().width(16).height(16))
+                        .center(34)
+                        .style(|theme| {
+                            let mut style = tokens::chip_surface(theme);
+                            style.border.radius = 8.into();
+                            style
+                        }),
+                    column![
+                        text(format!(
+                            "DreamList-{}{}",
+                            archive
+                                .created_at
+                                .with_timezone(&chrono::Local)
+                                .format("%Y-%m-%d-%H%M"),
+                            if archive.zip { ".zip" } else { "" }
+                        ))
+                        .font(bold)
+                        .size(14),
+                        text(details).size(11).color(muted),
+                    ]
+                    .spacing(4)
+                    .width(Fill),
+                    text(if archive.available {
+                        size_text(archive.bytes)
+                    } else {
+                        "Файл недоступен".into()
+                    })
+                    .font(bold)
+                    .size(14),
+                ]
+                .spacing(10)
+                .align_y(iced::Alignment::Center);
+                if archive.available && !archive.zip {
+                    item = item.push(control("Сжать в ZIP", Control::Zip(archive.id), false));
+                }
+                item = item.push(control("Удалить архив", Control::Delete(archive.id), false));
+                body = body.push(
+                    container(item)
+                        .padding([12, 12])
+                        .width(Fill)
+                        .style(storage_panel),
+                );
+            }
+        }
+
+        let panel = container(
+            scrollable(container(body).padding(iced::Padding {
+                right: 9.,
+                ..iced::Padding::ZERO
+            }))
+            .height(iced::Length::Shrink),
+        )
+        .width((self.size.width - 48.).clamp(270., 670.))
+        .max_height(self.size.height - 48.)
+        .padding(20)
+        .style(storage_panel);
+        self.backdrop_with(panel.into(), Message::Dismiss)
+    }
+}
+
+fn storage_panel(theme: &iced::Theme) -> container::Style {
+    let mut style = tokens::panel(theme);
+    if theme.palette().background.r < 0.5 {
+        style.background = Some(iced::Color::from_rgb8(16, 16, 18).into());
+        style.border.color = iced::Color::from_rgb8(43, 43, 49);
+    }
+    style
+}
+
+fn size_text(bytes: u64) -> String {
+    if bytes < 1_000 {
+        format!("{bytes} Б")
+    } else {
+        let (divisor, unit) = if bytes >= 1_000_000_000 {
+            (1_000_000_000., "ГБ")
+        } else if bytes >= 1_000_000 {
+            (1_000_000., "МБ")
+        } else {
+            (1_000., "КБ")
+        };
+        format!("{:.1} {unit}", bytes as f64 / divisor).replace('.', ",")
+    }
+}
+
+fn archive_count(count: usize) -> String {
+    let noun = match (count % 10, count % 100) {
+        (_, 11..=14) => "архивов",
+        (1, _) => "архив",
+        (2..=4, _) => "архива",
+        _ => "архивов",
+    };
+    format!("{count} {noun}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "uses a disposable copy of a local library for measurements and screenshots"]
+    fn render_and_measure_storage() {
+        let Some(path) = std::env::var_os("DREAMLIST_STORAGE_COPY").map(std::path::PathBuf::from)
+        else {
+            return;
+        };
+        let settings = tempfile::tempdir().unwrap();
+        let LibraryOpen::Ready(session) =
+            Session::open_with_consent(settings.path(), &path, false, false, None).unwrap()
+        else {
+            panic!("storage fixture must be opened normally");
+        };
+        let before = session.library.lock().unwrap().storage_info().unwrap();
+        let mut shell = Shell::with_demo(false);
+        shell.size = Size::new(1100., 800.);
+        shell.nav.overlay = Some(Overlay::Settings);
+        shell.loader.state = LoadState::Ready(*session);
+        super::super::visual_tests::render(&shell, "storage-native-settings");
+        shell.nav.dialog = Some(Dialog::Storage);
+        shell.storage.info = Some(before.clone());
+        super::super::visual_tests::render(&shell, "storage-native-before");
+
+        if std::env::var_os("DREAMLIST_STORAGE_SCREENSHOT_ONLY").is_some() {
+            shell.storage.confirmation = Some(Control::ClearAll);
+            super::super::visual_tests::render(&shell, "storage-native-confirm");
+            return;
+        }
+        let LoadState::Ready(session) = &shell.loader.state else {
+            unreachable!()
+        };
+        let library = session.library.lock().unwrap();
+        for archive in &before.archives {
+            if !archive.zip {
+                library.compress_library_archive(archive.id).unwrap();
+            }
+        }
+        library.optimize_media_storage().unwrap();
+        let cleared = library.storage_info().unwrap();
+        let manifests: Vec<_> = library
+            .indexed_card_ids()
+            .unwrap()
+            .into_iter()
+            .map(|id| library.read_card(id).unwrap().card().manifest.clone())
+            .collect();
+        drop(library);
+        for manifest in manifests {
+            for item in &manifest.media {
+                assert!(
+                    super::super::super::media_state::stored_poster(
+                        &session.path,
+                        &session.library,
+                        manifest.id,
+                        item
+                    )
+                    .is_some()
+                );
+            }
+        }
+        let after = session.library.lock().unwrap().storage_info().unwrap();
+        assert!(after.library_bytes < before.library_bytes);
+        assert!(after.preview_bytes > 0 && after.preview_bytes < before.preview_bytes);
+        println!("before {before:?}\ncleared {cleared:?}\nwith all previews {after:?}");
+        shell.storage.info = Some(after);
+        super::super::visual_tests::render(&shell, "storage-native-after");
+        shell.storage.confirmation = Some(Control::ClearAll);
+        super::super::visual_tests::render(&shell, "storage-native-confirm");
+    }
+}
