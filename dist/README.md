@@ -1,0 +1,134 @@
+# Ручная сборка установщика DreamList для macOS
+
+Шаги повторяют релизный скрипт. Для автоматической сборки из корня проекта выполните `sh scripts/release-macos.sh`.
+
+## 1. Подготовьте окружение
+
+На Mac с Apple silicon понадобятся инструменты командной строки Xcode, Rust через rustup и Python 3. Если инструменты Xcode ещё не установлены, запустите `xcode-select --install`. Версию Rust закрепляет `rust-toolchain.toml`. Откройте Terminal, перейдите в корень проекта и запустите `sh`. Выполняйте блоки по порядку в этой же оболочке, чтобы сохранить переменные между шагами.
+
+```sh
+set -eu
+test "$(uname -s)" = Darwin
+test "$(uname -m)" = arm64
+xcode-select -p
+rustc --version
+python3 --version
+rustup target add aarch64-apple-darwin
+```
+
+## 2. Проверьте версию и соберите бинарник
+
+Для нового номера выпуска обновите версию пакета `dreamlist` в `Cargo.toml` и соответствующую запись в `Cargo.lock`. Команды ниже берут номер из Cargo. Минимальная версия системы для сборки — macOS 14.
+
+```sh
+app_id=local.dreamlist
+minimum_macos=14.0
+target=aarch64-apple-darwin
+version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c '
+import json, sys
+packages = json.load(sys.stdin)["packages"]
+print(next(package["version"] for package in packages if package["name"] == "dreamlist"))
+')
+
+MACOSX_DEPLOYMENT_TARGET="$minimum_macos" cargo build --locked --release \
+    --target "$target" --target-dir target --bin dreamlist
+printf "Версия DreamList %s\n" "$version"
+```
+
+## 3. Подготовьте DreamList.app
+
+Создайте временную папку под `dist`. Оболочка удалит её при выходе.
+
+```sh
+output="$(pwd)/dist"
+mkdir -p "$output"
+work=$(mktemp -d "$output/.dreamlist.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+
+payload="$work/payload"
+app="$payload/DreamList.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+install -m 755 "target/$target/release/dreamlist" "$app/Contents/MacOS/dreamlist"
+install -m 644 assets/fonts/OFL.txt "$app/Contents/Resources/NotoSans-OFL.txt"
+```
+
+## 4. Соберите иконку
+
+Создайте набор размеров для обычных экранов и Retina, затем соберите `DreamList.icns`.
+
+```sh
+icon_source=assets/icons/open-book.png
+iconset="$work/DreamList.iconset"
+mkdir -p "$iconset"
+for size in 16 32 128 256 512; do
+    doubled=$((size * 2))
+    stem="icon_${size}x${size}"
+    sips -z "$size" "$size" "$icon_source" --out "$iconset/$stem.png" >/dev/null
+    sips -z "$doubled" "$doubled" "$icon_source" --out "$iconset/$stem@2x.png" >/dev/null
+done
+iconutil --convert icns --output "$app/Contents/Resources/DreamList.icns" "$iconset"
+```
+
+## 5. Запишите метаданные приложения
+
+Первый plist задаёт идентификатор, версию и точку входа. Второй описывает обновление `DreamList.app` в `/Applications`.
+
+```sh
+python3 - "$app" "$work/components.plist" "$app_id" "$version" "$minimum_macos" <<'PY'
+import pathlib
+import plistlib
+import sys
+
+app, components, identifier, version, minimum_macos = sys.argv[1:]
+with pathlib.Path(app, "Contents", "Info.plist").open("wb") as info:
+    plistlib.dump({
+        "CFBundleIdentifier": identifier,
+        "CFBundleName": "DreamList",
+        "CFBundleDisplayName": "DreamList",
+        "CFBundleExecutable": "dreamlist",
+        "CFBundleIconFile": "DreamList.icns",
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": version,
+        "CFBundleVersion": version,
+        "LSMinimumSystemVersion": minimum_macos,
+        "LSArchitecturePriority": ["arm64"],
+        "NSHighResolutionCapable": True,
+    }, info)
+with pathlib.Path(components).open("wb") as info:
+    plistlib.dump([{
+        "RootRelativeBundlePath": "DreamList.app",
+        "BundleIsRelocatable": False,
+        "BundleIsVersionChecked": False,
+        "BundleHasStrictIdentifier": True,
+        "BundleOverwriteAction": "upgrade",
+    }], info)
+PY
+```
+
+## 6. Подпишите приложение и соберите PKG
+
+Команды используют локальную подпись приложения. Проверка подписи и списка файлов выполняется до переноса установщика в `dist`.
+
+```sh
+codesign --force --sign - "$app"
+codesign --verify --strict "$app"
+
+package="DreamList-$version-macos-arm64.pkg"
+pkgbuild --root "$payload" --component-plist "$work/components.plist" \
+    --identifier "$app_id" --version "$version" --install-location /Applications \
+    "$work/$package"
+pkgutil --payload-files "$work/$package"
+mv -f "$work/$package" "$output/$package"
+echo "$output/$package"
+```
+
+## 7. Проверьте результат
+
+Путь к готовому установщику выведен на предыдущем шаге. Проверьте состав пакета и запишите SHA-256, если передаёте файл отдельно. После проверки выполните `exit`.
+
+```sh
+pkgutil --payload-files "$output/$package"
+shasum -a 256 "$output/$package"
+exit
+```
