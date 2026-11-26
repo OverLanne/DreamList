@@ -2253,26 +2253,12 @@ impl Shell {
 
     pub(super) fn cinema_summary(&self) -> Element<'_, Message> {
         let c = &self.cinema;
-        let mut stats = row![
-            text("Кинотека").size(20),
-            text(format!("{} тайтлов", c.data.active_titles().count())).size(14)
-        ]
-        .spacing(12)
-        .align_y(iced::Alignment::Center);
-        for i in [1, 0, 2] {
-            let count = c.data.active_titles().filter(|t| t.status == i).count();
-            stats = stats.push(
-                text(format!("{} · {count}", STATUSES[i]))
-                    .size(13)
-                    .color(tokens::muted(self.light_theme)),
-            );
-        }
-        let mut summary = column![stats].spacing(12);
+        let mut summary = column![text("Кинотека").size(20)].spacing(10);
         let mut suggestions = row![].spacing(tokens::GAP);
         let mut has_suggestions = false;
         for (status, label, seed) in [
-            (1, "Досмотреть", c.suggestion_seed),
             (0, "Начать просмотр", c.suggestion_seed.rotate_left(64)),
+            (1, "Досмотреть", c.suggestion_seed),
         ] {
             let titles: Vec<_> = c
                 .data
@@ -2285,7 +2271,14 @@ impl Shell {
             let title = titles[(seed % titles.len() as u128) as usize];
             let details = column![
                 text(label).size(13).color(tokens::accent(self.light_theme)),
-                text(&title.name).size(20),
+                container(
+                    text(&title.name)
+                        .size(17)
+                        .wrapping(iced::widget::text::Wrapping::None)
+                )
+                .width(Fill)
+                .height(23)
+                .clip(true),
                 text(if status == 1 {
                     progress(title)
                 } else {
@@ -2293,15 +2286,15 @@ impl Shell {
                 })
                 .size(13),
             ]
-            .spacing(7)
+            .spacing(4)
             .width(Fill);
             suggestions = suggestions.push(
                 button(
-                    row![details, self.poster(title, 60., 90., tokens::RADIUS)]
+                    row![details, self.poster(title, 43., 64., tokens::RADIUS)]
                         .spacing(12)
                         .align_y(iced::Alignment::Center),
                 )
-                .padding(16)
+                .padding(8)
                 .width(Fill)
                 .style(tokens::note_card)
                 .on_press(msg(Action::Open(title.id))),
@@ -2311,8 +2304,34 @@ impl Shell {
         if has_suggestions {
             summary = summary.push(suggestions);
         }
+        let mut counts = [0; 3];
+        let mut total = 0;
+        for title in c.data.active_titles() {
+            total += 1;
+            if let Some(count) = counts.get_mut(title.status) {
+                *count += 1;
+            }
+        }
+        let mut stats = row![].spacing(tokens::GAP);
+        for (label, count) in [
+            ("Всего", total),
+            (STATUSES[1], counts[1]),
+            (STATUSES[0], counts[0]),
+            (STATUSES[2], counts[2]),
+        ] {
+            stats = stats.push(
+                row![
+                    text(label).size(13).color(tokens::muted(self.light_theme)),
+                    Space::new().width(Fill),
+                    text(count.to_string()).size(17),
+                ]
+                .align_y(iced::Alignment::Center)
+                .width(Fill),
+            );
+        }
+        let summary = summary.push(iced::widget::rule::horizontal(1)).push(stats);
         container(summary)
-            .padding(20)
+            .padding(12)
             .width(Fill)
             .style(tokens::panel)
             .into()
@@ -4085,9 +4104,46 @@ mod tests {
         let session =
             super::super::super::session::Session::connect(settings.path(), root, false, true)
                 .unwrap();
+        let session = if std::env::var_os("DREAMLIST_HOME_SCREENSHOT").is_some() {
+            Session::finish_scan(session).unwrap()
+        } else {
+            session
+        };
         let mut shell = Shell::with_demo(false);
         let _ = shell.update(Message::Connected(Ok(session)));
         shell.size = Size::new(1280., 880.);
+        if std::env::var_os("DREAMLIST_HOME_SCREENSHOT").is_some() {
+            shell.nav.page = Page::Home;
+            let card = shell
+                .cards
+                .iter()
+                .filter(|card| card.manifest.title.is_some() && !card.manifest.media.is_empty())
+                .max_by_key(|card| card.description.plain_preview(160).len())
+                .unwrap();
+            let id = card.manifest.id;
+            let item = card
+                .manifest
+                .media
+                .iter()
+                .find(|item| Some(item.id) == card.manifest.cover)
+                .unwrap_or(&card.manifest.media[0]);
+            let LoadState::Ready(session) = &shell.loader.state else {
+                unreachable!()
+            };
+            let cover = super::super::super::media_state::stored_poster(
+                &session.path,
+                &session.library,
+                id,
+                item,
+            )
+            .unwrap();
+            shell.covers.insert(id, cover);
+            shell.featured = Some(id);
+            render(&shell, "home-library-layout");
+            shell.size = Size::new(900., 640.);
+            render(&shell, "home-library-layout");
+            return;
+        }
         shell.nav.page = Page::Cinema;
         if shell.cinema.data.needs_link_upgrade() {
             render(&shell, "cinema-chronology-migration");

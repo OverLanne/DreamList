@@ -5898,25 +5898,48 @@ impl Shell {
                     .format("%d.%m.%Y");
                 let mut content = row![
                     column![
-                        text(format!("{date}"))
-                            .size(26)
-                            .color(tokens::accent(self.light_theme)),
-                        text(card.manifest.title.as_deref().unwrap_or("")).size(20),
-                        text(card.description.plain_preview(180)).size(14),
+                        row![
+                            text(format!("{date}"))
+                                .size(19)
+                                .color(tokens::accent(self.light_theme)),
+                            container(
+                                text(card.manifest.title.as_deref().unwrap_or(""))
+                                    .size(18)
+                                    .wrapping(iced::widget::text::Wrapping::None)
+                            )
+                            .width(Fill)
+                            .height(23)
+                            .clip(true)
+                        ]
+                        .spacing(16)
+                        .align_y(iced::Alignment::Center),
+                        container(
+                            text(
+                                card.description
+                                    .plain_preview(160)
+                                    .split_whitespace()
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            )
+                            .size(14)
+                        )
+                        .width(Fill)
+                        .height(36)
+                        .clip(true),
                     ]
                     .spacing(8)
                     .width(Fill)
                 ]
                 .spacing(18)
+                .height(72)
                 .align_y(iced::Alignment::Center);
                 if let Some(cover) = self.covers.get(&id) {
-                    content = content.push(
-                        iced::widget::image(cover.clone())
-                            .width(120)
-                            .height(94)
-                            .border_radius(tokens::RADIUS)
-                            .content_fit(iced::ContentFit::Cover),
-                    );
+                    content = content.push(crate::ui::poster::Poster {
+                        handle: cover.clone(),
+                        size: Size::new(120., 72.),
+                        fit: iced::ContentFit::Cover,
+                        radius: tokens::RADIUS,
+                    });
                 }
                 let message = Message::Navigate(Intent::Open(Overlay::Card(id)));
                 self.accessible_control(
@@ -5926,7 +5949,7 @@ impl Shell {
                     message.clone(),
                     button(content)
                         .width(Fill)
-                        .padding(16)
+                        .padding(8)
                         .on_press(message)
                         .style(move |theme, status| {
                             tokens::control(
@@ -5946,8 +5969,8 @@ impl Shell {
             .size(14)
             .into(),
         };
-        container(column![text("Подборка").size(19), body].spacing(12))
-            .padding(20)
+        container(column![text("Подборка").size(19), body].spacing(6))
+            .padding(12)
             .width(Fill)
             .style(tokens::panel)
             .into()
@@ -6130,7 +6153,9 @@ impl Shell {
                     false,
                 ));
             }
-            let mut content = column![controls].spacing(tokens::SECTION_GAP);
+            let home = self.nav.page == Page::Home;
+            let mut content =
+                column![controls].spacing(if home { 10. } else { tokens::SECTION_GAP });
             if self.demo {
                 content = content.push(
                     text("Демонстрационная библиотека · изменения не записываются на диск")
@@ -6201,7 +6226,10 @@ impl Shell {
                         .style(tokens::panel),
                     );
                 }
-                content = content.push(summary).push(self.featured_content());
+                content = content
+                    .push(summary)
+                    .push(iced::widget::Space::new().height(tokens::SECTION_GAP - 20.))
+                    .push(self.featured_content());
             }
             let cards = if self.nav.page == Page::List {
                 self.visible_cards()
@@ -6212,8 +6240,9 @@ impl Shell {
                 content = content.push(self.catalog_controls(cards.len()));
             }
             if let LoadState::Ready(session) = &self.loader.state {
+                let mut notices = column![];
                 if session.partial {
-                    content = content.push(
+                    notices = notices.push(
                         text(format!(
                             "Частичная выдача · загружено {} из {} записей индекса · {}",
                             self.cards.len(),
@@ -6228,7 +6257,7 @@ impl Shell {
                         .color(tokens::muted(self.light_theme)),
                     );
                     if !self.catalog_scan_error.is_empty() {
-                        content = content.push(
+                        notices = notices.push(
                             text(&self.catalog_scan_error)
                                 .size(13)
                                 .color(tokens::muted(self.light_theme)),
@@ -6236,10 +6265,21 @@ impl Shell {
                     }
                 }
                 for diagnostic in &session.diagnostics {
-                    content = content.push(text(diagnostic).color(tokens::muted(self.light_theme)));
+                    notices = notices.push(text(diagnostic).color(tokens::muted(self.light_theme)));
+                }
+                if home {
+                    if session.partial || !session.diagnostics.is_empty() {
+                        content = content.push(container(notices).max_height(36).clip(true));
+                    }
+                } else {
+                    content = content.push(notices);
                 }
             }
-            if cards.is_empty() && (self.nav.page == Page::List || self.cards.is_empty()) {
+            if cards.is_empty()
+                && (!home
+                    || (self.cards.is_empty()
+                        && !matches!(self.loader.state, LoadState::Ready(_) | LoadState::Loading)))
+            {
                 let (heading, detail) = match &self.loader.state {
                     LoadState::Loading if !self.demo => {
                         ("Загрузка библиотеки…", "Проверяем файлы и индекс")
@@ -6266,7 +6306,7 @@ impl Shell {
                         .spacing(12),
                     )
                     .width(Fill)
-                    .padding(32)
+                    .padding(if home { 12 } else { 32 })
                     .style(tokens::panel),
                 );
             } else if self.nav.page == Page::List {
@@ -6342,17 +6382,27 @@ impl Shell {
                 content = content.push(container(grid).id("catalog-grid"));
             }
             if self.nav.page == Page::Home {
-                content = content.push(self.cinema_summary());
+                content = content
+                    .push(iced::widget::Space::new().height(tokens::SECTION_GAP - 20.))
+                    .push(self.cinema_summary());
             }
-            scrollable(container(content).padding(padding).width(Fill))
-                .id(if self.nav.page == Page::List {
-                    "list"
-                } else {
-                    "home"
-                })
-                .on_scroll(|v| Message::Scroll(v.absolute_offset().y))
-                .height(Fill)
-                .into()
+            if home {
+                container(content)
+                    .padding([12., padding])
+                    .width(Fill)
+                    .height(Fill)
+                    .into()
+            } else {
+                scrollable(container(content).padding(padding).width(Fill))
+                    .id(if self.nav.page == Page::List {
+                        "list"
+                    } else {
+                        "home"
+                    })
+                    .on_scroll(|v| Message::Scroll(v.absolute_offset().y))
+                    .height(Fill)
+                    .into()
+            }
         };
         let body = if letters.is_empty() {
             body
