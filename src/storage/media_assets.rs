@@ -174,14 +174,63 @@ pub(crate) fn cache_poster(
     result
 }
 
+// Bump the filename when the optimization policy changes.
+const OPTIMIZATION_CACHE: &str = ".dreamlist/media-optimization-v1.json";
+
+#[derive(Default)]
+pub(super) struct OptimizationCache {
+    hashes: std::collections::BTreeMap<String, String>,
+    changed: bool,
+}
+
+impl OptimizationCache {
+    fn load(root: &Path) -> Result<Self> {
+        let path = physical_path(root, OPTIMIZATION_CACHE)?;
+        let hashes = match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Self {
+            hashes,
+            changed: false,
+        })
+    }
+
+    pub(super) fn checked(&self, path: &str, hash: &str) -> bool {
+        self.hashes.get(path).is_some_and(|value| value == hash)
+    }
+
+    pub(super) fn record(&mut self, path: &str, hash: String) {
+        self.hashes.insert(path.to_owned(), hash);
+        self.changed = true;
+    }
+
+    fn save(&self, root: &Path) -> Result<()> {
+        if self.changed {
+            super::transaction::commit(
+                root,
+                vec![super::transaction::WriteFile {
+                    path: OPTIMIZATION_CACHE.into(),
+                    bytes: serde_json::to_vec(&self.hashes)?,
+                }],
+                |_| {},
+            )?;
+        }
+        Ok(())
+    }
+}
+
 impl super::library::Library {
     pub fn optimize_media_storage(&self) -> Result<()> {
         self.prepare_archive_management()?;
         self.ensure_readable()?;
+        let mut cache = OptimizationCache::load(self.root())?;
         let results = [
             self.remove_previews(|path| path.extension().is_some_and(|ext| ext == "png")),
-            super::png_compaction::run(self.root()),
-            self.compact_cinema_covers(),
+            super::png_compaction::run(self.root(), &mut cache),
+            self.compact_cinema_covers_with_cache(&mut cache),
+            cache.save(self.root()),
         ];
         let warnings = results
             .into_iter()
@@ -196,6 +245,12 @@ impl super::library::Library {
 
     /// Replace an oversized title cover only after the smaller asset is committed.
     pub fn compact_cinema_covers(&self) -> Result<()> {
+        let mut cache = OptimizationCache::load(self.root())?;
+        self.compact_cinema_covers_with_cache(&mut cache)?;
+        cache.save(self.root())
+    }
+
+    fn compact_cinema_covers_with_cache(&self, cache: &mut OptimizationCache) -> Result<()> {
         use super::transaction::{self, hash_file};
         let mut current = self.cinema()?;
         if current.needs_link_upgrade() {
@@ -233,8 +288,16 @@ impl super::library::Library {
                 {
                     return Err("Обложка изменена извне.".into());
                 }
+                let key = path.strip_prefix(self.root())?.to_string_lossy();
+                if cache.checked(&key, &hash) {
+                    return Ok(());
+                }
                 let bytes = compact_cover(&path)?;
-                if bytes.len() as u64 >= fs::metadata(&path)?.len() || hash_file(&path)? != hash {
+                if hash_file(&path)? != hash {
+                    return Err("Обложка изменилась во время оптимизации.".into());
+                }
+                if bytes.len() as u64 >= fs::metadata(&path)?.len() {
+                    cache.record(&key, hash);
                     return Ok(());
                 }
                 let is_legacy = title.cover_digest.is_none();
@@ -265,6 +328,20 @@ impl super::library::Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optimization_cache_matches_only_the_checked_file_contents() {
+        let root = tempfile::tempdir().unwrap();
+        let library = super::super::library::Library::create_for_ui(root.path()).unwrap();
+        let mut cache = OptimizationCache::load(library.root()).unwrap();
+        assert!(!cache.checked("cover.png", "first"));
+        cache.record("cover.png", "first".into());
+        cache.save(library.root()).unwrap();
+        let reopened = OptimizationCache::load(library.root()).unwrap();
+        assert!(reopened.checked("cover.png", "first"));
+        assert!(!reopened.checked("cover.png", "second"));
+        assert!(!reopened.checked("other.png", "first"));
+    }
 
     #[test]
     fn imported_cover_from_a_forty_megabyte_png_is_bounded() {

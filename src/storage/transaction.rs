@@ -237,6 +237,7 @@ fn validate_destination(path: &str) -> Result<()> {
         ".dreamlist/titles-catalog-v1.json",
         ".dreamlist/compatibility.json",
         ".dreamlist/title-move.json",
+        ".dreamlist/media-optimization-v1.json",
         ".dreamlist/layout-migration.json",
         ".dreamlist/layout-v2",
         ".dreamlist/move.json",

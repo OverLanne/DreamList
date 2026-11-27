@@ -460,6 +460,29 @@ fn title_trash_round_trip_preserves_cover_and_season_order() {
             .join(format!("titles/{}/{}", b.id, file))
             .is_file()
     );
+    assert!(lib.purge_cinema_title(b.id).is_err());
+    let mut next = restored.clone();
+    next.catalog.trash.push(b.id);
+    lib.save_cinema(&restored, next, None).unwrap();
+    let purged = lib.purge_cinema_title(b.id).unwrap();
+    assert!(!purged.titles.contains_key(&b.id));
+    assert_eq!(purged.visible_parts(a.id), [a.id]);
+    assert!(
+        !root
+            .path()
+            .join(format!(".dreamlist/trash/titles/{}", b.id))
+            .exists()
+    );
+    drop(lib);
+    assert_eq!(
+        Library::open_for_ui(root.path())
+            .unwrap()
+            .cinema()
+            .unwrap()
+            .catalog
+            .ids,
+        [a.id]
+    );
 }
 
 #[test]

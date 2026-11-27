@@ -90,7 +90,7 @@ impl Shell {
                     }
                     Control::Delete(id) if info.archives.iter().any(|a| a.id == id) => {}
                     Control::ClearAll if !info.archives.is_empty() => {}
-                    Control::Optimize => {}
+                    Control::Optimize if !self.startup_optimization_running() => {}
                     _ => return Task::none(),
                 }
                 self.storage.confirmation = Some(control);
@@ -255,23 +255,45 @@ impl Shell {
                 ),
                 _ => unreachable!(),
             };
-            let panel = container(
-                column![
-                    text(title).size(22),
-                    text(summary).size(14).color(muted),
-                    row![
-                        iced::widget::Space::new().width(Fill),
-                        control("Отмена", Control::Cancel, false),
-                        control(confirm, Control::Confirm, true),
-                    ]
-                    .spacing(8),
-                ]
-                .spacing(18),
-            )
-            .padding(22)
-            .width((self.size.width - 48.).clamp(240., 458.))
-            .style(storage_panel);
-            return self.backdrop_with(panel.into(), Message::Dismiss);
+            let destructive = self.storage.confirming_deletion();
+            let tone = if destructive {
+                Tone::Danger
+            } else {
+                Tone::Primary
+            };
+            let info = if destructive {
+                self.confirm_warning(summary, tone)
+            } else {
+                self.confirm_detail(summary)
+            };
+            let body = column![
+                self.confirm_heading(
+                    if destructive {
+                        Icon::Discard
+                    } else {
+                        Icon::Archive
+                    },
+                    title,
+                    "",
+                    tone
+                ),
+                info
+            ];
+            let actions = row![
+                self.confirm_action(
+                    "Отмена",
+                    Focus::StorageControl(Control::Cancel),
+                    Message::Storage(Action::Cancel),
+                    Tone::Neutral
+                ),
+                self.confirm_action(
+                    confirm,
+                    Focus::StorageControl(Control::Confirm),
+                    Message::Storage(Action::Confirm),
+                    tone
+                ),
+            ];
+            return self.backdrop_with(self.confirm_panel(body, actions, 448.), Message::Dismiss);
         }
 
         let mut body = column![

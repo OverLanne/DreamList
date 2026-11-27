@@ -1,5 +1,7 @@
 //! Two-page shell. --demo exercises navigation without touching a user library.
 pub mod cinema;
+mod confirm;
+use confirm::{Tone, UpgradeChoice};
 pub mod storage_manager;
 use super::card_session::{CardSession, SaveNotice};
 use super::navigation::{Dialog, Effect, Intent, LeaveChoice, Navigation, Overlay, Page};
@@ -133,6 +135,8 @@ enum Focus {
     StorageOpen,
     StorageControl(storage_manager::Control),
     CinemaRestore(uuid::Uuid),
+    CinemaPurge(uuid::Uuid),
+    UpgradeOption(UpgradeChoice),
     DeleteCard,
     TrashRequest(CardId, TrashAction),
     TrashConfirm,
@@ -206,6 +210,15 @@ enum Focus {
 pub enum Message {
     Cinema(cinema::Action),
     Storage(storage_manager::Action),
+    SelectUpgrade(UpgradeChoice),
+    ContinueUpgrade,
+    CinemaPurgeRequest(uuid::Uuid),
+    CinemaPurgeCancel,
+    CinemaPurgeConfirm,
+    StartupOptimized(
+        std::path::PathBuf,
+        Result<(Box<crate::storage::cinema::Cinema>, Option<String>), String>,
+    ),
     AxRefresh,
     AxLayout(Vec<crate::platform::accessible::Node>),
     AxPress(String),
@@ -380,6 +393,8 @@ pub struct Shell {
     catalog_deferred_collection: Option<bool>,
     settings_notice: Option<(String, Instant)>,
     activity_notice: Option<(String, bool, Instant)>,
+    startup_optimization: Option<(std::path::PathBuf, bool)>,
+    background_notice: Option<(String, Instant)>,
     trash_all: bool,
     storage: storage_manager::State,
     trash_dates: HashMap<CardId, chrono::DateTime<chrono::Utc>>,
@@ -469,6 +484,8 @@ pub struct Shell {
     link_search: String,
     trash: Vec<SavedCard>,
     trash_confirm: Option<(CardId, TrashAction)>,
+    cinema_purge: Option<uuid::Uuid>,
+    upgrade_choice: UpgradeChoice,
     trash_error: String,
     catalog_tags: bool,
     catalog_cinema: bool,
@@ -574,6 +591,8 @@ impl Shell {
             catalog_deferred_collection: None,
             settings_notice: None,
             activity_notice: None,
+            startup_optimization: None,
+            background_notice: None,
             trash_all: false,
             storage: storage_manager::State::default(),
             trash_dates: HashMap::new(),
@@ -636,6 +655,8 @@ impl Shell {
             link_search: String::new(),
             trash: vec![],
             trash_confirm: None,
+            cinema_purge: None,
+            upgrade_choice: UpgradeChoice::default(),
             trash_error: String::new(),
             catalog_tags: true,
             catalog_cinema: false,
@@ -747,6 +768,7 @@ impl Shell {
             || self.note_notice.is_some()
             || self.settings_notice.is_some()
             || self.activity_notice.is_some()
+            || self.background_notice.is_some()
             || self.catalog_deadline.is_some()
             || self.search_deadline.is_some()
             || self.drop_deadline.is_some()
@@ -816,8 +838,13 @@ impl Shell {
         if self.compatibility_restore.is_some() && self.nav.dialog.is_none() {
             return vec![Focus::ConfirmSave, Focus::OpenLibrary, Focus::Cancel];
         }
-        if self.migration.is_some() && self.nav.dialog.is_none() {
-            return vec![Focus::ConfirmSave, Focus::CreateLibrary, Focus::OpenLibrary];
+        if (self.migration.is_some() && self.nav.dialog.is_none()) || self.cinema_upgrade_prompt() {
+            let mut targets = UpgradeChoice::ALL.map(Focus::UpgradeOption).to_vec();
+            targets.push(Focus::ConfirmSave);
+            if self.migration.is_none() {
+                targets.push(Focus::Cancel);
+            }
+            return targets;
         }
         if self.import_cancel.is_some() {
             return vec![Focus::MediaCancel];
@@ -897,6 +924,9 @@ impl Shell {
             return self.storage_focus_targets();
         }
         if self.nav.dialog == Some(Dialog::Trash) {
+            if self.cinema_purge.is_some() {
+                return vec![Focus::TrashCancel, Focus::TrashConfirm];
+            }
             if self.trash_confirm.is_some() || self.trash_all {
                 return vec![Focus::TrashCancel, Focus::TrashConfirm];
             }
@@ -910,7 +940,10 @@ impl Shell {
                     Focus::TrashRequest(card.manifest.id, TrashAction::Purge),
                 ]);
             }
-            targets.extend(self.cinema_trash().map(|(id, _)| Focus::CinemaRestore(id)));
+            targets.extend(
+                self.cinema_trash()
+                    .flat_map(|(id, _)| [Focus::CinemaRestore(id), Focus::CinemaPurge(id)]),
+            );
             return targets;
         }
         if self.nav.dialog == Some(Dialog::Catalog) {
@@ -1195,9 +1228,19 @@ impl Shell {
             {
                 Message::DismissCompatibility
             }
-            Some(Focus::ConfirmSave) if self.migration.is_some() && self.nav.dialog.is_none() => {
-                Message::ApproveMigration
+            Some(Focus::UpgradeOption(choice)) => Message::SelectUpgrade(choice),
+            Some(Focus::ConfirmSave)
+                if (self.migration.is_some() && self.nav.dialog.is_none())
+                    || self.cinema_upgrade_prompt() =>
+            {
+                Message::ContinueUpgrade
             }
+            Some(Focus::Cancel) if self.cinema_upgrade_prompt() => {
+                Message::Cinema(cinema::Action::ShowLinkUpgrade(false))
+            }
+            Some(Focus::TrashConfirm) if self.cinema_purge.is_some() => Message::CinemaPurgeConfirm,
+            Some(Focus::TrashCancel) if self.cinema_purge.is_some() => Message::CinemaPurgeCancel,
+            Some(Focus::CinemaPurge(id)) => Message::CinemaPurgeRequest(id),
             Some(Focus::Home) => Message::Navigate(Intent::Page(Page::Home)),
             Some(Focus::Cinema) => Message::Navigate(Intent::Page(Page::Cinema)),
             Some(Focus::List) => Message::Navigate(Intent::Page(Page::List)),
@@ -2295,6 +2338,7 @@ impl Shell {
                     Ok((LibraryOpen::Confirm(request), reduce)) => {
                         if self.loader.complete(token, Ok(None)) {
                             self.reduce = reduce;
+                            self.upgrade_choice = UpgradeChoice::default();
                             self.migration = Some(request);
                         }
                         return Task::done(Message::AxRefresh);
@@ -2317,6 +2361,7 @@ impl Shell {
                 match result {
                     Ok(LibraryOpen::Confirm(request)) => {
                         self.compatibility_restore = None;
+                        self.upgrade_choice = UpgradeChoice::default();
                         self.migration = Some(request);
                         return Task::done(Message::AxRefresh);
                     }
@@ -2330,6 +2375,35 @@ impl Shell {
                     }
                     Ok(LibraryOpen::Unconfigured) => return Task::none(),
                     Err(error) => return self.update(Message::Connected(Err(error))),
+                }
+            }
+            Message::SelectUpgrade(choice) => {
+                if !self.nav.saving
+                    && !self.cinema.saving
+                    && ((self.migration.is_some() && self.nav.dialog.is_none())
+                        || self.cinema_upgrade_prompt())
+                {
+                    self.upgrade_choice = choice;
+                    self.focus = Some(Focus::UpgradeOption(choice));
+                }
+            }
+            Message::ContinueUpgrade => {
+                if self.nav.saving || self.cinema.saving {
+                    return Task::none();
+                }
+                if self.migration.is_some() && self.nav.dialog.is_none() {
+                    return self.update(match self.upgrade_choice {
+                        UpgradeChoice::Here => Message::ApproveMigration,
+                        UpgradeChoice::Copy => Message::ChooseLibrary(true),
+                        UpgradeChoice::Other => Message::ChooseLibrary(false),
+                    });
+                }
+                if self.cinema_upgrade_prompt() {
+                    return self.cinema_update(match self.upgrade_choice {
+                        UpgradeChoice::Here => cinema::Action::UpgradeLinks,
+                        UpgradeChoice::Copy => cinema::Action::PickUpgradeCopy,
+                        UpgradeChoice::Other => cinema::Action::OpenOtherLibrary,
+                    });
                 }
             }
             Message::ApproveMigration => {
@@ -2420,6 +2494,7 @@ impl Shell {
                         {
                             task = Task::batch([task, self.scan_catalog()]);
                         }
+                        task = Task::batch([task, self.startup_optimize()]);
                     }
                     Err(error) => {
                         self.error = error;
@@ -2626,6 +2701,30 @@ impl Shell {
                 self.focus = Some(Focus::Edit);
             }
 
+            Message::StartupOptimized(path, result) => {
+                self.startup_optimization = Some((path.clone(), false));
+                self.background_notice = None;
+                if let LoadState::Ready(session) = &self.loader.state
+                    && session.path == path
+                {
+                    let warning = match result {
+                        Ok((data, warning)) => {
+                            self.cinema.replace_data(*data);
+                            warning
+                        }
+                        Err(error) => Some(error),
+                    };
+                    if let Some(error) = warning {
+                        self.activity_toast(
+                            format!("Оптимизация завершилась с ошибкой: {error}"),
+                            true,
+                        );
+                    } else {
+                        self.activity_toast("Фоновая оптимизация завершена", false);
+                    }
+                    task = self.load_covers();
+                }
+            }
             Message::Loaded(token, result, reduce) => {
                 if self.loader.complete(token, result) {
                     if let Some(reduce) = reduce {
@@ -2643,6 +2742,7 @@ impl Shell {
                     if matches!(&self.loader.state, LoadState::Ready(session) if session.partial) {
                         task = self.scan_catalog();
                     }
+                    task = Task::batch([task, self.startup_optimize()]);
                 }
             }
 
@@ -2791,6 +2891,10 @@ impl Shell {
             }
             Message::Dismiss if self.migration.is_some() && self.nav.dialog.is_none() => {}
             Message::Dismiss => {
+                if self.nav.dialog == Some(Dialog::Trash) && self.cinema_purge.is_some() {
+                    return self.update(Message::CinemaPurgeCancel);
+                }
+
                 if self.nav.dialog == Some(Dialog::Catalog) && self.catalog_rename_pending() {
                     self.catalog_close = true;
                     if self.nav.saving {
@@ -2978,7 +3082,29 @@ impl Shell {
                 self.nav.dialog = Some(Dialog::Error);
             }
             Message::Storage(action) => task = self.update_storage(action),
+            Message::CinemaPurgeRequest(id) => {
+                if self.nav.dialog == Some(Dialog::Trash)
+                    && !self.nav.saving
+                    && !self.cinema.saving
+                    && self.cinema_trash().any(|(candidate, _)| candidate == id)
+                {
+                    self.cinema_purge = Some(id);
+                    self.focus = Some(Focus::TrashCancel);
+                }
+            }
+            Message::CinemaPurgeCancel => {
+                self.cinema_purge = None;
+            }
+            Message::CinemaPurgeConfirm => {
+                if self.nav.dialog == Some(Dialog::Trash)
+                    && !self.nav.saving
+                    && let Some(id) = self.cinema_purge.take()
+                {
+                    return self.purge_cinema_title(id);
+                }
+            }
             Message::TrashOpen => {
+                self.cinema_purge = None;
                 if self.nav.overlay == Some(Overlay::Settings) && !self.nav.saving {
                     self.trash_confirm = None;
                     self.trash_all = false;
@@ -4084,6 +4210,13 @@ impl Shell {
                     }
                 }
                 if self
+                    .background_notice
+                    .as_ref()
+                    .is_some_and(|(_, deadline)| now >= *deadline)
+                {
+                    self.background_notice = None;
+                }
+                if self
                     .activity_notice
                     .as_ref()
                     .is_some_and(|(_, _, deadline)| now >= *deadline)
@@ -4940,6 +5073,41 @@ impl Shell {
         };
         self.accessible_control(accessible_id, &accessible_label, enabled, action, control)
     }
+    fn startup_optimize(&mut self) -> Task<Message> {
+        let LoadState::Ready(session) = &self.loader.state else {
+            return Task::none();
+        };
+        if self.demo || self.startup_optimization.is_some() {
+            return Task::none();
+        }
+        let path = session.path.clone();
+        let library = session.library.clone();
+        self.startup_optimization = Some((path.clone(), true));
+        self.background_notice = Some((
+            "Оптимизация библиотеки началась в фоне".into(),
+            Instant::now() + std::time::Duration::from_secs(4),
+        ));
+        super::worker::run(
+            move || {
+                let library = library
+                    .lock()
+                    .map_err(|_| "Библиотека недоступна".to_owned())?;
+                let warning = library
+                    .optimize_media_storage()
+                    .err()
+                    .map(|error| error.to_string());
+                let cinema = library.cinema().map_err(|error| error.to_string())?;
+                Ok((Box::new(cinema), warning))
+            },
+            move |result| Message::StartupOptimized(path.clone(), result),
+        )
+    }
+
+    fn startup_optimization_running(&self) -> bool {
+        matches!((&self.startup_optimization, &self.loader.state),
+            (Some((path, true)), LoadState::Ready(session)) if *path == session.path)
+    }
+
     fn activity_toast(&mut self, message: impl Into<String>, failed: bool) {
         self.activity_notice = Some((
             message.into(),
@@ -5065,7 +5233,52 @@ impl Shell {
             move |result| Message::TrashUpdated(action, result),
         )
     }
+    fn trash_item_action(
+        &self,
+        label: &'static str,
+        icon: Icon,
+        focus: Focus,
+        message: Message,
+    ) -> Element<'_, Message> {
+        let enabled = !self.nav.saving && !self.cinema.saving;
+        let focused = self.keyboard_focus && self.focus.as_ref() == Some(&focus);
+        self.accessible_control(
+            format!("{focus:?}"),
+            label,
+            enabled,
+            message.clone(),
+            framed_icon(label, icon, enabled.then_some(message), focused),
+        )
+    }
+
     fn trash_dialog(&self) -> Element<'_, Message> {
+        if let Some(id) = self.cinema_purge
+            && let Some((_, name)) = self.cinema_trash().find(|(candidate, _)| *candidate == id)
+        {
+            let body = column![
+                self.confirm_heading(Icon::Discard, "Удалить тайтл навсегда?", name, Tone::Danger),
+                self.confirm_detail("Карточка, обложка и её связи будут удалены."),
+                self.confirm_warning("Восстановление из корзины станет невозможно.", Tone::Danger),
+            ];
+            let actions = row![
+                self.confirm_action(
+                    "Отмена",
+                    Focus::TrashCancel,
+                    Message::CinemaPurgeCancel,
+                    Tone::Neutral
+                ),
+                self.confirm_action(
+                    "Удалить навсегда",
+                    Focus::TrashConfirm,
+                    Message::CinemaPurgeConfirm,
+                    Tone::Danger
+                ),
+            ];
+            return self.backdrop_with(
+                self.confirm_panel(body, actions, 448.),
+                Message::CinemaPurgeCancel,
+            );
+        }
         let has_cinema_trash = self.cinema_trash().next().is_some();
         let mut panel = column![
             row![
@@ -5091,74 +5304,94 @@ impl Shell {
             .align_y(iced::Alignment::Center)
         ]
         .spacing(16);
-        if self.trash_all {
-            panel = panel
-                .push(
-                    text(format!(
-                        "Удалить навсегда все записи ({})?",
-                        self.trash.len()
-                    ))
-                    .size(20),
-                )
-                .push(text("Связи с этими карточками тоже будут удалены.").size(14))
-                .push(
-                    row![
-                        self.action(
-                            "Очистить всё",
-                            Focus::TrashConfirm,
-                            Message::TrashConfirm,
-                            true
-                        ),
-                        self.action("Отмена", Focus::TrashCancel, Message::TrashCancel, false),
-                    ]
-                    .spacing(tokens::ACTION_GAP),
-                );
-        } else if let Some((id, action)) = self.trash_confirm {
-            let title = match action {
-                TrashAction::Trash => "Переместить карточку в корзину?",
-                TrashAction::Restore => "Восстановить карточку?",
-                TrashAction::Purge => "Удалить карточку навсегда?",
-            };
-            panel = panel.push(text(title).size(20));
-            if let Some(card) = self
-                .cards
-                .iter()
-                .chain(&self.trash)
-                .find(|card| card.manifest.id == id)
+        if self.trash_all || self.trash_confirm.is_some() {
+            let (title, subject, detail, warning, label, icon, tone) = match self
+                .trash_confirm
+                .filter(|_| !self.trash_all)
             {
-                panel = panel.push(
-                    container(
-                        scrollable(text(format!(
-                            "№{}{}",
-                            card.manifest.number.get(),
-                            card.manifest
-                                .title
-                                .as_ref()
-                                .map(|title| format!(" · {title}"))
-                                .unwrap_or_default()
-                        )))
-                        .height(iced::Length::Shrink),
-                    )
-                    .max_height(72),
-                );
+                Some((id, action)) => {
+                    let subject = self
+                        .cards
+                        .iter()
+                        .chain(&self.trash)
+                        .find(|card| card.manifest.id == id)
+                        .map(|card| {
+                            format!(
+                                "№{} · {}",
+                                card.manifest.number.get(),
+                                card.manifest.title.as_deref().unwrap_or("Без названия")
+                            )
+                        })
+                        .unwrap_or_default();
+                    match action {
+                        TrashAction::Trash => (
+                            "Переместить в корзину?",
+                            subject,
+                            "Заметку и её вложения можно будет восстановить из корзины.",
+                            "",
+                            "В корзину",
+                            Icon::Discard,
+                            Tone::Danger,
+                        ),
+                        TrashAction::Restore => (
+                            "Восстановить заметку?",
+                            subject,
+                            "Заметка вернётся с прежним номером и содержимым. Занятые номер и идентификатор сохранятся.",
+                            "",
+                            "Восстановить",
+                            Icon::Archive,
+                            Tone::Primary,
+                        ),
+                        TrashAction::Purge => (
+                            "Удалить заметку навсегда?",
+                            subject,
+                            "Файлы заметки и её связи будут удалены.",
+                            "Восстановление из корзины станет невозможно.",
+                            "Удалить навсегда",
+                            Icon::Discard,
+                            Tone::Danger,
+                        ),
+                    }
+                }
+                None => (
+                    "Очистить корзину заметок?",
+                    format!("Записей в корзине: {}", self.trash.len()),
+                    "Связи с этими заметками тоже будут удалены.",
+                    "Удаление необратимо.",
+                    "Очистить корзину",
+                    Icon::Discard,
+                    Tone::Danger,
+                ),
+            };
+            let mut body = column![
+                self.confirm_heading(icon, title, subject, tone),
+                self.confirm_detail(detail)
+            ];
+            if !warning.is_empty() {
+                body = body.push(self.confirm_warning(warning, Tone::Danger));
             }
-            panel = panel.push(text(match action { TrashAction::Trash => "Папка и медиа сохранятся в корзине библиотеки. Карточку можно восстановить с прежним номером.", TrashAction::Restore => "Вернутся прежние ID, номер и содержимое. Занятые ID или номер не перезаписываются.", TrashAction::Purge => "Исчезнут оригиналы, превью и файлы карточки. Связи с карточкой будут удалены. Восстановление через приложение станет невозможно." }).size(14));
-            panel = panel.push(
-                row![
-                    self.action(
-                        match action {
-                            TrashAction::Trash => "В корзину",
-                            TrashAction::Restore => "Восстановить",
-                            TrashAction::Purge => "Удалить навсегда",
-                        },
-                        Focus::TrashConfirm,
-                        Message::TrashConfirm,
-                        true
-                    ),
-                    self.action("Отмена", Focus::TrashCancel, Message::TrashCancel, false)
-                ]
-                .spacing(10),
-            );
+            if !self.trash_error.is_empty() {
+                body = body.push(self.confirm_warning(&self.trash_error, Tone::Danger));
+            }
+            let actions = row![
+                self.confirm_action(
+                    "Отмена",
+                    Focus::TrashCancel,
+                    Message::TrashCancel,
+                    Tone::Neutral
+                ),
+                self.confirm_action(
+                    if self.nav.saving {
+                        "Обработка…"
+                    } else {
+                        label
+                    },
+                    Focus::TrashConfirm,
+                    Message::TrashConfirm,
+                    tone
+                ),
+            ];
+            return self.backdrop_with(self.confirm_panel(body, actions, 448.), Message::Dismiss);
         } else {
             let mut items = column![].spacing(12);
             if self.trash.is_empty() && !has_cinema_trash {
@@ -5188,17 +5421,17 @@ impl Shell {
                                 text(card.manifest.title.as_deref().unwrap_or("")).size(15)
                             ]
                             .width(Fill),
-                            self.action(
+                            self.trash_item_action(
                                 "Восстановить",
+                                Icon::Earlier,
                                 Focus::TrashRequest(id, TrashAction::Restore),
-                                Message::TrashRequest(id, TrashAction::Restore),
-                                false
+                                Message::TrashRequest(id, TrashAction::Restore)
                             ),
-                            self.action(
+                            self.trash_item_action(
                                 "Удалить навсегда",
+                                Icon::Discard,
                                 Focus::TrashRequest(id, TrashAction::Purge),
-                                Message::TrashRequest(id, TrashAction::Purge),
-                                false
+                                Message::TrashRequest(id, TrashAction::Purge)
                             )
                         ]
                         .spacing(tokens::ACTION_GAP)
@@ -5219,11 +5452,17 @@ impl Shell {
                                 text(name).size(15)
                             ]
                             .width(Fill),
-                            self.action(
+                            self.trash_item_action(
                                 "Восстановить",
+                                Icon::Earlier,
                                 Focus::CinemaRestore(id),
-                                Message::Cinema(cinema::Action::Trash(id, false)),
-                                false
+                                Message::Cinema(cinema::Action::Trash(id, false))
+                            ),
+                            self.trash_item_action(
+                                "Удалить навсегда",
+                                Icon::Discard,
+                                Focus::CinemaPurge(id),
+                                Message::CinemaPurgeRequest(id)
                             ),
                         ]
                         .spacing(tokens::ACTION_GAP)
@@ -5377,51 +5616,49 @@ impl Shell {
         };
         let mut panel = column![header].spacing(16);
         if let Some((entry, count)) = self.catalog_confirm {
-            panel = panel.push(
-                text(format!(
-                    "Удалить {}?",
-                    if self.catalog_cinema {
-                        "категорию"
-                    } else if self.catalog_tags {
-                        "тег"
-                    } else {
-                        "вкладку"
-                    }
-                ))
-                .size(20),
-            );
-            if let Some((_, name, _)) = self
-                .catalog_entries()
-                .into_iter()
-                .find(|(id, _, _)| *id == entry)
-            {
-                panel = panel.push(
-                    container(scrollable(text(name).size(16)).height(iced::Length::Shrink))
-                        .max_height(64),
-                );
-            }
-            panel = panel.push(text(if self.catalog_cinema {
-                format!("Категория будет снята с {count} тайтлов, включая корзину. Тайтлы и их содержимое сохранятся.")
+            let title = if self.catalog_cinema {
+                "Удалить категорию?"
+            } else if self.catalog_tags {
+                "Удалить тег?"
             } else {
-                format!("Назначение будет снято с {count} карточек, включая корзину. Карточки и их содержимое сохранятся.")
-            }));
-            panel = panel.push(
-                row![
-                    self.action(
-                        "Удалить",
-                        Focus::CatalogDeleteConfirm,
-                        Message::CatalogDeleteConfirm,
-                        true
-                    ),
-                    self.action(
-                        "Отмена",
-                        Focus::CatalogDeleteCancel,
-                        Message::CatalogDeleteCancel,
-                        false
-                    )
-                ]
-                .spacing(10),
-            );
+                "Удалить коллекцию?"
+            };
+            let subject = self.catalog_entry_name(entry).unwrap_or_default();
+            let detail = if self.catalog_cinema {
+                format!(
+                    "Категория будет снята с {count} тайтлов, включая корзину. Тайтлы сохранятся."
+                )
+            } else {
+                format!(
+                    "Назначение будет снято с {count} заметок, включая корзину. Заметки сохранятся."
+                )
+            };
+            let mut body = column![
+                self.confirm_heading(Icon::Discard, title, subject, Tone::Danger),
+                self.confirm_detail(detail)
+            ];
+            if !self.catalog_error.is_empty() {
+                body = body.push(self.confirm_warning(&self.catalog_error, Tone::Danger));
+            }
+            let actions = row![
+                self.confirm_action(
+                    "Отмена",
+                    Focus::CatalogDeleteCancel,
+                    Message::CatalogDeleteCancel,
+                    Tone::Neutral
+                ),
+                self.confirm_action(
+                    if self.nav.saving {
+                        "Удаляем…"
+                    } else {
+                        "Удалить"
+                    },
+                    Focus::CatalogDeleteConfirm,
+                    Message::CatalogDeleteConfirm,
+                    Tone::Danger
+                ),
+            ];
+            return self.backdrop_with(self.confirm_panel(body, actions, 448.), Message::Dismiss);
         } else if self.catalog_cinema && !self.cinema.load_error.is_empty() {
             panel = panel.push(text(&self.cinema.load_error).size(14));
         } else {
@@ -6563,56 +6800,39 @@ impl Shell {
             layers = layers.push(self.media_dialog());
         }
         if self.nav.dialog == Some(Dialog::ConfirmLeave) {
-            let dialog = container(
-                column![
-                    text("Сохранить изменения?").size(24),
-                    text("Изменения ещё не сохранены.").color(tokens::muted(self.light_theme)),
-                    row![
-                        self.action(
-                            "Сохранить",
-                            Focus::ConfirmSave,
-                            Message::Choice(LeaveChoice::Save),
-                            true
-                        ),
-                        self.action(
-                            "Не сохранять",
-                            Focus::Discard,
-                            Message::Choice(LeaveChoice::Discard),
-                            false
-                        ),
-                        self.action(
-                            "Отмена",
-                            Focus::Cancel,
-                            Message::Choice(LeaveChoice::Cancel),
-                            false
-                        )
-                    ]
-                    .spacing(12)
-                ]
-                .spacing(24),
-            )
-            .padding(28)
-            .width(480)
-            .style(tokens::panel);
-            layers = layers.push(self.backdrop(dialog.into()));
+            let panel = self.confirm_leave(
+                self.title.clone(),
+                "",
+                [
+                    Message::Choice(LeaveChoice::Cancel),
+                    Message::Choice(LeaveChoice::Discard),
+                    Message::Choice(LeaveChoice::Save),
+                ],
+            );
+            layers = layers.push(self.backdrop(panel));
         }
         if let Some(request) = &self.migration {
             self.accessible.borrow_mut().clear();
-            let action = |label, focus, message| {
-                let primary = focus == Focus::ConfirmSave;
-                self.action(label, focus, message, primary)
+            let body = column![
+                self.confirm_heading(Icon::Folder, "Перенести библиотеку в новый формат?", request.path.display().to_string(), Tone::Primary),
+                self.confirm_detail("DreamList сначала сохранит архив, затем перенесёт заметки и вложения в отдельную папку."),
+                self.confirm_warning("После переноса для открытия библиотеки потребуется новая версия DreamList.", Tone::Neutral),
+            ];
+            let busy = if self.nav.saving {
+                "Подождите…"
+            } else {
+                "Продолжить"
             };
-            let panel = container(column![
-                text("Перенести библиотеку в новый формат?").size(23),
-                text(request.path.display().to_string()).size(13).color(tokens::muted(self.light_theme)),
-                text("DreamList сначала сохранит архив библиотеки, затем перенесёт заметки и вложения в отдельную папку. Для открытия текущей библиотеки после переноса потребуется новая версия приложения."),
-                row![
-                    action(if self.nav.saving {"Подождите…"} else {"Перенести"}, Focus::ConfirmSave, Message::ApproveMigration),
-                    action("Новая папка", Focus::CreateLibrary, Message::ChooseLibrary(true)),
-                    action("Открыть существующую", Focus::OpenLibrary, Message::ChooseLibrary(false)),
-                ].spacing(10)
-            ].spacing(16)).width(626).padding(24).style(tokens::panel);
-            layers = layers.push(self.backdrop_with(panel.into(), Message::Noop));
+            let panel = self.confirm_upgrade(
+                body,
+                [
+                    "Перенести библиотеку",
+                    "Создать новую папку",
+                    "Открыть другую библиотеку",
+                ],
+                busy,
+            );
+            layers = layers.push(self.backdrop_with(panel, Message::Noop));
         }
         if let Some(offer) = &self.compatibility_restore {
             self.accessible.borrow_mut().clear();
@@ -6638,71 +6858,65 @@ impl Shell {
                 .width(Fill)
                 .style(tokens::panel)
             };
-            let panel = container(
-                column![
-                    row![
-                        text("Восстановление библиотеки").size(22).width(Fill),
-                        self.action(
-                            "Закрыть",
-                            Focus::Cancel,
-                            Message::DismissCompatibility,
-                            false
+            let body = column![
+                self.confirm_heading(
+                    Icon::Archive,
+                    "Восстановление библиотеки",
+                    "",
+                    Tone::Primary
+                ),
+                self.confirm_detail(requirement),
+                row![
+                    section(
+                        Icon::Archive,
+                        "Из архива",
+                        archive
+                            .created_at
+                            .with_timezone(&chrono::Local)
+                            .format("%d.%m.%Y · %H:%M")
+                            .to_string(),
+                        format!(
+                            "Формат библиотеки {} · Кинотека {}",
+                            archive.format.layout, archive.format.cinema
                         )
-                    ]
-                    .align_y(iced::Alignment::Center),
-                    text(requirement).size(14),
-                    row![
-                        section(
-                            Icon::Archive,
-                            "Из архива",
-                            archive
-                                .created_at
-                                .with_timezone(&chrono::Local)
-                                .format("%d.%m.%Y · %H:%M")
-                                .to_string(),
-                            format!(
-                                "Формат библиотеки {} · Кинотека {}",
-                                archive.format.layout, archive.format.cinema
-                            )
-                        ),
-                        text("→").color(muted),
-                        section(
-                            Icon::Folder,
-                            "В отдельную папку",
-                            "Восстановленная копия".into(),
-                            "Рядом с текущей библиотекой".into()
-                        ),
-                    ]
-                    .spacing(9)
-                    .align_y(iced::Alignment::Center),
-                    iced::widget::rule::horizontal(1),
-                    row![
-                        iced::widget::Space::new().width(Fill),
-                        self.action(
-                            "Открыть другую…",
-                            Focus::OpenLibrary,
-                            Message::ChooseLibrary(false),
-                            false
-                        ),
-                        self.action(
-                            if self.nav.saving {
-                                "Восстанавливаем…"
-                            } else {
-                                "Восстановить копию"
-                            },
-                            Focus::ConfirmSave,
-                            Message::RestoreCompatibility,
-                            true
-                        ),
-                    ]
-                    .spacing(10),
+                    ),
+                    text("→").color(muted),
+                    section(
+                        Icon::Folder,
+                        "В отдельную папку",
+                        "Восстановленная копия".into(),
+                        "Рядом с текущей библиотекой".into()
+                    ),
                 ]
-                .spacing(15),
-            )
-            .width((self.size.width - 48.).clamp(280., 610.))
-            .padding(22)
-            .style(tokens::panel);
-            layers = layers.push(self.backdrop_with(panel.into(), Message::Noop));
+                .spacing(9)
+                .align_y(iced::Alignment::Center),
+            ];
+            let actions = row![
+                self.confirm_action(
+                    "Отмена",
+                    Focus::Cancel,
+                    Message::DismissCompatibility,
+                    Tone::Neutral
+                ),
+                self.confirm_action(
+                    "Открыть другую…",
+                    Focus::OpenLibrary,
+                    Message::ChooseLibrary(false),
+                    Tone::Neutral
+                ),
+                self.confirm_action(
+                    if self.nav.saving {
+                        "Восстанавливаем…"
+                    } else {
+                        "Восстановить копию"
+                    },
+                    Focus::ConfirmSave,
+                    Message::RestoreCompatibility,
+                    Tone::Primary
+                ),
+            ];
+            layers = layers
+                .push(self.backdrop_with(self.confirm_panel(body, actions, 610.), Message::Noop));
         }
         if self.nav.dialog == Some(Dialog::Error) {
             layers = layers.push(
@@ -6773,6 +6987,27 @@ impl Shell {
                     .style(tokens::panel),
                 )
                 .padding(18)
+                .align_right(Fill)
+                .align_bottom(Fill),
+            );
+        }
+        if let Some((message, _)) = &self.background_notice {
+            layers = layers.push(
+                container(
+                    container(text(message).size(13))
+                        .max_width(360)
+                        .padding([10, 14])
+                        .style(tokens::panel),
+                )
+                .padding(iced::Padding {
+                    bottom: if self.activity_notice.is_some() {
+                        88.
+                    } else {
+                        18.
+                    },
+                    right: 18.,
+                    ..iced::Padding::ZERO
+                })
                 .align_right(Fill)
                 .align_bottom(Fill),
             );

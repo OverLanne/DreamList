@@ -12,7 +12,7 @@ use std::{collections::HashMap, fs, path::Path, time::Duration};
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PIXEL_BYTES: usize = 128 * 1024 * 1024;
 
-pub(super) fn run(root: &Path) -> Result<()> {
+pub(super) fn run(root: &Path, cache: &mut super::media_assets::OptimizationCache) -> Result<()> {
     let mut failed = 0;
     for entry in fs::read_dir(layout::notes(root)?)? {
         let entry = entry?;
@@ -39,7 +39,7 @@ pub(super) fn run(root: &Path) -> Result<()> {
         for media in manifest.media {
             if media.kind == MediaKind::Photo && media.path.ends_with(".png") {
                 let path = format!("{id}/{}", media.path);
-                if compact(root, &path, &relative, &manifest_bytes).is_err() {
+                if compact(root, &path, &relative, &manifest_bytes, cache).is_err() {
                     failed += 1;
                     transaction::recover(root, |_| {})?;
                 }
@@ -52,15 +52,27 @@ pub(super) fn run(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn compact(root: &Path, relative: &str, manifest: &str, manifest_bytes: &[u8]) -> Result<()> {
+fn compact(
+    root: &Path,
+    relative: &str,
+    manifest: &str,
+    manifest_bytes: &[u8],
+    cache: &mut super::media_assets::OptimizationCache,
+) -> Result<()> {
     let path = checked_path(root, relative)?;
     if !path.is_file() || fs::metadata(&path)?.len() > MAX_FILE_BYTES {
         return Ok(());
     }
     let original = fs::read(path)?;
+    let hash = transaction::hash(&original);
+    if cache.checked(relative, &hash) {
+        return Ok(());
+    }
     let Some(bytes) = optimize(&original)? else {
+        cache.record(relative, hash);
         return Ok(());
     };
+    let optimized_hash = transaction::hash(&bytes);
     if fs::read(checked_path(root, manifest)?)? != manifest_bytes {
         return Err("Карточка изменилась во время сжатия PNG.".into());
     }
@@ -70,9 +82,10 @@ fn compact(root: &Path, relative: &str, manifest: &str, manifest_bytes: &[u8]) -
             path: relative.into(),
             bytes,
         }],
-        &HashMap::from([(relative.into(), Some(transaction::hash(&original)))]),
+        &HashMap::from([(relative.into(), Some(hash))]),
         |_| {},
     )?;
+    cache.record(relative, optimized_hash);
     Ok(())
 }
 

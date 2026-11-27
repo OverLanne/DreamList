@@ -1,0 +1,285 @@
+use super::*;
+use iced::widget::column;
+
+#[derive(Clone, Copy)]
+pub(super) enum Tone {
+    Neutral,
+    Primary,
+    Danger,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum UpgradeChoice {
+    #[default]
+    Here,
+    Copy,
+    Other,
+}
+
+impl UpgradeChoice {
+    pub(super) const ALL: [Self; 3] = [Self::Here, Self::Copy, Self::Other];
+}
+
+fn accent(light: bool, tone: Tone) -> iced::Color {
+    match (light, tone) {
+        (true, Tone::Danger) => iced::Color::from_rgb8(151, 38, 55),
+        (false, Tone::Danger) => iced::Color::from_rgb8(248, 161, 175),
+        (_, Tone::Primary) => tokens::accent(light),
+        (_, Tone::Neutral) => tokens::muted(light),
+    }
+}
+
+impl Shell {
+    pub(super) fn confirm_heading<'a>(
+        &self,
+        icon: Icon,
+        title: impl Into<String>,
+        subject: impl Into<String>,
+        tone: Tone,
+    ) -> Element<'a, Message> {
+        let color = accent(self.light_theme, tone);
+        let mut heading = column![text(title.into()).size(22)].spacing(4).width(Fill);
+        let subject = subject.into();
+        if !subject.is_empty() {
+            heading = heading.push(
+                text(subject)
+                    .size(14)
+                    .color(tokens::muted(self.light_theme)),
+            );
+        }
+        row![
+            container(
+                icon.view()
+                    .width(22)
+                    .height(22)
+                    .style(move |_, _| iced::widget::svg::Style { color: Some(color) })
+            )
+            .center(42)
+            .style(move |_| container::Style {
+                background: Some(color.scale_alpha(0.12).into()),
+                border: iced::Border::default().rounded(9),
+                ..Default::default()
+            }),
+            heading,
+        ]
+        .spacing(12)
+        .align_y(iced::Alignment::Center)
+        .into()
+    }
+
+    pub(super) fn confirm_detail<'a>(&self, value: impl Into<String>) -> Element<'a, Message> {
+        text(value.into())
+            .size(14)
+            .color(tokens::muted(self.light_theme))
+            .into()
+    }
+
+    pub(super) fn confirm_warning<'a>(
+        &self,
+        value: impl Into<String>,
+        tone: Tone,
+    ) -> Element<'a, Message> {
+        let color = accent(self.light_theme, tone);
+        container(text(value.into()).size(14).color(color))
+            .padding([10, 12])
+            .width(Fill)
+            .style(move |_| container::Style {
+                background: Some(color.scale_alpha(0.10).into()),
+                border: iced::Border {
+                    color: color.scale_alpha(0.28),
+                    width: 1.,
+                    radius: 8.into(),
+                },
+                ..Default::default()
+            })
+            .into()
+    }
+
+    pub(super) fn confirm_action<'a>(
+        &self,
+        label: &str,
+        focus: Focus,
+        message: Message,
+        tone: Tone,
+    ) -> Element<'a, Message> {
+        let color = accent(self.light_theme, tone);
+        let enabled = !self.nav.saving && !self.cinema.saving;
+        let focused = self.keyboard_focus && self.focus.as_ref() == Some(&focus);
+        let control = button(container(text(label.to_owned()).size(14)).center_x(Fill))
+            .width(Fill)
+            .padding([9, 10])
+            .on_press_maybe(enabled.then_some(message.clone()))
+            .style(move |theme, status| {
+                let mut style = tokens::control(theme, status, true, focused);
+                if !matches!(tone, Tone::Neutral) {
+                    let alpha =
+                        if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                            0.26
+                        } else {
+                            0.16
+                        };
+                    style.background = Some(color.scale_alpha(alpha).into());
+                    style.text_color = color;
+                    if !focused {
+                        style.border.color = color.scale_alpha(0.38);
+                    }
+                }
+                if !enabled {
+                    style.text_color = style.text_color.scale_alpha(0.45);
+                }
+                style
+            });
+        self.accessible_control(
+            format!("{focus:?}:{label}"),
+            label,
+            enabled,
+            message,
+            control,
+        )
+    }
+
+    pub(super) fn confirm_panel<'a>(
+        &self,
+        mut body: iced::widget::Column<'a, Message>,
+        actions: iced::widget::Row<'a, Message>,
+        width: f32,
+    ) -> Element<'a, Message> {
+        body = body
+            .push(iced::widget::rule::horizontal(1))
+            .push(actions.spacing(10));
+        container(scrollable(body.spacing(14)).height(iced::Length::Shrink))
+            .width((self.size.width - 48.).min(width))
+            .max_height(self.size.height - 48.)
+            .padding(24)
+            .style(tokens::panel)
+            .into()
+    }
+
+    pub(super) fn confirm_upgrade<'a>(
+        &self,
+        mut body: iced::widget::Column<'a, Message>,
+        labels: [&'static str; 3],
+        proceed: &str,
+    ) -> Element<'a, Message> {
+        let enabled = !self.nav.saving && !self.cinema.saving;
+        let mut options = column![].spacing(6);
+        for (choice, label) in UpgradeChoice::ALL.into_iter().zip(labels) {
+            let selected = self.upgrade_choice == choice;
+            let focus = Focus::UpgradeOption(choice);
+            let focused = self.keyboard_focus && self.focus.as_ref() == Some(&focus);
+            let message = Message::SelectUpgrade(choice);
+            let ring = container(
+                container(iced::widget::Space::new())
+                    .width(8)
+                    .height(8)
+                    .style(move |theme: &iced::Theme| container::Style {
+                        background: selected.then_some(theme.palette().primary.into()),
+                        border: iced::Border::default().rounded(8),
+                        ..Default::default()
+                    }),
+            )
+            .center(16)
+            .style(move |theme: &iced::Theme| container::Style {
+                border: iced::Border {
+                    color: if selected {
+                        theme.palette().primary
+                    } else {
+                        tokens::panel(theme).border.color
+                    },
+                    width: 1.5,
+                    radius: 16.into(),
+                },
+                ..Default::default()
+            });
+            let control = button(
+                row![
+                    ring,
+                    text(label)
+                        .size(14)
+                        .line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(18.)))
+                ]
+                .spacing(10)
+                .align_y(iced::Alignment::Center),
+            )
+            .width(Fill)
+            .padding([8, 10])
+            .on_press_maybe(enabled.then_some(message.clone()))
+            .style(move |theme, status| {
+                let mut style = tokens::control(theme, status, selected, focused);
+                if !focused {
+                    style.border.color = tokens::panel(theme).border.color;
+                }
+                style
+            });
+            let accessible_label = if selected {
+                format!("{label}. Выбрано")
+            } else {
+                label.into()
+            };
+            options = options.push(self.accessible_control(
+                format!("{focus:?}"),
+                &accessible_label,
+                enabled,
+                message,
+                control,
+            ));
+        }
+        body = body.push(options);
+        self.confirm_panel(
+            body,
+            row![self.confirm_action(
+                proceed,
+                Focus::ConfirmSave,
+                Message::ContinueUpgrade,
+                Tone::Primary,
+            )],
+            448.,
+        )
+    }
+
+    pub(super) fn confirm_cancel_icon(
+        &self,
+        label: &'static str,
+        message: Message,
+    ) -> Element<'static, Message> {
+        let enabled = !self.nav.saving && !self.cinema.saving;
+        let focused = self.keyboard_focus && self.focus == Some(Focus::Cancel);
+        self.accessible_control(
+            "confirmation-cancel-icon".into(),
+            label,
+            enabled,
+            message.clone(),
+            framed_icon(label, Icon::Close, enabled.then_some(message), focused),
+        )
+    }
+
+    pub(super) fn confirm_leave<'a>(
+        &self,
+        subject: String,
+        error: &str,
+        actions: [Message; 3],
+    ) -> Element<'a, Message> {
+        let [cancel, discard, save] = actions;
+        let close = self.confirm_cancel_icon("Отмена", cancel);
+        let mut body = column![
+            row![
+                self.confirm_heading(Icon::Save, "Сохранить изменения?", subject, Tone::Primary),
+                close
+            ]
+            .spacing(10)
+            .align_y(iced::Alignment::Start),
+            self.confirm_detail("Сохраните правки перед выходом из карточки."),
+        ];
+        if !error.is_empty() {
+            body = body.push(self.confirm_warning(error, Tone::Danger));
+        }
+        self.confirm_panel(
+            body,
+            row![
+                self.confirm_action("Не сохранять", Focus::Discard, discard, Tone::Danger),
+                self.confirm_action("Сохранить", Focus::ConfirmSave, save, Tone::Primary),
+            ],
+            500.,
+        )
+    }
+}

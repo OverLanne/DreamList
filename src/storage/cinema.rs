@@ -482,6 +482,8 @@ struct TitleMove {
     id: Uuid,
     trash: bool,
     hash: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    purge: bool,
 }
 impl Library {
     fn finish_title_move(&self) -> Result<()> {
@@ -492,6 +494,31 @@ impl Library {
         let m: TitleMove = serde_json::from_slice(&fs::read(&journal)?)?;
         if m.library != self.manifest().id {
             return Err("Операция принадлежит другой библиотеке".into());
+        }
+        if m.purge {
+            let catalog: Catalog =
+                serde_json::from_slice(&fs::read(checked_path(self.root(), CATALOG)?)?)?;
+            if !m.trash || catalog.ids.contains(&m.id) {
+                return Err("Каталог изменился во время удаления тайтла".into());
+            }
+            let source = checked_path(self.root(), &title_dir(m.id, true))?;
+            let pending = checked_path(self.root(), &format!(".dreamlist/title-purge-{}", m.id))?;
+            if source.try_exists()? {
+                let manifest = checked_path(self.root(), &manifest_path(m.id, true))?;
+                if pending.try_exists()? || transaction::hash_file(&manifest)? != m.hash {
+                    return Err("Тайтл изменился во время удаления".into());
+                }
+                super::trash::rename_exclusive(&source, &pending)?;
+                fs::File::open(source.parent().unwrap())?.sync_all()?;
+                fs::File::open(pending.parent().unwrap())?.sync_all()?;
+            }
+            if pending.try_exists()? {
+                fs::remove_dir_all(&pending)?;
+                fs::File::open(pending.parent().unwrap())?.sync_all()?;
+            }
+            fs::remove_file(&journal)?;
+            fs::File::open(journal.parent().unwrap())?.sync_all()?;
+            return Ok(());
         }
         let from = checked_path(self.root(), &title_dir(m.id, !m.trash))?;
         let to = checked_path(self.root(), &title_dir(m.id, m.trash))?;
@@ -643,6 +670,29 @@ impl Library {
         )
     }
 
+    pub fn purge_cinema_title(&self, id: Uuid) -> Result<Cinema> {
+        let current = self.cinema()?;
+        if !current.catalog.trash.contains(&id) {
+            return Err("Удалить навсегда можно только тайтл из корзины.".into());
+        }
+        let mut next = current.clone();
+        next.catalog.ids.retain(|value| *value != id);
+        next.catalog.trash.retain(|value| *value != id);
+        next.titles.remove(&id);
+        for chronology in &mut next.catalog.links.chronologies {
+            chronology.order.retain(|value| *value != id);
+            for work in &mut chronology.works {
+                work.titles.retain(|value| *value != id);
+            }
+            chronology.works.retain(|work| !work.titles.is_empty());
+        }
+        next.catalog
+            .links
+            .chronologies
+            .retain(|chronology| !chronology.works.is_empty());
+        self.save_cinema(&current, next, None)
+    }
+
     pub fn save_cinema(
         &self,
         old: &Cinema,
@@ -719,6 +769,42 @@ impl Library {
         if moves.len() > 1 {
             return Err("Перемещайте тайтлы по одному".into());
         }
+        let removed: Vec<_> = old
+            .catalog
+            .ids
+            .iter()
+            .filter(|id| !next.titles.contains_key(id))
+            .copied()
+            .collect();
+        if !removed.is_empty() {
+            if removed.len() != 1 || !moves.is_empty() || !old.catalog.trash.contains(&removed[0]) {
+                return Err("Удаляйте тайтлы из корзины по одному.".into());
+            }
+            let id = removed[0];
+            let path = manifest_path(id, true);
+            let hash = old
+                .hashes
+                .get(&path)
+                .cloned()
+                .flatten()
+                .ok_or("Неизвестное содержимое тайтла")?;
+            if transaction::hash_file(&checked_path(self.root(), &path)?)? != hash {
+                return Err("Тайтл изменился перед удалением.".into());
+            }
+            let movement = TitleMove {
+                library: self.manifest().id,
+                id,
+                trash: true,
+                hash,
+                purge: true,
+            };
+            files.push(WriteFile {
+                path: MOVE_FILE.into(),
+                bytes: serde_json::to_vec(&movement)?,
+            });
+            expected.insert(MOVE_FILE.into(), None);
+            next.hashes.remove(&path);
+        }
         if let Some(id) = moves.first().copied() {
             let trash = next.catalog.trash.contains(&id);
             let old_path = manifest_path(id, !trash);
@@ -739,6 +825,7 @@ impl Library {
                 id,
                 trash,
                 hash: hash.clone(),
+                purge: false,
             };
             files.push(WriteFile {
                 path: MOVE_FILE.into(),

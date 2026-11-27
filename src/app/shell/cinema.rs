@@ -1452,6 +1452,33 @@ impl Shell {
         self.write_cinema(next, cover, |result| msg(Action::Saved(result)))
     }
 
+    pub(super) fn purge_cinema_title(&mut self, id: Uuid) -> Task<Message> {
+        if self.cinema.saving || !self.cinema.data.catalog.trash.contains(&id) {
+            return Task::none();
+        }
+        if self.startup_optimization_running() {
+            self.activity_toast("Удаление доступно после фоновой оптимизации", true);
+            return Task::none();
+        }
+        let LoadState::Ready(session) = &self.loader.state else {
+            return Task::none();
+        };
+        let library = session.library.clone();
+        self.cinema.saving = true;
+        self.cinema.save_notice = Some("Тайтл удалён навсегда");
+        super::super::worker::run(
+            move || {
+                library
+                    .lock()
+                    .map_err(|_| "Библиотека недоступна".to_owned())?
+                    .purge_cinema_title(id)
+                    .map(Box::new)
+                    .map_err(|error| error.to_string())
+            },
+            |result| msg(Action::Saved(result)),
+        )
+    }
+
     fn write_cinema(
         &self,
         next: Cinema,
@@ -1493,6 +1520,10 @@ impl Shell {
             self.fail_catalog_change("Сначала обновите связи в Кинотеке.".into());
             return Task::none();
         }
+        if self.startup_optimization_running() {
+            self.fail_catalog_change("Кинотеку можно изменить после фоновой оптимизации.".into());
+            return Task::none();
+        }
         let update = match self.cinema.change_catalog(command) {
             Ok(update) => update,
             Err(error) => {
@@ -1523,6 +1554,27 @@ impl Shell {
     }
 
     pub(super) fn cinema_update(&mut self, a: Action) -> Task<Message> {
+        if self.startup_optimization_running()
+            && matches!(
+                a,
+                Action::New
+                    | Action::Edit
+                    | Action::Downloaded(_)
+                    | Action::Status(_)
+                    | Action::Rate(..)
+                    | Action::RequestTrash(_)
+                    | Action::Trash(..)
+                    | Action::UpgradeLinks
+                    | Action::PickUpgradeCopy
+                    | Action::UpgradeCopy(_)
+            )
+        {
+            self.activity_toast(
+                "Дождитесь завершения фоновой оптимизации, чтобы изменить Кинотеку",
+                false,
+            );
+            return Task::none();
+        }
         let c = &mut self.cinema;
         if c.saving
             && !matches!(
@@ -1660,6 +1712,9 @@ impl Shell {
             }
             Action::ShowLinkUpgrade(show) => {
                 c.upgrade_prompt = show && c.data.needs_link_upgrade();
+                if c.upgrade_prompt {
+                    self.upgrade_choice = UpgradeChoice::default();
+                }
                 c.upgrade_error.clear();
             }
             Action::OpenOtherLibrary => {
@@ -2793,43 +2848,35 @@ impl Shell {
             })
             .sum();
         let mut body = column![
-            text("Обновить связи Кинотеки?").size(23),
-            text(format!("Найдено цепочек: {count}. DreamList сначала сохранит архив библиотеки, затем разделит сезоны и произведения, сохранив их порядок.")),
-            text("После обновления для редактирования Кинотеки потребуется новая версия DreamList.").size(13),
-        ].spacing(12);
+            row![
+                self.confirm_heading(Icon::Links, "Обновить связи Кинотеки?", format!("Цепочек: {count}"), Tone::Primary),
+                self.confirm_cancel_icon("Отложить обновление", msg(Action::ShowLinkUpgrade(false))),
+            ].spacing(10).align_y(iced::Alignment::Start),
+            self.confirm_detail("DreamList сначала сохранит архив, затем разделит сезоны и произведения, сохранив их порядок."),
+            self.confirm_warning("После обновления для редактирования Кинотеки потребуется новая версия DreamList.", Tone::Neutral),
+        ];
         if unresolved != 0 {
-            body = body.push(
-                text(format!(
-                    "Тайтлов, для которых понадобится уточнить группу: {unresolved}."
-                ))
-                .size(13),
-            );
+            body = body.push(self.confirm_detail(format!(
+                "Понадобится уточнить группу для {unresolved} тайтлов."
+            )));
         }
         if !c.upgrade_error.is_empty() {
-            body = body.push(text(&c.upgrade_error).color(iced::Color::from_rgb8(245, 150, 140)));
+            body = body.push(self.confirm_warning(&c.upgrade_error, Tone::Danger));
         }
-        let actions = if c.saving {
-            row![text("Обновляем каталог…")].wrap()
-        } else {
-            row![
-                btn("Обновить здесь", Action::UpgradeLinks, true),
-                btn("Создать обновлённую копию", Action::PickUpgradeCopy, false),
-                btn("Открыть другую библиотеку", Action::OpenOtherLibrary, false),
-                btn("Позже", Action::ShowLinkUpgrade(false), false),
-            ]
-            .spacing(8)
-            .wrap()
-        };
-        Some(
-            self.backdrop_with(
-                container(body.push(actions))
-                    .width(690)
-                    .padding(24)
-                    .style(tokens::panel)
-                    .into(),
-                Message::Noop,
-            ),
-        )
+        let panel = self.confirm_upgrade(
+            body,
+            [
+                "Обновить здесь",
+                "Создать обновлённую копию",
+                "Открыть другую библиотеку",
+            ],
+            if c.saving {
+                "Обновляем…"
+            } else {
+                "Продолжить"
+            },
+        );
+        Some(self.backdrop_with(panel, Message::Noop))
     }
 
     pub(super) fn cinema_upgrade_prompt(&self) -> bool {
@@ -3162,133 +3209,46 @@ impl Shell {
             .unwrap();
         let close = msg(Action::Close);
         if let Some(id) = c.trash_confirmation {
-            let muted = tokens::muted(self.light_theme);
-            let danger = if self.light_theme {
-                iced::Color::from_rgb8(151, 38, 55)
-            } else {
-                iced::Color::from_rgb8(248, 161, 175)
-            };
-            let mut dialog = column![
-                row![
-                    container(
-                        Icon::Discard
-                            .view()
-                            .width(22)
-                            .height(22)
-                            .style(move |_, _| iced::widget::svg::Style {
-                                color: Some(danger)
-                            })
-                    )
-                    .center(42)
-                    .style(move |_| container::Style {
-                        background: Some(danger.scale_alpha(0.12).into()),
-                        border: iced::Border::default().rounded(9),
-                        ..Default::default()
-                    }),
-                    column![
-                        text("Переместить в корзину?").size(22),
-                        text(&t.name).size(14).color(muted),
-                    ]
-                    .spacing(4),
-                ]
-                .spacing(12)
-                .align_y(iced::Alignment::Center),
-                text("Тайтл можно будет восстановить из корзины.")
-                    .size(14)
-                    .color(muted),
-            ]
-            .spacing(14);
+            let mut body = column![
+                self.confirm_heading(
+                    Icon::Discard,
+                    "Переместить в корзину?",
+                    &t.name,
+                    Tone::Danger
+                ),
+                self.confirm_detail("Тайтл можно будет восстановить из корзины."),
+            ];
             if c.dirty {
-                dialog = dialog.push(
-                    container(
-                        text("Несохранённые изменения будут потеряны.")
-                            .size(14)
-                            .color(danger),
-                    )
-                    .padding([10, 12])
-                    .width(Fill)
-                    .style(move |_| container::Style {
-                        background: Some(danger.scale_alpha(0.10).into()),
-                        border: iced::Border {
-                            color: danger.scale_alpha(0.28),
-                            width: 1.,
-                            radius: 8.into(),
-                        },
-                        ..Default::default()
-                    }),
+                body = body.push(
+                    self.confirm_warning("Несохранённые изменения будут потеряны.", Tone::Danger),
                 );
             }
-            let action = |label, action, destructive| {
-                let message = msg(action);
-                let control = button(container(text(label).size(14)).center_x(Fill))
-                    .width(Fill)
-                    .padding([9, 12])
-                    .on_press(message.clone())
-                    .style(move |theme, status| {
-                        let mut style = tokens::control(theme, status, true, false);
-                        if destructive {
-                            let alpha = if matches!(
-                                status,
-                                button::Status::Hovered | button::Status::Pressed
-                            ) {
-                                0.26
-                            } else {
-                                0.16
-                            };
-                            style.background = Some(danger.scale_alpha(alpha).into());
-                            style.text_color = danger;
-                            style.border.color = danger.scale_alpha(0.38);
-                        }
-                        style
-                    });
-                let id = if destructive {
-                    "cinema-trash-confirm"
-                } else {
-                    "cinema-trash-cancel"
-                };
-                self.accessible_control(id.into(), label, true, message, control)
-            };
-            dialog = dialog.push(iced::widget::rule::horizontal(1)).push(
-                row![
-                    action("Отмена", Action::CancelTrash, false),
-                    action("В корзину", Action::Trash(id, true), true),
-                ]
-                .spacing(10),
-            );
+            let actions = row![
+                self.confirm_action(
+                    "Отмена",
+                    Focus::Cancel,
+                    msg(Action::CancelTrash),
+                    Tone::Neutral
+                ),
+                self.confirm_action(
+                    "В корзину",
+                    Focus::TrashConfirm,
+                    msg(Action::Trash(id, true)),
+                    Tone::Danger
+                ),
+            ];
             return self.backdrop_with(
-                container(dialog)
-                    .width(448)
-                    .padding(24)
-                    .style(tokens::panel)
-                    .into(),
+                self.confirm_panel(body, actions, 448.),
                 msg(Action::CancelTrash),
             );
         }
         if c.pending_exit.is_some() {
-            let mut dialog = column![
-                text("Сохранить изменения?").size(24),
-                text("Изменения ещё не сохранены.").color(tokens::muted(self.light_theme)),
-            ]
-            .spacing(16);
-            if !c.error.is_empty() {
-                dialog = dialog.push(text(&c.error));
-            }
-            dialog = dialog.push(
-                row![
-                    self.action("Сохранить", Focus::ConfirmSave, msg(Action::Save), true),
-                    self.action("Не сохранять", Focus::Discard, msg(Action::Discard), false),
-                    self.action("Отмена", Focus::Cancel, msg(Action::Stay), false)
-                ]
-                .spacing(12),
+            let panel = self.confirm_leave(
+                t.name.clone(),
+                &c.error,
+                [msg(Action::Stay), msg(Action::Discard), msg(Action::Save)],
             );
-            return self.backdrop_with(
-                container(dialog)
-                    .width(360)
-                    .padding(24)
-                    .style(tokens::panel)
-                    .into(),
-                msg(Action::Stay),
-            );
+            return self.backdrop_with(panel, msg(Action::Stay));
         }
         if let Some(settings) = &c.link_settings {
             return self.cinema_link_editor(t, settings);
