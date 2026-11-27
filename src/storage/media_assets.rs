@@ -177,14 +177,14 @@ pub(crate) fn cache_poster(
 // Bump the filename when the optimization policy changes.
 const OPTIMIZATION_CACHE: &str = ".dreamlist/media-optimization-v1.json";
 
-#[derive(Default)]
-pub(super) struct OptimizationCache {
+#[derive(Debug, Default)]
+pub(crate) struct OptimizationCache {
     hashes: std::collections::BTreeMap<String, String>,
     changed: bool,
 }
 
 impl OptimizationCache {
-    fn load(root: &Path) -> Result<Self> {
+    pub(super) fn load(root: &Path) -> Result<Self> {
         let path = physical_path(root, OPTIMIZATION_CACHE)?;
         let hashes = match fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
@@ -201,12 +201,19 @@ impl OptimizationCache {
         self.hashes.get(path).is_some_and(|value| value == hash)
     }
 
+    pub(super) fn file_checked(&self, key: &str, path: &Path) -> Result<bool> {
+        match self.hashes.get(key) {
+            Some(hash) => Ok(super::transaction::hash_file(path)? == *hash),
+            None => Ok(false),
+        }
+    }
+
     pub(super) fn record(&mut self, path: &str, hash: String) {
         self.hashes.insert(path.to_owned(), hash);
         self.changed = true;
     }
 
-    fn save(&self, root: &Path) -> Result<()> {
+    pub(super) fn save(&self, root: &Path) -> Result<()> {
         if self.changed {
             super::transaction::commit(
                 root,

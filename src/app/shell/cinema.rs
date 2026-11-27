@@ -305,6 +305,10 @@ pub(super) struct State {
     pub(super) saving: bool,
 }
 impl State {
+    pub(super) fn optimization_snapshot(&self) -> Cinema {
+        self.data.clone()
+    }
+
     fn filtered_titles(&self) -> impl Iterator<Item = &Title> {
         let needle = crate::domain::model::name_key(&self.query);
         self.data.active_titles().filter(move |t| {
@@ -1456,8 +1460,7 @@ impl Shell {
         if self.cinema.saving || !self.cinema.data.catalog.trash.contains(&id) {
             return Task::none();
         }
-        if self.startup_optimization_running() {
-            self.activity_toast("Удаление доступно после фоновой оптимизации", true);
+        if !self.reserve_optimization_item(OptimizationItem::Title(id)) {
             return Task::none();
         }
         let LoadState::Ready(session) = &self.loader.state else {
@@ -1520,10 +1523,6 @@ impl Shell {
             self.fail_catalog_change("Сначала обновите связи в Кинотеке.".into());
             return Task::none();
         }
-        if self.startup_optimization_running() {
-            self.fail_catalog_change("Кинотеку можно изменить после фоновой оптимизации.".into());
-            return Task::none();
-        }
         let update = match self.cinema.change_catalog(command) {
             Ok(update) => update,
             Err(error) => {
@@ -1554,25 +1553,16 @@ impl Shell {
     }
 
     pub(super) fn cinema_update(&mut self, a: Action) -> Task<Message> {
-        if self.startup_optimization_running()
-            && matches!(
-                a,
-                Action::New
-                    | Action::Edit
-                    | Action::Downloaded(_)
-                    | Action::Status(_)
-                    | Action::Rate(..)
-                    | Action::RequestTrash(_)
-                    | Action::Trash(..)
-                    | Action::UpgradeLinks
-                    | Action::PickUpgradeCopy
-                    | Action::UpgradeCopy(_)
-            )
+        let editing_title = match &a {
+            Action::Edit | Action::Downloaded(_) | Action::Status(_) | Action::Rate(..) => {
+                self.cinema.current
+            }
+            Action::RequestTrash(id) | Action::Trash(id, _) => Some(*id),
+            _ => None,
+        };
+        if let Some(id) = editing_title
+            && !self.reserve_optimization_item(OptimizationItem::Title(id))
         {
-            self.activity_toast(
-                "Дождитесь завершения фоновой оптимизации, чтобы изменить Кинотеку",
-                false,
-            );
             return Task::none();
         }
         let c = &mut self.cinema;

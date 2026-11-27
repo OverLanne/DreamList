@@ -31,3 +31,17 @@ iced_tiny_skia = { version = "=0.14.1", default-features = false, features = ["i
 tiny-skia = "=0.11.4"
 tempfile = "3.27.0"
 ttf-parser = "=0.25.1"
+
+# Keep the background media pipeline responsive in local debug builds.
+[profile.dev.package.oxipng]
+opt-level = 3
+
+[profile.dev.package.libdeflate-sys]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+# Iced decodes catalog WebP covers through image-webp on its rendering path.
+[profile.dev.package.image-webp]
+opt-level = 3

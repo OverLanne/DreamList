@@ -9,7 +9,7 @@ use crate::domain::{
 };
 use std::{collections::HashMap, fs, path::Path, time::Duration};
 
-const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PIXEL_BYTES: usize = 128 * 1024 * 1024;
 
 pub(super) fn run(root: &Path, cache: &mut super::media_assets::OptimizationCache) -> Result<()> {
@@ -68,7 +68,7 @@ fn compact(
     if cache.checked(relative, &hash) {
         return Ok(());
     }
-    let Some(bytes) = optimize(&original)? else {
+    let Some(bytes) = optimize(&original, 2)? else {
         cache.record(relative, hash);
         return Ok(());
     };
@@ -89,7 +89,7 @@ fn compact(
     Ok(())
 }
 
-fn optimize(original: &[u8]) -> Result<Option<Vec<u8>>> {
+pub(super) fn optimize(original: &[u8], preset: u8) -> Result<Option<Vec<u8>>> {
     let meta = metadata(original)?;
     if meta.iter().any(|chunk| {
         let kind = &chunk[..4];
@@ -123,7 +123,7 @@ fn optimize(original: &[u8]) -> Result<Option<Vec<u8>>> {
         grayscale_reduction: false,
         timeout: Some(Duration::from_secs(3)),
         max_decompressed_size: Some(MAX_PIXEL_BYTES),
-        ..oxipng::Options::from_preset(2)
+        ..oxipng::Options::from_preset(preset)
     };
     let encoded = oxipng::optimize_from_memory(original, &options)?;
     if encoded.len() >= original.len() || metadata(&encoded)? != meta {

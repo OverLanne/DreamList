@@ -1,6 +1,8 @@
 //! Two-page shell. --demo exercises navigation without touching a user library.
 pub mod cinema;
 mod confirm;
+mod optimization;
+use crate::storage::queued_optimization::Item as OptimizationItem;
 use confirm::{Tone, UpgradeChoice};
 pub mod storage_manager;
 use super::card_session::{CardSession, SaveNotice};
@@ -215,10 +217,7 @@ pub enum Message {
     CinemaPurgeRequest(uuid::Uuid),
     CinemaPurgeCancel,
     CinemaPurgeConfirm,
-    StartupOptimized(
-        std::path::PathBuf,
-        Result<(Box<crate::storage::cinema::Cinema>, Option<String>), String>,
-    ),
+    Optimization(optimization::Event),
     AxRefresh,
     AxLayout(Vec<crate::platform::accessible::Node>),
     AxPress(String),
@@ -393,8 +392,7 @@ pub struct Shell {
     catalog_deferred_collection: Option<bool>,
     settings_notice: Option<(String, Instant)>,
     activity_notice: Option<(String, bool, Instant)>,
-    startup_optimization: Option<(std::path::PathBuf, bool)>,
-    background_notice: Option<(String, Instant)>,
+    optimization: Option<optimization::Run>,
     trash_all: bool,
     storage: storage_manager::State,
     trash_dates: HashMap<CardId, chrono::DateTime<chrono::Utc>>,
@@ -591,8 +589,7 @@ impl Shell {
             catalog_deferred_collection: None,
             settings_notice: None,
             activity_notice: None,
-            startup_optimization: None,
-            background_notice: None,
+            optimization: None,
             trash_all: false,
             storage: storage_manager::State::default(),
             trash_dates: HashMap::new(),
@@ -768,7 +765,6 @@ impl Shell {
             || self.note_notice.is_some()
             || self.settings_notice.is_some()
             || self.activity_notice.is_some()
-            || self.background_notice.is_some()
             || self.catalog_deadline.is_some()
             || self.search_deadline.is_some()
             || self.drop_deadline.is_some()
@@ -810,6 +806,11 @@ impl Shell {
             }),
             iced::window::resize_events().map(|(_, s)| Message::Resize(s)),
             iced::window::close_requests().map(|_| Message::Navigate(Intent::Quit)),
+            if self.startup_optimization_running() {
+                Subscription::run(optimization::pulses)
+            } else {
+                Subscription::none()
+            },
             if self.animating() {
                 iced::window::frames().map(Message::Tick)
             } else {
@@ -2458,6 +2459,7 @@ impl Shell {
                 self.nav.saving = false;
                 match result {
                     Ok(session) => {
+                        self.stop_old_optimization(&session.path);
                         self.migration = None;
                         self.compatibility_restore = None;
                         self.cinema = cinema::State::load(&session.cinema);
@@ -2701,30 +2703,7 @@ impl Shell {
                 self.focus = Some(Focus::Edit);
             }
 
-            Message::StartupOptimized(path, result) => {
-                self.startup_optimization = Some((path.clone(), false));
-                self.background_notice = None;
-                if let LoadState::Ready(session) = &self.loader.state
-                    && session.path == path
-                {
-                    let warning = match result {
-                        Ok((data, warning)) => {
-                            self.cinema.replace_data(*data);
-                            warning
-                        }
-                        Err(error) => Some(error),
-                    };
-                    if let Some(error) = warning {
-                        self.activity_toast(
-                            format!("Оптимизация завершилась с ошибкой: {error}"),
-                            true,
-                        );
-                    } else {
-                        self.activity_toast("Фоновая оптимизация завершена", false);
-                    }
-                    task = self.load_covers();
-                }
-            }
+            Message::Optimization(event) => task = self.update_optimization(event),
             Message::Loaded(token, result, reduce) => {
                 if self.loader.complete(token, result) {
                     if let Some(reduce) = reduce {
@@ -3088,6 +3067,9 @@ impl Shell {
                     && !self.cinema.saving
                     && self.cinema_trash().any(|(candidate, _)| candidate == id)
                 {
+                    if !self.reserve_optimization_item(OptimizationItem::Title(id)) {
+                        return Task::none();
+                    }
                     self.cinema_purge = Some(id);
                     self.focus = Some(Focus::TrashCancel);
                 }
@@ -3127,6 +3109,9 @@ impl Shell {
                         && self.trash.iter().any(|card| card.manifest.id == id)
                 };
                 if valid && !self.nav.saving && !self.demo {
+                    if !self.reserve_optimization_item(OptimizationItem::Note(id)) {
+                        return Task::none();
+                    }
                     self.trash_confirm = Some((id, action));
                     self.trash_error.clear();
                     self.nav.dialog = Some(Dialog::Trash);
@@ -3598,6 +3583,12 @@ impl Shell {
             }
             Message::NotesLoaded(..) => {}
             Message::NoteOpen(id) => {
+                if let Some(Overlay::Card(card)) = self.nav.overlay
+                    && !self.reserve_optimization_item(OptimizationItem::Note(card))
+                {
+                    return Task::none();
+                }
+
                 if self.note_editor.is_none()
                     && !self.editing
                     && !self.nav.saving
@@ -4038,8 +4029,11 @@ impl Shell {
                     if self.nav.saving {
                         return Task::none();
                     }
-                    self.nav.saving = true;
                     let library = session.library.clone();
+                    if !self.reserve_optimization_item(OptimizationItem::Note(id)) {
+                        return Task::none();
+                    }
+                    self.nav.saving = true;
                     task = super::worker::run(
                         move || {
                             let library = library
@@ -4118,6 +4112,7 @@ impl Shell {
                         },
                         false,
                     );
+                    self.reserve_optimization_item(OptimizationItem::Note(card.manifest.id));
                     let id = card.manifest.id;
                     self.nav.overlay = Some(Overlay::Card(id));
                     // The committed snapshot may normalize title or resolve tag IDs.
@@ -4208,13 +4203,6 @@ impl Shell {
                     if self.native_ready && self.nav.dialog.is_none() && !self.nav.saving {
                         task = Task::batch([task, self.capture_native(None)]);
                     }
-                }
-                if self
-                    .background_notice
-                    .as_ref()
-                    .is_some_and(|(_, deadline)| now >= *deadline)
-                {
-                    self.background_notice = None;
                 }
                 if self
                     .activity_notice
@@ -5073,41 +5061,6 @@ impl Shell {
         };
         self.accessible_control(accessible_id, &accessible_label, enabled, action, control)
     }
-    fn startup_optimize(&mut self) -> Task<Message> {
-        let LoadState::Ready(session) = &self.loader.state else {
-            return Task::none();
-        };
-        if self.demo || self.startup_optimization.is_some() {
-            return Task::none();
-        }
-        let path = session.path.clone();
-        let library = session.library.clone();
-        self.startup_optimization = Some((path.clone(), true));
-        self.background_notice = Some((
-            "Оптимизация библиотеки началась в фоне".into(),
-            Instant::now() + std::time::Duration::from_secs(4),
-        ));
-        super::worker::run(
-            move || {
-                let library = library
-                    .lock()
-                    .map_err(|_| "Библиотека недоступна".to_owned())?;
-                let warning = library
-                    .optimize_media_storage()
-                    .err()
-                    .map(|error| error.to_string());
-                let cinema = library.cinema().map_err(|error| error.to_string())?;
-                Ok((Box::new(cinema), warning))
-            },
-            move |result| Message::StartupOptimized(path.clone(), result),
-        )
-    }
-
-    fn startup_optimization_running(&self) -> bool {
-        matches!((&self.startup_optimization, &self.loader.state),
-            (Some((path, true)), LoadState::Ready(session)) if *path == session.path)
-    }
-
     fn activity_toast(&mut self, message: impl Into<String>, failed: bool) {
         self.activity_notice = Some((
             message.into(),
@@ -6991,25 +6944,20 @@ impl Shell {
                 .align_bottom(Fill),
             );
         }
-        if let Some((message, _)) = &self.background_notice {
+        if let Some(toast) = self.optimization_toast() {
             layers = layers.push(
-                container(
-                    container(text(message).size(13))
-                        .max_width(360)
-                        .padding([10, 14])
-                        .style(tokens::panel),
-                )
-                .padding(iced::Padding {
-                    bottom: if self.activity_notice.is_some() {
-                        88.
-                    } else {
-                        18.
-                    },
-                    right: 18.,
-                    ..iced::Padding::ZERO
-                })
-                .align_right(Fill)
-                .align_bottom(Fill),
+                container(toast)
+                    .padding(iced::Padding {
+                        bottom: if self.activity_notice.is_some() {
+                            94.
+                        } else {
+                            18.
+                        },
+                        right: 18.,
+                        ..iced::Padding::ZERO
+                    })
+                    .align_right(Fill)
+                    .align_bottom(Fill),
             );
         }
         layers.into()
