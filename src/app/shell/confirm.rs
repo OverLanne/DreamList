@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::labels;
 use iced::widget::column;
 
 #[derive(Clone, Copy)]
@@ -212,7 +213,7 @@ impl Shell {
                 style
             });
             let accessible_label = if selected {
-                format!("{label}. Выбрано")
+                labels::format_label!(FORMAT_VYBRANO[label])
             } else {
                 label.into()
             };
@@ -260,15 +261,20 @@ impl Shell {
         actions: [Message; 3],
     ) -> Element<'a, Message> {
         let [cancel, discard, save] = actions;
-        let close = self.confirm_cancel_icon("Отмена", cancel);
+        let close = self.confirm_cancel_icon(labels::OTMENA, cancel);
         let mut body = column![
             row![
-                self.confirm_heading(Icon::Save, "Сохранить изменения?", subject, Tone::Primary),
+                self.confirm_heading(
+                    Icon::Save,
+                    labels::SOKHRANIT_IZMENENIYA,
+                    subject,
+                    Tone::Primary
+                ),
                 close
             ]
             .spacing(10)
             .align_y(iced::Alignment::Start),
-            self.confirm_detail("Сохраните правки перед выходом из карточки."),
+            self.confirm_detail(labels::SOKHRANITE_PRAVKI_PERED_VYKHODOM_IZ),
         ];
         if !error.is_empty() {
             body = body.push(self.confirm_warning(error, Tone::Danger));
@@ -276,8 +282,8 @@ impl Shell {
         self.confirm_panel(
             body,
             row![
-                self.confirm_action("Не сохранять", Focus::Discard, discard, Tone::Danger),
-                self.confirm_action("Сохранить", Focus::ConfirmSave, save, Tone::Primary),
+                self.confirm_action(labels::NE_SOKHRANYAT, Focus::Discard, discard, Tone::Danger),
+                self.confirm_action(labels::SOKHRANIT, Focus::ConfirmSave, save, Tone::Primary),
             ],
             500.,
         )

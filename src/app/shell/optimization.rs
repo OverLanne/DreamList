@@ -3,6 +3,7 @@ use crate::storage::{
     cinema::Cinema,
     queued_optimization::{self, Item, Plan, Prepared},
 };
+use crate::ui::labels;
 use iced::widget::column;
 use std::{
     collections::{HashSet, VecDeque},
@@ -139,7 +140,7 @@ impl Shell {
             move || {
                 let mut notes = library
                     .lock()
-                    .map_err(|_| "Библиотека недоступна".to_owned())?
+                    .map_err(|_| labels::BIBLIOTEKA_NEDOSTUPNA.to_owned())?
                     .indexed_card_ids()
                     .map_err(|error| error.to_string())?;
                 notes.reverse();
@@ -159,7 +160,7 @@ impl Shell {
         let run = self.optimization.as_mut().unwrap();
         if run.active().is_some_and(|(current, _)| current == item) {
             self.activity_toast(
-                "Эта карточка сейчас оптимизируется. Попробуйте через несколько секунд.",
+                labels::ETA_KARTOCHKA_SEYCHAS_OPTIMIZIRUETSYA_POPROBUYTE,
                 false,
             );
             return false;
@@ -260,13 +261,16 @@ impl Shell {
             let refresh_covers = run.refresh_covers;
             let empty = run.total == 0;
             if cancelled {
-                self.activity_toast("Фоновая оптимизация остановлена", false);
+                self.activity_toast(labels::FONOVAYA_OPTIMIZATSIYA_OSTANOVLENA, false);
             } else if let Some(error) = error {
-                self.activity_toast(format!("Оптимизация завершилась с ошибкой: {error}"), true);
+                self.activity_toast(
+                    labels::format_label!(FORMAT_OPTIMIZATSIYA_ZAVERSHILAS_S_OSHIBKOY[error]),
+                    true,
+                );
             } else if empty {
-                self.activity_toast("Оптимизация завершена. Файлы уже проверены.", false);
+                self.activity_toast(labels::OPTIMIZATSIYA_ZAVERSHENA_FAYLY_UZHE_PROVERENY, false);
             } else {
-                self.activity_toast("Фоновая оптимизация завершена", false);
+                self.activity_toast(labels::FONOVAYA_OPTIMIZATSIYA_ZAVERSHENA, false);
             }
             return if refresh_covers {
                 self.load_covers()
@@ -292,7 +296,7 @@ impl Shell {
                 move || {
                     library
                         .lock()
-                        .map_err(|_| "Библиотека недоступна".to_owned())?
+                        .map_err(|_| labels::BIBLIOTEKA_NEDOSTUPNA.to_owned())?
                         .apply_queued_optimization(&prepared)
                         .map(|value| value.map(Box::new))
                         .map_err(|error| error.to_string())
@@ -326,19 +330,19 @@ impl Shell {
         let processed = run.completed + run.skipped;
         let cancelled = run.cancelled.load(Ordering::Relaxed);
         let detail = if cancelled {
-            "Останавливаем…".into()
+            labels::OSTANAVLIVAEM.into()
         } else if matches!(run.phase, Phase::Planning) {
-            "Проверяем библиотеку…".into()
+            labels::PROVERYAEM_BIBLIOTEKU.into()
         } else {
             let eta = run.estimate().map_or_else(
-                || "Оцениваем время…".into(),
+                || labels::OTSENIVAEM_VREMYA.into(),
                 |duration| {
                     if duration.as_secs() >= 60 {
-                        format!("≈ {} мин", duration.as_secs().div_ceil(60))
+                        labels::format_label!(FORMAT_MIN [], duration.as_secs().div_ceil(60))
                     } else if duration.as_secs() < 5 {
-                        "Меньше 5 с".into()
+                        labels::MEN_SHE_5_S.into()
                     } else {
-                        format!("≈ {} с", duration.as_secs().div_ceil(5) * 5)
+                        labels::format_label!(FORMAT_S_2 [], duration.as_secs().div_ceil(5) * 5)
                     }
                 },
             );
@@ -348,14 +352,14 @@ impl Shell {
             container(
                 column![
                     row![
-                        text("Оптимизация в фоне").size(14).width(Fill),
+                        text(labels::OPTIMIZATSIYA_V_FONE).size(14).width(Fill),
                         self.accessible_control(
                             "cancel-optimization".into(),
-                            "Отменить оптимизацию",
+                            labels::OTMENIT_OPTIMIZATSIYU,
                             !cancelled,
                             Message::Optimization(Event::Cancel),
                             framed_icon(
-                                "Отменить оптимизацию",
+                                labels::OTMENIT_OPTIMIZATSIYU,
                                 Icon::Close,
                                 (!cancelled).then_some(Message::Optimization(Event::Cancel)),
                                 false

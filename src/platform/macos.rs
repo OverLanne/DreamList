@@ -1,4 +1,5 @@
 //! Small main-thread-only AppKit integration points.
+use crate::ui::labels;
 use objc2::{MainThreadMarker, class, msg_send, runtime::AnyObject, sel};
 use objc2_foundation::NSString;
 
@@ -14,7 +15,7 @@ pub fn install_edit_menu(_main_thread: MainThreadMarker) {
         if menu.is_null() {
             return;
         }
-        let title = NSString::from_str("Правка");
+        let title = NSString::from_str(labels::EDIT_MENU);
         let existing: *mut AnyObject = msg_send![menu, itemWithTitle: &*title];
         if !existing.is_null() {
             return;
@@ -24,12 +25,12 @@ pub fn install_edit_menu(_main_thread: MainThreadMarker) {
         let submenu: *mut AnyObject = msg_send![class!(NSMenu), alloc];
         let submenu: *mut AnyObject = msg_send![submenu, initWithTitle: &*title];
         for (label, action, key, shift) in [
-            ("Отменить", sel!(undo:), "z", false),
-            ("Повторить", sel!(redo:), "z", true),
-            ("Вырезать", sel!(cut:), "x", false),
-            ("Копировать", sel!(copy:), "c", false),
-            ("Вставить", sel!(paste:), "v", false),
-            ("Выделить всё", sel!(selectAll:), "a", false),
+            (labels::UNDO, sel!(undo:), "z", false),
+            (labels::REDO, sel!(redo:), "z", true),
+            (labels::CUT, sel!(cut:), "x", false),
+            (labels::COPY, sel!(copy:), "c", false),
+            (labels::PASTE, sel!(paste:), "v", false),
+            (labels::SELECT_ALL, sel!(selectAll:), "a", false),
         ] {
             let label = NSString::from_str(label);
             let key = NSString::from_str(key);
@@ -102,7 +103,7 @@ pub fn native_edit_shortcuts(main: MainThreadMarker, active: bool) {
         if menu.is_null() {
             return;
         }
-        let title = NSString::from_str("Правка");
+        let title = NSString::from_str(labels::EDIT_MENU);
         let root: *mut AnyObject = msg_send![menu, itemWithTitle: &*title];
         if root.is_null() {
             return;
@@ -133,9 +134,9 @@ pub fn pick_library_directory(_main: MainThreadMarker, create: bool) -> Option<s
         let _: () = msg_send![panel, setAllowsMultipleSelection: false];
         let _: () = msg_send![panel, setCanCreateDirectories: create];
         let title = NSString::from_str(if create {
-            "Выберите пустую папку для новой библиотеки"
+            labels::CHOOSE_EMPTY_LIBRARY_FOLDER
         } else {
-            "Открыть библиотеку DreamList"
+            labels::OPEN_LIBRARY_PROMPT
         });
         let _: () = msg_send![panel, setMessage: &*title];
         let response: isize = msg_send![panel, runModal];
@@ -173,9 +174,9 @@ fn pick_media_files(_main: MainThreadMarker, cover: bool) -> Vec<std::path::Path
             let extensions = ["jpg", "jpeg", "png", "webp"].map(NSString::from_str);
             let types = objc2_foundation::NSArray::from_slice(&extensions.each_ref().map(|s| &**s));
             let _: () = msg_send![panel, setAllowedFileTypes: &*types];
-            "Выберите изображение для обложки (JPEG, PNG или WebP)."
+            labels::CHOOSE_COVER_IMAGE
         } else {
-            "Выберите фото JPEG, PNG, WebP или видео MP4. Всего до 20 вложений."
+            labels::CHOOSE_ATTACHMENTS
         };
         let _: () = msg_send![panel, setMessage: &*NSString::from_str(prompt)];
         let response: isize = msg_send![panel, runModal];
@@ -210,7 +211,7 @@ pub fn open_library_in_finder(
         if opened {
             Ok(())
         } else {
-            Err("Не удалось открыть папку библиотеки в Finder".into())
+            Err(labels::OPEN_FINDER_ERROR.into())
         }
     }
 }

@@ -1,4 +1,5 @@
 //! Two-page shell. --demo exercises navigation without touching a user library.
+use crate::ui::labels;
 pub mod cinema;
 mod confirm;
 mod optimization;
@@ -41,7 +42,7 @@ fn framed_icon(
     focused: bool,
 ) -> Element<'static, Message> {
     use iced::widget::tooltip;
-    tooltip(
+    crate::ui::tooltip::hint(
         button(container(glyph.view().width(17).height(17)).center(32))
             .padding(0)
             .on_press_maybe(message)
@@ -52,7 +53,7 @@ fn framed_icon(
                 }
                 style
             }),
-        text(label),
+        label,
         tooltip::Position::Bottom,
     )
     .into()
@@ -512,12 +513,12 @@ impl Shell {
                 serde_json::from_str(include_str!("../../tests/fixtures/no_title/card.json"))
                     .expect("fixture");
             for (index, title) in [
-                Some("Тихий берег"),
+                Some(labels::TIKHIY_BEREG),
                 None,
-                Some("Лестница в облаках"),
-                Some("Возвращение"),
-                Some("Свет в окне"),
-                Some("Ночной поезд"),
+                Some(labels::LESTNITSA_V_OBLAKAKH),
+                Some(labels::VOZVRASHCHENIE),
+                Some(labels::SVET_V_OKNE),
+                Some(labels::NOCHNOY_POEZD),
             ]
             .into_iter()
             .enumerate()
@@ -531,7 +532,11 @@ impl Shell {
                 } else {
                     vec![tabs[index % 2].id]
                 };
-                cards.push(SavedCard { manifest, description: Document::from_plain("Небольшой фрагмент сна.\n\nЗдесь остаются детали, которые хочется запомнить."), note: "Замечание к воспоминанию".into() });
+                cards.push(SavedCard {
+                    manifest,
+                    description: Document::from_plain(labels::NEBOL_SHOY_FRAGMENT_SNA_N_NZDES),
+                    note: labels::ZAMECHANIE_K_VOSPOMINANIYU.into(),
+                });
             }
         }
         #[cfg(target_os = "macos")]
@@ -749,7 +754,7 @@ impl Shell {
         super::worker::run(
             move || {
                 directory
-                    .ok_or_else(|| "Не удалось найти папку настроек".to_string())
+                    .ok_or_else(|| labels::NE_UDALOS_NAYTI_PAPKU_NASTROEK.to_string())
                     .and_then(|path| Session::boot_with_consent(&path))
             },
             move |result| Message::BootLibrary(token, result),
@@ -1396,7 +1401,7 @@ impl Shell {
     }
     fn save_settings(&mut self) -> Task<Message> {
         let Some(directory) = self.settings_dir.clone() else {
-            self.error = "Папка настроек недоступна".into();
+            self.error = labels::PAPKA_NASTROEK_NEDOSTUPNA.into();
             self.nav.saved(false);
             return Task::none();
         };
@@ -1602,13 +1607,13 @@ impl Shell {
     }
     fn save_card(&mut self) -> Task<Message> {
         if self.memberships.len() > 1 {
-            self.error = "Оставьте не более одной коллекции".into();
+            self.error = labels::OSTAV_TE_NE_BOLEE_ODNOY_KOLLEKTSII.into();
             self.nav.saved(false);
             return Task::none();
         }
         let (Some(editor), LoadState::Ready(session)) = (&self.card_session, &self.loader.state)
         else {
-            self.error = "Библиотека недоступна".into();
+            self.error = labels::BIBLIOTEKA_NEDOSTUPNA.into();
             self.nav.saved(false);
             return Task::none();
         };
@@ -1640,7 +1645,7 @@ impl Shell {
                 let _jobs = jobs;
                 let mut editor = editor
                     .lock()
-                    .map_err(|_| "Сессия карточки недоступна".to_string())?;
+                    .map_err(|_| labels::SESSIYA_KARTOCHKI_NEDOSTUPNA.to_string())?;
                 let draft = editor.draft_mut()?;
                 draft.title = crate::domain::model::normalized_title(Some(&title));
                 draft.note = note;
@@ -1654,7 +1659,7 @@ impl Shell {
                 *editor.pending_tags_mut()? = pending_tags;
                 let mut library = library
                     .lock()
-                    .map_err(|_| "Сессия библиотеки недоступна".to_string())?;
+                    .map_err(|_| labels::SESSIYA_BIBLIOTEKI_NEDOSTUPNA.to_string())?;
                 let (notice, linked) =
                     editor.save_payloads_with_incoming(&mut library, &payloads, &incoming)?;
                 Ok((
@@ -1671,7 +1676,7 @@ impl Shell {
     }
     fn save_demo(&mut self) -> bool {
         if self.nav.overlay != Some(Overlay::Settings) && self.memberships.len() > 1 {
-            self.error = "Оставьте не более одной коллекции".into();
+            self.error = labels::OSTAV_TE_NE_BOLEE_ODNOY_KOLLEKTSII.into();
             return false;
         }
         let dream_at = if self.nav.overlay != Some(Overlay::Settings) {
@@ -1692,7 +1697,7 @@ impl Shell {
             && self.note.trim().is_empty()
             && self.description.plain().trim().is_empty()
         {
-            self.error = "Добавьте описание, название или замечание".into();
+            self.error = labels::DOBAV_TE_OPISANIE_NAZVANIE_ILI_ZAMECHANIE.into();
             return false;
         } else if let Some(Overlay::Card(id)) = self.nav.overlay {
             if let Some(card) = self.cards.iter_mut().find(|c| c.manifest.id == id) {
@@ -2093,11 +2098,12 @@ impl Shell {
                         }
                         Err(error) => {
                             let target = if self.viewing_cinema_cover() {
-                                "обложку"
+                                labels::OBLOZHKU
                             } else {
-                                "вложение"
+                                labels::VLOZHENIE
                             };
-                            self.error = format!("Не удалось открыть {target}: {error}");
+                            self.error =
+                                labels::format_label!(FORMAT_NE_UDALOS_OTKRYT [target, error]);
                             self.nav.dialog = Some(Dialog::Error);
                         }
                     }
@@ -2140,10 +2146,10 @@ impl Shell {
                     return Task::none();
                 }
                 if self.demo || !matches!(self.loader.state, LoadState::Ready(_)) {
-                    self.error = "Сначала подключите файловую библиотеку".into();
+                    self.error = labels::SNACHALA_PODKLYUCHITE_FAYLOVUYU_BIBLIOTEKU.into();
                     self.nav.dialog = Some(Dialog::Error);
                 } else if self.media.items.len() >= 20 {
-                    self.error = "Достигнут лимит 20 вложений".into();
+                    self.error = labels::DOSTIGNUT_LIMIT_20_VLOZHENIY.into();
                     self.nav.dialog = Some(Dialog::Error);
                 } else {
                     let generation = self.native_generation;
@@ -2176,7 +2182,7 @@ impl Shell {
                     self.import_cancel = Some(cancel.clone());
                     self.focus = Some(Focus::MediaCancel);
                     self.nav.saving = true;
-                    self.import_status = "Подготовка вложений…".into();
+                    self.import_status = labels::PODGOTOVKA_VLOZHENIY.into();
                     task = super::media_import::run(
                         session.path.clone(),
                         self.media.items.len(),
@@ -2189,7 +2195,7 @@ impl Shell {
             Message::MediaCancel => {
                 if let Some(cancel) = &self.import_cancel {
                     cancel.store(true, std::sync::atomic::Ordering::Release);
-                    self.import_status = "Отмена импорта…".into();
+                    self.import_status = labels::OTMENA_IMPORTA.into();
                 }
             }
             Message::MediaEvent(generation, event) => {
@@ -2224,11 +2230,12 @@ impl Shell {
                             Ok(report) if !cancelled => {
                                 let count = report.attachments.len();
                                 let failures = self.media.apply(report);
-                                self.import_status = format!("Добавлено вложений: {count}");
+                                self.import_status =
+                                    labels::format_label!(FORMAT_DOBAVLENO_VLOZHENIY[count]);
                                 self.update_dirty();
                                 if !failures.is_empty() {
-                                    self.error = format!(
-                                        "Добавлено: {count}. Не удалось импортировать:\n{}",
+                                    self.error = labels::format_label!(
+                                        FORMAT_DOBAVLENO_NE_UDALOS_IMPORTIROVAT_N[count],
                                         failures
                                             .into_iter()
                                             .map(|(name, error)| format!("{name}: {error}"))
@@ -2238,7 +2245,7 @@ impl Shell {
                                     self.nav.dialog = Some(Dialog::Error);
                                 }
                             }
-                            Ok(_) => self.import_status = "Импорт отменён".into(),
+                            Ok(_) => self.import_status = labels::IMPORT_OTMENYON.into(),
                             Err(error) if cancelled => self.import_status = error,
                             Err(error) => {
                                 self.error = error;
@@ -2319,7 +2326,7 @@ impl Shell {
                         return Task::none();
                     }
                     let Some(settings_dir) = self.settings_dir.clone() else {
-                        self.error = "Папка настроек недоступна".into();
+                        self.error = labels::PAPKA_NASTROEK_NEDOSTUPNA.into();
                         self.nav.dialog = Some(Dialog::Error);
                         return Task::none();
                     };
@@ -2780,7 +2787,7 @@ impl Shell {
                 } else if let Some(cancel) = &self.import_cancel {
                     cancel.store(true, std::sync::atomic::Ordering::Release);
                     self.after_import = Some(intent);
-                    self.import_status = "Отмена импорта перед переходом…".into();
+                    self.import_status = labels::OTMENA_IMPORTA_PERED_PEREKHODOM.into();
                     return Task::none();
                 }
                 if matches!(intent, Intent::Open(_)) && self.nav.overlay.is_none() {
@@ -2890,7 +2897,7 @@ impl Shell {
                     return self.update(Message::NoteCommit);
                 } else if let Some(cancel) = &self.import_cancel {
                     cancel.store(true, std::sync::atomic::Ordering::Release);
-                    self.import_status = "Отмена импорта…".into();
+                    self.import_status = labels::OTMENA_IMPORTA.into();
                     return Task::none();
                 } else {
                     let effect = self.nav.escape();
@@ -2988,7 +2995,7 @@ impl Shell {
                         if let LoadState::Ready(session) = &mut self.loader.state {
                             session.reduce_motion = reduce;
                         }
-                        self.settings_toast("Настройки сохранены".into());
+                        self.settings_toast(labels::NASTROYKI_SOKHRANENY.into());
                         let effect = self.nav.saved(true);
                         task = self.effect(effect);
                     }
@@ -3011,31 +3018,32 @@ impl Shell {
                         move || {
                             let mut library = library
                                 .lock()
-                                .map_err(|_| "Библиотека недоступна".to_string())?;
+                                .map_err(|_| labels::BIBLIOTEKA_NEDOSTUPNA.to_string())?;
                             let report =
                                 library.retry_access().map_err(|error| error.to_string())?;
                             let mut snapshot = super::maintenance::run(&mut library, None)?;
-                            snapshot.warning = Some(format!(
-                                "Индекс перестроен. Пропущено карточек: {}.{}{}",
-                                report.diagnostics.len(),
-                                if report.diagnostics.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(
-                                        "\n{}",
-                                        report
-                                            .diagnostics
-                                            .iter()
-                                            .map(|d| format!("{}: {}", d.path, d.reason))
-                                            .collect::<Vec<_>>()
-                                            .join("\n")
-                                    )
-                                },
-                                snapshot
-                                    .warning
-                                    .map(|v| format!("\n{v}"))
-                                    .unwrap_or_default()
-                            ));
+                            snapshot.warning = Some(
+                                labels::format_label!(FORMAT_INDEKS_PERESTROEN_PROPUSHCHENO_KARTOCHEK [],
+                                    report.diagnostics.len(),
+                                    if report.diagnostics.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(
+                                            "\n{}",
+                                            report
+                                                .diagnostics
+                                                .iter()
+                                                .map(|d| format!("{}: {}", d.path, d.reason))
+                                                .collect::<Vec<_>>()
+                                                .join("\n")
+                                        )
+                                    },
+                                    snapshot
+                                        .warning
+                                        .map(|v| format!("\n{v}"))
+                                        .unwrap_or_default()
+                                ),
+                            );
                             Ok(snapshot)
                         },
                         Message::IndexUpdated,
@@ -3154,10 +3162,10 @@ impl Shell {
                         move || {
                             let mut library = library
                                 .lock()
-                                .map_err(|_| "Библиотека недоступна".to_string())?;
-                            let warning = library
-                                .purge_cards(&ids)
-                                .map(|error| format!("Очистка прервана: {error}"));
+                                .map_err(|_| labels::BIBLIOTEKA_NEDOSTUPNA.to_string())?;
+                            let warning = library.purge_cards(&ids).map(|error| {
+                                labels::format_label!(FORMAT_OCHISTKA_PRERVANA[error])
+                            });
                             let mut snapshot = super::maintenance::run(&mut library, None)?;
                             if let Some(warning) = warning {
                                 snapshot.warning = Some(snapshot.warning.map_or_else(
@@ -3182,9 +3190,9 @@ impl Shell {
                         if let Some((_, action)) = action {
                             self.activity_toast(
                                 match action {
-                                    TrashAction::Trash => "Заметка удалена и находится в корзине",
-                                    TrashAction::Restore => "Заметка восстановлена",
-                                    TrashAction::Purge => "Заметка удалена окончательно",
+                                    TrashAction::Trash => labels::ZAMETKA_UDALENA_I_NAKHODITSYA_V,
+                                    TrashAction::Restore => labels::ZAMETKA_VOSSTANOVLENA,
+                                    TrashAction::Purge => labels::ZAMETKA_UDALENA_OKONCHATEL_NO,
                                 },
                                 false,
                             );
@@ -3194,9 +3202,9 @@ impl Shell {
                         {
                             self.settings_toast(snapshot.warning.clone().unwrap_or_else(|| {
                                 if cleared {
-                                    "Корзина очищена"
+                                    labels::KORZINA_OCHISHCHENA
                                 } else {
-                                    "Корзина обновлена"
+                                    labels::KORZINA_OBNOVLENA
                                 }
                                 .into()
                             }));
@@ -3245,7 +3253,7 @@ impl Shell {
                     Err(error) => {
                         if action.is_some() || cleared {
                             self.activity_toast(
-                                format!("Не удалось обновить корзину: {error}"),
+                                labels::format_label!(FORMAT_NE_UDALOS_OBNOVIT_KORZINU[error]),
                                 true,
                             );
                         }
@@ -3360,9 +3368,9 @@ impl Shell {
                                 self.nav.saving = true;
                                 task = super::worker::run(
                                     move || {
-                                        let library = library
-                                            .lock()
-                                            .map_err(|_| "Библиотека недоступна".to_string())?;
+                                        let library = library.lock().map_err(|_| {
+                                            labels::BIBLIOTEKA_NEDOSTUPNA.to_string()
+                                        })?;
                                         super::organization::affected_count(&library, note_entry)
                                             .map(|count| (entry, count))
                                     },
@@ -3434,7 +3442,7 @@ impl Shell {
                         self.catalog_confirm = None;
                         self.catalog_error = snapshot.warning.unwrap_or_default();
                         self.settings_toast(if self.catalog_error.is_empty() {
-                            "Справочник обновлён".into()
+                            labels::SPRAVOCHNIK_OBNOVLYON.into()
                         } else {
                             self.catalog_error.clone()
                         });
@@ -3454,7 +3462,7 @@ impl Shell {
                         self.select_catalog_entry(selection);
                         self.catalog_confirm = None;
                         self.catalog_error.clear();
-                        self.settings_toast("Справочник обновлён".into());
+                        self.settings_toast(labels::SPRAVOCHNIK_OBNOVLYON.into());
                         task = self.finish_catalog_change();
                     }
                     Err(error) => self.fail_catalog_change(error),
@@ -3466,7 +3474,7 @@ impl Shell {
                 match result {
                     Ok(light) => {
                         self.light_theme = light;
-                        self.settings_toast("Тема сохранена".into());
+                        self.settings_toast(labels::TEMA_SOKHRANENA.into());
                     }
                     Err(error) if self.nav.overlay == Some(Overlay::Settings) => {
                         self.settings_toast(error);
@@ -3739,14 +3747,14 @@ impl Shell {
                     } else {
                         chrono::NaiveDate::parse_from_str(value.trim(), "%d.%m.%Y")
                             .map(Some)
-                            .map_err(|_| "Дата: ДД.ММ.ГГГГ".to_string())
+                            .map_err(|_| labels::DATA_DD_MM_GGGG.to_string())
                     }
                 };
                 let result = parse(&self.filter_from)
                     .and_then(|from| parse(&self.filter_through).map(|through| (from, through)))
                     .and_then(|(from, through)| {
                         if from.zip(through).is_some_and(|(a, b)| a > b) {
-                            Err("Начало диапазона позже конца".into())
+                            Err(labels::NACHALO_DIAPAZONA_POZZHE_KONTSA.into())
                         } else {
                             Ok((from, through))
                         }
@@ -4038,7 +4046,7 @@ impl Shell {
                         move || {
                             let library = library
                                 .lock()
-                                .map_err(|_| "Сессия библиотеки недоступна".to_string())?;
+                                .map_err(|_| labels::SESSIYA_BIBLIOTEKI_NEDOSTUPNA.to_string())?;
                             let mut editor = CardSession::open(&library, id)?;
                             editor.begin_edit();
                             Ok(Arc::new(Mutex::new(editor)))
@@ -4106,9 +4114,9 @@ impl Shell {
                     }
                     self.activity_toast(
                         if self.nav.overlay == Some(Overlay::NewCard) {
-                            "Заметка создана"
+                            labels::ZAMETKA_SOZDANA
                         } else {
-                            "Изменения заметки сохранены"
+                            labels::IZMENENIYA_ZAMETKI_SOKHRANENY
                         },
                         false,
                     );
@@ -4148,17 +4156,22 @@ impl Shell {
                     let effect = self.nav.saved(true);
                     task = Task::batch([task, self.effect(effect)]);
                     if notice.cleanup_pending {
-                        self.error = "Карточка сохранена. Очистка служебных файлов будет повторена при открытии библиотеки.".into();
+                        self.error =
+                            labels::KARTOCHKA_SOKHRANENA_OCHISTKA_SLUZHEBNYKH_FAYLOV.into();
                         self.nav.dialog = Some(Dialog::Error);
                     }
                     if let Some(error) = notice.index_error {
-                        self.error =
-                            format!("Карточка сохранена. Индекс требует восстановления: {error}");
+                        self.error = labels::format_label!(
+                            FORMAT_KARTOCHKA_SOKHRANENA_INDEKS_TREBUET_VOSSTANOVLENIYA[error]
+                        );
                         self.nav.dialog = Some(Dialog::Error);
                     }
                 }
                 Err(error) => {
-                    self.activity_toast(format!("Не удалось сохранить заметку: {error}"), true);
+                    self.activity_toast(
+                        labels::format_label!(FORMAT_NE_UDALOS_SOKHRANIT_ZAMETKU[error]),
+                        true,
+                    );
                     self.error = error;
                     self.nav.saved(false);
                 }
@@ -4775,7 +4788,7 @@ impl Shell {
             )
         });
         if !untagged.is_empty() {
-            groups.push((None, "Без тегов".into(), untagged));
+            groups.push((None, labels::BEZ_TEGOV.into(), untagged));
         }
         groups
     }
@@ -4976,7 +4989,24 @@ impl Shell {
         ) || (focus
             == Focus::StorageControl(storage_manager::Control::Confirm)
             && self.storage.confirming_deletion());
-        let control = button(content)
+        let equal_storage_width = matches!(
+            focus,
+            Focus::StorageControl(
+                storage_manager::Control::Optimize | storage_manager::Control::ClearPreviews
+            )
+        );
+        let content = if equal_storage_width {
+            container(content).center_x(Fill).into()
+        } else {
+            content
+        };
+        let control = button(content);
+        let control = if equal_storage_width {
+            control.width(154)
+        } else {
+            control
+        };
+        let control = control
             .padding(if storage_button && icon.is_some() {
                 [5, 5]
             } else if matches!(
@@ -5039,22 +5069,15 @@ impl Shell {
                 style
             });
         let control: Element<'a, Message> = if icon.is_some() {
-            iced::widget::tooltip(
+            crate::ui::tooltip::hint(
                 control,
-                container(
-                    text(if state.is_none() {
-                        format!("{label} · смешанное выделение")
-                    } else {
-                        label.to_string()
-                    })
-                    .size(13),
-                )
-                .padding([6, 10])
-                .style(tokens::panel),
+                if state.is_none() {
+                    labels::format_label!(FORMAT_SMESHANNOE_VYDELENIE[label])
+                } else {
+                    label.to_string()
+                },
                 iced::widget::tooltip::Position::Top,
             )
-            .gap(6)
-            .delay(std::time::Duration::from_millis(350))
             .into()
         } else {
             control.into()
@@ -5180,7 +5203,7 @@ impl Shell {
             move || {
                 let mut library = library
                     .lock()
-                    .map_err(|_| "Библиотека недоступна".to_string())?;
+                    .map_err(|_| labels::BIBLIOTEKA_NEDOSTUPNA.to_string())?;
                 super::maintenance::run(&mut library, action)
             },
             move |result| Message::TrashUpdated(action, result),
@@ -5209,19 +5232,27 @@ impl Shell {
             && let Some((_, name)) = self.cinema_trash().find(|(candidate, _)| *candidate == id)
         {
             let body = column![
-                self.confirm_heading(Icon::Discard, "Удалить тайтл навсегда?", name, Tone::Danger),
-                self.confirm_detail("Карточка, обложка и её связи будут удалены."),
-                self.confirm_warning("Восстановление из корзины станет невозможно.", Tone::Danger),
+                self.confirm_heading(
+                    Icon::Discard,
+                    labels::UDALIT_TAYTL_NAVSEGDA,
+                    name,
+                    Tone::Danger
+                ),
+                self.confirm_detail(labels::KARTOCHKA_OBLOZHKA_I_EYO_SVYAZI),
+                self.confirm_warning(
+                    labels::VOSSTANOVLENIE_IZ_KORZINY_STANET_NEVOZMOZHNO,
+                    Tone::Danger
+                ),
             ];
             let actions = row![
                 self.confirm_action(
-                    "Отмена",
+                    labels::OTMENA,
                     Focus::TrashCancel,
                     Message::CinemaPurgeCancel,
                     Tone::Neutral
                 ),
                 self.confirm_action(
-                    "Удалить навсегда",
+                    labels::UDALIT_NAVSEGDA,
                     Focus::TrashConfirm,
                     Message::CinemaPurgeConfirm,
                     Tone::Danger
@@ -5235,87 +5266,88 @@ impl Shell {
         let has_cinema_trash = self.cinema_trash().next().is_some();
         let mut panel = column![
             row![
-                text("Корзина").size(22),
+                text(labels::KORZINA).size(22),
                 iced::widget::Space::new().width(Fill),
                 if self.trash.is_empty() || self.trash_confirm.is_some() || self.trash_all {
                     Element::from(iced::widget::Space::new())
                 } else {
                     self.action(
                         if has_cinema_trash {
-                            "Очистить записи"
+                            labels::OCHISTIT_ZAPISI
                         } else {
-                            "Очистить всё"
+                            labels::OCHISTIT_VSYO
                         },
                         Focus::TrashAll,
                         Message::TrashAll,
                         false,
                     )
                 },
-                self.action("Закрыть", Focus::Close, Message::Dismiss, false)
+                self.action(labels::ZAKRYT, Focus::Close, Message::Dismiss, false)
             ]
             .spacing(tokens::ACTION_GAP)
             .align_y(iced::Alignment::Center)
         ]
         .spacing(16);
         if self.trash_all || self.trash_confirm.is_some() {
-            let (title, subject, detail, warning, label, icon, tone) = match self
-                .trash_confirm
-                .filter(|_| !self.trash_all)
-            {
-                Some((id, action)) => {
-                    let subject = self
-                        .cards
-                        .iter()
-                        .chain(&self.trash)
-                        .find(|card| card.manifest.id == id)
-                        .map(|card| {
-                            format!(
-                                "№{} · {}",
-                                card.manifest.number.get(),
-                                card.manifest.title.as_deref().unwrap_or("Без названия")
-                            )
-                        })
-                        .unwrap_or_default();
-                    match action {
-                        TrashAction::Trash => (
-                            "Переместить в корзину?",
-                            subject,
-                            "Заметку и её вложения можно будет восстановить из корзины.",
-                            "",
-                            "В корзину",
-                            Icon::Discard,
-                            Tone::Danger,
-                        ),
-                        TrashAction::Restore => (
-                            "Восстановить заметку?",
-                            subject,
-                            "Заметка вернётся с прежним номером и содержимым. Занятые номер и идентификатор сохранятся.",
-                            "",
-                            "Восстановить",
-                            Icon::Archive,
-                            Tone::Primary,
-                        ),
-                        TrashAction::Purge => (
-                            "Удалить заметку навсегда?",
-                            subject,
-                            "Файлы заметки и её связи будут удалены.",
-                            "Восстановление из корзины станет невозможно.",
-                            "Удалить навсегда",
-                            Icon::Discard,
-                            Tone::Danger,
-                        ),
+            let (title, subject, detail, warning, label, icon, tone) =
+                match self.trash_confirm.filter(|_| !self.trash_all) {
+                    Some((id, action)) => {
+                        let subject = self
+                            .cards
+                            .iter()
+                            .chain(&self.trash)
+                            .find(|card| card.manifest.id == id)
+                            .map(|card| {
+                                format!(
+                                    "№{} · {}",
+                                    card.manifest.number.get(),
+                                    card.manifest
+                                        .title
+                                        .as_deref()
+                                        .unwrap_or(labels::BEZ_NAZVANIYA)
+                                )
+                            })
+                            .unwrap_or_default();
+                        match action {
+                            TrashAction::Trash => (
+                                labels::PEREMESTIT_V_KORZINU,
+                                subject,
+                                labels::ZAMETKU_I_EYO_VLOZHENIYA_MOZHNO,
+                                "",
+                                labels::V_KORZINU,
+                                Icon::Discard,
+                                Tone::Danger,
+                            ),
+                            TrashAction::Restore => (
+                                labels::VOSSTANOVIT_ZAMETKU,
+                                subject,
+                                labels::ZAMETKA_VERNYOTSYA_S_PREZHNIM_NOMEROM,
+                                "",
+                                labels::VOSSTANOVIT,
+                                Icon::Archive,
+                                Tone::Primary,
+                            ),
+                            TrashAction::Purge => (
+                                labels::UDALIT_ZAMETKU_NAVSEGDA,
+                                subject,
+                                labels::FAYLY_ZAMETKI_I_EYO_SVYAZI,
+                                labels::VOSSTANOVLENIE_IZ_KORZINY_STANET_NEVOZMOZHNO,
+                                labels::UDALIT_NAVSEGDA,
+                                Icon::Discard,
+                                Tone::Danger,
+                            ),
+                        }
                     }
-                }
-                None => (
-                    "Очистить корзину заметок?",
-                    format!("Записей в корзине: {}", self.trash.len()),
-                    "Связи с этими заметками тоже будут удалены.",
-                    "Удаление необратимо.",
-                    "Очистить корзину",
-                    Icon::Discard,
-                    Tone::Danger,
-                ),
-            };
+                    None => (
+                        labels::OCHISTIT_KORZINU_ZAMETOK,
+                        labels::format_label!(FORMAT_ZAPISEY_V_KORZINE [], self.trash.len()),
+                        labels::SVYAZI_S_ETIMI_ZAMETKAMI_TOZHE,
+                        labels::UDALENIE_NEOBRATIMO,
+                        labels::OCHISTIT_KORZINU,
+                        Icon::Discard,
+                        Tone::Danger,
+                    ),
+                };
             let mut body = column![
                 self.confirm_heading(icon, title, subject, tone),
                 self.confirm_detail(detail)
@@ -5328,14 +5360,14 @@ impl Shell {
             }
             let actions = row![
                 self.confirm_action(
-                    "Отмена",
+                    labels::OTMENA,
                     Focus::TrashCancel,
                     Message::TrashCancel,
                     Tone::Neutral
                 ),
                 self.confirm_action(
                     if self.nav.saving {
-                        "Обработка…"
+                        labels::OBRABOTKA
                     } else {
                         label
                     },
@@ -5348,7 +5380,8 @@ impl Shell {
         } else {
             let mut items = column![].spacing(12);
             if self.trash.is_empty() && !has_cinema_trash {
-                items = items.push(text("Корзина пуста").color(tokens::muted(self.light_theme)));
+                items =
+                    items.push(text(labels::KORZINA_PUSTA).color(tokens::muted(self.light_theme)));
             }
             for card in &self.trash {
                 let id = card.manifest.id;
@@ -5356,13 +5389,11 @@ impl Shell {
                     container(
                         row![
                             column![
-                                text(format!(
-                                    "№{} · {} · Медиа: {}",
+                                text(labels::format_label!(FORMAT_MEDIA [],
                                     card.manifest.number.get(),
                                     self.trash_dates.get(&id).map_or_else(
-                                        || "Дата удаления неизвестна".into(),
-                                        |date| format!(
-                                            "Удалено {}",
+                                        || labels::DATA_UDALENIYA_NEIZVESTNA.into(),
+                                        |date| labels::format_label!(FORMAT_UDALENO [],
                                             date.with_timezone(&chrono::Local)
                                                 .format("%d.%m.%Y %H:%M")
                                         )
@@ -5375,13 +5406,13 @@ impl Shell {
                             ]
                             .width(Fill),
                             self.trash_item_action(
-                                "Восстановить",
+                                labels::VOSSTANOVIT,
                                 Icon::Earlier,
                                 Focus::TrashRequest(id, TrashAction::Restore),
                                 Message::TrashRequest(id, TrashAction::Restore)
                             ),
                             self.trash_item_action(
-                                "Удалить навсегда",
+                                labels::UDALIT_NAVSEGDA,
                                 Icon::Discard,
                                 Focus::TrashRequest(id, TrashAction::Purge),
                                 Message::TrashRequest(id, TrashAction::Purge)
@@ -5399,20 +5430,20 @@ impl Shell {
                     container(
                         row![
                             column![
-                                text("Кинотека")
+                                text(labels::KINOTEKA)
                                     .size(12)
                                     .color(tokens::muted(self.light_theme)),
                                 text(name).size(15)
                             ]
                             .width(Fill),
                             self.trash_item_action(
-                                "Восстановить",
+                                labels::VOSSTANOVIT,
                                 Icon::Earlier,
                                 Focus::CinemaRestore(id),
                                 Message::Cinema(cinema::Action::Trash(id, false))
                             ),
                             self.trash_item_action(
-                                "Удалить навсегда",
+                                labels::UDALIT_NAVSEGDA,
                                 Icon::Discard,
                                 Focus::CinemaPurge(id),
                                 Message::CinemaPurgeRequest(id)
@@ -5442,7 +5473,7 @@ impl Shell {
             );
         }
         if self.nav.saving || self.cinema.saving {
-            panel = panel.push(text("Обработка…").size(13));
+            panel = panel.push(text(labels::OBRABOTKA).size(13));
         }
         self.backdrop_with(
             container(panel)
@@ -5523,7 +5554,7 @@ impl Shell {
             move || {
                 let mut library = library
                     .lock()
-                    .map_err(|_| "Библиотека недоступна".to_string())?;
+                    .map_err(|_| labels::BIBLIOTEKA_NEDOSTUPNA.to_string())?;
                 super::organization::apply(&mut library, command)
             },
             Message::CatalogUpdated,
@@ -5531,28 +5562,28 @@ impl Shell {
     }
     fn catalog_dialog(&self) -> Element<'_, Message> {
         let title = text(if self.catalog_tags {
-            "Теги"
+            labels::TEGI
         } else {
-            "Коллекции"
+            labels::KOLLEKTSII
         })
         .size(22);
         let heading = row![
             title,
             iced::widget::Space::new().width(Fill),
-            self.action("Закрыть", Focus::Close, Message::Dismiss, false),
+            self.action(labels::ZAKRYT, Focus::Close, Message::Dismiss, false),
         ]
         .spacing(tokens::ACTION_GAP)
         .align_y(iced::Alignment::Center);
         let header: Element<'_, Message> = if !self.catalog_tags && self.catalog_confirm.is_none() {
             let tabs = row![
                 self.action(
-                    "Заметки",
+                    labels::ZAMETKI,
                     Focus::CatalogCollection(false),
                     Message::CatalogCollection(false),
                     !self.catalog_cinema
                 ),
                 self.action(
-                    "Кинотека",
+                    labels::KINOTEKA,
                     Focus::CatalogCollection(true),
                     Message::CatalogCollection(true),
                     self.catalog_cinema
@@ -5570,21 +5601,17 @@ impl Shell {
         let mut panel = column![header].spacing(16);
         if let Some((entry, count)) = self.catalog_confirm {
             let title = if self.catalog_cinema {
-                "Удалить категорию?"
+                labels::UDALIT_KATEGORIYU
             } else if self.catalog_tags {
-                "Удалить тег?"
+                labels::UDALIT_TEG
             } else {
-                "Удалить коллекцию?"
+                labels::UDALIT_KOLLEKTSIYU
             };
             let subject = self.catalog_entry_name(entry).unwrap_or_default();
             let detail = if self.catalog_cinema {
-                format!(
-                    "Категория будет снята с {count} тайтлов, включая корзину. Тайтлы сохранятся."
-                )
+                labels::format_label!(FORMAT_KATEGORIYA_BUDET_SNYATA_S_TAYTLOV[count])
             } else {
-                format!(
-                    "Назначение будет снято с {count} заметок, включая корзину. Заметки сохранятся."
-                )
+                labels::format_label!(FORMAT_NAZNACHENIE_BUDET_SNYATO_S_ZAMETOK[count])
             };
             let mut body = column![
                 self.confirm_heading(Icon::Discard, title, subject, Tone::Danger),
@@ -5595,16 +5622,16 @@ impl Shell {
             }
             let actions = row![
                 self.confirm_action(
-                    "Отмена",
+                    labels::OTMENA,
                     Focus::CatalogDeleteCancel,
                     Message::CatalogDeleteCancel,
                     Tone::Neutral
                 ),
                 self.confirm_action(
                     if self.nav.saving {
-                        "Удаляем…"
+                        labels::UDALYAEM
                     } else {
-                        "Удалить"
+                        labels::UDALIT
                     },
                     Focus::CatalogDeleteConfirm,
                     Message::CatalogDeleteConfirm,
@@ -5619,27 +5646,27 @@ impl Shell {
             if self.catalog_selection.is_some() {
                 if !self.catalog_tags {
                     actions = actions.push(self.action(
-                        "Переместить выше",
+                        labels::PEREMESTIT_VYSHE,
                         Focus::CatalogEarlier,
                         Message::CatalogEarlier,
                         false,
                     ));
                     actions = actions.push(self.action(
-                        "Переместить ниже",
+                        labels::PEREMESTIT_NIZHE,
                         Focus::CatalogLater,
                         Message::CatalogLater,
                         false,
                     ));
                 }
                 actions = actions.push(self.action(
-                    "Удалить из справочника",
+                    labels::UDALIT_IZ_SPRAVOCHNIKA,
                     Focus::CatalogDelete,
                     Message::CatalogDelete,
                     false,
                 ));
             } else {
                 actions = actions.push(self.action(
-                    "Создать",
+                    labels::SOZDAT,
                     Focus::CatalogApply,
                     Message::CatalogApply,
                     !self.catalog_tags,
@@ -5647,18 +5674,18 @@ impl Shell {
             }
             let caption = text(
                 match (self.catalog_cinema, self.catalog_selection.is_some()) {
-                    (true, true) => "Выбранная категория",
-                    (true, false) => "Новая категория",
-                    (false, true) => "Выбранная запись",
-                    (false, false) => "Новая запись",
+                    (true, true) => labels::VYBRANNAYA_KATEGORIYA,
+                    (true, false) => labels::NOVAYA_KATEGORIYA,
+                    (false, true) => labels::VYBRANNAYA_ZAPIS,
+                    (false, false) => labels::NOVAYA_ZAPIS,
                 },
             )
             .size(14);
             let input = text_input(
                 if self.catalog_selection.is_some() {
-                    "Название"
+                    labels::NAZVANIE
                 } else {
-                    "Найти или создать"
+                    labels::NAYTI_ILI_SOZDAT
                 },
                 &self.catalog_name,
             )
@@ -5700,9 +5727,9 @@ impl Shell {
             if !found {
                 entries = entries.push(
                     text(if self.catalog_cinema {
-                        "Категорий нет"
+                        labels::KATEGORIY_NET
                     } else {
-                        "Записей нет"
+                        labels::ZAPISEY_NET
                     })
                     .size(13),
                 );
@@ -5710,9 +5737,9 @@ impl Shell {
             let list = container(
                 column![
                     text(if self.catalog_cinema {
-                        "Категории"
+                        labels::KATEGORII
                     } else {
-                        "Записи"
+                        labels::ZAPISI
                     })
                     .size(14),
                     scrollable(entries)
@@ -5736,7 +5763,7 @@ impl Shell {
             );
         }
         if self.nav.saving {
-            panel = panel.push(text("Обработка…").size(13));
+            panel = panel.push(text(labels::OBRABOTKA).size(13));
         }
         self.backdrop_with(
             container(panel)
@@ -5762,24 +5789,24 @@ impl Shell {
             _ => None,
         };
         let hint = match focus {
-            Focus::Tag(_) => format!(
-                "{} тег «{label}»",
+            Focus::Tag(_) => labels::format_label!(
+                FORMAT_TEG[label],
                 if selected {
-                    "Снять"
+                    labels::SNYAT
                 } else {
-                    "Добавить"
+                    labels::DOBAVIT
                 }
             ),
             Focus::FilterTag(_) => format!(
                 "{} «{label}»",
                 if selected {
-                    "Снять фильтр"
+                    labels::SNYAT_FIL_TR
                 } else {
-                    "Фильтровать по тегу"
+                    labels::FIL_TROVAT_PO_TEGU
                 }
             ),
-            Focus::TagFilter(_) => format!("Показать карточки с тегом «{label}»"),
-            Focus::CatalogSelect(_) if selected => format!("{label}. Снять выбор"),
+            Focus::TagFilter(_) => labels::format_label!(FORMAT_POKAZAT_KARTOCHKI_S_TEGOM[label]),
+            Focus::CatalogSelect(_) if selected => labels::format_label!(FORMAT_SNYAT_VYBOR[label]),
             _ => label.to_owned(),
         };
         let sidebar = self.size.width >= 1180.
@@ -5820,20 +5847,8 @@ impl Shell {
                 }
                 style
             });
-        let widget = iced::widget::tooltip(
-            chip,
-            container(
-                text(hint.clone())
-                    .size(13)
-                    .wrapping(iced::widget::text::Wrapping::Glyph),
-            )
-            .max_width((self.size.width - 48.).min(440.))
-            .padding([6, 10])
-            .style(tokens::panel),
-            iced::widget::tooltip::Position::Top,
-        )
-        .snap_within_viewport(true)
-        .delay(std::time::Duration::from_millis(350));
+        let widget =
+            crate::ui::tooltip::hint(chip, hint.clone(), iced::widget::tooltip::Position::Top);
         self.accessible_control(
             format!("tag:{focus:?}"),
             &hint,
@@ -5848,30 +5863,33 @@ impl Shell {
         let mut panel = column![
             row![
                 self.action(
-                    "Фильтры",
+                    labels::FIL_TRY,
                     Focus::Filters,
                     Message::Filters,
                     self.filters_open
                 ),
-                text_input("Поиск по заметкам или № карточки", &self.nav.list.search)
-                    .id("search")
-                    .style(tokens::input)
-                    .on_input_maybe(
-                        self.nav
-                            .overlay
-                            .is_none()
-                            .then_some(Message::Search as fn(String) -> Message)
-                    )
-                    .padding([9, 12])
-                    .size(14)
-                    .width(Fill),
+                text_input(
+                    labels::POISK_PO_ZAMETKAM_ILI_KARTOCHKI,
+                    &self.nav.list.search
+                )
+                .id("search")
+                .style(tokens::input)
+                .on_input_maybe(
+                    self.nav
+                        .overlay
+                        .is_none()
+                        .then_some(Message::Search as fn(String) -> Message)
+                )
+                .padding([9, 12])
+                .size(14)
+                .width(Fill),
                 self.action(
-                    "Сбросить поиск и фильтры",
+                    labels::SBROSIT_POISK_I_FIL_TRY,
                     Focus::FilterReset,
                     Message::FilterReset,
                     false
                 ),
-                text(format!("Найдено: {results}"))
+                text(labels::format_label!(FORMAT_NAYDENO[results]))
                     .size(12)
                     .color(tokens::muted(self.light_theme)),
             ]
@@ -5882,9 +5900,9 @@ impl Shell {
         if !self.filters_open && !filter.tags.is_empty() {
             let mut chips = row![
                 text(if matches!(filter.tag_match, TagMatch::All) {
-                    "Все теги"
+                    labels::VSE_TEGI
                 } else {
-                    "Любой тег"
+                    labels::LYUBOY_TEG
                 })
                 .size(12)
                 .color(tokens::muted(self.light_theme))
@@ -5905,19 +5923,19 @@ impl Shell {
         }
         let mut conditions = vec![];
         if filter.photos {
-            conditions.push("Фото".into());
+            conditions.push(labels::FOTO.into());
         }
         if filter.videos {
-            conditions.push("Видео".into());
+            conditions.push(labels::VIDEO.into());
         }
         if filter.without_tabs {
-            conditions.push("Без вкладок".into());
+            conditions.push(labels::BEZ_VKLADOK.into());
         }
         if let Some(from) = filter.from {
-            conditions.push(format!("С {}", from.format("%d.%m.%Y")));
+            conditions.push(labels::format_label!(FORMAT_S [], from.format("%d.%m.%Y")));
         }
         if let Some(through) = filter.through {
-            conditions.push(format!("По {}", through.format("%d.%m.%Y")));
+            conditions.push(labels::format_label!(FORMAT_PO [], through.format("%d.%m.%Y")));
         }
         if !conditions.is_empty() {
             panel = panel.push(
@@ -5931,13 +5949,13 @@ impl Shell {
             let sort_focused = self.focus == Some(Focus::Sort);
             let enabled = !self.nav.saving;
             let (direction, direction_icon) = match self.nav.list.direction {
-                Direction::Ascending => ("По возрастанию", Icon::DirectionReverse),
-                Direction::Descending => ("По убыванию", Icon::Direction),
+                Direction::Ascending => (labels::PO_VOZRASTANIYU, Icon::DirectionReverse),
+                Direction::Descending => (labels::PO_UBYVANIYU, Icon::Direction),
             };
             let ordering = row![
                 self.accessible_control(
                     "notes-sort".into(),
-                    &format!("Сортировка: {sort}. Следующий критерий"),
+                    &labels::format_label!(FORMAT_SORTIROVKA_SLEDUYUSHCHIY_KRITERIY[sort]),
                     enabled,
                     Message::Sort(sort.next()),
                     pick_list(SortBy::ALL, Some(sort), move |sort| {
@@ -5976,7 +5994,7 @@ impl Shell {
             .align_y(iced::Alignment::Center);
             let grouping = self.accessible_control(
                 "group-by-tags".into(),
-                "Группировать по тегам",
+                labels::GRUPPIROVAT_PO_TEGAM,
                 true,
                 Message::Group,
                 iced::widget::toggler(self.grouped)
@@ -5985,13 +6003,13 @@ impl Shell {
             );
             let types = row![
                 self.action(
-                    "Фото",
+                    labels::FOTO,
                     Focus::FilterPhoto,
                     Message::FilterPhoto,
                     filter.photos
                 ),
                 self.action(
-                    "Видео",
+                    labels::VIDEO,
                     Focus::FilterVideo,
                     Message::FilterVideo,
                     filter.videos
@@ -5999,13 +6017,13 @@ impl Shell {
             ]
             .spacing(6);
             let dates = row![
-                text_input("С · ДД.ММ.ГГГГ", &self.filter_from)
+                text_input(labels::S_DD_MM_GGGG, &self.filter_from)
                     .id("filter-from")
                     .style(tokens::input)
                     .on_input(|value| Message::FilterDate(false, value))
                     .width(142)
                     .padding(8),
-                text_input("По · ДД.ММ.ГГГГ", &self.filter_through)
+                text_input(labels::PO_DD_MM_GGGG, &self.filter_through)
                     .id("filter-through")
                     .style(tokens::input)
                     .on_input(|value| Message::FilterDate(true, value))
@@ -6015,14 +6033,14 @@ impl Shell {
             .spacing(6);
             let mut options = column![
                 row![
-                    text("Сортировка").size(13),
+                    text(labels::SORTIROVKA).size(13),
                     iced::widget::Space::new().width(Fill),
                     ordering
                 ]
                 .spacing(8)
                 .align_y(iced::Alignment::Center),
                 row![
-                    text("Группировать по тегам").size(13),
+                    text(labels::GRUPPIROVAT_PO_TEGAM).size(13),
                     iced::widget::Space::new().width(Fill),
                     grouping
                 ]
@@ -6030,14 +6048,14 @@ impl Shell {
                 .align_y(iced::Alignment::Center),
                 iced::widget::rule::horizontal(1),
                 row![
-                    text("Медиа").size(13),
+                    text(labels::MEDIA).size(13),
                     iced::widget::Space::new().width(Fill),
                     types
                 ]
                 .spacing(8)
                 .align_y(iced::Alignment::Center),
                 row![
-                    text("Дата записи").size(13),
+                    text(labels::DATA_ZAPISI).size(13),
                     iced::widget::Space::new().width(Fill),
                     dates
                 ]
@@ -6061,7 +6079,7 @@ impl Shell {
             }
             let tag_picker = column![
                 stack![
-                    text_input("Найти тег", &self.filter_tag_search)
+                    text_input(labels::NAYTI_TEG, &self.filter_tag_search)
                         .id("filter-tag-search")
                         .style(tokens::input)
                         .on_input(Message::FilterTagSearch)
@@ -6076,7 +6094,7 @@ impl Shell {
                         Element::from(iced::widget::Space::new())
                     } else {
                         self.action(
-                            "Очистить поиск тегов",
+                            labels::OCHISTIT_POISK_TEGOV,
                             Focus::ClearTagSearch,
                             Message::ClearTagSearch,
                             false,
@@ -6179,7 +6197,7 @@ impl Shell {
                 let message = Message::Navigate(Intent::Open(Overlay::Card(id)));
                 self.accessible_control(
                     format!("featured:{id}"),
-                    "Открыть карточку из подборки",
+                    labels::OTKRYT_KARTOCHKU_IZ_PODBORKI,
                     true,
                     message.clone(),
                     button(content)
@@ -6197,14 +6215,14 @@ impl Shell {
                 )
             }
             None => text(if ready {
-                "Подборка появится после первой записи"
+                labels::PODBORKA_POYAVITSYA_POSLE_PERVOY_ZAPISI
             } else {
-                "Загружаем библиотеку…"
+                labels::ZAGRUZHAEM_BIBLIOTEKU
             })
             .size(14)
             .into(),
         };
-        container(column![text("Подборка").size(19), body].spacing(6))
+        container(column![text(labels::PODBORKA).size(19), body].spacing(6))
             .padding(12)
             .width(Fill)
             .style(tokens::panel)
@@ -6263,19 +6281,19 @@ impl Shell {
         };
         let navigation = row![
             self.action(
-                "Главная",
+                labels::GLAVNAYA,
                 Focus::Home,
                 Message::Navigate(Intent::Page(Page::Home)),
                 self.nav.page == Page::Home && self.nav.overlay != Some(Overlay::Settings)
             ),
             self.action(
-                "Заметки",
+                labels::ZAMETKI,
                 Focus::List,
                 Message::Navigate(Intent::Page(Page::List)),
                 self.nav.page == Page::List && self.nav.overlay != Some(Overlay::Settings)
             ),
             self.action(
-                "Кинотека",
+                labels::KINOTEKA,
                 Focus::Cinema,
                 Message::Navigate(Intent::Page(Page::Cinema)),
                 self.nav.page == Page::Cinema && self.nav.overlay != Some(Overlay::Settings)
@@ -6305,9 +6323,9 @@ impl Shell {
                 container(row![
                     container(self.action(
                         if self.light_theme {
-                            "Включить тёмную тему"
+                            labels::VKLYUCHIT_TYOMNUYU_TEMU
                         } else {
-                            "Включить светлую тему"
+                            labels::VKLYUCHIT_SVETLUYU_TEMU
                         },
                         Focus::Theme,
                         Message::ThemeRequested(!self.light_theme),
@@ -6315,7 +6333,7 @@ impl Shell {
                     ))
                     .id("quick-theme-button"),
                     self.action(
-                        "Настройки",
+                        labels::NASTROYKI,
                         Focus::Settings,
                         Message::Navigate(Intent::Open(Overlay::Settings)),
                         self.nav.overlay == Some(Overlay::Settings)
@@ -6336,12 +6354,12 @@ impl Shell {
             self.cinema_page()
         } else {
             let title = if self.nav.page == Page::Home {
-                "Моя библиотека"
+                labels::MOYA_BIBLIOTEKA
             } else {
-                "Заметки"
+                labels::ZAMETKI
             };
             let mut tabs = row![self.action(
-                "Все",
+                labels::VSE,
                 Focus::Tab(0),
                 Message::Tab(0),
                 self.nav.list.tab.is_none()
@@ -6382,7 +6400,7 @@ impl Shell {
             .align_y(iced::Alignment::Center);
             if self.can_create() {
                 controls = controls.push(self.action(
-                    "Добавить заметку",
+                    labels::DOBAVIT_ZAMETKU,
                     Focus::New,
                     Message::Navigate(Intent::Open(Overlay::NewCard)),
                     false,
@@ -6393,7 +6411,7 @@ impl Shell {
                 column![controls].spacing(if home { 10. } else { tokens::SECTION_GAP });
             if self.demo {
                 content = content.push(
-                    text("Демонстрационная библиотека · изменения не записываются на диск")
+                    text(labels::DEMONSTRATSIONNAYA_BIBLIOTEKA_IZMENENIYA_NE_ZAPISYVAYUTSYA)
                         .size(13)
                         .color(tokens::muted(self.light_theme)),
                 );
@@ -6409,7 +6427,7 @@ impl Shell {
                             .format("%d.%m.%Y %H:%M")
                             .to_string()
                     })
-                    .unwrap_or_else(|| "Пока нет".into());
+                    .unwrap_or_else(|| labels::POKA_NET.into());
                 let without_collection = self
                     .cards
                     .iter()
@@ -6425,22 +6443,22 @@ impl Shell {
                     });
                 let groups = [
                     (
-                        "Записи",
+                        labels::ZAPISI,
                         self.cards.len().to_string(),
-                        format!("Последняя запись · {latest}"),
+                        labels::format_label!(FORMAT_POSLEDNYAYA_ZAPIS[latest]),
                     ),
                     (
-                        "Организация",
-                        format!("{} коллекций", self.tabs.len()),
-                        format!(
-                            "Тегов · {}    Без коллекций · {without_collection}",
+                        labels::ORGANIZATSIYA,
+                        labels::format_label!(FORMAT_KOLLEKTSIY [], self.tabs.len()),
+                        labels::format_label!(
+                            FORMAT_TEGOV_BEZ_KOLLEKTSIY[without_collection],
                             self.tags.len()
                         ),
                     ),
                     (
-                        "Медиа",
-                        format!("{photos} фото"),
-                        format!("Видео · {videos}"),
+                        labels::MEDIA,
+                        labels::format_label!(FORMAT_FOTO[photos]),
+                        labels::format_label!(FORMAT_VIDEO[videos]),
                     ),
                 ];
                 let mut summary = row![].spacing(tokens::GAP).width(Fill);
@@ -6478,14 +6496,13 @@ impl Shell {
                 let mut notices = column![];
                 if session.partial {
                     notices = notices.push(
-                        text(format!(
-                            "Частичная выдача · загружено {} из {} записей индекса · {}",
+                        text(labels::format_label!(FORMAT_CHASTICHNAYA_VYDACHA_ZAGRUZHENO_IZ_ZAPISEY [],
                             self.cards.len(),
                             session.total_hint,
                             if self.catalog_scanning {
-                                "проверка в фоне"
+                                labels::PROVERKA_V_FONE
                             } else {
-                                "проверка не завершена"
+                                labels::PROVERKA_NE_ZAVERSHENA
                             }
                         ))
                         .size(13)
@@ -6516,21 +6533,25 @@ impl Shell {
                         && !matches!(self.loader.state, LoadState::Ready(_) | LoadState::Loading)))
             {
                 let (heading, detail) = match &self.loader.state {
-                    LoadState::Loading if !self.demo => {
-                        ("Загрузка библиотеки…", "Проверяем файлы и индекс")
-                    }
+                    LoadState::Loading if !self.demo => (
+                        labels::ZAGRUZKA_BIBLIOTEKI,
+                        labels::PROVERYAEM_FAYLY_I_INDEKS,
+                    ),
                     LoadState::Failed(error) if !self.demo => {
-                        ("Не удалось открыть библиотеку", error.as_str())
+                        (labels::NE_UDALOS_OTKRYT_BIBLIOTEKU, error.as_str())
                     }
                     LoadState::Unconfigured if !self.demo => (
-                        "Библиотека не подключена",
-                        "Подключите папку с вашей библиотекой в настройках",
+                        labels::BIBLIOTEKA_NE_PODKLYUCHENA,
+                        labels::PODKLYUCHITE_PAPKU_S_VASHEY_BIBLIOTEKOY,
                     ),
                     LoadState::Ready(_) if self.cards.is_empty() => (
-                        "Здесь появятся ваши заметки",
-                        "Нажмите «Добавить заметку», чтобы создать первую карточку",
+                        labels::ZDES_POYAVYATSYA_VASHI_ZAMETKI,
+                        labels::NAZHMITE_DOBAVIT_ZAMETKU_CHTOBY_SOZDAT,
                     ),
-                    _ => ("Ничего не найдено", "Попробуйте изменить поиск или вкладку"),
+                    _ => (
+                        labels::NICHEGO_NE_NAYDENO,
+                        labels::POPROBUYTE_IZMENIT_POISK_ILI_VKLADKU,
+                    ),
                 };
                 content = content.push(
                     container(
@@ -6655,7 +6676,7 @@ impl Shell {
                 shortcuts = shortcuts.push(
                     self.accessible_control(
                         format!("letter:{letter}"),
-                        &format!("Группы на {letter}"),
+                        &labels::format_label!(FORMAT_GRUPPY_NA[letter]),
                         true,
                         message.clone(),
                         mouse_area(
@@ -6767,21 +6788,29 @@ impl Shell {
         if let Some(request) = &self.migration {
             self.accessible.borrow_mut().clear();
             let body = column![
-                self.confirm_heading(Icon::Folder, "Перенести библиотеку в новый формат?", request.path.display().to_string(), Tone::Primary),
-                self.confirm_detail("DreamList сначала сохранит архив, затем перенесёт заметки и вложения в отдельную папку."),
-                self.confirm_warning("После переноса для открытия библиотеки потребуется новая версия DreamList.", Tone::Neutral),
+                self.confirm_heading(
+                    Icon::Folder,
+                    labels::PERENESTI_BIBLIOTEKU_V_NOVYY_FORMAT,
+                    request.path.display().to_string(),
+                    Tone::Primary
+                ),
+                self.confirm_detail(labels::DREAMLIST_SNACHALA_SOKHRANIT_ARKHIV_ZATEM),
+                self.confirm_warning(
+                    labels::POSLE_PERENOSA_DLYA_OTKRYTIYA_BIBLIOTEKI,
+                    Tone::Neutral
+                ),
             ];
             let busy = if self.nav.saving {
-                "Подождите…"
+                labels::PODOZHDITE
             } else {
-                "Продолжить"
+                labels::PRODOLZHIT
             };
             let panel = self.confirm_upgrade(
                 body,
                 [
-                    "Перенести библиотеку",
-                    "Создать новую папку",
-                    "Открыть другую библиотеку",
+                    labels::PERENESTI_BIBLIOTEKU,
+                    labels::SOZDAT_NOVUYU_PAPKU,
+                    labels::OTKRYT_DRUGUYU_BIBLIOTEKU,
                 ],
                 busy,
             );
@@ -6792,9 +6821,9 @@ impl Shell {
             let archive = &offer.archive;
             let muted = tokens::muted(self.light_theme);
             let requirement = offer.min_app_version.as_ref().map_or_else(
-                || "Для открытия этой библиотеки нужна более новая версия DreamList.".to_owned(),
+                || labels::DLYA_OTKRYTIYA_ETOY_BIBLIOTEKI_NUZHNA.to_owned(),
                 |version| {
-                    format!("Для открытия этой библиотеки нужна DreamList v{version} или новее.")
+                    labels::format_label!(FORMAT_DLYA_OTKRYTIYA_ETOY_BIBLIOTEKI_NUZHNA[version])
                 },
             );
             let section = |icon: Icon, label, title: String, detail: String| {
@@ -6814,7 +6843,7 @@ impl Shell {
             let body = column![
                 self.confirm_heading(
                     Icon::Archive,
-                    "Восстановление библиотеки",
+                    labels::VOSSTANOVLENIE_BIBLIOTEKI,
                     "",
                     Tone::Primary
                 ),
@@ -6822,23 +6851,22 @@ impl Shell {
                 row![
                     section(
                         Icon::Archive,
-                        "Из архива",
+                        labels::IZ_ARKHIVA,
                         archive
                             .created_at
                             .with_timezone(&chrono::Local)
                             .format("%d.%m.%Y · %H:%M")
                             .to_string(),
-                        format!(
-                            "Формат библиотеки {} · Кинотека {}",
+                        labels::format_label!(FORMAT_FORMAT_BIBLIOTEKI_KINOTEKA [],
                             archive.format.layout, archive.format.cinema
                         )
                     ),
                     text("→").color(muted),
                     section(
                         Icon::Folder,
-                        "В отдельную папку",
-                        "Восстановленная копия".into(),
-                        "Рядом с текущей библиотекой".into()
+                        labels::V_OTDEL_NUYU_PAPKU,
+                        labels::VOSSTANOVLENNAYA_KOPIYA.into(),
+                        labels::RYADOM_S_TEKUSHCHEY_BIBLIOTEKOY.into()
                     ),
                 ]
                 .spacing(9)
@@ -6846,22 +6874,22 @@ impl Shell {
             ];
             let actions = row![
                 self.confirm_action(
-                    "Отмена",
+                    labels::OTMENA,
                     Focus::Cancel,
                     Message::DismissCompatibility,
                     Tone::Neutral
                 ),
                 self.confirm_action(
-                    "Открыть другую…",
+                    labels::OTKRYT_DRUGUYU,
                     Focus::OpenLibrary,
                     Message::ChooseLibrary(false),
                     Tone::Neutral
                 ),
                 self.confirm_action(
                     if self.nav.saving {
-                        "Восстанавливаем…"
+                        labels::VOSSTANAVLIVAEM
                     } else {
-                        "Восстановить копию"
+                        labels::VOSSTANOVIT_KOPIYU
                     },
                     Focus::ConfirmSave,
                     Message::RestoreCompatibility,
@@ -6877,9 +6905,9 @@ impl Shell {
                     container(
                         column![
                             row![
-                                text("Сообщение").size(24),
+                                text(labels::SOOBSHCHENIE).size(24),
                                 iced::widget::Space::new().width(Fill),
-                                self.action("Закрыть", Focus::Close, Message::Dismiss, false)
+                                self.action(labels::ZAKRYT, Focus::Close, Message::Dismiss, false)
                             ]
                             .align_y(iced::Alignment::Center),
                             container(scrollable(text(&self.error)).height(iced::Length::Shrink))
@@ -6917,9 +6945,9 @@ impl Shell {
                     container(
                         column![
                             text(if *failed {
-                                "Ошибка"
+                                labels::OSHIBKA
                             } else {
-                                "Готово"
+                                labels::GOTOVO
                             })
                             .size(12)
                             .color(if *failed {
@@ -7027,15 +7055,13 @@ impl Shell {
     }
     fn settings_help(focus: &Focus) -> &'static str {
         match focus {
-            Focus::Theme => "Переключает светлую и тёмную палитры.",
-            Focus::Reduce => "Сокращает переходы и эффекты наведения.",
-            Focus::ManageTags => "Теги помогают находить и группировать заметки.",
-            Focus::ManageTabs => "Коллекции определяют вкладку, в которой отображается карточка.",
-            Focus::IndexRebuild => {
-                "Индекс ускоряет загрузку и поиск. Карточки хранятся в папке библиотеки."
-            }
-            Focus::TrashOpen => "Удалённые карточки можно восстановить или удалить навсегда.",
-            Focus::StorageOpen => "Размер библиотеки, превью и архивы отката.",
+            Focus::Theme => labels::PEREKLYUCHAET_SVETLUYU_I_TYOMNUYU_PALITRY,
+            Focus::Reduce => labels::SOKRASHCHAET_PEREKHODY_I_EFFEKTY_NAVEDENIYA,
+            Focus::ManageTags => labels::TEGI_POMOGAYUT_NAKHODIT_I_GRUPPIROVAT,
+            Focus::ManageTabs => labels::KOLLEKTSII_OPREDELYAYUT_VKLADKU_V_KOTOROY,
+            Focus::IndexRebuild => labels::INDEKS_USKORYAET_ZAGRUZKU_I_POISK,
+            Focus::TrashOpen => labels::UDALYONNYE_KARTOCHKI_MOZHNO_VOSSTANOVIT_ILI,
+            Focus::StorageOpen => labels::RAZMER_BIBLIOTEKI_PREV_YU_I_ARKHIVY,
             _ => "",
         }
     }
@@ -7050,15 +7076,11 @@ impl Shell {
         container(
             row![
                 text(label).size(15),
-                iced::widget::tooltip(
+                crate::ui::tooltip::hint(
                     text("ⓘ").size(14).color(tokens::muted(self.light_theme)),
-                    container(text(help).size(12))
-                        .padding(8)
-                        .max_width(280)
-                        .style(tokens::panel),
-                    iced::widget::tooltip::Position::Top
-                )
-                .gap(4),
+                    help,
+                    iced::widget::tooltip::Position::Top,
+                ),
                 iced::widget::Space::new().width(Fill),
                 control,
             ]
@@ -7079,16 +7101,16 @@ impl Shell {
     }
     fn settings_content(&self) -> Element<'_, Message> {
         let library_state = if self.demo {
-            "Демонстрационная библиотека"
+            labels::DEMONSTRATSIONNAYA_BIBLIOTEKA
         } else if matches!(self.loader.state, LoadState::Loading) {
-            "Подключается"
+            labels::PODKLYUCHAETSYA
         } else if matches!(self.loader.state, LoadState::Ready(_)) {
-            "Подключена"
+            labels::PODKLYUCHENA
         } else {
-            "Не подключена"
+            labels::NE_PODKLYUCHENA
         };
         let mut heading = row![
-            text("Библиотека").size(18),
+            text(labels::BIBLIOTEKA).size(18),
             container(text(library_state).size(12))
                 .padding([4, 8])
                 .style(tokens::chip_surface),
@@ -7099,13 +7121,13 @@ impl Shell {
         if !self.demo {
             heading = heading
                 .push(self.action(
-                    "Создать библиотеку в пустой папке",
+                    labels::SOZDAT_BIBLIOTEKU_V_PUSTOY_PAPKE,
                     Focus::CreateLibrary,
                     Message::ChooseLibrary(true),
                     false,
                 ))
                 .push(self.action(
-                    "Открыть существующую библиотеку",
+                    labels::OTKRYT_SUSHCHESTVUYUSHCHUYU_BIBLIOTEKU,
                     Focus::OpenLibrary,
                     Message::ChooseLibrary(false),
                     false,
@@ -7120,7 +7142,7 @@ impl Shell {
                             .size(13)
                             .width(Fill),
                         self.action(
-                            "Открыть папку в Finder",
+                            labels::OTKRYT_PAPKU_V_FINDER,
                             Focus::Finder,
                             Message::Finder,
                             false
@@ -7135,20 +7157,20 @@ impl Shell {
             );
         } else if !self.demo {
             library = library.push(
-                text("Выберите папку для хранения записей.")
+                text(labels::VYBERITE_PAPKU_DLYA_KHRANENIYA_ZAPISEY)
                     .size(13)
                     .color(tokens::muted(self.light_theme)),
             );
         }
         let theme = self.setting_cell(
-            "Светлая тема",
+            labels::SVETLAYA_TEMA,
             Focus::Theme,
             self.accessible_control(
                 "theme-toggle".into(),
                 if self.light_theme {
-                    "Светлая тема включена. Переключает светлую и тёмную палитры."
+                    labels::SVETLAYA_TEMA_VKLYUCHENA_PEREKLYUCHAET_SVETLUYU
                 } else {
-                    "Светлая тема выключена. Переключает светлую и тёмную палитры."
+                    labels::SVETLAYA_TEMA_VYKLYUCHENA_PEREKLYUCHAET_SVETLUYU
                 },
                 !self.theme_pending,
                 Message::ThemeRequested(!self.light_theme),
@@ -7158,14 +7180,14 @@ impl Shell {
             ),
         );
         let motion = self.setting_cell(
-            "Уменьшить анимации",
+            labels::UMEN_SHIT_ANIMATSII,
             Focus::Reduce,
             self.accessible_control(
                 "motion-toggle".into(),
                 if self.reduce {
-                    "Уменьшение анимаций включено. Сокращает переходы и эффекты наведения."
+                    labels::UMEN_SHENIE_ANIMATSIY_VKLYUCHENO_SOKRASHCHAET_PEREKHODY
                 } else {
-                    "Уменьшение анимаций выключено. Сокращает переходы и эффекты наведения."
+                    labels::UMEN_SHENIE_ANIMATSIY_VYKLYUCHENO_SOKRASHCHAET_PEREKHODY
                 },
                 !self.nav.saving,
                 Message::Reduce,
@@ -7179,32 +7201,32 @@ impl Shell {
         if matches!(self.loader.state, LoadState::Ready(_)) {
             for (index, (label, hint, focus, message)) in [
                 (
-                    "Теги",
-                    "Управление тегами",
+                    labels::TEGI,
+                    labels::UPRAVLENIE_TEGAMI,
                     Focus::ManageTags,
                     Message::ManageCatalog(true),
                 ),
                 (
-                    "Коллекции",
-                    "Управление коллекциями",
+                    labels::KOLLEKTSII,
+                    labels::UPRAVLENIE_KOLLEKTSIYAMI,
                     Focus::ManageTabs,
                     Message::ManageCatalog(false),
                 ),
                 (
-                    "Индекс",
-                    "Перестроить индекс",
+                    labels::INDEKS,
+                    labels::PERESTROIT_INDEKS,
                     Focus::IndexRebuild,
                     Message::IndexRebuild,
                 ),
                 (
-                    "Корзина",
-                    "Открыть корзину",
+                    labels::KORZINA,
+                    labels::OTKRYT_KORZINU,
                     Focus::TrashOpen,
                     Message::TrashOpen,
                 ),
                 (
-                    "Хранилище",
-                    "Открыть хранилище",
+                    labels::KHRANILISHCHE,
+                    labels::OTKRYT_KHRANILISHCHE,
                     Focus::StorageOpen,
                     Message::Storage(storage_manager::Action::Open),
                 ),
@@ -7231,13 +7253,13 @@ impl Shell {
         };
         let body = column![
             row![
-                text("Настройки").size(22),
+                text(labels::NASTROYKI).size(22),
                 text(env!("CARGO_PKG_VERSION"))
                     .size(12)
                     .color(tokens::muted(self.light_theme)),
                 iced::widget::Space::new().width(Fill),
                 self.action(
-                    "Закрыть",
+                    labels::ZAKRYT,
                     Focus::Close,
                     Message::Navigate(Intent::Close),
                     false
@@ -7278,10 +7300,12 @@ impl Shell {
             .find(|m| Some(m.id) == self.viewer_media);
         let cover = self.viewing_cinema_cover();
         let title = if cover {
-            self.cinema_cover_title()
-                .map_or_else(|| "Обложка".into(), |name| format!("Обложка · {name}"))
+            self.cinema_cover_title().map_or_else(
+                || labels::OBLOZHKA.into(),
+                |name| labels::format_label!(FORMAT_OBLOZHKA[name]),
+            )
         } else {
-            item.map_or_else(|| "Медиа".into(), |m| m.original_name.clone())
+            item.map_or_else(|| labels::MEDIA.into(), |m| m.original_name.clone())
         };
         let mut body = column![
             row![
@@ -7289,7 +7313,12 @@ impl Shell {
                     .width(Fill)
                     .height(28)
                     .clip(true),
-                self.action("Закрыть просмотр", Focus::Close, Message::Dismiss, false)
+                self.action(
+                    labels::ZAKRYT_PROSMOTR,
+                    Focus::Close,
+                    Message::Dismiss,
+                    false
+                )
             ]
             .spacing(tokens::ACTION_GAP)
             .align_y(iced::Alignment::Center)
@@ -7299,7 +7328,7 @@ impl Shell {
             body = body.push(
                 container(
                     text(if self.viewer_path.is_none() {
-                        "Проверяем видео…"
+                        labels::PROVERYAEM_VIDEO
                     } else {
                         ""
                     })
@@ -7332,7 +7361,7 @@ impl Shell {
             );
         } else {
             body = body.push(
-                container(text("Загрузка фото…").color(tokens::muted(self.light_theme)))
+                container(text(labels::ZAGRUZKA_FOTO).color(tokens::muted(self.light_theme)))
                     .width(Fill)
                     .height(Fill)
                     .center_x(Fill)
@@ -7345,13 +7374,13 @@ impl Shell {
         if !cover {
             controls = controls
                 .push(self.action(
-                    "Предыдущее вложение",
+                    labels::PREDYDUSHCHEE_VLOZHENIE,
                     Focus::MediaPrevious,
                     Message::MediaStep(false),
                     false,
                 ))
                 .push(self.action(
-                    "Следующее вложение",
+                    labels::SLEDUYUSHCHEE_VLOZHENIE,
                     Focus::MediaNext,
                     Message::MediaStep(true),
                     false,
@@ -7361,14 +7390,14 @@ impl Shell {
         if cover || item.is_some_and(|m| m.kind == crate::domain::model::MediaKind::Photo) {
             controls = controls
                 .push(self.action(
-                    "Уменьшить",
+                    labels::UMEN_SHIT,
                     Focus::MediaZoomOut,
                     Message::MediaZoom(-0.5),
                     false,
                 ))
                 .push(text(format!("{}%", (self.viewer_zoom * 100.).round() as u32)).size(13))
                 .push(self.action(
-                    "Увеличить",
+                    labels::UVELICHIT,
                     Focus::MediaZoomIn,
                     Message::MediaZoom(0.5),
                     false,
@@ -7387,31 +7416,31 @@ impl Shell {
     fn media_actions(&self, id: MediaId) -> iced::widget::Row<'_, Message> {
         row![
             self.action(
-                "Просмотреть вложение",
+                labels::PROSMOTRET_VLOZHENIE,
                 Focus::MediaOpen(id),
                 Message::MediaOpen(id),
                 false,
             ),
             self.action(
-                "Обложка",
+                labels::OBLOZHKA,
                 Focus::MediaCover(id),
                 Message::MediaCover(id),
                 self.media.cover == Some(id)
             ),
             self.action(
-                "Переместить вперёд",
+                labels::PEREMESTIT_VPERYOD,
                 Focus::MediaEarlier(id),
                 Message::MediaEarlier(id),
                 false
             ),
             self.action(
-                "Переместить назад",
+                labels::PEREMESTIT_NAZAD,
                 Focus::MediaLater(id),
                 Message::MediaLater(id),
                 false
             ),
             self.action(
-                "Убрать вложение",
+                labels::UBRAT_VLOZHENIE,
                 Focus::MediaRemove(id),
                 Message::MediaRemove(id),
                 false
@@ -7428,27 +7457,27 @@ impl Shell {
         let mut controls = row![
             self.action(
                 if self.media_collapsed {
-                    "Развернуть блок медиа"
+                    labels::RAZVERNUT_BLOK_MEDIA
                 } else {
-                    "Свернуть блок медиа"
+                    labels::SVERNUT_BLOK_MEDIA
                 },
                 Focus::ToggleMediaSection,
                 Message::ToggleMediaSection,
                 false,
             ),
-            text(format!("Фото и видео · {}/20", self.media.items.len())).size(13),
+            text(labels::format_label!(FORMAT_FOTO_I_VIDEO_20 [], self.media.items.len())).size(13),
         ]
         .spacing(8)
         .align_y(iced::Alignment::Center);
         if !self.media_collapsed {
             controls = controls
                 .push(
-                    text("Прикрепить")
+                    text(labels::PRIKREPIT)
                         .size(13)
                         .color(tokens::muted(self.light_theme)),
                 )
                 .push(self.action(
-                    "Прикрепить фото или видео",
+                    labels::PRIKREPIT_FOTO_ILI_VIDEO,
                     Focus::MediaAttach,
                     Message::MediaAttach,
                     false,
@@ -7456,7 +7485,7 @@ impl Shell {
         }
         if self.import_cancel.is_some() {
             controls = controls.push(self.action(
-                "Отменить импорт",
+                labels::OTMENIT_IMPORT,
                 Focus::MediaCancel,
                 Message::MediaCancel,
                 false,
@@ -7508,9 +7537,9 @@ impl Shell {
                     } else {
                         container(
                             text(if item.kind == crate::domain::model::MediaKind::Video {
-                                "Видео"
+                                labels::VIDEO
                             } else {
-                                "Фото"
+                                labels::FOTO
                             })
                             .size(13),
                         )
@@ -7541,9 +7570,9 @@ impl Shell {
                             &format!(
                                 "{} {}",
                                 if highlighted {
-                                    "Снять выбор"
+                                    labels::SNYAT_VYBOR
                                 } else {
-                                    "Выбрать"
+                                    labels::VYBRAT
                                 },
                                 item.original_name
                             ),
@@ -7582,14 +7611,14 @@ impl Shell {
     fn format_toolbar(&self) -> iced::widget::Row<'_, Message> {
         let mut toolbar = row![].spacing(tokens::COMPACT_ACTION_GAP);
         for (index, label) in [
-            "Абзац",
+            labels::ABZATS,
             "H1",
             "H2",
-            "Жирный",
-            "Курсив",
-            "Очистить стили абзаца",
-            "Маркированный список",
-            "Нумерованный список",
+            labels::ZHIRNYY,
+            labels::KURSIV,
+            labels::OCHISTIT_STILI_ABZATSA,
+            labels::MARKIROVANNYY_SPISOK,
+            labels::NUMEROVANNYY_SPISOK,
         ]
         .into_iter()
         .enumerate()
@@ -7625,7 +7654,7 @@ impl Shell {
                 true,
             ));
         }
-        let search = text_input("Найти тег", &self.tag_input)
+        let search = text_input(labels::NAYTI_TEG, &self.tag_input)
             .id("tag-input")
             .style(tokens::input)
             .padding(8)
@@ -7633,7 +7662,7 @@ impl Shell {
             .on_input_maybe(
                 (!self.nav.saving).then_some(Message::TagInput as fn(String) -> Message),
             );
-        let add = self.action("Создать тег", Focus::AddTag, Message::AddTag, false);
+        let add = self.action(labels::SOZDAT_TEG, Focus::AddTag, Message::AddTag, false);
         let chips = scrollable(container(selected).center_y(34))
             .direction(iced::widget::scrollable::Direction::Horizontal(
                 iced::widget::scrollable::Scrollbar::hidden(),
@@ -7679,7 +7708,7 @@ impl Shell {
             .unwrap_or(self.original_date)
             .date_naive();
         self.date_calendar(
-            "Дата записи",
+            labels::DATA_ZAPISI,
             month,
             Some(selected),
             Message::Dismiss,
@@ -7699,29 +7728,29 @@ impl Shell {
     ) -> Element<'_, Message> {
         use chrono::Datelike;
         let names = [
-            "Январь",
-            "Февраль",
-            "Март",
-            "Апрель",
-            "Май",
-            "Июнь",
-            "Июль",
-            "Август",
-            "Сентябрь",
-            "Октябрь",
-            "Ноябрь",
-            "Декабрь",
+            labels::YANVAR,
+            labels::FEVRAL,
+            labels::MART,
+            labels::APREL,
+            labels::MAY,
+            labels::IYUN,
+            labels::IYUL,
+            labels::AVGUST,
+            labels::SENTYABR,
+            labels::OKTYABR,
+            labels::NOYABR,
+            labels::DEKABR,
         ];
         let mut calendar = column![
             row![
                 text(title).size(20),
                 iced::widget::Space::new().width(Fill),
-                self.action("Закрыть", Focus::Close, close.clone(), false)
+                self.action(labels::ZAKRYT, Focus::Close, close.clone(), false)
             ]
             .align_y(iced::Alignment::Center),
             row![
                 self.action(
-                    "Предыдущий месяц",
+                    labels::PREDYDUSHCHIY_MESYATS,
                     Focus::CalendarMonth(false),
                     change_month(false),
                     false
@@ -7736,7 +7765,7 @@ impl Shell {
                 )
                 .center_x(Fill),
                 self.action(
-                    "Следующий месяц",
+                    labels::SLEDUYUSHCHIY_MESYATS,
                     Focus::CalendarMonth(true),
                     change_month(true),
                     false
@@ -7746,7 +7775,15 @@ impl Shell {
         ]
         .spacing(10);
         let mut weekdays = row![].spacing(3);
-        for name in ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"] {
+        for name in [
+            labels::PN,
+            labels::VT,
+            labels::SR,
+            labels::CHT,
+            labels::PT,
+            labels::SB,
+            labels::VS,
+        ] {
             weekdays = weekdays.push(
                 container(text(name).size(12).color(tokens::muted(self.light_theme))).center_x(42),
             );
@@ -7786,7 +7823,7 @@ impl Shell {
     }
 
     fn card_title_input(&self) -> iced::widget::TextInput<'_, Message> {
-        text_input("Название (необязательно)", &self.title)
+        text_input(labels::NAZVANIE_NEOBYAZATEL_NO, &self.title)
             .id("title")
             .style(tokens::input)
             .padding(10)
@@ -7799,7 +7836,7 @@ impl Shell {
             _ => None,
         };
         let caption = saved.map_or_else(
-            || "Новая карточка".into(),
+            || labels::NOVAYA_KARTOCHKA.into(),
             |card| {
                 let number = if self.editing {
                     card.manifest.number.get()
@@ -7825,19 +7862,19 @@ impl Shell {
         if !self.editing {
             if self.notes.is_some() {
                 controls = controls.push(self.action(
-                    "Добавить заметку",
+                    labels::DOBAVIT_ZAMETKU,
                     Focus::NoteOpen(None),
                     Message::NoteOpen(None),
                     false,
                 ));
             }
             controls =
-                controls.push(self.action("Редактировать", Focus::Edit, Message::Edit, false));
+                controls.push(self.action(labels::REDAKTIROVAT, Focus::Edit, Message::Edit, false));
             if !self.demo
                 && let Overlay::Card(id) = overlay
             {
                 controls = controls.push(self.action(
-                    "Переместить в корзину",
+                    labels::PEREMESTIT_V_KORZINU_2,
                     Focus::DeleteCard,
                     Message::TrashRequest(id, TrashAction::Trash),
                     false,
@@ -7846,12 +7883,17 @@ impl Shell {
         }
         if self.editing {
             let cancel = self.action(
-                "Отменить изменения",
+                labels::OTMENIT_IZMENENIYA,
                 Focus::CancelEdit,
                 Message::CancelEdit,
                 false,
             );
-            let save = self.action("Сохранить карточку", Focus::Save, Message::Save, true);
+            let save = self.action(
+                labels::SOKHRANIT_KARTOCHKU,
+                Focus::Save,
+                Message::Save,
+                true,
+            );
             controls = if overlay == Overlay::NewCard {
                 controls.push(save).push(cancel)
             } else {
@@ -7859,7 +7901,7 @@ impl Shell {
             };
         } else {
             controls = controls.push(self.action(
-                "Закрыть",
+                labels::ZAKRYT,
                 Focus::Close,
                 Message::Navigate(Intent::Close),
                 false,
@@ -7890,7 +7932,7 @@ impl Shell {
                     .spacing(tokens::ACTION_GAP)
                     .align_y(iced::Alignment::Center),
                 container(self.action(
-                    "Настроить связи",
+                    labels::NASTROIT_SVYAZI,
                     Focus::LinkPicker,
                     Message::LinkPicker,
                     false
@@ -7903,7 +7945,7 @@ impl Shell {
             let mut sections = row![]
                 .spacing(tokens::COMPACT_ACTION_GAP)
                 .align_y(iced::Alignment::Center);
-            for (index, label) in ["Описание", "Связи"].into_iter().enumerate() {
+            for (index, label) in [labels::OPISANIE, labels::SVYAZI].into_iter().enumerate() {
                 let section = index as u8;
                 sections = sections.push(self.action(
                     label,
@@ -7917,7 +7959,7 @@ impl Shell {
                 .align_y(iced::Alignment::Center);
             if !self.link_history.is_empty() {
                 leading = leading.push(self.action(
-                    "Вернуться к предыдущей карточке",
+                    labels::VERNUT_SYA_K_PREDYDUSHCHEY_KARTOCHKE,
                     Focus::LinkBack,
                     Message::LinkBack,
                     false,
@@ -7942,7 +7984,7 @@ impl Shell {
                         toolbar
                             .push(iced::widget::Space::new().width(Fill))
                             .push(self.action(
-                                "Дата и коллекция",
+                                labels::DATA_I_KOLLEKTSIYA,
                                 Focus::Details,
                                 Message::ToggleDetails,
                                 false,
@@ -7983,9 +8025,9 @@ impl Shell {
         .into();
         let mut side = column![].spacing(12);
         if self.editing {
-            side = side.push(text("Дата и время записи").size(13)).push(
+            side = side.push(text(labels::DATA_I_VREMYA_ZAPISI).size(13)).push(
                 row![
-                    text_input("ДД.ММ.ГГГГ ЧЧ:ММ ±ЧЧ:ММ", &self.date_input)
+                    text_input(labels::DD_MM_GGGG_CHCH_MM, &self.date_input)
                         .id("date")
                         .style(tokens::input)
                         .padding(8)
@@ -7994,14 +8036,14 @@ impl Shell {
                             (!self.nav.saving).then_some(Message::Date as fn(String) -> Message),
                         )
                         .on_submit_maybe((!self.nav.saving).then_some(Message::DateNormalize)),
-                    self.action("Календарь", Focus::Calendar, Message::Calendar, false),
+                    self.action(labels::KALENDAR, Focus::Calendar, Message::Calendar, false),
                 ]
                 .spacing(6)
                 .align_y(iced::Alignment::Center),
             );
-            side = side.push(text("Коллекция").size(13));
+            side = side.push(text(labels::KOLLEKTSIYA).size(13));
             if self.memberships.len() > 1 {
-                side = side.push(text("Выберите одну коллекцию для этой карточки.").size(13));
+                side = side.push(text(labels::VYBERITE_ODNU_KOLLEKTSIYU_DLYA_ETOY).size(13));
             }
             let mut memberships = row![].spacing(8).width(Fill);
             for tab in &self.tabs {
@@ -8066,9 +8108,17 @@ impl Shell {
                 let progress = self.card_timestamp_motion.value();
                 let opacity = (2. * progress - 1.).abs();
                 let (label, date, style) = if progress >= 0.5 {
-                    ("Создано", manifest.created_at, iced::font::Style::Normal)
+                    (
+                        labels::SOZDANO,
+                        manifest.created_at,
+                        iced::font::Style::Normal,
+                    )
                 } else {
-                    ("Изменено", manifest.updated_at, iced::font::Style::Italic)
+                    (
+                        labels::IZMENENO,
+                        manifest.updated_at,
+                        iced::font::Style::Italic,
+                    )
                 };
                 let date = date.with_timezone(&chrono::Local).format("%d.%m.%Y %H:%M");
                 body = body.push(
@@ -8097,9 +8147,9 @@ impl Shell {
             if !self.editing || self.details_open {
                 body = body.push(self.action(
                     if self.details_open {
-                        "Скрыть подробности"
+                        labels::SKRYT_PODROBNOSTI
                     } else {
-                        "Дата и коллекция"
+                        labels::DATA_I_KOLLEKTSIYA
                     },
                     Focus::Details,
                     Message::ToggleDetails,
@@ -8121,7 +8171,7 @@ impl Shell {
             );
         }
         if self.nav.saving {
-            body = body.push(text("Сохранение…").size(13));
+            body = body.push(text(labels::SOKHRANENIE).size(13));
         }
         let expansion = self.card_expansion.value();
         let window_width = (self.size.width - 24.).max(1.);
@@ -8154,7 +8204,7 @@ impl Shell {
                 notes = notes.push(
                     self.accessible_control(
                         format!("note:{}", note.id),
-                        &format!("Заметка: {}", note.document.plain_preview(80)),
+                        &labels::format_label!(FORMAT_ZAMETKA [], note.document.plain_preview(80)),
                         !self.nav.saving,
                         Message::NoteOpen(Some(note.id)),
                         button(
@@ -8225,7 +8275,7 @@ impl Shell {
                 posters = posters.push(
                     self.accessible_control(
                         format!("gallery:{}", item.id),
-                        &format!("Открыть {}", item.original_name),
+                        &labels::format_label!(FORMAT_OTKRYT [], item.original_name),
                         true,
                         Message::MediaOpen(item.id),
                         button(image)
@@ -8354,7 +8404,7 @@ impl Shell {
             .on_press(Message::NoteCommit);
             let editor = container(
                 column![
-                    text("Заметка").size(20),
+                    text(labels::ZAMETKA).size(20),
                     self.format_toolbar(),
                     container(iced::widget::Space::new().width(Fill).height(Fill))
                         .id("note-document")
@@ -8362,7 +8412,7 @@ impl Shell {
                         .height((self.size.height * 0.38).min(286.))
                         .style(tokens::panel),
                     self.action(
-                        "Сохранить заметку",
+                        labels::SOKHRANIT_ZAMETKU,
                         Focus::NoteCommit,
                         Message::NoteCommit,
                         true
@@ -8381,7 +8431,7 @@ impl Shell {
         if self.note_notice.is_some() {
             layers = layers.push(
                 container(
-                    container(text("Заметка сохранена"))
+                    container(text(labels::ZAMETKA_SOKHRANENA))
                         .padding(12)
                         .style(tokens::panel),
                 )
@@ -8439,8 +8489,8 @@ impl Shell {
     fn link_directions(&self, incoming_count: usize) -> Element<'_, Message> {
         let mut directions = row![].spacing(tokens::ACTION_GAP);
         for (direction, label, count) in [
-            (false, "Из этой карточки", self.outgoing.len()),
-            (true, "В эту карточку", incoming_count),
+            (false, labels::IZ_ETOY_KARTOCHKI, self.outgoing.len()),
+            (true, labels::V_ETU_KARTOCHKU, incoming_count),
         ] {
             directions = directions.push(self.action(
                 &format!("{label} · {count}"),
@@ -8460,7 +8510,7 @@ impl Shell {
         };
         if links.is_empty() {
             panel = panel.push(
-                text("Связей пока нет")
+                text(labels::SVYAZEY_POKA_NET)
                     .size(14)
                     .color(tokens::muted(self.light_theme)),
             );
@@ -8487,8 +8537,7 @@ impl Shell {
                 line = line.push(
                     self.accessible_control(
                         format!("related:{id}"),
-                        &format!(
-                            "Связанная карточка №{} {}",
+                        &labels::format_label!(FORMAT_SVYAZANNAYA_KARTOCHKA [],
                             card.manifest.number.get(),
                             card.manifest.title.as_deref().unwrap_or("")
                         ),
@@ -8507,9 +8556,12 @@ impl Shell {
                 let title = card.title.as_deref().unwrap_or("");
                 line = line.push(
                     container(
-                        text(format!("№{} {title} · В корзине", card.number.get()))
-                            .size(13)
-                            .color(tokens::muted(self.light_theme)),
+                        text(labels::format_label!(
+                            FORMAT_V_KORZINE[title],
+                            card.number.get()
+                        ))
+                        .size(13)
+                        .color(tokens::muted(self.light_theme)),
                     )
                     .padding(content_padding)
                     .width(Fill),
@@ -8517,7 +8569,7 @@ impl Shell {
             } else {
                 line = line.push(
                     container(
-                        text("Связанная карточка недоступна")
+                        text(labels::SVYAZANNAYA_KARTOCHKA_NEDOSTUPNA)
                             .size(13)
                             .color(tokens::muted(self.light_theme)),
                     )
@@ -8529,7 +8581,7 @@ impl Shell {
                 && (!self.incoming_links || self.cards.iter().any(|card| card.manifest.id == *id))
             {
                 line = line.push(self.action(
-                    "Убрать связь",
+                    labels::UBRAT_SVYAZ,
                     Focus::LinkRemove(*id),
                     Message::LinkRemove(*id),
                     false,
@@ -8563,7 +8615,7 @@ impl Shell {
                         .spacing(4)
                         .width(Fill),
                         self.action(
-                            &format!("Связать с карточкой №{number}: {title}"),
+                            &labels::format_label!(FORMAT_SVYAZAT_S_KARTOCHKOY [number, title]),
                             Focus::LinkAdd(id),
                             Message::LinkAdd(id),
                             false,
@@ -8578,8 +8630,9 @@ impl Shell {
             );
         }
         if count == 0 {
-            results = results
-                .push(text("Подходящих карточек нет").color(tokens::muted(self.light_theme)));
+            results = results.push(
+                text(labels::PODKHODYASHCHIKH_KARTOCHEK_NET).color(tokens::muted(self.light_theme)),
+            );
         }
         let incoming = self
             .nav
@@ -8588,13 +8641,13 @@ impl Shell {
         let mut body = column![
             row![
                 container(
-                    text("Связи")
+                    text(labels::SVYAZI)
                         .size(22)
                         .wrapping(iced::widget::text::Wrapping::None)
                 )
                 .width(iced::Length::FillPortion(7)),
                 self.link_directions(incoming.len()),
-                container(self.action("Закрыть", Focus::Close, Message::Dismiss, false))
+                container(self.action(labels::ZAKRYT, Focus::Close, Message::Dismiss, false))
                     .align_right(iced::Length::FillPortion(6))
             ]
             .spacing(4)
@@ -8602,7 +8655,7 @@ impl Shell {
         ]
         .spacing(12);
         let linked = self.links_panel(&incoming);
-        let search = text_input("По названию, описанию или №", &self.link_search)
+        let search = text_input(labels::PO_NAZVANIYU_OPISANIYU_ILI, &self.link_search)
             .id("link-search")
             .style(tokens::input)
             .on_input(Message::LinkSearch)
@@ -8610,7 +8663,7 @@ impl Shell {
         {
             let existing = container(
                 column![
-                    text("Уже связаны").size(14),
+                    text(labels::UZHE_SVYAZANY).size(14),
                     scrollable(linked).height(Fill)
                 ]
                 .spacing(10),
@@ -8623,7 +8676,7 @@ impl Shell {
             let available = container(
                 column![
                     search,
-                    text(format!("Найдено: {count}"))
+                    text(labels::format_label!(FORMAT_NAYDENO_2[count]))
                         .size(12)
                         .color(tokens::muted(self.light_theme)),
                     scrollable(results).height(Fill)
@@ -8788,7 +8841,7 @@ impl Shell {
                     && self.nav.dialog.is_none()
                 {
                     self.action(
-                        "Переместить в корзину",
+                        labels::PEREMESTIT_V_KORZINU_2,
                         delete_focus,
                         Message::TrashRequest(id, TrashAction::Trash),
                         false,
@@ -8981,11 +9034,11 @@ impl Shell {
             return tile.into();
         }
         let label = card.manifest.title.as_ref().map_or_else(
-            || format!("Карточка №{number}"),
-            |title| format!("Карточка №{number}, {title}"),
+            || labels::format_label!(FORMAT_KARTOCHKA[number]),
+            |title| labels::format_label!(FORMAT_KARTOCHKA_2 [number, title]),
         );
         let label = if outgoing > 0 || incoming > 0 {
-            format!("{label}. Исходящие связи: {outgoing}. Входящие связи: {incoming}")
+            labels::format_label!(FORMAT_ISKHODYASHCHIE_SVYAZI_VKHODYASHCHIE_SVYAZI [label, outgoing, incoming])
         } else {
             label
         };

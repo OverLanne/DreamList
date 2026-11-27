@@ -5,6 +5,7 @@ use crate::storage::cinema::{
     neighbor,
 };
 use crate::ui::icons::Icon;
+use crate::ui::labels;
 use chrono::{Datelike, Local, NaiveDate};
 use iced::{
     advanced::graphics::core::Bytes,
@@ -31,8 +32,8 @@ pub enum ReleaseDate {
 impl ReleaseDate {
     fn label(self) -> &'static str {
         match self {
-            Self::Premiere => "Премьера",
-            Self::End => "Последняя серия",
+            Self::Premiere => labels::PREM_ERA,
+            Self::End => labels::POSLEDNYAYA_SERIYA,
         }
     }
 
@@ -196,10 +197,10 @@ impl CinemaSort {
 impl std::fmt::Display for CinemaSort {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Updated => "Дата изменения",
-            Self::Premiere => "Премьера",
-            Self::Rating => "Рейтинг",
-            Self::Title => "Название",
+            Self::Updated => labels::DATA_IZMENENIYA,
+            Self::Premiere => labels::PREM_ERA,
+            Self::Rating => labels::REYTING,
+            Self::Title => labels::NAZVANIE,
         })
     }
 }
@@ -355,9 +356,9 @@ impl State {
             .padding([6, 10]),
             icon(
                 if ascending {
-                    "По возрастанию"
+                    labels::PO_VOZRASTANIYU
                 } else {
-                    "По убыванию"
+                    labels::PO_UBYVANIYU
                 },
                 if ascending {
                     Icon::DirectionReverse
@@ -376,12 +377,12 @@ impl State {
         container(
             row![
                 btn(
-                    "Показать",
+                    labels::POKAZAT,
                     Action::StatusExclusion(false),
                     !self.filter.excluding
                 ),
                 btn(
-                    "Исключить",
+                    labels::ISKLYUCHIT,
                     Action::StatusExclusion(true),
                     self.filter.excluding
                 ),
@@ -411,12 +412,12 @@ impl State {
     fn flag_controls(&self) -> Element<'static, Message> {
         row![
             btn(
-                "Скачано",
+                labels::SKACHANO,
                 Action::FilterDownloaded(!self.downloaded_only),
                 self.downloaded_only
             ),
             btn(
-                "С анонсом сезона",
+                labels::S_ANONSOM_SEZONA,
                 Action::FilterAnnounced(!self.announced_only),
                 self.announced_only
             ),
@@ -430,9 +431,9 @@ impl State {
         let statuses_width = iced::Length::FillPortion(3);
         let options = container(
             column![
-                filter_line("Сортировка", self.sort_controls()),
+                filter_line(labels::SORTIROVKA, self.sort_controls()),
                 iced::widget::rule::horizontal(1),
-                filter_line("Отметки", self.flag_controls()),
+                filter_line(labels::OTMETKI, self.flag_controls()),
             ]
             .spacing(10),
         )
@@ -440,7 +441,7 @@ impl State {
         .width(options_width);
         let statuses = container(
             column![
-                filter_line("Статусы", self.status_mode()),
+                filter_line(labels::STATUSY, self.status_mode()),
                 self.status_choices()
             ]
             .spacing(10),
@@ -479,7 +480,7 @@ impl State {
             CatalogCommand::Name { index, name } => {
                 let name = normalized_name(&name);
                 if name.is_empty() {
-                    return Err("Название не может быть пустым".into());
+                    return Err(labels::NAZVANIE_NE_MOZHET_BYT_PUSTYM.into());
                 }
                 let key = name_key(&name);
                 if categories
@@ -487,10 +488,12 @@ impl State {
                     .enumerate()
                     .any(|(other, existing)| Some(other) != index && name_key(existing) == key)
                 {
-                    return Err("Категория с таким названием уже есть".into());
+                    return Err(labels::KATEGORIYA_S_TAKIM_NAZVANIEM_UZHE.into());
                 }
                 if let Some(index) = index {
-                    let current = categories.get_mut(index).ok_or("Категория отсутствует")?;
+                    let current = categories
+                        .get_mut(index)
+                        .ok_or(labels::KATEGORIYA_OTSUTSTVUET)?;
                     for title in data
                         .titles
                         .values_mut()
@@ -510,7 +513,7 @@ impl State {
             }
             CatalogCommand::Shift { index, earlier } => {
                 if index >= categories.len() {
-                    return Err("Категория отсутствует".into());
+                    return Err(labels::KATEGORIYA_OTSUTSTVUET.into());
                 }
                 let adjacent = if earlier {
                     index.saturating_sub(1)
@@ -521,7 +524,9 @@ impl State {
                 Some(adjacent)
             }
             CatalogCommand::Delete(index) => {
-                let current = categories.get(index).ok_or("Категория отсутствует")?;
+                let current = categories
+                    .get(index)
+                    .ok_or(labels::KATEGORIYA_OTSUTSTVUET)?;
                 for title in data
                     .titles
                     .values_mut()
@@ -905,22 +910,7 @@ fn part_button(position: usize, id: Uuid, current: Uuid) -> Element<'static, Mes
 }
 
 fn link_hint<'a>(content: impl Into<Element<'a, Message>>, label: String) -> Element<'a, Message> {
-    tooltip(
-        content,
-        container(
-            text(label)
-                .size(13)
-                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-        )
-        .max_width(280)
-        .padding([6, 10])
-        .style(tokens::panel),
-        tooltip::Position::Top,
-    )
-    .gap(6)
-    .snap_within_viewport(true)
-    .delay(std::time::Duration::from_millis(250))
-    .into()
+    crate::ui::tooltip::hint(content, label, tooltip::Position::Top).into()
 }
 
 fn season_strip_id(id: Uuid) -> iced::widget::Id {
@@ -933,7 +923,7 @@ fn season_strip(data: &Cinema, current: Uuid, parts: &[Uuid]) -> Element<'static
         .enumerate()
         .fold(row![].spacing(PART_BUTTON_GAP), |chips, (i, id)| {
             let label = if *id == current {
-                "Текущая карточка".into()
+                labels::TEKUSHCHAYA_KARTOCHKA.into()
             } else {
                 data.titles[id].name.clone()
             };
@@ -1006,9 +996,9 @@ fn tile_link_counts(data: &Cinema, title: &Title) -> Element<'static, Message> {
             && let Some(index) = parts.iter().position(|id| *id == title.id)
         {
             let label = if title.film {
-                "Часть"
+                labels::CHAST
             } else {
-                "Сезон"
+                labels::SEZON
             };
             labels = labels.push(link_chip(
                 format!("{label} {}/{}", index + 1, parts.len()),
@@ -1017,10 +1007,10 @@ fn tile_link_counts(data: &Cinema, title: &Title) -> Element<'static, Message> {
             ));
         }
         labels = labels.push(link_chip(
-            format!("Хронология {}/{}", position + 1, runs.len()),
+            labels::format_label!(FORMAT_KHRONOLOGIYA [], position + 1, runs.len()),
             title.id,
             if chronology.name.is_empty() {
-                "Хронология".into()
+                labels::KHRONOLOGIYA.into()
             } else {
                 chronology.name.clone()
             },
@@ -1032,27 +1022,27 @@ fn tile_link_counts(data: &Cinema, title: &Title) -> Element<'static, Message> {
 fn number_label(n: usize) -> String {
     let end = n % 10;
     if (11..=14).contains(&(n % 100)) {
-        "сезонов".into()
+        labels::SEZONOV.into()
     } else if end == 1 {
-        "сезон".into()
+        labels::SEZON_2.into()
     } else if (2..=4).contains(&end) {
-        "сезона".into()
+        labels::SEZONA.into()
     } else {
-        "сезонов".into()
+        labels::SEZONOV.into()
     }
 }
 
 fn work_subtitle(film: bool, parts: usize, current: bool, unresolved: bool) -> String {
     match (film, parts, current, unresolved) {
-        (_, 0..=1, true, _) => "Текущая карточка".into(),
-        (_, 0..=1, _, true) => "Уточнить принадлежность".into(),
-        (true, 0..=1, _, _) => "Фильм".into(),
-        (false, 0..=1, _, _) => "Отдельный тайтл".into(),
+        (_, 0..=1, true, _) => labels::TEKUSHCHAYA_KARTOCHKA.into(),
+        (_, 0..=1, _, true) => labels::UTOCHNIT_PRINADLEZHNOST.into(),
+        (true, 0..=1, _, _) => labels::FIL_M.into(),
+        (false, 0..=1, _, _) => labels::OTDEL_NYY_TAYTL.into(),
         (true, n, _, _) => {
             let ending = match number_label(n).as_str() {
-                "сезон" => "часть",
-                "сезона" => "части",
-                _ => "частей",
+                labels::SEZON_2 => labels::CHAST_2,
+                labels::SEZONA => labels::CHASTI,
+                _ => labels::CHASTEY,
             };
             format!("{n} {ending}")
         }
@@ -1151,7 +1141,7 @@ fn rating_panel(t: &Title) -> Element<'static, Message> {
 fn category_badge(category: &str) -> Element<'_, Message> {
     container(
         text(if category.is_empty() {
-            "Без категории"
+            labels::BEZ_KATEGORII
         } else {
             category
         })
@@ -1183,17 +1173,17 @@ fn status_colors(i: usize) -> (iced::Color, iced::Color) {
 fn release_badge(label: String, light: bool) -> Element<'static, Message> {
     use iced::Color;
     let color = match (label.as_str(), light) {
-        ("Продолжается", true) => Color::from_rgb8(68, 69, 80),
-        ("Продолжается", false) => Color::from_rgb8(196, 197, 204),
-        ("Завершён" | "Завершён · по давности", true) => {
+        (labels::PRODOLZHAETSYA, true) => Color::from_rgb8(68, 69, 80),
+        (labels::PRODOLZHAETSYA, false) => Color::from_rgb8(196, 197, 204),
+        (labels::ZAVERSHYON | labels::ZAVERSHYON_PO_DAVNOSTI, true) => {
             Color::from_rgb8(148, 42, 64)
         }
-        ("Завершён" | "Завершён · по давности", false) => {
+        (labels::ZAVERSHYON | labels::ZAVERSHYON_PO_DAVNOSTI, false) => {
             Color::from_rgb8(248, 158, 172)
         }
-        ("Прекращён", true) => Color::from_rgb8(120, 68, 9),
-        ("Прекращён", false) => Color::from_rgb8(245, 195, 122),
-        ("Анонсирован сезон", _) => tokens::accent(light),
+        (labels::PREKRASHCHYON, true) => Color::from_rgb8(120, 68, 9),
+        (labels::PREKRASHCHYON, false) => Color::from_rgb8(245, 195, 122),
+        (labels::ANONSIROVAN_SEZON, _) => tokens::accent(light),
         _ => tokens::muted(light),
     };
     container(
@@ -1249,7 +1239,7 @@ fn status_badge(i: usize) -> Element<'static, Message> {
 }
 fn downloaded_badge() -> Element<'static, Message> {
     let (foreground, background) = status_colors(0);
-    tooltip(
+    crate::ui::tooltip::hint(
         container(
             Icon::Archive
                 .view()
@@ -1266,9 +1256,7 @@ fn downloaded_badge() -> Element<'static, Message> {
             border: iced::Border::default().rounded(12),
             ..Default::default()
         }),
-        container(text("Скачано").size(13))
-            .padding([5, 8])
-            .style(tokens::panel),
+        labels::SKACHANO,
         tooltip::Position::Top,
     )
     .into()
@@ -1373,8 +1361,7 @@ fn normalize_release_date(value: &str, field: ReleaseDate) -> Result<String, Str
     parse_release_day(value)
         .map(|day| day.format("%Y-%m-%d").to_string())
         .ok_or_else(|| {
-            format!(
-                "«{}» — введите дату как 25.11.2026 или укажите год.",
+            labels::format_label!(FORMAT_VVEDITE_DATU_KAK_25_11 [],
                 field.label()
             )
         })
@@ -1468,12 +1455,12 @@ impl Shell {
         };
         let library = session.library.clone();
         self.cinema.saving = true;
-        self.cinema.save_notice = Some("Тайтл удалён навсегда");
+        self.cinema.save_notice = Some(labels::TAYTL_UDALYON_NAVSEGDA);
         super::super::worker::run(
             move || {
                 library
                     .lock()
-                    .map_err(|_| "Библиотека недоступна".to_owned())?
+                    .map_err(|_| labels::BIBLIOTEKA_NEDOSTUPNA.to_owned())?
                     .purge_cinema_title(id)
                     .map(Box::new)
                     .map_err(|error| error.to_string())
@@ -1497,11 +1484,11 @@ impl Shell {
         super::super::worker::run(
             move || {
                 let cover = match cover {
-                    Some(png) => Some((id.ok_or("Карточка закрыта")?, png.to_vec())),
+                    Some(png) => Some((id.ok_or(labels::KARTOCHKA_ZAKRYTA)?, png.to_vec())),
                     None => None,
                 };
                 lib.lock()
-                    .map_err(|_| "Библиотека недоступна")?
+                    .map_err(|_| labels::BIBLIOTEKA_NEDOSTUPNA)?
                     .save_cinema(&old, next, cover)
                     .map(Box::new)
                     .map_err(|e| e.to_string())
@@ -1520,7 +1507,7 @@ impl Shell {
             return Task::none();
         }
         if self.cinema.data.needs_link_upgrade() {
-            self.fail_catalog_change("Сначала обновите связи в Кинотеке.".into());
+            self.fail_catalog_change(labels::SNACHALA_OBNOVITE_SVYAZI_V_KINOTEKE.into());
             return Task::none();
         }
         let update = match self.cinema.change_catalog(command) {
@@ -1654,7 +1641,9 @@ impl Shell {
                     }
                     (Err(error), _) => {
                         self.activity_notice = Some((
-                            format!("Не удалось сохранить изменения Кинотеки: {error}"),
+                            labels::format_label!(
+                                FORMAT_NE_UDALOS_SOKHRANIT_IZMENENIYA_KINOTEKI[error]
+                            ),
                             true,
                             Instant::now() + std::time::Duration::from_secs(4),
                         ))
@@ -1725,7 +1714,7 @@ impl Shell {
                     move || {
                         library
                             .lock()
-                            .map_err(|_| "Библиотека недоступна")?
+                            .map_err(|_| labels::BIBLIOTEKA_NEDOSTUPNA)?
                             .migrate_cinema_links(&old)
                             .map(Box::new)
                             .map_err(|e| e.to_string())
@@ -1755,7 +1744,7 @@ impl Shell {
                     return Task::none();
                 };
                 let Some(settings) = self.settings_dir.clone() else {
-                    c.upgrade_error = "Папка настроек недоступна.".into();
+                    c.upgrade_error = labels::PAPKA_NASTROEK_NEDOSTUPNA_2.into();
                     return Task::none();
                 };
                 let library = session.library.clone();
@@ -1766,7 +1755,7 @@ impl Shell {
                     move || {
                         let path = library
                             .lock()
-                            .map_err(|_| "Библиотека недоступна")?
+                            .map_err(|_| labels::BIBLIOTEKA_NEDOSTUPNA)?
                             .copy_and_upgrade_cinema(&old, &parent)
                             .map_err(|e| e.to_string())?;
                         super::super::session::Session::connect(&settings, &path, false, reduce)
@@ -1797,7 +1786,7 @@ impl Shell {
                         .unwrap_or_default(),
                 );
                 t.premiere = Local::now().date_naive().format("%Y-%m-%d").to_string();
-                if t.category == "Аниме" || t.category == "Сериалы" {
+                if t.category == DEFAULT_CATEGORIES[2] || t.category == DEFAULT_CATEGORIES[1] {
                     t.film = false;
                     t.episodes = None;
                 }
@@ -1979,8 +1968,8 @@ impl Shell {
                             c.error.clear();
                         }
                         Err(error) => {
-                            return self.cinema_form_error(format!(
-                                "Не удалось загрузить обложку: {error}"
+                            return self.cinema_form_error(labels::format_label!(
+                                FORMAT_NE_UDALOS_ZAGRUZIT_OBLOZHKU[error]
                             ));
                         }
                     }
@@ -2106,7 +2095,7 @@ impl Shell {
                     let mut next = c.data.clone();
                     if let Some(t) = next.titles.get_mut(&id) {
                         t.downloaded = downloaded;
-                        return self.persist_cinema(next, None, "Отметка обновлена");
+                        return self.persist_cinema(next, None, labels::OTMETKA_OBNOVLENA);
                     }
                 }
             }
@@ -2118,7 +2107,7 @@ impl Shell {
                     if let Some(t) = next.titles.get_mut(&id) {
                         t.set_viewing_status(v);
                         t.updated = chrono::Utc::now();
-                        return self.persist_cinema(next, None, "Статус просмотра обновлён");
+                        return self.persist_cinema(next, None, labels::STATUS_PROSMOTRA_OBNOVLYON);
                     }
                 }
             }
@@ -2134,7 +2123,7 @@ impl Shell {
                     if let Some(t) = next.titles.get_mut(&id) {
                         set(t);
                         t.updated = chrono::Utc::now();
-                        return self.persist_cinema(next, None, "Оценка сохранена");
+                        return self.persist_cinema(next, None, labels::OTSENKA_SOKHRANENA);
                     }
                 }
             }
@@ -2208,14 +2197,15 @@ impl Shell {
                     });
                 } else {
                     let Ok(seen) = c.seen.trim().parse() else {
-                        return self.cinema_form_error("Введите количество просмотренных серий");
+                        return self
+                            .cinema_form_error(labels::VVEDITE_KOLICHESTVO_PROSMOTRENNYKH_SERIY);
                     };
                     let total = if c.total.trim().is_empty() {
                         None
                     } else if let Ok(n) = c.total.trim().parse() {
                         Some(n)
                     } else {
-                        return self.cinema_form_error("Введите целое число серий");
+                        return self.cinema_form_error(labels::VVEDITE_TSELOE_CHISLO_SERIY);
                     };
                     t.set_series_progress(seen, total);
                 }
@@ -2235,9 +2225,9 @@ impl Shell {
                     next,
                     cover,
                     if created {
-                        "Тайтл создан"
+                        labels::TAYTL_SOZDAN
                     } else {
-                        "Изменения тайтла сохранены"
+                        labels::IZMENENIYA_TAYTLA_SOKHRANENY
                     },
                 );
             }
@@ -2270,9 +2260,9 @@ impl Shell {
                     next,
                     None,
                     if trash {
-                        "Тайтл удалён и находится в корзине"
+                        labels::TAYTL_UDALYON_I_NAKHODITSYA_V
                     } else {
-                        "Тайтл восстановлен из корзины"
+                        labels::TAYTL_VOSSTANOVLEN_IZ_KORZINY
                     },
                 );
             }
@@ -2390,12 +2380,16 @@ impl Shell {
 
     pub(super) fn cinema_summary(&self) -> Element<'_, Message> {
         let c = &self.cinema;
-        let mut summary = column![text("Кинотека").size(20)].spacing(10);
+        let mut summary = column![text(labels::KINOTEKA).size(20)].spacing(10);
         let mut suggestions = row![].spacing(tokens::GAP);
         let mut has_suggestions = false;
         for (status, label, seed) in [
-            (0, "Начать просмотр", c.suggestion_seed.rotate_left(64)),
-            (1, "Досмотреть", c.suggestion_seed),
+            (
+                0,
+                labels::NACHAT_PROSMOTR,
+                c.suggestion_seed.rotate_left(64),
+            ),
+            (1, labels::DOSMOTRET, c.suggestion_seed),
         ] {
             let titles: Vec<_> = c
                 .data
@@ -2451,7 +2445,7 @@ impl Shell {
         }
         let mut stats = row![].spacing(16).align_y(iced::Alignment::Center);
         let metrics = [
-            ("Всего", total),
+            (labels::VSEGO, total),
             (STATUSES[1], counts[1]),
             (STATUSES[0], counts[0]),
             (STATUSES[2], counts[2]),
@@ -2534,7 +2528,7 @@ impl Shell {
     pub(super) fn cinema_page(&self) -> Element<'_, Message> {
         let c = &self.cinema;
         let mut cats = row![self.action(
-            "Все",
+            labels::VSE,
             Focus::Tab(0),
             msg(Action::Category(None)),
             c.category.is_none()
@@ -2555,14 +2549,18 @@ impl Shell {
             .width(Fill);
         let compact = self.size.width < 1100.;
         let mut heading = row![
-            text("Кинотека").size(if compact { 24. } else { tokens::TITLE_SIZE }),
+            text(labels::KINOTEKA).size(if compact { 24. } else { tokens::TITLE_SIZE }),
             categories
         ]
         .spacing(tokens::SECTION_GAP)
         .align_y(iced::Alignment::Center);
         if self.can_create() && c.load_error.is_empty() && !c.data.needs_link_upgrade() {
-            heading =
-                heading.push(self.action("Добавить тайтл", Focus::New, msg(Action::New), false));
+            heading = heading.push(self.action(
+                labels::DOBAVIT_TAYTL,
+                Focus::New,
+                msg(Action::New),
+                false,
+            ));
         }
         let pad = if compact {
             tokens::COMPACT_PADDING
@@ -2574,12 +2572,12 @@ impl Shell {
         let mut controls = column![
             row![
                 self.action(
-                    "Фильтры",
+                    labels::FIL_TRY,
                     Focus::Filters,
                     msg(Action::ToggleFilters),
                     c.filters_open
                 ),
-                text_input("Поиск по названию", &c.query)
+                text_input(labels::POISK_PO_NAZVANIYU, &c.query)
                     .id("search")
                     .style(tokens::input)
                     .padding([9, 12])
@@ -2587,12 +2585,12 @@ impl Shell {
                     .width(Fill)
                     .on_input(|value| msg(Action::Query(value))),
                 self.action(
-                    "Сбросить поиск и фильтры",
+                    labels::SBROSIT_POISK_I_FIL_TRY,
                     Focus::FilterReset,
                     msg(Action::ResetFilters),
                     false
                 ),
-                text(format!("Найдено: {}", titles.len()))
+                text(labels::format_label!(FORMAT_NAYDENO_3 [], titles.len()))
                     .size(12)
                     .color(tokens::muted(self.light_theme)),
             ]
@@ -2612,18 +2610,25 @@ impl Shell {
                 .filter(|(i, _)| c.filter.selected(*i))
             {
                 let (label, action) = if c.filter.excluding {
-                    (format!("Кроме «{label}»  ×"), Action::Filter(Some(i)))
+                    (
+                        labels::format_label!(FORMAT_KROME[label]),
+                        Action::Filter(Some(i)),
+                    )
                 } else {
                     (format!("{label}  ×"), Action::Filter(None))
                 };
                 chips = chips.push(btn(label, action, true));
             }
             if c.downloaded_only {
-                chips = chips.push(btn("Скачано  ×", Action::FilterDownloaded(false), true));
+                chips = chips.push(btn(
+                    labels::SKACHANO_2,
+                    Action::FilterDownloaded(false),
+                    true,
+                ));
             }
             if c.announced_only {
                 chips = chips.push(btn(
-                    "С анонсом сезона  ×",
+                    labels::S_ANONSOM_SEZONA_2,
                     Action::FilterAnnounced(false),
                     true,
                 ));
@@ -2645,28 +2650,36 @@ impl Shell {
         let mut page = column![heading].spacing(tokens::SECTION_GAP);
         if self.demo {
             page = page.push(
-                text("Демонстрационная библиотека · изменения не записываются на диск")
+                text(labels::DEMONSTRATSIONNAYA_BIBLIOTEKA_IZMENENIYA_NE_ZAPISYVAYUTSYA)
                     .size(13)
                     .color(tokens::muted(self.light_theme)),
             );
         }
         if c.data.needs_link_upgrade() {
-            page = page.push(container(row![
-                text("Кинотека открыта для просмотра. Обновите связи, чтобы редактировать карточки.").width(Fill),
-                btn("Обновить связи", Action::ShowLinkUpgrade(true), true),
-            ].spacing(12).align_y(iced::Alignment::Center))
-                .padding(12).width(Fill).style(tokens::panel));
+            page = page.push(
+                container(
+                    row![
+                        text(labels::KINOTEKA_OTKRYTA_DLYA_PROSMOTRA_OBNOVITE).width(Fill),
+                        btn(labels::OBNOVIT_SVYAZI, Action::ShowLinkUpgrade(true), true),
+                    ]
+                    .spacing(12)
+                    .align_y(iced::Alignment::Center),
+                )
+                .padding(12)
+                .width(Fill)
+                .style(tokens::panel),
+            );
         }
         page = page.push(controls);
         if titles.is_empty() {
             page = page.push(text(if !c.load_error.is_empty() {
                 &c.load_error
             } else if !self.can_create() {
-                "Подключите библиотеку в настройках."
+                labels::PODKLYUCHITE_BIBLIOTEKU_V_NASTROYKAKH
             } else if c.data.titles.is_empty() {
-                "Добавьте первый фильм или сезон."
+                labels::DOBAV_TE_PERVYY_FIL_M_ILI_SEZON
             } else {
-                "Тайтлы по этим фильтрам не найдены."
+                labels::TAYTLY_PO_ETIM_FIL_TRAM_NE
             }))
         }
         let row_count = titles.len().div_ceil(columns);
@@ -2839,15 +2852,28 @@ impl Shell {
             .sum();
         let mut body = column![
             row![
-                self.confirm_heading(Icon::Links, "Обновить связи Кинотеки?", format!("Цепочек: {count}"), Tone::Primary),
-                self.confirm_cancel_icon("Отложить обновление", msg(Action::ShowLinkUpgrade(false))),
-            ].spacing(10).align_y(iced::Alignment::Start),
-            self.confirm_detail("DreamList сначала сохранит архив, затем разделит сезоны и произведения, сохранив их порядок."),
-            self.confirm_warning("После обновления для редактирования Кинотеки потребуется новая версия DreamList.", Tone::Neutral),
+                self.confirm_heading(
+                    Icon::Links,
+                    labels::OBNOVIT_SVYAZI_KINOTEKI,
+                    labels::format_label!(FORMAT_TSEPOCHEK[count]),
+                    Tone::Primary
+                ),
+                self.confirm_cancel_icon(
+                    labels::OTLOZHIT_OBNOVLENIE,
+                    msg(Action::ShowLinkUpgrade(false))
+                ),
+            ]
+            .spacing(10)
+            .align_y(iced::Alignment::Start),
+            self.confirm_detail(labels::DREAMLIST_SNACHALA_SOKHRANIT_ARKHIV_ZATEM_2),
+            self.confirm_warning(
+                labels::POSLE_OBNOVLENIYA_DLYA_REDAKTIROVANIYA_KINOTEKI,
+                Tone::Neutral
+            ),
         ];
         if unresolved != 0 {
-            body = body.push(self.confirm_detail(format!(
-                "Понадобится уточнить группу для {unresolved} тайтлов."
+            body = body.push(self.confirm_detail(labels::format_label!(
+                FORMAT_PONADOBITSYA_UTOCHNIT_GRUPPU_DLYA_TAYTLOV[unresolved]
             )));
         }
         if !c.upgrade_error.is_empty() {
@@ -2856,14 +2882,14 @@ impl Shell {
         let panel = self.confirm_upgrade(
             body,
             [
-                "Обновить здесь",
-                "Создать обновлённую копию",
-                "Открыть другую библиотеку",
+                labels::OBNOVIT_ZDES,
+                labels::SOZDAT_OBNOVLYONNUYU_KOPIYU,
+                labels::OTKRYT_DRUGUYU_BIBLIOTEKU,
             ],
             if c.saving {
-                "Обновляем…"
+                labels::OBNOVLYAEM
             } else {
-                "Продолжить"
+                labels::PRODOLZHIT
             },
         );
         Some(self.backdrop_with(panel, Message::Noop))
@@ -2887,20 +2913,20 @@ impl Shell {
             let mut results = column![
                 row![
                     text(match target {
-                        LinkTarget::Chronology => "Добавить произведение в хронологию",
-                        LinkTarget::Parts(_) => "Добавить сезон или часть к этому произведению",
+                        LinkTarget::Chronology => labels::DOBAVIT_PROIZVEDENIE_V_KHRONOLOGIYU,
+                        LinkTarget::Parts(_) => labels::DOBAVIT_SEZON_ILI_CHAST_K,
                     })
                     .size(13)
                     .width(Fill),
                     link_icon(
-                        "Закрыть поиск",
+                        labels::ZAKRYT_POISK,
                         Icon::Close,
                         Some(Action::LinkFinder(None)),
                         26.
                     ),
                 ]
                 .align_y(iced::Alignment::Center),
-                text_input("Найти по названию в Кинотеке", &settings.query)
+                text_input(labels::NAYTI_PO_NAZVANIYU_V_KINOTEKE, &settings.query)
                     .size(13)
                     .on_input(|value| msg(Action::LinkQuery(value)))
                     .padding([6, 8])
@@ -2909,7 +2935,7 @@ impl Shell {
             .spacing(6);
             let candidates = c.link_candidates(title.id, target, &settings.query);
             if candidates.is_empty() {
-                results = results.push(text("Подходящих карточек нет").size(12));
+                results = results.push(text(labels::PODKHODYASHCHIKH_KARTOCHEK_NET).size(12));
             }
             for candidate in candidates.into_iter().take(40) {
                 let mut label = format!("＋ {}", candidate.name);
@@ -2917,7 +2943,7 @@ impl Shell {
                     && other.id != chronology.id
                     && other.works.len() > 1
                 {
-                    label.push_str(&format!("  ·  из «{}»", other.name));
+                    label.push_str(&labels::format_label!(FORMAT_IZ [], other.name));
                 }
                 results = results.push(
                     button(
@@ -2937,8 +2963,8 @@ impl Shell {
                 .style(tokens::card_frame)
         };
         let name = column![
-            text("Название хронологии").size(12),
-            text_input("Введите название", &settings.name)
+            text(labels::NAZVANIE_KHRONOLOGII).size(12),
+            text_input(labels::VVEDITE_NAZVANIE, &settings.name)
                 .on_input(|value| msg(Action::ChronologyName(value)))
                 .size(14)
                 .padding([7, 9])
@@ -2951,7 +2977,7 @@ impl Shell {
                 name,
                 Space::new().width(Fill),
                 btn(
-                    "＋ Добавить произведение",
+                    labels::DOBAVIT_PROIZVEDENIE,
                     Action::LinkFinder(Some(LinkTarget::Chronology)),
                     settings.target == Some(LinkTarget::Chronology)
                 ),
@@ -3004,9 +3030,9 @@ impl Shell {
                     .style(|theme, status| tokens::control(theme, status, false, false))
                     .on_press(msg(Action::ExpandWork(work.id))),
                     if expanded {
-                        "Свернуть группу".into()
+                        labels::SVERNUT_GRUPPU.into()
                     } else {
-                        "Раскрыть группу".into()
+                        labels::RASKRYT_GRUPPU.into()
                     },
                 )
             } else {
@@ -3035,23 +3061,23 @@ impl Shell {
                     .width(Fill),
                     link_icon(
                         if first.film {
-                            "Добавить часть"
+                            labels::DOBAVIT_CHAST
                         } else {
-                            "Добавить сезон"
+                            labels::DOBAVIT_SEZON
                         },
                         Icon::New,
                         Some(Action::LinkFinder(Some(target))),
                         32.
                     ),
                     link_icon(
-                        "Переместить произведение выше",
+                        labels::PEREMESTIT_PROIZVEDENIE_VYSHE,
                         Icon::Up,
                         (editable && neighbor(position, work_count, true).is_some())
                             .then_some(Action::MoveWork(work.id, true)),
                         32.
                     ),
                     link_icon(
-                        "Переместить произведение ниже",
+                        labels::PEREMESTIT_PROIZVEDENIE_NIZHE,
                         Icon::Down,
                         (editable && neighbor(position, work_count, false).is_some())
                             .then_some(Action::MoveWork(work.id, false)),
@@ -3059,9 +3085,9 @@ impl Shell {
                     ),
                     link_icon(
                         if independent {
-                            "Уже отдельная хронология"
+                            labels::UZHE_OTDEL_NAYA_KHRONOLOGIYA
                         } else {
-                            "Отвязать произведение"
+                            labels::OTVYAZAT_PROIZVEDENIE
                         },
                         Icon::Discard,
                         (editable && !independent).then_some(Action::UnlinkWork(work.id)),
@@ -3082,10 +3108,10 @@ impl Shell {
                     let selected = *id == title.id;
                     let mut label = member.name.clone();
                     if selected {
-                        label.push_str("  ·  текущий");
+                        label.push_str(labels::TEKUSHCHIY);
                     }
                     if c.data.catalog.trash.contains(id) {
-                        label.push_str("  ·  в корзине");
+                        label.push_str(labels::V_KORZINE);
                     }
                     seasons = seasons.push(iced::widget::rule::horizontal(1)).push(
                         row![
@@ -3101,14 +3127,14 @@ impl Shell {
                                 .width(Fill)
                                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                             link_icon(
-                                "Выше",
+                                labels::VYSHE,
                                 Icon::Up,
                                 (editable && neighbor(i, parts.len(), true).is_some())
                                     .then_some(Action::MovePart(*id, true)),
                                 26.
                             ),
                             link_icon(
-                                "Ниже",
+                                labels::NIZHE,
                                 Icon::Down,
                                 (editable && neighbor(i, parts.len(), false).is_some())
                                     .then_some(Action::MovePart(*id, false)),
@@ -3116,9 +3142,9 @@ impl Shell {
                             ),
                             link_icon(
                                 if member.film {
-                                    "Отвязать часть"
+                                    labels::OTVYAZAT_CHAST
                                 } else {
-                                    "Отвязать сезон"
+                                    labels::OTVYAZAT_SEZON
                                 },
                                 Icon::Discard,
                                 editable.then_some(Action::UnlinkPart(*id)),
@@ -3141,22 +3167,22 @@ impl Shell {
                     .style(tokens::card_frame),
             );
         }
-        let mut heading = row![text("Настройки связей").size(17)]
+        let mut heading = row![text(labels::NASTROYKI_SVYAZEY).size(17)]
             .spacing(8)
             .align_y(iced::Alignment::Center);
         if independent {
             heading = heading.push(
-                container(text("Независимая хронология").size(11))
+                container(text(labels::NEZAVISIMAYA_KHRONOLOGIYA).size(11))
                     .padding([3, 7])
                     .style(tokens::chip_surface),
             );
         }
         let heading = heading.push(Space::new().width(Fill)).push(icon(
-            "Закрыть",
+            labels::ZAKRYT,
             Icon::Close,
             Action::FinishLinks(false),
         ));
-        let done = button(text("Готово").size(14))
+        let done = button(text(labels::GOTOVO).size(14))
             .padding([6, 10])
             .on_press_maybe(editable.then(|| msg(Action::FinishLinks(true))))
             .style(|theme, status| tokens::control(theme, status, true, false));
@@ -3175,7 +3201,7 @@ impl Shell {
                     iced::widget::rule::horizontal(1),
                     row![
                         Space::new().width(Fill),
-                        btn("Отмена", Action::FinishLinks(false), false),
+                        btn(labels::OTMENA, Action::FinishLinks(false), false),
                         done
                     ]
                     .spacing(8),
@@ -3202,26 +3228,27 @@ impl Shell {
             let mut body = column![
                 self.confirm_heading(
                     Icon::Discard,
-                    "Переместить в корзину?",
+                    labels::PEREMESTIT_V_KORZINU,
                     &t.name,
                     Tone::Danger
                 ),
-                self.confirm_detail("Тайтл можно будет восстановить из корзины."),
+                self.confirm_detail(labels::TAYTL_MOZHNO_BUDET_VOSSTANOVIT_IZ),
             ];
             if c.dirty {
-                body = body.push(
-                    self.confirm_warning("Несохранённые изменения будут потеряны.", Tone::Danger),
-                );
+                body = body.push(self.confirm_warning(
+                    labels::NESOKHRANYONNYE_IZMENENIYA_BUDUT_POTERYANY,
+                    Tone::Danger,
+                ));
             }
             let actions = row![
                 self.confirm_action(
-                    "Отмена",
+                    labels::OTMENA,
                     Focus::Cancel,
                     msg(Action::CancelTrash),
                     Tone::Neutral
                 ),
                 self.confirm_action(
-                    "В корзину",
+                    labels::V_KORZINU,
                     Focus::TrashConfirm,
                     msg(Action::Trash(id, true)),
                     Tone::Danger
@@ -3274,13 +3301,13 @@ impl Shell {
         let has_rail = editing || c.data.links().find(t.id).is_some();
         let mut head = row![].spacing(10).align_y(iced::Alignment::Center);
         if !editing && !c.trail.is_empty() {
-            head = head.push(icon("Назад", Icon::Earlier, Action::Back))
+            head = head.push(icon(labels::NAZAD, Icon::Earlier, Action::Back))
         }
         head = head.push(
             text(if editing {
-                "Редактирование тайтла"
+                labels::REDAKTIROVANIE_TAYTLA
             } else {
-                "Карточка тайтла"
+                labels::KARTOCHKA_TAYTLA
             })
             .font(iced::Font {
                 weight: iced::font::Weight::Bold,
@@ -3289,24 +3316,28 @@ impl Shell {
             .width(Fill),
         );
         if editing && header_save {
-            head = head.push(btn("Сохранить", Action::Save, true));
+            head = head.push(btn(labels::SOKHRANIT, Action::Save, true));
         }
         if !read_only && c.data.titles.contains_key(&t.id) {
-            head = head.push(icon("В корзину", Icon::Discard, Action::RequestTrash(t.id)));
+            head = head.push(icon(
+                labels::V_KORZINU,
+                Icon::Discard,
+                Action::RequestTrash(t.id),
+            ));
         }
         if editing {
-            head = head.push(icon("Настроить связи", Icon::Links, Action::Links));
+            head = head.push(icon(labels::NASTROIT_SVYAZI, Icon::Links, Action::Links));
         } else if !read_only {
-            head = head.push(icon("Редактировать", Icon::Edit, Action::Edit));
+            head = head.push(icon(labels::REDAKTIROVAT, Icon::Edit, Action::Edit));
         }
-        head = head.push(icon("Закрыть", Icon::Close, Action::Close));
+        head = head.push(icon(labels::ZAKRYT, Icon::Close, Action::Close));
         let header: Element<'_, Message> = if editing {
             stack![
                 head,
                 container(
                     row![
-                        btn("Фильм", Action::Film(true), t.film),
-                        btn("Сериал", Action::Film(false), !t.film)
+                        btn(labels::FIL_M, Action::Film(true), t.film),
+                        btn(labels::SERIAL, Action::Film(false), !t.film)
                     ]
                     .spacing(4)
                 )
@@ -3317,7 +3348,7 @@ impl Shell {
         } else {
             head.into()
         };
-        let rating_label = text("Основная оценка").size(12);
+        let rating_label = text(labels::OSNOVNAYA_OTSENKA).size(12);
         let mut fields = column![].spacing(10);
         if editing {
             fields = fields.push(
@@ -3325,7 +3356,7 @@ impl Shell {
                     column![rating_label, stars(t, 0)].spacing(5),
                     Space::new().width(Fill),
                     column![
-                        text("Стиль").size(12),
+                        text(labels::STIL).size(12),
                         pick_list(ProjectStyle::ALL, Some(t.project_style()), |style| msg(
                             Action::Style(style)
                         ),)
@@ -3357,11 +3388,11 @@ impl Shell {
                 column![
                     text(field.label()).size(12),
                     row![
-                        text_input("ДД.ММ.ГГГГ или год", &c.dates[field.index()])
+                        text_input(labels::DD_MM_GGGG_ILI_GOD, &c.dates[field.index()])
                             .style(tokens::input)
                             .padding(7)
                             .on_input(move |value| msg(Action::Field(Field::Date(field), value))),
-                        icon("Выбрать дату", Icon::Calendar, Action::Calendar(field)),
+                        icon(labels::VYBRAT_DATU, Icon::Calendar, Action::Calendar(field)),
                     ]
                     .spacing(6)
                     .align_y(iced::Alignment::Center),
@@ -3370,8 +3401,8 @@ impl Shell {
                 .width(Fill)
             };
             fields = fields
-                .push(field("Название", &t.name, Field::Name))
-                .push(field("Описание", &t.description, Field::Description));
+                .push(field(labels::NAZVANIE, &t.name, Field::Name))
+                .push(field(labels::OPISANIE, &t.description, Field::Description));
             let custom: Vec<_> = c
                 .data
                 .catalog
@@ -3382,14 +3413,14 @@ impl Shell {
                 .collect();
             if !custom.is_empty() {
                 let mut chooser = row![
-                    text("Категория").size(12),
+                    text(labels::KATEGORIYA).size(12),
                     pick_list(
                         custom,
                         custom_category(&t.category).then_some(t.category.as_str()),
                         |name| { msg(Action::Field(Field::Category, name.into())) }
                     )
                     .placeholder(if t.category.is_empty() {
-                        "Без категории"
+                        labels::BEZ_KATEGORII
                     } else {
                         &t.category
                     })
@@ -3402,7 +3433,7 @@ impl Shell {
                 .align_y(iced::Alignment::Center);
                 if custom_category(&t.category) {
                     chooser = chooser.push(icon(
-                        "Вернуть категорию по формату",
+                        labels::VERNUT_KATEGORIYU_PO_FORMATU,
                         Icon::Close,
                         Action::Field(Field::Category, String::new()),
                     ));
@@ -3412,7 +3443,7 @@ impl Shell {
             let mut dates = if t.film {
                 let watched = row![
                     btn(
-                        "Просмотрено",
+                        labels::PROSMOTRENO,
                         Action::FilmWatched(!c.film_watched),
                         c.film_watched
                     ),
@@ -3441,7 +3472,12 @@ impl Shell {
             };
             if !t.film || series_reveal > 0. {
                 let release = pick_list(
-                    ["Автоматически", "Продолжается", "Завершён", "Прекращён"],
+                    [
+                        labels::AVTOMATICHESKI,
+                        labels::PRODOLZHAETSYA,
+                        labels::ZAVERSHYON,
+                        labels::PREKRASHCHYON,
+                    ],
                     Some(t.release.as_str()),
                     |v| msg(Action::Field(Field::Release, v.into())),
                 )
@@ -3450,20 +3486,20 @@ impl Shell {
                 .text_size(13)
                 .padding([6, 10]);
                 let announcement = btn(
-                    "Анонс нового сезона",
+                    labels::ANONS_NOVOGO_SEZONA,
                     Action::Announced(!t.announced),
                     t.announced,
                 );
                 let series_fields = column![
                     Space::new(),
                     row![
-                        field("Просмотрено серий", &c.seen, Field::Seen),
-                        field("Всего серий", &c.total, Field::Episodes)
+                        field(labels::PROSMOTRENO_SERIY, &c.seen, Field::Seen),
+                        field(labels::VSEGO_SERIY, &c.total, Field::Episodes)
                     ]
                     .spacing(8),
                     iced::widget::rule::horizontal(1),
                     row![
-                        column![text("Состояние выпуска").size(12), release].spacing(3),
+                        column![text(labels::SOSTOYANIE_VYPUSKA).size(12), release].spacing(3),
                         Space::new().width(Fill),
                         announcement,
                     ]
@@ -3512,7 +3548,15 @@ impl Shell {
             } else {
                 format!("{} — {}", display_date(&t.premiere), display_date(&t.end))
             };
-            let count = format!("{} {}", progress(t), if t.film { "фильм" } else { "серий" });
+            let count = format!(
+                "{} {}",
+                progress(t),
+                if t.film {
+                    labels::FIL_M_2
+                } else {
+                    labels::SERIY
+                }
+            );
             let muted = tokens::muted(self.light_theme);
             let width = if has_rail { 426. } else { 530. };
             let title_height = paragraph_height(
@@ -3544,9 +3588,9 @@ impl Shell {
                     row![
                         column![
                             text(if t.film {
-                                "Премьера"
+                                labels::PREM_ERA
                             } else {
-                                "Выход сезона"
+                                labels::VYKHOD_SEZONA
                             })
                             .size(13)
                             .color(muted),
@@ -3554,7 +3598,7 @@ impl Shell {
                         ]
                         .spacing(3),
                         column![
-                            text("Просмотрено").size(13).color(muted),
+                            text(labels::PROSMOTRENO).size(13).color(muted),
                             text(count).size(15)
                         ]
                         .spacing(3),
@@ -3566,7 +3610,11 @@ impl Shell {
                                 Space::new().into()
                             }
                         } else {
-                            btn("Скачано", Action::Downloaded(!t.downloaded), t.downloaded)
+                            btn(
+                                labels::SKACHANO,
+                                Action::Downloaded(!t.downloaded),
+                                t.downloaded,
+                            )
                         },
                     ]
                     .spacing(14)
@@ -3576,7 +3624,7 @@ impl Shell {
                 let release = c.data.release_label(t, chrono::Local::now().date_naive());
                 fields = fields.push(
                     row![
-                        text("Выпуск сериала").size(13).color(muted),
+                        text(labels::VYPUSK_SERIALA).size(13).color(muted),
                         release_badge(release, self.light_theme),
                     ]
                     .spacing(8)
@@ -3588,7 +3636,7 @@ impl Shell {
                 .push(rating_panel(t));
         }
         if matches!(c.cover_request, Some(CoverRequest::Loading(_))) {
-            fields = fields.push(text("Загружаем обложку…").size(13));
+            fields = fields.push(text(labels::ZAGRUZHAEM_OBLOZHKU).size(13));
         } else if !c.error.is_empty() {
             fields = fields.push(text(&c.error).color(iced::Color::from_rgb8(245, 150, 140)))
         }
@@ -3603,8 +3651,8 @@ impl Shell {
             if !header_save {
                 footer = footer
                     .push(Space::new().width(Fill))
-                    .push(btn("Отмена", Action::Close, false))
-                    .push(btn("Сохранить", Action::Save, true));
+                    .push(btn(labels::OTMENA, Action::Close, false))
+                    .push(btn(labels::SOKHRANIT, Action::Save, true));
             }
             article = article
                 .push(rating_panel(t))
@@ -3620,9 +3668,9 @@ impl Shell {
         let muted = tokens::muted(self.light_theme);
         if editing {
             let mut rail = column![
-                text("Связи").size(13),
-                text("Короткое название").size(12).color(muted),
-                text_input("Для хронологии", &c.short_name)
+                text(labels::SVYAZI).size(13),
+                text(labels::KOROTKOE_NAZVANIE).size(12).color(muted),
+                text_input(labels::DLYA_KHRONOLOGII, &c.short_name)
                     .size(12)
                     .style(tokens::input)
                     .padding([6, 7])
@@ -3639,9 +3687,8 @@ impl Shell {
                     && let Some(i) = positions.iter().position(|id| *id == t.id)
                 {
                     rail = rail.push(
-                        text(format!(
-                            "{} {} из {}",
-                            if t.film { "Часть" } else { "Сезон" },
+                        text(labels::format_label!(FORMAT_IZ_2 [],
+                            if t.film { labels::CHAST } else { labels::SEZON },
                             i + 1,
                             positions.len()
                         ))
@@ -3650,9 +3697,9 @@ impl Shell {
                     );
                 }
                 let name = if chronology.name.is_empty() {
-                    "Хронология".into()
+                    labels::KHRONOLOGIYA.into()
                 } else {
-                    format!("Хронология «{}»", chronology.name)
+                    labels::format_label!(FORMAT_KHRONOLOGIYA_2 [], chronology.name)
                 };
                 rail = rail.push(
                     text(name)
@@ -3668,14 +3715,18 @@ impl Shell {
             if parts.len() > 1 {
                 rail = rail
                     .push(
-                        text(if t.film { "Части" } else { "Сезоны" })
-                            .size(12)
-                            .color(muted),
+                        text(if t.film {
+                            labels::CHASTI_2
+                        } else {
+                            labels::SEZONY
+                        })
+                        .size(12)
+                        .color(muted),
                     )
                     .push(season_strip(&c.data, t.id, &parts))
                     .push(iced::widget::rule::horizontal(1));
             }
-            rail = rail.push(text("Хронология").size(12).color(muted));
+            rail = rail.push(text(labels::KHRONOLOGIYA).size(12).color(muted));
             if !chronology.name.is_empty() {
                 rail = rail.push(
                     text(&chronology.name)
@@ -3727,7 +3778,7 @@ impl Shell {
                     style
                 });
                 let hint = if active {
-                    "Текущее произведение".into()
+                    labels::TEKUSHCHEE_PROIZVEDENIE.into()
                 } else {
                     c.data.titles[&first].name.clone()
                 };
@@ -3778,7 +3829,7 @@ impl Shell {
         .on_press(msg(Action::Cover));
         let cover = iced::widget::hover(
             cover,
-            container(icon("Открыть обложку", Icon::ZoomIn, Action::Cover))
+            container(icon(labels::OTKRYT_OBLOZHKU, Icon::ZoomIn, Action::Cover))
                 .align_right(w)
                 .align_bottom(h)
                 .padding(8),
@@ -3789,9 +3840,9 @@ impl Shell {
         if editing {
             let mut actions = row![btn(
                 if t.cover {
-                    "Заменить обложку"
+                    labels::ZAMENIT_OBLOZHKU
                 } else {
-                    "Выбрать обложку"
+                    labels::VYBRAT_OBLOZHKU
                 },
                 Action::Attach,
                 false
@@ -3799,7 +3850,11 @@ impl Shell {
             .spacing(8)
             .align_y(iced::Alignment::Center);
             if t.cover {
-                actions = actions.push(icon("Убрать обложку", Icon::Close, Action::RemoveCover));
+                actions = actions.push(icon(
+                    labels::UBRAT_OBLOZHKU,
+                    Icon::Close,
+                    Action::RemoveCover,
+                ));
             }
             cover_column =
                 cover_column.push(container(actions).center_x(w).padding(iced::Padding {
@@ -3879,12 +3934,11 @@ pub(super) fn tile_label<'a>(title: &'a str, width: f32) -> Element<'a, Message>
     let ends: Vec<_> = title.grapheme_indices(true).map(|(i, _)| i).collect();
     let n = ends.partition_point(|i| fits(&format!("{}…", &title[..*i])));
     let end = n.checked_sub(1).map_or(0, |i| ends[i]);
-    tooltip(
+    crate::ui::tooltip::hint(
         text(format!("{}…", &title[..end])).size(22),
-        text(title),
+        title,
         tooltip::Position::Top,
     )
-    .style(tokens::panel)
     .into()
 }
 

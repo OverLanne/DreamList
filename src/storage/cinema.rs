@@ -3,6 +3,7 @@ use super::{
     library::Library,
     transaction::{self, Result, WriteFile, checked_path},
 };
+use crate::ui::labels;
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -14,21 +15,21 @@ mod links;
 pub use links::{Chronology, Links, Work, neighbor};
 
 pub const STATUSES: [&str; 5] = [
-    "Запланировано",
-    "Смотрю",
-    "Просмотрено",
-    "Отложено",
-    "Брошено",
+    labels::STATUS_PLANNED,
+    labels::STATUS_WATCHING,
+    labels::PROSMOTRENO,
+    labels::STATUS_POSTPONED,
+    labels::STATUS_DROPPED,
 ];
 pub const PLANNED: usize = 0;
 pub const WATCHING: usize = 1;
 pub const WATCHED: usize = 2;
 pub const DEFAULT_CATEGORIES: [&str; 3] = ["Фильмы", "Сериалы", "Аниме"];
 pub const CRITERIA: [&str; 4] = [
-    "Лор/сюжет",
-    "Рисовка/анимации",
-    "Главный герой",
-    "Повествование",
+    labels::RATING_STORY,
+    labels::RATING_ANIMATION,
+    labels::RATING_PROTAGONIST,
+    labels::RATING_NARRATIVE,
 ];
 const CATALOG: &str = ".dreamlist/titles-catalog.json";
 pub const LINKS_BACKUP: &str = ".dreamlist/titles-catalog-v1.json";
@@ -46,9 +47,9 @@ impl ProjectStyle {
 impl std::fmt::Display for ProjectStyle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::LiveAction => "С живыми актёрами",
-            Self::Animation => "Мультипликация",
-            Self::Anime => "Аниме",
+            Self::LiveAction => labels::LIVE_ACTION,
+            Self::Animation => labels::ANIMATION,
+            Self::Anime => labels::ANIME,
         })
     }
 }
@@ -129,12 +130,12 @@ impl Title {
     }
     pub fn format_label(&self) -> &'static str {
         match (self.project_style(), self.film) {
-            (ProjectStyle::LiveAction, true) => "Игровой фильм",
-            (ProjectStyle::LiveAction, false) => "Игровой сериал",
-            (ProjectStyle::Animation, true) => "Мультфильм",
-            (ProjectStyle::Animation, false) => "Мультсериал",
-            (ProjectStyle::Anime, true) => "Аниме-фильм",
-            (ProjectStyle::Anime, false) => "Аниме-сериал",
+            (ProjectStyle::LiveAction, true) => labels::LIVE_ACTION_FILM,
+            (ProjectStyle::LiveAction, false) => labels::LIVE_ACTION_SERIES,
+            (ProjectStyle::Animation, true) => labels::ANIMATED_FILM,
+            (ProjectStyle::Animation, false) => labels::ANIMATED_SERIES,
+            (ProjectStyle::Anime, true) => labels::ANIME_FILM,
+            (ProjectStyle::Anime, false) => labels::ANIME_SERIES,
         }
     }
     pub fn watched_films(&self) -> u32 {
@@ -293,7 +294,7 @@ impl Cinema {
                     }
                 })
             })
-            .unwrap_or("Произведение")
+            .unwrap_or(labels::WORK)
     }
 
     pub(crate) fn cover_path(&self, id: Uuid) -> Option<&std::path::Path> {
@@ -379,7 +380,7 @@ impl Cinema {
             return manual.release.clone();
         }
         if members.iter().any(|other| other.announced) {
-            return "Анонсирован сезон".into();
+            return labels::ANONSIROVAN_SEZON.into();
         }
         let explicit = members
             .iter()
@@ -390,7 +391,7 @@ impl Cinema {
             if let Some(end) = date_bound(&member.end, true) {
                 last = last.max(Some(end))
             } else if explicit.is_none() || date_bound(&member.premiere, false) > explicit {
-                return "Состояние выпуска не указано".into();
+                return labels::RELEASE_STATE_UNKNOWN.into();
             }
         }
         if let Some(last) = last
@@ -398,15 +399,15 @@ impl Cinema {
                 .or_else(|| NaiveDate::from_ymd_opt(last.year() + 10, 2, 28))
             && today > limit
         {
-            return "Завершён · по давности".into();
+            return labels::ZAVERSHYON_PO_DAVNOSTI.into();
         }
-        "Состояние выпуска не указано".into()
+        labels::RELEASE_STATE_UNKNOWN.into()
     }
     pub fn join(&mut self, anchor: Uuid, other: Uuid) {
         let name = self
             .titles
             .get(&anchor)
-            .map_or("Произведение", |title| title.name.as_str());
+            .map_or(labels::WORK, |title| title.name.as_str());
         self.catalog.links.add_part(anchor, name, other);
     }
     fn validate(&self) -> Result<()> {

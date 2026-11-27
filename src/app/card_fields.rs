@@ -1,4 +1,5 @@
 //! Date entry preserves the original seconds/offset until the user changes it.
+use crate::ui::labels;
 use chrono::{DateTime, FixedOffset};
 pub const DATE_FORMAT: &str = "%d.%m.%Y %H:%M %:z";
 pub fn display_date(value: DateTime<FixedOffset>) -> String {
@@ -28,7 +29,7 @@ pub fn parse_date(
     ]
     .into_iter()
     .find_map(|format| DateTime::parse_from_str(value, format).ok())
-    .ok_or_else(|| "Дата: ДД.ММ.ГГГГ ЧЧ:ММ +03:00; проверьте день, время и смещение".into())
+    .ok_or_else(|| labels::DATA_DD_MM_GGGG_CHCH.into())
 }
 #[cfg(test)]
 mod tests {

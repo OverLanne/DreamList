@@ -1,5 +1,6 @@
 use super::*;
 use crate::storage::{cinema::Cinema, compatibility::StorageInfo};
+use crate::ui::labels;
 use iced::widget::column;
 use uuid::Uuid;
 
@@ -148,7 +149,7 @@ impl Shell {
             move || {
                 let library = library
                     .lock()
-                    .map_err(|_| "Библиотека недоступна".to_string())?;
+                    .map_err(|_| labels::BIBLIOTEKA_NEDOSTUPNA.to_string())?;
                 let result = match control {
                     None => library.prepare_archive_management(),
                     Some(Control::ClearPreviews) => library.clear_previews(),
@@ -239,19 +240,19 @@ impl Shell {
         if let Some(action) = self.storage.confirmation {
             let (title, summary, confirm) = match action {
                 Control::Optimize => (
-                    "Оптимизировать библиотеку?",
-                    "Превью будут пересозданы. PNG-вложения заметок сжимаются с сохранением пикселей и метаданных. Старые обложки Кинотеки могут быть заменены компактными копиями для просмотра.",
-                    "Оптимизировать",
+                    labels::OPTIMIZIROVAT_BIBLIOTEKU,
+                    labels::PREV_YU_BUDUT_PERESOZDANY_PNG_VLOZHENIYA,
+                    labels::OPTIMIZIROVAT,
                 ),
                 Control::Delete(_) => (
-                    "Удалить архив?",
-                    "Восстановить библиотеку из этого архива больше не получится.",
-                    "Удалить",
+                    labels::UDALIT_ARKHIV,
+                    labels::VOSSTANOVIT_BIBLIOTEKU_IZ_ETOGO_ARKHIVA,
+                    labels::UDALIT,
                 ),
                 Control::ClearAll => (
-                    "Удалить все архивы?",
-                    "Архивы отката будут удалены безвозвратно. Рабочая библиотека сохранится.",
-                    "Удалить все",
+                    labels::UDALIT_VSE_ARKHIVY,
+                    labels::ARKHIVY_OTKATA_BUDUT_UDALENY_BEZVOZVRATNO,
+                    labels::UDALIT_VSE,
                 ),
                 _ => unreachable!(),
             };
@@ -281,7 +282,7 @@ impl Shell {
             ];
             let actions = row![
                 self.confirm_action(
-                    "Отмена",
+                    labels::OTMENA,
                     Focus::StorageControl(Control::Cancel),
                     Message::Storage(Action::Cancel),
                     Tone::Neutral
@@ -298,19 +299,17 @@ impl Shell {
 
         let mut body = column![
             row![
-                text("Хранилище").font(bold).size(20).width(Fill),
-                self.action("Закрыть", Focus::Close, Message::Dismiss, false),
+                text(labels::KHRANILISHCHE).font(bold).size(20).width(Fill),
+                self.action(labels::ZAKRYT, Focus::Close, Message::Dismiss, false),
             ]
             .align_y(iced::Alignment::Center),
         ]
         .spacing(14);
         if self.nav.saving {
             let status = match self.storage.running {
-                Some(Control::Optimize) => {
-                    "Сжимаем вложения и обложки. Это может занять несколько минут."
-                }
-                Some(Control::Zip(_)) => "Создаём и проверяем ZIP-архив…",
-                _ => "Подождите…",
+                Some(Control::Optimize) => labels::SZHIMAEM_VLOZHENIYA_I_OBLOZHKI_ETO,
+                Some(Control::Zip(_)) => labels::SOZDAYOM_I_PROVERYAEM_ZIP_ARKHIV,
+                _ => labels::PODOZHDITE,
             };
             body = body.push(text(status).size(13).color(muted));
         }
@@ -321,22 +320,22 @@ impl Shell {
         if let Some(info) = &self.storage.info {
             let working = row![
                 column![
-                    text("Рабочая библиотека").size(14),
-                    text(format!("Кинотека · {}", size_text(info.cinema_bytes)))
+                    text(labels::RABOCHAYA_BIBLIOTEKA).size(14),
+                    text(labels::format_label!(FORMAT_KINOTEKA [], size_text(info.cinema_bytes)))
                         .size(12)
                         .color(muted),
                 ]
                 .width(Fill)
                 .spacing(2),
                 text(size_text(info.library_bytes)).size(14),
-                control("Оптимизировать", Control::Optimize, false),
+                control(labels::OPTIMIZIROVAT, Control::Optimize, false),
             ]
             .spacing(12)
             .align_y(iced::Alignment::Center);
             let mut previews = row![
                 column![
-                    text("Превью").size(14),
-                    text("Восстанавливаются из оригиналов")
+                    text(labels::PREV_YU).size(14),
+                    text(labels::VOSSTANAVLIVAYUTSYA_IZ_ORIGINALOV)
                         .size(12)
                         .color(muted),
                 ]
@@ -347,7 +346,11 @@ impl Shell {
             .spacing(12)
             .align_y(iced::Alignment::Center);
             if info.preview_bytes > 0 {
-                previews = previews.push(control("Очистить превью", Control::ClearPreviews, false));
+                previews = previews.push(control(
+                    labels::OCHISTIT_PREV_YU,
+                    Control::ClearPreviews,
+                    false,
+                ));
             }
             body = body.push(
                 container(column![
@@ -364,7 +367,7 @@ impl Shell {
                 .fold(0_u64, |sum, a| sum.saturating_add(a.bytes));
             let mut header = row![
                 column![
-                    text("Архивы").font(bold).size(16),
+                    text(labels::ARKHIVY).font(bold).size(16),
                     text(format!(
                         "{} · {}",
                         archive_count(info.archives.len()),
@@ -378,19 +381,18 @@ impl Shell {
             ]
             .align_y(iced::Alignment::Center);
             if !info.archives.is_empty() {
-                header = header.push(control("Очистить все", Control::ClearAll, false));
+                header = header.push(control(labels::OCHISTIT_VSE, Control::ClearAll, false));
             }
             body = body.push(header);
             if info.archives.is_empty() {
                 body = body.push(
-                    text("Архивы появятся при обновлении формата библиотеки.")
+                    text(labels::ARKHIVY_POYAVYATSYA_PRI_OBNOVLENII_FORMATA)
                         .size(13)
                         .color(muted),
                 );
             }
             for archive in &info.archives {
-                let details = format!(
-                    "{} · DreamList {} · Формат {}.{}",
+                let details = labels::format_label!(FORMAT_DREAMLIST_FORMAT [],
                     archive
                         .created_at
                         .with_timezone(&chrono::Local)
@@ -425,7 +427,7 @@ impl Shell {
                     text(if archive.available {
                         size_text(archive.bytes)
                     } else {
-                        "Файл недоступен".into()
+                        labels::FAYL_NEDOSTUPEN.into()
                     })
                     .font(bold)
                     .size(14),
@@ -433,9 +435,17 @@ impl Shell {
                 .spacing(10)
                 .align_y(iced::Alignment::Center);
                 if archive.available && !archive.zip {
-                    item = item.push(control("Сжать в ZIP", Control::Zip(archive.id), false));
+                    item = item.push(control(
+                        labels::SZHAT_V_ZIP,
+                        Control::Zip(archive.id),
+                        false,
+                    ));
                 }
-                item = item.push(control("Удалить архив", Control::Delete(archive.id), false));
+                item = item.push(control(
+                    labels::UDALIT_ARKHIV_2,
+                    Control::Delete(archive.id),
+                    false,
+                ));
                 body = body.push(
                     container(item)
                         .padding([12, 12])
@@ -471,14 +481,14 @@ fn storage_panel(theme: &iced::Theme) -> container::Style {
 
 fn size_text(bytes: u64) -> String {
     if bytes < 1_000 {
-        format!("{bytes} Б")
+        labels::format_label!(FORMAT_B[bytes])
     } else {
         let (divisor, unit) = if bytes >= 1_000_000_000 {
-            (1_000_000_000., "ГБ")
+            (1_000_000_000., labels::GB)
         } else if bytes >= 1_000_000 {
-            (1_000_000., "МБ")
+            (1_000_000., labels::MB)
         } else {
-            (1_000., "КБ")
+            (1_000., labels::KB)
         };
         format!("{:.1} {unit}", bytes as f64 / divisor).replace('.', ",")
     }
@@ -486,10 +496,10 @@ fn size_text(bytes: u64) -> String {
 
 fn archive_count(count: usize) -> String {
     let noun = match (count % 10, count % 100) {
-        (_, 11..=14) => "архивов",
-        (1, _) => "архив",
-        (2..=4, _) => "архива",
-        _ => "архивов",
+        (_, 11..=14) => labels::ARKHIVOV,
+        (1, _) => labels::ARKHIV,
+        (2..=4, _) => labels::ARKHIVA,
+        _ => labels::ARKHIVOV,
     };
     format!("{count} {noun}")
 }
