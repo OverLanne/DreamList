@@ -4,14 +4,16 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 #[test]
-fn limit_rejects_whole_batch_before_creating_staging() {
+fn staging_accepts_more_than_twenty_attachments() {
     let root = tempfile::tempdir().unwrap();
-    assert!(
-        ImportJob::new(root.path(), 19, 2)
-            .unwrap_err()
-            .contains("1")
-    );
-    assert!(!root.path().join(".dreamlist").exists());
+    let source = root.path().join("source.bin");
+    fs::write(&source, [42]).unwrap();
+    let mut job = ImportJob::new(root.path(), 21).unwrap();
+    let cancel = AtomicBool::new(false);
+    for _ in 0..21 {
+        job.copy_source(&source, &cancel, |_, _| {}).unwrap();
+    }
+    assert_eq!(job.prepared().len(), 21);
 }
 #[test]
 fn copied_original_is_unchanged_and_job_cleanup_is_scoped() {
@@ -19,7 +21,7 @@ fn copied_original_is_unchanged_and_job_cleanup_is_scoped() {
     let source = root.path().join("source.bin");
     let content = vec![42; 200_000];
     fs::write(&source, &content).unwrap();
-    let mut job = ImportJob::new(root.path(), 0, 1).unwrap();
+    let mut job = ImportJob::new(root.path(), 1).unwrap();
     let cancel = AtomicBool::new(false);
     let mut updates = vec![];
     let prepared = job
@@ -40,7 +42,7 @@ fn cancellation_removes_only_partial_copy_and_releases_reserved_slot() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("source.bin");
     fs::write(&source, vec![1; 200_000]).unwrap();
-    let mut job = ImportJob::new(root.path(), 0, 1).unwrap();
+    let mut job = ImportJob::new(root.path(), 1).unwrap();
     let cancel = AtomicBool::new(false);
     assert!(
         job.copy_source(&source, &cancel, |done, _| {
@@ -62,7 +64,7 @@ fn concurrent_source_change_rejects_mixed_copy_and_allows_a_clean_retry() {
     let source = root.path().join("source.bin");
     fs::write(&source, vec![1; 200_000]).unwrap();
     let modified = fs::metadata(&source).unwrap().modified().unwrap();
-    let mut job = ImportJob::new(root.path(), 0, 1).unwrap();
+    let mut job = ImportJob::new(root.path(), 1).unwrap();
     let mut changed = false;
     let result = job.copy_source(&source, &AtomicBool::new(false), |done, _| {
         if done > 0 && !changed {
@@ -92,7 +94,7 @@ fn job_drop_does_not_follow_a_replaced_library_root() {
     fs::create_dir(&root).unwrap();
     let original = parent.path().join("original.bin");
     fs::write(&original, b"original").unwrap();
-    let mut job = ImportJob::new(&root, 0, 1).unwrap();
+    let mut job = ImportJob::new(&root, 1).unwrap();
     let staged = job
         .copy_source(&original, &AtomicBool::new(false), |_, _| {})
         .unwrap()

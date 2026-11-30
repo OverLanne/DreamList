@@ -53,3 +53,44 @@ pub fn run(library: &mut Library, action: Option<(CardId, Action)>) -> Result<Sn
         warning: (!warnings.is_empty()).then(|| warnings.join("\n")),
     })
 }
+
+#[derive(Debug, Clone)]
+pub struct ClearedTrash {
+    pub snapshot: Snapshot,
+    pub cinema: Option<Box<crate::storage::cinema::Cinema>>,
+}
+
+pub fn clear_trash(
+    library: &mut Library,
+    notes: &[CardId],
+    titles: &[uuid::Uuid],
+) -> Result<ClearedTrash, String> {
+    let mut warning = if notes.is_empty() {
+        None
+    } else {
+        library.purge_cards(notes)
+    };
+    let mut cinema = None;
+    if warning.is_none() {
+        for &id in titles {
+            match library.purge_cinema_title(id) {
+                Ok(updated) => cinema = Some(Box::new(updated)),
+                Err(error) => {
+                    warning = Some(error.to_string());
+                    cinema = library.cinema().ok().map(Box::new).or(cinema);
+                    break;
+                }
+            }
+        }
+    }
+    let mut snapshot = run(library, None)?;
+    if let Some(error) = warning {
+        use crate::ui::labels;
+        let warning = labels::format_label!(FORMAT_OCHISTKA_PRERVANA[error]);
+        snapshot.warning = Some(match snapshot.warning {
+            Some(other) => format!("{warning}\n{other}"),
+            None => warning,
+        });
+    }
+    Ok(ClearedTrash { snapshot, cinema })
+}

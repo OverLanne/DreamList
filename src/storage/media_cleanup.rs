@@ -6,7 +6,7 @@ use crate::domain::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::Path,
@@ -61,6 +61,7 @@ pub(super) fn prepare(
     root: &Path,
     card: CardId,
     removed: &[Media],
+    expected_hashes: &HashMap<String, String>,
 ) -> Result<Option<(WriteFile, Option<String>)>> {
     let (mut queue, old_hash) = read(root, card)?;
     for media in removed {
@@ -69,13 +70,21 @@ pub(super) fn prepare(
         }
         let source = checked_path(root, &format!("{card}/{}", media.path))?;
         match hash_file(&source) {
+            Ok(sha256)
+                if expected_hashes
+                    .get(&media.path)
+                    .is_some_and(|expected| expected != &sha256) =>
+            {
+                return Err("Вложение изменено во время оптимизации".into());
+            }
             Ok(sha256) => queue.entries.push(Entry {
                 media: media.clone(),
                 sha256,
             }),
             Err(e)
-                if e.downcast_ref::<io::Error>()
-                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => {}
+                if !expected_hashes.contains_key(&media.path)
+                    && e.downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => {}
             Err(e) => return Err(e),
         }
     }
@@ -106,7 +115,7 @@ pub(super) fn run(root: &Path, card: CardId) -> Result<()> {
     let removed: Vec<_> = queue
         .entries
         .iter()
-        .filter(|entry| !manifest.media.iter().any(|m| m.id == entry.media.id))
+        .filter(|entry| !manifest.media.iter().any(|m| m.path == entry.media.path))
         .collect();
     // Validate every original before deleting any file; never erase external replacements.
     for entry in &removed {
@@ -124,8 +133,11 @@ pub(super) fn run(root: &Path, card: CardId) -> Result<()> {
     }
     for entry in removed {
         let mut paths = vec![format!("{card}/{}", entry.media.path)];
-        paths
-            .extend(["png", "webp"].map(|ext| format!("{card}/previews/{}.{ext}", entry.media.id)));
+        if !manifest.media.iter().any(|m| m.id == entry.media.id) {
+            paths.extend(
+                ["png", "webp"].map(|ext| format!("{card}/previews/{}.{ext}", entry.media.id)),
+            );
+        }
         for relative in paths {
             let path = checked_path(root, &relative)?;
             match fs::remove_file(&path) {
@@ -196,7 +208,7 @@ mod tests {
                 .save(&photo)
                 .unwrap();
             let mut library = Library::create(root.path()).unwrap();
-            let mut job = ImportJob::new(root.path(), 0, 1).unwrap();
+            let mut job = ImportJob::new(root.path(), 1).unwrap();
             let prepared = job
                 .copy_source(&photo, &AtomicBool::new(false), |_, _| {})
                 .unwrap()

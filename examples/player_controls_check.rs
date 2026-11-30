@@ -45,7 +45,7 @@ fn wait_until(mut condition: impl FnMut() -> bool, seconds: f64) {
 fn main() {
     let path = std::path::PathBuf::from(std::env::args().nth(1).expect("generated H.264/AAC MP4"));
     let root = tempfile::tempdir().unwrap();
-    let mut job = dreamlist::app::import_staging::ImportJob::new(root.path(), 0, 1).unwrap();
+    let mut job = dreamlist::app::import_staging::ImportJob::new(root.path(), 0).unwrap();
     let path = job
         .copy_source(&path, &std::sync::atomic::AtomicBool::new(false), |_, _| {})
         .unwrap()

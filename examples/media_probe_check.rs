@@ -3,7 +3,7 @@ fn main() {
     let path =
         std::path::PathBuf::from(std::env::args().nth(1).expect("generated MP4 fixture path"));
     let root = tempfile::tempdir().unwrap();
-    let mut job = dreamlist::app::import_staging::ImportJob::new(root.path(), 0, 1).unwrap();
+    let mut job = dreamlist::app::import_staging::ImportJob::new(root.path(), 0).unwrap();
     let prepared = job
         .copy_source(&path, &std::sync::atomic::AtomicBool::new(false), |_, _| {})
         .unwrap();
@@ -18,5 +18,5 @@ fn main() {
         image::load_from_memory(&decoded.poster.expect("generated video must yield poster"))
             .unwrap();
     assert!(poster.width() <= 512 && poster.height() <= 512);
-    println!("MP4 metadata, native first-frame decoding and PNG poster passed");
+    println!("MP4 metadata, native first-frame decoding and poster passed");
 }

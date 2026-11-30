@@ -1,6 +1,6 @@
 [package]
 name = "dreamlist"
-version = "1.1.1"
+version = "1.2.0"
 edition = "2024"
 rust-version = "1.96"
 
@@ -20,6 +20,7 @@ unicode-casefold = "=0.2.0"
 unicode-normalization = "=0.1.26"
 unicode-segmentation = "1.13.3"
 uuid = { version = "=1.29.3", features = ["v4", "serde"] }
+turbojpeg = { version = "=1.5.1", default-features = false, features = ["cmake"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
@@ -44,4 +45,17 @@ opt-level = 3
 
 # Iced decodes catalog WebP covers through image-webp on its rendering path.
 [profile.dev.package.image-webp]
+opt-level = 3
+
+# Validate full-resolution images efficiently during local asset maintenance.
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+
+[profile.dev.package.libwebp-sys]
 opt-level = 3

@@ -13,6 +13,7 @@
 | android-build | 0.1.4 | MIT |
 | android-properties | 0.2.2 | MIT |
 | android_system_properties | 0.1.6 | MIT OR Apache-2.0 |
+| anyhow | 1.0.105 | MIT OR Apache-2.0 |
 | arrayref | 0.3.9 | BSD-2-Clause |
 | arrayvec | 0.7.8 | MIT OR Apache-2.0 |
 | as-raw-xcb-connection | 1.0.1 | MIT OR Apache-2.0 |
@@ -55,6 +56,7 @@
 | clipboard_macos | 0.1.1 | Apache-2.0 |
 | clipboard_wayland | 0.2.2 | Apache-2.0 |
 | clipboard_x11 | 0.4.3 | MIT |
+| cmake | 0.1.58 | MIT OR Apache-2.0 |
 | codespan-reporting | 0.12.0 | Apache-2.0 |
 | combine | 4.6.9 | MIT |
 | concurrent-queue | 2.5.0 | Apache-2.0 OR MIT |
@@ -115,6 +117,7 @@
 | futures-sink | 0.3.34 | MIT OR Apache-2.0 |
 | futures-task | 0.3.34 | MIT OR Apache-2.0 |
 | futures-util | 0.3.34 | MIT OR Apache-2.0 |
+| gcd | 2.3.0 | MIT/Apache-2.0 |
 | generic-array | 0.14.7 | MIT |
 | gethostname | 1.1.0 | Apache-2.0 |
 | getrandom | 0.3.4 | MIT OR Apache-2.0 |
@@ -323,6 +326,8 @@
 | tracing-attributes | 0.1.31 | MIT |
 | tracing-core | 0.1.36 | MIT |
 | ttf-parser | 0.25.1 | MIT OR Apache-2.0 |
+| turbojpeg | 1.5.1 | Unlicense OR MIT |
+| turbojpeg-sys | 1.2.0 | Unlicense OR MIT |
 | typenum | 1.20.1 | MIT OR Apache-2.0 |
 | uds_windows | 1.2.1 | MIT |
 | unicode-bidi | 0.3.18 | MIT OR Apache-2.0 |

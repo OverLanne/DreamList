@@ -50,7 +50,7 @@ fn abandoned_import_cleanup_requires_ownership_and_preserves_unknown_files() {
         let original = source.path().join("source.bin");
         fs::write(&original, b"original media").unwrap();
         let library = Library::create(root.path()).unwrap();
-        let mut job = ImportJob::new(root.path(), 0, 1).unwrap();
+        let mut job = ImportJob::new(root.path(), 1).unwrap();
         let staged = job
             .copy_source(&original, &AtomicBool::new(false), |_, _| {})
             .unwrap()
@@ -95,7 +95,7 @@ fn background_rescan_never_removes_an_active_import() {
     let photo = source.path().join("photo.bin");
     fs::write(&photo, b"pending original").unwrap();
     let mut library = Library::create(root.path()).unwrap();
-    let mut job = ImportJob::new(root.path(), 0, 1).unwrap();
+    let mut job = ImportJob::new(root.path(), 1).unwrap();
     let staged = job
         .copy_source(
             &photo,

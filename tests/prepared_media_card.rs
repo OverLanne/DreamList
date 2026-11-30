@@ -12,7 +12,7 @@ fn prepared_original_survives_job_cleanup_and_reopens_with_card() {
         .save(&path)
         .unwrap();
     let mut library = Library::create(root.path()).unwrap();
-    let mut job = ImportJob::new(root.path(), 0, 1).unwrap();
+    let mut job = ImportJob::new(root.path(), 21).unwrap();
     let prepared = job
         .copy_source(&path, &AtomicBool::new(false), |_, _| {})
         .unwrap()
@@ -30,9 +30,24 @@ fn prepared_original_survives_job_cleanup_and_reopens_with_card() {
         bytes: prepared.bytes,
         preview: Some(poster.clone()),
     };
-    editor
-        .save_payloads(&mut library, &HashMap::from([(media.id, payload)]))
-        .unwrap();
+    let mut payloads = HashMap::from([(media.id, payload)]);
+    for _ in 0..20 {
+        let prepared = job
+            .copy_source(&path, &AtomicBool::new(false), |_, _| {})
+            .unwrap();
+        let decoded = decode(prepared).unwrap();
+        payloads.insert(
+            decoded.media.id,
+            MediaPayload::File {
+                source: prepared.path.clone(),
+                sha256: prepared.sha256.clone(),
+                bytes: prepared.bytes,
+                preview: decoded.poster,
+            },
+        );
+        editor.draft_mut().unwrap().media.push(decoded.media);
+    }
+    editor.save_payloads(&mut library, &payloads).unwrap();
     let card = editor.saved().unwrap().clone();
     drop(job);
     let stored = root
@@ -56,6 +71,7 @@ fn prepared_original_survives_job_cleanup_and_reopens_with_card() {
     let mut library = Library::open(root.path()).unwrap();
     let mut reopened = CardSession::open(&library, card.manifest.id).unwrap();
     assert_eq!(reopened.saved().unwrap(), &card);
+    assert_eq!(card.manifest.media.len(), 21);
     reopened.begin_edit();
     reopened.draft_mut().unwrap().media.clear();
     reopened.draft_mut().unwrap().cover = None;
@@ -63,7 +79,7 @@ fn prepared_original_survives_job_cleanup_and_reopens_with_card() {
     reopened.cancel();
     assert_eq!(
         reopened.saved().unwrap().manifest.media,
-        vec![media.clone()]
+        card.manifest.media
     );
     assert!(stored.exists());
     // Saving the same removal retires both the original and its derived preview.

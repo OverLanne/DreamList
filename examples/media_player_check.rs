@@ -4,7 +4,7 @@ use objc2_foundation::{NSPoint, NSRect, NSSize};
 fn main() {
     let path = std::path::PathBuf::from(std::env::args().nth(1).expect("MP4 fixture"));
     let root = tempfile::tempdir().unwrap();
-    let mut job = dreamlist::app::import_staging::ImportJob::new(root.path(), 0, 1).unwrap();
+    let mut job = dreamlist::app::import_staging::ImportJob::new(root.path(), 0).unwrap();
     let prepared = job
         .copy_source(&path, &std::sync::atomic::AtomicBool::new(false), |_, _| {})
         .unwrap();

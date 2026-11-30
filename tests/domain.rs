@@ -70,7 +70,7 @@ fn no_title_no_tabs_and_independent_directed_links_are_valid() {
     assert!(a.validate().is_err());
 }
 #[test]
-fn media_limit_cover_and_paths_are_checked() {
+fn more_than_twenty_attachments_are_allowed_and_cover_and_paths_are_checked() {
     let mut c = fixture();
     for _ in 0..20 {
         let id = MediaId::new();
@@ -92,7 +92,7 @@ fn media_limit_cover_and_paths_are_checked() {
     extra.id = MediaId::new();
     extra.path = format!("media/{}.png", extra.id);
     c.manifest.media.push(extra);
-    assert!(c.validate().is_err());
+    assert!(c.validate().is_ok());
     c.manifest.media.pop();
     c.manifest.media[0].path = "media/../../outside.png".into();
     assert!(c.validate().is_err());

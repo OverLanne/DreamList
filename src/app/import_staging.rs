@@ -26,15 +26,9 @@ pub struct ImportJob {
     prepared: Vec<PreparedFile>,
 }
 impl ImportJob {
-    pub fn new(root: &Path, existing: usize, requested: usize) -> Result<Self, String> {
-        let free = 20usize.saturating_sub(existing);
+    pub fn new(root: &Path, requested: usize) -> Result<Self, String> {
         if requested == 0 {
             return Err("Не выбраны файлы".into());
-        }
-        if existing > 20 || requested > free {
-            return Err(format!(
-                "Можно добавить ещё {free} вложений; выбрано {requested}"
-            ));
         }
         let root = root.canonicalize().map_err(|e| e.to_string())?;
         let parent = checked_path(&root, ".dreamlist/imports").map_err(|e| e.to_string())?;

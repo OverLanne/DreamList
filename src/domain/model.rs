@@ -5,7 +5,6 @@ use std::collections::HashSet;
 use unicode_casefold::UnicodeCaseFold;
 use unicode_normalization::UnicodeNormalization;
 pub const SCHEMA: u32 = 1;
-pub const MEDIA_LIMIT: usize = 20;
 pub fn normalized_name(name: &str) -> String {
     name.split_whitespace()
         .collect::<Vec<_>>()
@@ -177,9 +176,6 @@ impl CardManifest {
         unique(self.outgoing.iter(), "связи карточки")?;
         if self.outgoing.contains(&self.id) {
             return Err("Карточка не может ссылаться на себя".into());
-        }
-        if self.media.len() > MEDIA_LIMIT {
-            return Err("Не более 20 вложений".into());
         }
         unique(self.media.iter().map(|m| m.id), "медиа")?;
         for media in &self.media {

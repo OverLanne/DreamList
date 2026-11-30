@@ -39,17 +39,12 @@ pub enum Event {
     },
     Finished(Result<Report, String>),
 }
-pub fn run(
-    root: PathBuf,
-    existing: usize,
-    paths: Vec<PathBuf>,
-    cancel: Arc<AtomicBool>,
-) -> Task<Event> {
+pub fn run(root: PathBuf, paths: Vec<PathBuf>, cancel: Arc<AtomicBool>) -> Task<Event> {
     let (mut sender, receiver) = channel(1);
     std::thread::spawn(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || -> Result<Report, String> {
-                prepare(&root, existing, paths, &cancel, |event| {
+                prepare(&root, paths, &cancel, |event| {
                     let _ = sender.try_send(event);
                 })
             },
@@ -62,12 +57,11 @@ pub fn run(
 
 fn prepare(
     root: &std::path::Path,
-    existing: usize,
     paths: Vec<PathBuf>,
     cancel: &AtomicBool,
     mut progress: impl FnMut(Event),
 ) -> Result<Report, String> {
-    let mut job = ImportJob::new(root, existing, paths.len())?;
+    let mut job = ImportJob::new(root, paths.len())?;
     let mut attachments = vec![];
     let mut failures = vec![];
     let total = paths.len();
@@ -137,7 +131,6 @@ mod tests {
         let missing = sources.path().join("missing.mp4");
         let report = prepare(
             root.path(),
-            0,
             vec![photo.clone(), broken.clone(), missing],
             &AtomicBool::new(false),
             |_| {},
@@ -170,7 +163,6 @@ mod tests {
                 .unwrap();
             let report = prepare(
                 root.path(),
-                state.items.len(),
                 vec![source.clone()],
                 &AtomicBool::new(false),
                 |_| {},
@@ -215,13 +207,13 @@ mod tests {
     }
 
     #[test]
-    fn cancelling_during_copy_discards_whole_operation_and_limit_rejects_before_copy() {
+    fn cancelling_during_copy_discards_whole_operation() {
         let root = tempfile::tempdir().unwrap();
         let sources = tempfile::tempdir().unwrap();
         let path = sources.path().join("photo.png");
         png(&path);
         let cancel = AtomicBool::new(false);
-        let result = prepare(root.path(), 0, vec![path.clone()], &cancel, |_| {
+        let result = prepare(root.path(), vec![path.clone()], &cancel, |_| {
             cancel.store(true, Ordering::Release)
         });
         assert!(result.unwrap_err().contains("отменён"));
@@ -231,14 +223,6 @@ mod tests {
                 .count(),
             0
         );
-        let result = prepare(
-            root.path(),
-            20,
-            vec![path.clone()],
-            &AtomicBool::new(false),
-            |_| panic!("must reject before progress"),
-        );
-        assert!(result.unwrap_err().contains("ещё 0"));
         assert!(path.exists());
     }
 }

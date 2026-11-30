@@ -4,7 +4,7 @@
 
 ## 1. Подготовьте окружение
 
-На Mac с Apple silicon понадобятся инструменты командной строки Xcode, Rust через rustup и Python 3. Если инструменты Xcode ещё не установлены, запустите `xcode-select --install`. Версию Rust закрепляет `rust-toolchain.toml`. Откройте Terminal, перейдите в корень проекта и запустите `sh`. Выполняйте блоки по порядку в этой же оболочке, чтобы сохранить переменные между шагами.
+На Mac с Apple silicon понадобятся инструменты командной строки Xcode, Rust через rustup, CMake и Python 3. Если инструменты Xcode ещё не установлены, запустите `xcode-select --install`. Версию Rust закрепляет `rust-toolchain.toml`. Откройте Terminal, перейдите в корень проекта и запустите `sh`. Выполняйте блоки по порядку в этой же оболочке, чтобы сохранить переменные между шагами.
 
 ```sh
 set -eu
@@ -12,6 +12,7 @@ test "$(uname -s)" = Darwin
 test "$(uname -m)" = arm64
 xcode-select -p
 rustc --version
+cmake --version
 python3 --version
 rustup target add aarch64-apple-darwin
 ```
@@ -51,6 +52,14 @@ app="$payload/DreamList.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 755 "target/$target/release/dreamlist" "$app/Contents/MacOS/dreamlist"
 install -m 644 assets/fonts/OFL.txt "$app/Contents/Resources/NotoSans-OFL.txt"
+jpeg_source=$(cargo metadata --locked --offline --format-version 1 --filter-platform "$target" | python3 -c '
+import json, pathlib, sys
+packages = json.load(sys.stdin)["packages"]
+manifest = next(package["manifest_path"] for package in packages if package["name"] == "turbojpeg-sys")
+print(pathlib.Path(manifest).parent / "libjpeg-turbo")
+')
+install -m 644 "$jpeg_source/LICENSE.md" "$app/Contents/Resources/libjpeg-turbo-LICENSE.md"
+install -m 644 "$jpeg_source/README.ijg" "$app/Contents/Resources/libjpeg-turbo-README.ijg"
 ```
 
 ## 4. Соберите иконку

@@ -19,8 +19,8 @@ impl iced::advanced::widget::Operation for Bounds {
             self.0.insert("filter-tag-results", bounds);
             self.0.insert("filter-tag-results-content", content_bounds);
         }
-        if id == Some(&iced::advanced::widget::Id::new("edit-media-ribbon")) {
-            self.0.insert("edit-media-ribbon", bounds);
+        if id == Some(&iced::advanced::widget::Id::new("note-attachments-scroll")) {
+            self.0.insert("note-attachments-scroll", bounds);
         }
         if id == Some(&iced::advanced::widget::Id::new("catalog-entries")) {
             self.0.insert("catalog-entries", bounds);
@@ -34,10 +34,7 @@ impl iced::advanced::widget::Operation for Bounds {
             "card-title-view",
             "media-view",
             "note-document",
-            "card-gallery",
-            "gallery-hitbox",
-            "gallery-next",
-            "gallery-previous",
+            "note-cover-banner",
             "card-panel",
             "card-sections",
             "card-edit-links",
@@ -328,11 +325,6 @@ pub(super) fn render_with_scroll_offset(
         assert_eq!(timestamp.x, description.x);
         assert_eq!(timestamp.width, description.width);
     }
-    if let Some(gallery) = measured.0.get("card-gallery") {
-        assert!(gallery.width <= shell.size.width - 24. + 0.1);
-        assert!((gallery.center_x() - shell.size.width / 2.).abs() <= 1.);
-        assert!(gallery.height >= 160.);
-    }
     if shell.note_editor.is_some() {
         let note = measured
             .0
@@ -562,37 +554,22 @@ fn render_visual_fixtures() {
     shell.media.cover = Some(shell.media.items[0].id);
     render(&shell, "card-edit-20-media");
     let selected = shell.media.items[1].id;
+    let _ = shell.update(Message::ToggleAttachments);
+    let _ = shell.update(Message::MediaSelect(selected));
+    let grid = render(&shell, "note-attachments-edit-grid");
+    assert!(grid.0.contains_key("note-attachments-scroll"));
+    assert!(!shell.native_visible());
     assert!(
         shell
             .accessible
             .borrow()
             .values()
-            .all(|entry| entry.control.label != "Просмотреть вложение")
+            .any(|entry| { matches!(entry.action, Message::MediaOpen(id) if id == selected) })
     );
-    let _ = shell.update(Message::MediaSelect(selected));
-    render(&shell, "card-edit-selected-media");
-    assert!(shell.accessible.borrow().values().any(|entry| {
-        entry.control.label == "Просмотреть вложение"
-            && matches!(entry.action, Message::MediaOpen(id) if id == selected)
-    }));
-    let expanded = render(&shell, "media-expanded");
-    shell.reduce = false;
-    shell.system_reduce = false;
-    let _ = shell.update(Message::ToggleMediaSection);
-    assert!(shell.media_collapse.active());
-    assert_eq!(shell.selected_media, None);
-    assert_eq!(shell.focus, Some(Focus::ToggleMediaSection));
-    shell.media_collapse.tick(0.08);
-    let mid = render(&shell, "media-collapsing");
-    assert!(mid.0["edit-media-ribbon"].height > 0.);
-    assert!(mid.0["edit-media-ribbon"].height < expanded.0["edit-media-ribbon"].height);
-    shell.media_collapse.tick(0.3);
-    let collapsed = render(&shell, "media-collapsed");
-    assert!(!collapsed.0.contains_key("edit-media-ribbon"));
-    assert!(collapsed.0["description"].height > expanded.0["description"].height);
-    let _ = shell.update(Message::ToggleMediaSection);
-    shell.media_collapse.tick(0.3);
-    assert_eq!(shell.selected_media, None);
+    let _ = shell.update(Message::AttachmentLayout(false));
+    render(&shell, "note-attachments-edit-list");
+    assert_eq!(shell.attachment_selection(), Some(selected));
+    let _ = shell.update(Message::ToggleAttachments);
 
     shell.details_open = true;
     render(&shell, "card-edit-details");
@@ -619,25 +596,11 @@ fn render_visual_fixtures() {
     shell.note_editor = Some((None, Document::from_plain("Заметка")));
     render(&shell, "note-editor");
     shell.note_editor = None;
-    let resting = render(&shell, "card-gallery-back");
-    let back = resting.0["card-gallery"];
-    assert!(resting.0.contains_key("gallery-next"));
-    assert!(!resting.0.contains_key("gallery-previous"));
-    assert!((resting.0["card-panel"].y - back.y - 58.).abs() < 0.1);
-    shell.gallery_motion.target(0.5, 0., true);
-    let swap_layout = render(&shell, "card-gallery-swap");
-    let swap = swap_layout.0["card-gallery"];
-    assert_eq!(swap_layout.0["gallery-hitbox"], resting.0["gallery-hitbox"]);
-    shell.gallery_motion.target(1., 0., true);
-    let front = render(&shell, "card-gallery-front").0["card-gallery"];
-    assert!((back.y - swap.y - 24.).abs() < 0.1);
-    assert_eq!(front, back);
-    shell.gallery_scroll_x = f32::MAX;
-    let end = render(&shell, "card-gallery-end");
-    assert!(end.0.contains_key("gallery-previous"));
-    assert!(!end.0.contains_key("gallery-next"));
-    shell.gallery_scroll_x = 0.;
-    shell.gallery_motion.target(0., 0., true);
+    let card = render(&shell, "note-cover-header");
+    assert!(card.0["note-cover-banner"].width > 400.);
+    let _ = shell.update(Message::ToggleAttachments);
+    render(&shell, "note-attachments-view");
+    let _ = shell.update(Message::ToggleAttachments);
     resize(&mut shell, 900., 640.);
     shell.viewer_media = Some(shell.media.items[1].id);
     shell.viewer_photo = Some(handle);

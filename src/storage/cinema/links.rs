@@ -297,6 +297,21 @@ impl Links {
         true
     }
 
+    pub fn move_in_order(&mut self, anchor: Uuid, title: Uuid, up: bool) -> bool {
+        let Some(index) = self.index(anchor) else {
+            return false;
+        };
+        let order = &mut self.chronologies[index].order;
+        let Some(from) = order.iter().position(|id| *id == title) else {
+            return false;
+        };
+        let Some(to) = neighbor(from, order.len(), up) else {
+            return false;
+        };
+        order.swap(from, to);
+        true
+    }
+
     pub fn move_part(&mut self, anchor: Uuid, part: Uuid, up: bool) -> bool {
         let Some(index) = self
             .index(anchor)

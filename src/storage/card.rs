@@ -354,7 +354,7 @@ impl Library {
             .cloned()
             .collect();
         if let Some((cleanup, fingerprint)) =
-            super::media_cleanup::prepare(self.root(), draft.id, &removed)?
+            super::media_cleanup::prepare(self.root(), draft.id, &removed, &HashMap::new())?
         {
             expected.insert(cleanup.path.clone(), fingerprint);
             files.push(cleanup);

@@ -395,8 +395,8 @@ impl Cinema {
             }
         }
         if let Some(last) = last
-            && let Some(limit) = NaiveDate::from_ymd_opt(last.year() + 10, last.month(), last.day())
-                .or_else(|| NaiveDate::from_ymd_opt(last.year() + 10, 2, 28))
+            && let Some(limit) = NaiveDate::from_ymd_opt(last.year() + 6, last.month(), last.day())
+                .or_else(|| NaiveDate::from_ymd_opt(last.year() + 6, 2, 28))
             && today > limit
         {
             return labels::ZAVERSHYON_PO_DAVNOSTI.into();

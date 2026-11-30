@@ -31,7 +31,7 @@ fn main() {
     )
     .unwrap();
     card.begin_edit();
-    let mut job = dreamlist::app::import_staging::ImportJob::new(&root, 0, 2).unwrap();
+    let mut job = dreamlist::app::import_staging::ImportJob::new(&root, 0).unwrap();
     let mut payloads = std::collections::HashMap::new();
     for file in ["photo.png", "video.mp4"] {
         let source = job

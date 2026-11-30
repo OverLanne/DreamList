@@ -186,12 +186,13 @@ enum Focus {
     AddTag,
     MediaOpen(MediaId),
     MediaSelect(MediaId),
+    Attachments,
+    AttachmentLayout(bool),
     MediaPrevious,
     MediaNext,
     MediaZoomIn,
     MediaZoomOut,
     MediaAttach,
-    ToggleMediaSection,
     MediaCancel,
     MediaRemove(MediaId),
     MediaCover(MediaId),
@@ -231,8 +232,8 @@ pub enum Message {
     LetterHover(char, bool),
     ClearTagSearch,
     CardSection(u8),
-    GalleryFront(bool),
-    GalleryScrolled(f32),
+    ToggleAttachments,
+    AttachmentLayout(bool),
     CardTimestampHover(bool),
 
     ThemeLoaded(Result<bool, String>),
@@ -255,7 +256,6 @@ pub enum Message {
     MediaBounds(u64, Option<iced::Rectangle>),
     MediaPlayerResult(u64, Result<(), String>),
     MediaAttach,
-    ToggleMediaSection,
     MediaPaths(u64, Vec<std::path::PathBuf>),
     MediaDropped(std::path::PathBuf),
     MediaEvent(u64, super::media_import::Event),
@@ -285,7 +285,12 @@ pub enum Message {
         Result<Option<Session>, String>,
         Option<bool>,
     ),
-    Editable(CardId, Result<Arc<Mutex<CardSession>>, String>),
+    EditForMedia(Box<Message>),
+    Editable(
+        CardId,
+        Result<Arc<Mutex<CardSession>>, String>,
+        Option<Box<Message>>,
+    ),
     Persisted(Result<(SavedCard, SaveNotice, Vec<CardManifest>), String>),
     Navigate(Intent),
     Key(iced::keyboard::Event),
@@ -322,6 +327,7 @@ pub enum Message {
         Option<(CardId, TrashAction)>,
         Result<super::maintenance::Snapshot, String>,
     ),
+    TrashCleared(Result<super::maintenance::ClearedTrash, String>),
     ManageCatalog(bool),
     CatalogCollection(bool),
     CatalogName(String),
@@ -414,9 +420,8 @@ pub struct Shell {
     card_section: u8,
     card_timestamp_hover: bool,
     card_timestamp_motion: Transition,
-    gallery_front: bool,
-    gallery_scroll_x: f32,
-    gallery_motion: Transition,
+    attachments_open: bool,
+    attachment_grid: bool,
     card_expansion: Transition,
 
     theme_pending: bool,
@@ -427,6 +432,7 @@ pub struct Shell {
     filter_date_error: String,
     search_deadline: Option<Instant>,
     cover_generation: u64,
+    cover_previews: Option<iced::task::Handle>,
     covers: HashMap<CardId, iced::widget::image::Handle>,
     tabs: Vec<crate::domain::model::Tab>,
     size: Size,
@@ -463,9 +469,8 @@ pub struct Shell {
     details_open: bool,
     media: super::media_state::MediaState,
     selected_media: Option<MediaId>,
-    media_collapsed: bool,
-    media_collapse: Transition,
     media_generation: u64,
+    media_previews: Option<iced::task::Handle>,
     viewer_generation: u64,
     viewer_epoch: Arc<std::sync::atomic::AtomicU64>,
     viewer_media: Option<MediaId>,
@@ -574,9 +579,8 @@ impl Shell {
             card_section: 0,
             card_timestamp_hover: false,
             card_timestamp_motion: Transition::default(),
-            gallery_front: false,
-            gallery_scroll_x: 0.,
-            gallery_motion: Transition::default(),
+            attachments_open: false,
+            attachment_grid: true,
             card_expansion: Transition::default(),
 
             theme_pending: false,
@@ -601,6 +605,7 @@ impl Shell {
             tile_delete: HashMap::new(),
             letter_motion: HashMap::new(),
             cover_generation: 0,
+            cover_previews: None,
             covers: HashMap::new(),
             tabs,
             size: Size::new(1280., 850.),
@@ -637,9 +642,8 @@ impl Shell {
             details_open: false,
             media: Default::default(),
             selected_media: None,
-            media_collapsed: false,
-            media_collapse: Transition::default(),
             media_generation: 0,
+            media_previews: None,
             viewer_generation: 0,
             viewer_epoch: Default::default(),
             viewer_media: None,
@@ -761,10 +765,8 @@ impl Shell {
         )
     }
     fn animating(&self) -> bool {
-        self.gallery_motion.active()
-            || self.cinema.animating()
+        self.cinema.animating()
             || self.card_expansion.active()
-            || self.media_collapse.active()
             || self.card_timestamp_motion.active()
             || self.native_snapshot_at.is_some()
             || self.note_notice.is_some()
@@ -824,21 +826,19 @@ impl Shell {
         ])
     }
     fn description_visible(&self) -> bool {
+        if self.attachments_open {
+            return false;
+        }
         if self.editing {
             self.size.width >= 1180. || !self.details_open
         } else {
-            self.card_section == 0
-                && self.note_editor.is_none()
-                && self.gallery_motion.value() < 0.5
+            self.card_section == 0 && self.note_editor.is_none()
         }
     }
     fn native_visible(&self) -> bool {
         matches!(self.nav.overlay, Some(Overlay::Card(_) | Overlay::NewCard))
             && (self.note_editor.is_some()
-                || (self.description_visible()
-                    && !self.card_expansion.active()
-                    && !self.media_collapse.active()
-                    && !self.gallery_motion.active()))
+                || (self.description_visible() && !self.card_expansion.active()))
     }
     fn targets(&self) -> Vec<Focus> {
         if self.compatibility_restore.is_some() && self.nav.dialog.is_none() {
@@ -896,6 +896,37 @@ impl Shell {
             }))
             .collect();
         }
+        if self.attachments_open && self.nav.dialog.is_none() {
+            let mut targets = vec![
+                Focus::Attachments,
+                Focus::AttachmentLayout(false),
+                Focus::AttachmentLayout(true),
+            ];
+            if self.editing {
+                targets.extend([Focus::MediaAttach, Focus::CancelEdit, Focus::Save]);
+                if self.import_cancel.is_some() {
+                    targets.push(Focus::MediaCancel);
+                }
+            }
+            targets.extend(
+                self.media
+                    .items
+                    .iter()
+                    .map(|item| Focus::MediaSelect(item.id)),
+            );
+            if let Some(id) = self.attachment_selection() {
+                targets.push(Focus::MediaOpen(id));
+                targets.extend([
+                    Focus::MediaCover(id),
+                    Focus::MediaEarlier(id),
+                    Focus::MediaLater(id),
+                ]);
+                if self.editing {
+                    targets.push(Focus::MediaRemove(id));
+                }
+            }
+            return targets;
+        }
         if self.nav.dialog == Some(Dialog::LinkPicker) {
             let mut targets = vec![
                 Focus::Close,
@@ -937,7 +968,7 @@ impl Shell {
                 return vec![Focus::TrashCancel, Focus::TrashConfirm];
             }
             let mut targets = vec![Focus::Close];
-            if !self.trash.is_empty() {
+            if !self.trash.is_empty() || self.cinema_trash().next().is_some() {
                 targets.push(Focus::TrashAll);
             }
             for card in &self.trash {
@@ -1024,26 +1055,9 @@ impl Shell {
                         targets.extend([Focus::Date, Focus::Calendar]);
                         targets.extend(self.tabs.iter().map(|t| Focus::Membership(t.id)));
                     }
-                    targets.push(Focus::ToggleMediaSection);
-                    if !self.media_collapsed {
-                        targets.push(Focus::MediaAttach);
-                    }
-                    if !self.media_collapsed && self.description_visible() {
-                        targets.extend(
-                            self.media
-                                .items
-                                .iter()
-                                .map(|item| Focus::MediaSelect(item.id)),
-                        );
-                        if let Some(id) = self.selected_media {
-                            targets.extend([
-                                Focus::MediaOpen(id),
-                                Focus::MediaCover(id),
-                                Focus::MediaEarlier(id),
-                                Focus::MediaLater(id),
-                                Focus::MediaRemove(id),
-                            ]);
-                        }
+                    targets.push(Focus::MediaAttach);
+                    if !self.media.items.is_empty() {
+                        targets.push(Focus::Attachments);
                     }
                     targets
                 }
@@ -1069,7 +1083,12 @@ impl Shell {
                     if self.description_visible() {
                         targets.push(Focus::Description);
                     }
-                    targets.extend(self.media.items.iter().map(|m| Focus::MediaOpen(m.id)));
+                    if !self.media.items.is_empty() {
+                        targets.push(Focus::Attachments);
+                        if let Some(id) = self.note_cover_id() {
+                            targets.push(Focus::MediaOpen(id));
+                        }
+                    }
                     if self.card_section == 1 {
                         targets.extend([Focus::LinkDirection(false), Focus::LinkDirection(true)]);
                         targets.extend(self.cards.iter().filter(|card| {
@@ -1326,12 +1345,13 @@ impl Shell {
             Some(Focus::AddTag) => Message::AddTag,
             Some(Focus::MediaOpen(id)) => Message::MediaOpen(id),
             Some(Focus::MediaSelect(id)) => Message::MediaSelect(id),
+            Some(Focus::Attachments) => Message::ToggleAttachments,
+            Some(Focus::AttachmentLayout(grid)) => Message::AttachmentLayout(grid),
             Some(Focus::MediaPrevious) => Message::MediaStep(false),
             Some(Focus::MediaNext) => Message::MediaStep(true),
             Some(Focus::MediaZoomIn) => Message::MediaZoom(0.5),
             Some(Focus::MediaZoomOut) => Message::MediaZoom(-0.5),
             Some(Focus::MediaAttach) => Message::MediaAttach,
-            Some(Focus::ToggleMediaSection) => Message::ToggleMediaSection,
             Some(Focus::MediaCancel) => Message::MediaCancel,
             Some(Focus::MediaRemove(id)) => Message::MediaRemove(id),
             Some(Focus::MediaCover(id)) => Message::MediaCover(id),
@@ -1437,6 +1457,7 @@ impl Shell {
         self.cover_generation += 1;
         let generation = self.cover_generation;
         self.covers.clear();
+        self.cover_previews = None;
         let LoadState::Ready(session) = &self.loader.state else {
             return Task::none();
         };
@@ -1453,18 +1474,40 @@ impl Shell {
                     .map(|item| (card.manifest.id, item.clone()))
             })
             .collect();
-        super::worker::run(
-            move || {
-                Ok(covers
-                    .into_iter()
-                    .filter_map(|(card, item)| {
-                        super::media_state::stored_poster(&root, &library, card, &item)
-                            .map(|handle| (card, handle))
-                    })
-                    .collect())
-            },
-            move |result| Message::Covers(generation, result.unwrap_or_default()),
-        )
+        let (sender, receiver) = iced::futures::channel::mpsc::unbounded();
+        std::thread::spawn(move || {
+            let (ready, missing): (Vec<_>, Vec<_>) = covers
+                .into_iter()
+                .map(|(card, item)| {
+                    (
+                        card,
+                        super::media_state::cached_poster(&root, card, item.id),
+                        item,
+                    )
+                })
+                .partition(|(_, handle, _)| handle.is_some());
+            let ready = ready
+                .into_iter()
+                .filter_map(|(card, handle, _)| Some((card, handle?)))
+                .collect();
+            if sender.unbounded_send(ready).is_err() {
+                return;
+            }
+            for (card, _, item) in missing {
+                if sender.is_closed() {
+                    break;
+                }
+                if let Some(handle) =
+                    super::media_state::stored_poster(&root, &library, card, &item)
+                {
+                    let _ = sender.unbounded_send(vec![(card, handle)]);
+                }
+            }
+        });
+        let (task, handle) =
+            Task::run(receiver, move |covers| Message::Covers(generation, covers)).abortable();
+        self.cover_previews = Some(handle.abort_on_drop());
+        task
     }
     fn media_path(&self, id: MediaId) -> Option<std::path::PathBuf> {
         if let Some(crate::storage::card::MediaPayload::File { source, .. }) =
@@ -1542,27 +1585,64 @@ impl Shell {
         self.selected_media = None;
         self.media_generation += 1;
         self.import_status.clear();
-        let generation = self.media_generation;
-        if let (Some(Overlay::Card(id)), LoadState::Ready(session)) =
+        self.load_media_previews(self.attachments_open)
+    }
+
+    fn load_media_previews(&mut self, all: bool) -> Task<Message> {
+        self.media_previews = None;
+        let (Some(Overlay::Card(id)), LoadState::Ready(session)) =
             (self.nav.overlay, &self.loader.state)
-        {
-            let root = session.path.clone();
-            let library = session.library.clone();
-            let items = self.media.items.clone();
-            return super::worker::run(
-                move || {
-                    Ok(items
-                        .into_iter()
-                        .filter_map(|item| {
-                            super::media_state::stored_poster(&root, &library, id, &item)
-                                .map(|handle| (item.id, handle))
-                        })
-                        .collect::<Vec<_>>())
-                },
-                move |result| Message::MediaPosters(generation, result.unwrap_or_default()),
-            );
+        else {
+            return Task::none();
+        };
+        let generation = self.media_generation;
+        let root = session.path.clone();
+        let library = session.library.clone();
+        let cover = self.note_cover_id();
+        let mut items: Vec<_> = self
+            .media
+            .items
+            .iter()
+            .filter(|item| {
+                (all || Some(item.id) == cover) && !self.media.posters.contains_key(&item.id)
+            })
+            .cloned()
+            .collect();
+        if items.is_empty() {
+            return Task::none();
         }
-        Task::none()
+        if let Some(index) = items.iter().position(|item| Some(item.id) == cover) {
+            items[..=index].rotate_right(1);
+        }
+        let (sender, receiver) = iced::futures::channel::mpsc::unbounded();
+        std::thread::spawn(move || {
+            let missing: Vec<_> = items
+                .into_iter()
+                .filter_map(|item| {
+                    if let Some(handle) = super::media_state::cached_poster(&root, id, item.id) {
+                        let _ = sender.unbounded_send(vec![(item.id, handle)]);
+                        None
+                    } else {
+                        Some(item)
+                    }
+                })
+                .collect();
+            for item in missing {
+                if sender.is_closed() {
+                    break;
+                }
+                if let Some(handle) = super::media_state::stored_poster(&root, &library, id, &item)
+                {
+                    let _ = sender.unbounded_send(vec![(item.id, handle)]);
+                }
+            }
+        });
+        let (task, handle) = Task::run(receiver, move |posters| {
+            Message::MediaPosters(generation, posters)
+        })
+        .abortable();
+        self.media_previews = Some(handle.abort_on_drop());
+        task
     }
     fn update_dirty(&mut self) {
         self.nav.dirty = if let Some(Overlay::Card(id)) = self.nav.overlay {
@@ -1970,6 +2050,7 @@ impl Shell {
                     | Message::CancelEdit
                     | Message::MediaAttach
                     | Message::MediaOpen(_)
+                    | Message::ToggleAttachments
                     | Message::ToggleDetails
             )
         {
@@ -1992,7 +2073,6 @@ impl Shell {
             Message::Loaded(..) | Message::Connected(..) | Message::Persisted(Ok(_))
         );
         let old_native_visible = self.native_visible();
-        let old_gallery_layer = self.gallery_motion.value() >= 0.5;
         let old_note_editor = self.note_editor.as_ref().map(|(id, _)| *id);
         let old_editing = self.editing;
         let old_saving = self.nav.saving;
@@ -2007,7 +2087,7 @@ impl Shell {
                 | Message::ToggleTag(_)
                 | Message::MediaEvent(..)
                 | Message::MediaRemove(_)
-                | Message::ToggleMediaSection
+                | Message::ToggleAttachments
                 | Message::MediaEarlier(_)
                 | Message::MediaLater(_)
                 | Message::Resize(_)
@@ -2040,28 +2120,34 @@ impl Shell {
                     return task;
                 }
             }
-            Message::ToggleMediaSection => {
-                if self.editing && !self.nav.saving && self.nav.dialog.is_none() {
-                    self.media_collapsed = !self.media_collapsed;
-                    self.selected_media = None;
-                    self.focus = Some(Focus::ToggleMediaSection);
-                    let snap = self.reduce
-                        || self.system_reduce
-                        || ((!self.description_visible() || self.media.items.is_empty())
-                            && self.import_status.is_empty());
-                    self.media_collapse
-                        .target(f32::from(self.media_collapsed), 0.22, snap);
-                    task = self.focus_task();
+            Message::ToggleAttachments => {
+                if !self.nav.saving
+                    && self.nav.dialog.is_none()
+                    && self.note_editor.is_none()
+                    && matches!(self.nav.overlay, Some(Overlay::Card(_) | Overlay::NewCard))
+                {
+                    self.attachments_open = !self.attachments_open;
+                    task = self.load_media_previews(self.attachments_open);
+                    self.focus = Some(Focus::Attachments);
+                }
+            }
+            Message::AttachmentLayout(grid) => {
+                if self.attachments_open {
+                    self.attachment_grid = grid;
+                    self.focus = Some(Focus::AttachmentLayout(grid));
+                    task = iced::widget::operation::scroll_to(
+                        "note-attachments-scroll",
+                        iced::widget::scrollable::AbsoluteOffset { x: 0., y: 0. },
+                    );
                 }
             }
             Message::MediaSelect(id) => {
-                if self.editing
-                    && !self.media_collapsed
+                if self.attachments_open
                     && !self.nav.saving
                     && self.nav.dialog.is_none()
                     && self.media.items.iter().any(|item| item.id == id)
                 {
-                    self.selected_media = (self.selected_media != Some(id)).then_some(id);
+                    self.selected_media = Some(id);
                     self.focus = Some(Focus::MediaSelect(id));
                 }
             }
@@ -2148,9 +2234,6 @@ impl Shell {
                 if self.demo || !matches!(self.loader.state, LoadState::Ready(_)) {
                     self.error = labels::SNACHALA_PODKLYUCHITE_FAYLOVUYU_BIBLIOTEKU.into();
                     self.nav.dialog = Some(Dialog::Error);
-                } else if self.media.items.len() >= 20 {
-                    self.error = labels::DOSTIGNUT_LIMIT_20_VLOZHENIY.into();
-                    self.nav.dialog = Some(Dialog::Error);
                 } else {
                     let generation = self.native_generation;
                     task = Self::on_window(move |_| {
@@ -2183,13 +2266,8 @@ impl Shell {
                     self.focus = Some(Focus::MediaCancel);
                     self.nav.saving = true;
                     self.import_status = labels::PODGOTOVKA_VLOZHENIY.into();
-                    task = super::media_import::run(
-                        session.path.clone(),
-                        self.media.items.len(),
-                        paths,
-                        cancel,
-                    )
-                    .map(move |event| Message::MediaEvent(generation, event));
+                    task = super::media_import::run(session.path.clone(), paths, cancel)
+                        .map(move |event| Message::MediaEvent(generation, event));
                 }
             }
             Message::MediaCancel => {
@@ -2261,7 +2339,7 @@ impl Shell {
             }
             Message::Covers(generation, posters) => {
                 if generation == self.cover_generation {
-                    self.covers = posters.into_iter().collect();
+                    self.covers.extend(posters);
                 }
             }
             Message::MediaPosters(generation, posters) => {
@@ -2284,16 +2362,35 @@ impl Shell {
                 }
             }
             Message::MediaCover(id) => {
+                if self.attachments_open
+                    && !self.editing
+                    && !self.nav.saving
+                    && self.nav.dialog.is_none()
+                    && self.media.items.iter().any(|item| item.id == id)
+                {
+                    return self.update(Message::EditForMedia(Box::new(message)));
+                }
                 if self.editing
                     && !self.nav.saving
                     && self.nav.dialog.is_none()
                     && self.media.items.iter().any(|m| m.id == id)
                 {
                     self.media.cover = Some(id);
+                    if self.attachments_open {
+                        self.selected_media = Some(id);
+                    }
                     self.update_dirty();
                 }
             }
             Message::MediaEarlier(id) | Message::MediaLater(id) => {
+                if self.attachments_open
+                    && !self.editing
+                    && !self.nav.saving
+                    && self.nav.dialog.is_none()
+                    && self.media.items.iter().any(|item| item.id == id)
+                {
+                    return self.update(Message::EditForMedia(Box::new(message)));
+                }
                 if self.editing
                     && self.nav.dialog.is_none()
                     && !self.nav.saving
@@ -2306,6 +2403,9 @@ impl Shell {
                     };
                     if let Some(adjacent) = adjacent {
                         self.media.items.swap(index, adjacent);
+                        if self.attachments_open {
+                            self.selected_media = Some(id);
+                        }
                         self.update_dirty();
                     }
                 }
@@ -2483,6 +2583,7 @@ impl Shell {
                         self.filter_date_error.clear();
                         self.media.load(vec![], None);
                         self.media_generation += 1;
+                        self.media_previews = None;
                         self.import_generation += 1;
                         self.bump_viewer_generation();
                         self.viewer_media = None;
@@ -2877,6 +2978,9 @@ impl Shell {
             }
             Message::Dismiss if self.migration.is_some() && self.nav.dialog.is_none() => {}
             Message::Dismiss => {
+                if self.attachments_open && self.nav.dialog.is_none() && !self.nav.saving {
+                    return self.update(Message::ToggleAttachments);
+                }
                 if self.nav.dialog == Some(Dialog::Trash) && self.cinema_purge.is_some() {
                     return self.update(Message::CinemaPurgeCancel);
                 }
@@ -2891,7 +2995,9 @@ impl Shell {
                 if self.nav.dialog == Some(Dialog::Storage) {
                     task = self.dismiss_storage();
                 } else if self.nav.dialog == Some(Dialog::Trash) && self.trash_all {
-                    self.trash_all = false;
+                    if !self.nav.saving {
+                        self.trash_all = false;
+                    }
                     return Task::none();
                 } else if self.note_editor.is_some() && self.nav.dialog.is_none() {
                     return self.update(Message::NoteCommit);
@@ -2957,7 +3063,11 @@ impl Shell {
                             .filter
                             .tags
                             .retain(|id| self.tags.iter().any(|tag| tag.id == *id));
-                        task = Task::batch([self.load_covers(), self.measure_positions(true)]);
+                        task = Task::batch([
+                            self.load_covers(),
+                            self.measure_positions(true),
+                            self.startup_optimize(),
+                        ]);
                     }
                     Err(error) => self.catalog_scan_error = error,
                 }
@@ -3133,12 +3243,17 @@ impl Shell {
             Message::TrashAll => {
                 if self.nav.dialog == Some(Dialog::Trash)
                     && !self.nav.saving
-                    && !self.trash.is_empty()
+                    && !self.cinema.saving
+                    && (!self.trash.is_empty() || self.cinema_trash().next().is_some())
                 {
                     self.trash_all = true;
+                    self.trash_error.clear();
                 }
             }
             Message::TrashCancel => {
+                if self.nav.saving {
+                    return Task::none();
+                }
                 self.trash_all = false;
                 if !self.nav.saving
                     && self
@@ -3152,35 +3267,54 @@ impl Shell {
             Message::TrashConfirm => {
                 if self.trash_all
                     && !self.nav.saving
+                    && !self.cinema.saving
                     && self.nav.dialog == Some(Dialog::Trash)
                     && let LoadState::Ready(session) = &self.loader.state
                 {
                     let library = session.library.clone();
                     let ids: Vec<_> = self.trash.iter().map(|card| card.manifest.id).collect();
+                    let titles: Vec<_> = self.cinema_trash().map(|(id, _)| id).collect();
+                    for item in ids
+                        .iter()
+                        .copied()
+                        .map(OptimizationItem::Note)
+                        .chain(titles.iter().copied().map(OptimizationItem::Title))
+                    {
+                        if !self.reserve_optimization_item(item) {
+                            return Task::none();
+                        }
+                    }
                     self.nav.saving = true;
                     return super::worker::run(
                         move || {
                             let mut library = library
                                 .lock()
                                 .map_err(|_| labels::BIBLIOTEKA_NEDOSTUPNA.to_string())?;
-                            let warning = library.purge_cards(&ids).map(|error| {
-                                labels::format_label!(FORMAT_OCHISTKA_PRERVANA[error])
-                            });
-                            let mut snapshot = super::maintenance::run(&mut library, None)?;
-                            if let Some(warning) = warning {
-                                snapshot.warning = Some(snapshot.warning.map_or_else(
-                                    || warning.clone(),
-                                    |other| format!("{warning}\n{other}"),
-                                ));
-                            }
-                            Ok(snapshot)
+                            super::maintenance::clear_trash(&mut library, &ids, &titles)
                         },
-                        |result| Message::TrashUpdated(None, result),
+                        Message::TrashCleared,
                     );
                 }
                 if let Some(action) = self.trash_confirm {
                     task = self.trash_operation(Some(action));
                 }
+            }
+            Message::TrashCleared(result) => {
+                let result = result.map(|result| {
+                    let snapshot = result.snapshot;
+                    if let Some(cinema) = result.cinema {
+                        self.cinema.replace_data(*cinema);
+                    }
+                    self.activity_toast(
+                        snapshot
+                            .warning
+                            .as_deref()
+                            .unwrap_or(labels::KORZINA_OCHISHCHENA),
+                        snapshot.warning.is_some(),
+                    );
+                    snapshot
+                });
+                task = self.update_inner(Message::TrashUpdated(None, result), captured);
             }
             Message::TrashUpdated(action, result) => {
                 self.nav.saving = false;
@@ -3534,17 +3668,6 @@ impl Shell {
                 task = Self::scroll_list(offset);
             }
             Message::ClearTagSearch => self.filter_tag_search.clear(),
-            Message::GalleryScrolled(x) => self.gallery_scroll_x = x,
-            Message::GalleryFront(front) => {
-                if matches!(self.nav.overlay, Some(Overlay::Card(_)))
-                    && !self.media.items.is_empty()
-                    && !self.editing
-                    && self.nav.dialog.is_none()
-                    && self.note_editor.is_none()
-                {
-                    self.gallery_front = front;
-                }
-            }
             Message::CardTimestampHover(hovered) => {
                 self.card_timestamp_hover = hovered;
             }
@@ -3606,7 +3729,6 @@ impl Shell {
                         .and_then(|id| notes.items.iter().find(|note| note.id == id))
                         .map(|note| note.document.clone())
                         .unwrap_or_default();
-                    self.gallery_front = false;
                     self.note_editor = Some((id, document));
                     self.focus = Some(Focus::Description);
                 }
@@ -4026,11 +4148,19 @@ impl Shell {
                 self.note = value;
                 self.update_dirty();
             }
-            Message::Edit => {
+            Message::Edit | Message::EditForMedia(_) => {
+                let after = match message {
+                    Message::EditForMedia(action) if self.attachments_open => Some(action),
+                    Message::EditForMedia(_) => return Task::none(),
+                    _ => None,
+                };
                 if self.demo {
                     self.editing = true;
                     self.focus = Some(Focus::Description);
                     task = self.focus_task();
+                    if let Some(action) = after {
+                        task = Task::batch([task, Task::done(*action)]);
+                    }
                 } else if let (Some(Overlay::Card(id)), LoadState::Ready(session)) =
                     (self.nav.overlay, &self.loader.state)
                 {
@@ -4051,11 +4181,11 @@ impl Shell {
                             editor.begin_edit();
                             Ok(Arc::new(Mutex::new(editor)))
                         },
-                        move |result| Message::Editable(id, result),
+                        move |result| Message::Editable(id, result, after.clone()),
                     );
                 }
             }
-            Message::Editable(id, result) => {
+            Message::Editable(id, result, after) => {
                 self.nav.saving = false;
                 if self.nav.overlay == Some(Overlay::Card(id)) {
                     match result {
@@ -4072,10 +4202,14 @@ impl Shell {
                                     draft.tags.clone(),
                                     draft.outgoing.clone(),
                                 );
+                                let selected_media = self.selected_media;
                                 task = Task::batch([
                                     task,
                                     self.load_media(draft.media.clone(), draft.cover),
                                 ]);
+                                if self.attachments_open {
+                                    self.selected_media = selected_media;
+                                }
                                 if let Some(base) = editor.saved()
                                     && let Some(card) =
                                         self.cards.iter_mut().find(|c| c.manifest.id == id)
@@ -4085,8 +4219,15 @@ impl Shell {
                             }
                             self.card_session = Some(session);
                             self.editing = true;
-                            self.focus = Some(Focus::Description);
+                            self.focus = if self.attachments_open {
+                                self.attachment_selection().map(Focus::MediaSelect)
+                            } else {
+                                Some(Focus::Description)
+                            };
                             task = Task::batch([task, self.focus_task()]);
+                            if let Some(action) = after {
+                                task = Task::batch([task, Task::done(*action)]);
+                            }
                         }
                         Err(error) => {
                             self.error = error;
@@ -4261,11 +4402,9 @@ impl Shell {
                     .unwrap_or(0.);
                 self.last = Some(now);
                 self.density.tick(dt);
-                self.gallery_motion.tick(dt);
                 self.cinema.tick(dt);
                 self.card_timestamp_motion.tick(dt);
                 self.card_expansion.tick(dt);
-                self.media_collapse.tick(dt);
                 for transition in self
                     .tile_delete
                     .values_mut()
@@ -4340,18 +4479,7 @@ impl Shell {
             self.note_editor = None;
             self.note_notice = None;
             self.card_section = 0;
-            self.gallery_front = false;
-            self.gallery_scroll_x = 0.;
-            if matches!(self.nav.overlay, Some(Overlay::Card(_))) {
-                task = Task::batch([
-                    task,
-                    iced::widget::operation::scroll_to(
-                        "card-gallery-scroll",
-                        iced::widget::scrollable::AbsoluteOffset { x: 0., y: 0. },
-                    ),
-                ]);
-            }
-            self.gallery_motion = Transition::default();
+            self.attachments_open = false;
             self.card_expansion = Transition::default();
             self.card_session = None;
             self.hover = None;
@@ -4360,6 +4488,7 @@ impl Shell {
                 Some(Overlay::Settings) => {
                     self.media.load(vec![], None);
                     self.media_generation += 1;
+                    self.media_previews = None;
                     self.link_history.clear();
                     self.original_reduce = self.reduce;
                     self.focus = Some(Focus::Reduce);
@@ -4420,6 +4549,7 @@ impl Shell {
                     self.link_history.clear();
                     self.media.load(vec![], None);
                     self.media_generation += 1;
+                    self.media_previews = None;
                     self.focus = self.return_focus.take();
                     task = Task::batch([task, self.measure_positions(true)]);
                 }
@@ -4471,23 +4601,10 @@ impl Shell {
         {
             self.nav.list.focus = Some(id);
         }
-        if old_dialog == Some(Dialog::Media) && self.nav.dialog != Some(Dialog::Media) {
-            self.gallery_front = false;
-        }
-        if !old_editing && self.editing {
-            self.gallery_front = false;
-            self.gallery_motion = Transition::default();
+        if old_editing && !self.editing {
+            self.attachments_open = false;
         }
         let reduce = self.reduce || self.system_reduce;
-        self.gallery_motion.target(
-            if self.gallery_front && !self.editing && self.note_editor.is_none() {
-                1.
-            } else {
-                0.
-            },
-            0.38,
-            reduce,
-        );
         if old_editing != self.editing
             || old_overlay != self.nav.overlay
             || (reduce && self.card_expansion.active())
@@ -4495,27 +4612,11 @@ impl Shell {
             self.card_expansion
                 .target(if self.editing { 1. } else { 0. }, 0.28, reduce);
         }
-        if old_overlay == self.nav.overlay
-            && old_editing == self.editing
-            && old_gallery_layer != (self.gallery_motion.value() >= 0.5)
-            && self.gallery_scroll_x > 0.
-        {
-            task = Task::batch([
-                task,
-                iced::widget::operation::scroll_to(
-                    "card-gallery-scroll",
-                    iced::widget::scrollable::AbsoluteOffset {
-                        x: self.gallery_scroll_x,
-                        y: 0.,
-                    },
-                ),
-            ]);
-        }
         let mut native_task = Task::none();
-        if old_overlay != self.nav.overlay || old_editing != self.editing {
+        if old_overlay != self.nav.overlay
+            || (old_editing != self.editing && !self.attachments_open)
+        {
             self.selected_media = None;
-            self.media_collapsed = false;
-            self.media_collapse = Transition::default();
         }
         let note_changed = old_note_editor != self.note_editor.as_ref().map(|(id, _)| *id);
         if note_changed && self.note_editor.is_none() && old_overlay == self.nav.overlay {
@@ -4552,6 +4653,9 @@ impl Shell {
             };
         }
         if old_dialog == Some(Dialog::Media) && self.nav.dialog != Some(Dialog::Media) {
+            if self.attachments_open {
+                self.selected_media = self.viewer_media.or(self.selected_media);
+            }
             super::photo_loader::cancel_pending();
             self.bump_viewer_generation();
             self.viewer_media = None;
@@ -4835,14 +4939,16 @@ impl Shell {
             Focus::MediaZoomIn => Some(Icon::ZoomIn),
             Focus::MediaZoomOut => Some(Icon::ZoomOut),
             Focus::MediaAttach => Some(Icon::Attach),
-            Focus::ToggleMediaSection if self.media_collapsed => Some(Icon::ChevronDown),
-            Focus::ToggleMediaSection => Some(Icon::ChevronUp),
             Focus::MediaOpen(_) => Some(Icon::Eye),
+            Focus::AttachmentLayout(false) => Some(Icon::Bullet),
+            Focus::AttachmentLayout(true) => Some(Icon::Group),
             Focus::MediaCancel => Some(Icon::Cancel),
             Focus::MediaRemove(_) => Some(Icon::Discard),
             Focus::MediaCover(_) => Some(Icon::Cover),
-            Focus::MediaEarlier(_) | Focus::CalendarMonth(false) => Some(Icon::Earlier),
-            Focus::MediaLater(_) | Focus::CalendarMonth(true) => Some(Icon::Next),
+            Focus::MediaEarlier(_) => Some(Icon::Up),
+            Focus::MediaLater(_) => Some(Icon::Down),
+            Focus::CalendarMonth(false) => Some(Icon::Earlier),
+            Focus::CalendarMonth(true) => Some(Icon::Next),
             Focus::Calendar => Some(Icon::Calendar),
             Focus::Finder => Some(Icon::Folder),
             Focus::IndexRebuild => Some(Icon::Sort),
@@ -4949,6 +5055,22 @@ impl Shell {
                 .center(24)
                 .into()
             }
+            Some(icon)
+                if matches!(focus, Focus::AttachmentLayout(_))
+                    || (self.attachments_open && matches!(focus, Focus::MediaOpen(_))) =>
+            {
+                row![
+                    icon.view().width(16).height(16),
+                    text(label.to_owned())
+                        .size(13)
+                        .height(20)
+                        .line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(16.)))
+                        .align_y(iced::Alignment::Center),
+                ]
+                .spacing(6)
+                .align_y(iced::Alignment::Center)
+                .into()
+            }
             Some(icon) => container(icon.view()).center(24).into(),
             None if matches!(focus, Focus::LinkDirection(_)) => text(label.to_string())
                 .size(14)
@@ -5007,22 +5129,33 @@ impl Shell {
             control
         };
         let control = control
-            .padding(if storage_button && icon.is_some() {
-                [5, 5]
-            } else if matches!(
-                focus,
-                Focus::MediaOpen(_)
-                    | Focus::MediaCover(_)
-                    | Focus::MediaEarlier(_)
-                    | Focus::MediaLater(_)
-                    | Focus::MediaRemove(_)
-            ) {
-                [6, 2]
-            } else if icon.is_some() {
-                [8, 8]
-            } else {
-                [8, 12]
-            })
+            .padding(
+                if self.attachments_open && matches!(focus, Focus::MediaOpen(_)) {
+                    [8, 12]
+                } else if self.attachments_open
+                    && matches!(
+                        focus,
+                        Focus::MediaCover(_) | Focus::MediaEarlier(_) | Focus::MediaLater(_)
+                    )
+                {
+                    [6, 6]
+                } else if storage_button && icon.is_some() {
+                    [5, 5]
+                } else if matches!(
+                    focus,
+                    Focus::MediaOpen(_)
+                        | Focus::MediaCover(_)
+                        | Focus::MediaEarlier(_)
+                        | Focus::MediaLater(_)
+                        | Focus::MediaRemove(_)
+                ) {
+                    [6, 2]
+                } else if icon.is_some() {
+                    [8, 8]
+                } else {
+                    [8, 12]
+                },
+            )
             .on_press_maybe(enabled.then_some(message))
             .style(move |theme, status| {
                 let mut style = tokens::control(theme, status, active, focused);
@@ -5264,90 +5397,97 @@ impl Shell {
             );
         }
         let has_cinema_trash = self.cinema_trash().next().is_some();
+        let width = (self.size.width - 160.).min(580.);
+        let scrollbar_gap = 8.;
+        let scrollbar_gutter = scrollbar_gap + 6.;
         let mut panel = column![
-            row![
-                text(labels::KORZINA).size(22),
-                iced::widget::Space::new().width(Fill),
-                if self.trash.is_empty() || self.trash_confirm.is_some() || self.trash_all {
-                    Element::from(iced::widget::Space::new())
-                } else {
-                    self.action(
-                        if has_cinema_trash {
-                            labels::OCHISTIT_ZAPISI
-                        } else {
-                            labels::OCHISTIT_VSYO
-                        },
-                        Focus::TrashAll,
-                        Message::TrashAll,
-                        false,
-                    )
-                },
-                self.action(labels::ZAKRYT, Focus::Close, Message::Dismiss, false)
-            ]
-            .spacing(tokens::ACTION_GAP)
-            .align_y(iced::Alignment::Center)
+            container(
+                row![
+                    text(labels::KORZINA).size(22),
+                    iced::widget::Space::new().width(Fill),
+                    if (self.trash.is_empty() && !has_cinema_trash)
+                        || self.trash_confirm.is_some()
+                        || self.trash_all
+                    {
+                        Element::from(iced::widget::Space::new())
+                    } else {
+                        self.action(
+                            labels::OCHISTIT_VSYO,
+                            Focus::TrashAll,
+                            Message::TrashAll,
+                            false,
+                        )
+                    },
+                    self.action(labels::ZAKRYT, Focus::Close, Message::Dismiss, false)
+                ]
+                .spacing(tokens::ACTION_GAP)
+                .align_y(iced::Alignment::Center)
+            )
+            .padding(iced::Padding::ZERO.right(scrollbar_gutter))
         ]
         .spacing(16);
         if self.trash_all || self.trash_confirm.is_some() {
-            let (title, subject, detail, warning, label, icon, tone) =
-                match self.trash_confirm.filter(|_| !self.trash_all) {
-                    Some((id, action)) => {
-                        let subject = self
-                            .cards
-                            .iter()
-                            .chain(&self.trash)
-                            .find(|card| card.manifest.id == id)
-                            .map(|card| {
-                                format!(
-                                    "№{} · {}",
-                                    card.manifest.number.get(),
-                                    card.manifest
-                                        .title
-                                        .as_deref()
-                                        .unwrap_or(labels::BEZ_NAZVANIYA)
-                                )
-                            })
-                            .unwrap_or_default();
-                        match action {
-                            TrashAction::Trash => (
-                                labels::PEREMESTIT_V_KORZINU,
-                                subject,
-                                labels::ZAMETKU_I_EYO_VLOZHENIYA_MOZHNO,
-                                "",
-                                labels::V_KORZINU,
-                                Icon::Discard,
-                                Tone::Danger,
-                            ),
-                            TrashAction::Restore => (
-                                labels::VOSSTANOVIT_ZAMETKU,
-                                subject,
-                                labels::ZAMETKA_VERNYOTSYA_S_PREZHNIM_NOMEROM,
-                                "",
-                                labels::VOSSTANOVIT,
-                                Icon::Archive,
-                                Tone::Primary,
-                            ),
-                            TrashAction::Purge => (
-                                labels::UDALIT_ZAMETKU_NAVSEGDA,
-                                subject,
-                                labels::FAYLY_ZAMETKI_I_EYO_SVYAZI,
-                                labels::VOSSTANOVLENIE_IZ_KORZINY_STANET_NEVOZMOZHNO,
-                                labels::UDALIT_NAVSEGDA,
-                                Icon::Discard,
-                                Tone::Danger,
-                            ),
-                        }
+            let (title, subject, detail, warning, label, icon, tone) = match self
+                .trash_confirm
+                .filter(|_| !self.trash_all)
+            {
+                Some((id, action)) => {
+                    let subject = self
+                        .cards
+                        .iter()
+                        .chain(&self.trash)
+                        .find(|card| card.manifest.id == id)
+                        .map(|card| {
+                            format!(
+                                "№{} · {}",
+                                card.manifest.number.get(),
+                                card.manifest
+                                    .title
+                                    .as_deref()
+                                    .unwrap_or(labels::BEZ_NAZVANIYA)
+                            )
+                        })
+                        .unwrap_or_default();
+                    match action {
+                        TrashAction::Trash => (
+                            labels::PEREMESTIT_V_KORZINU,
+                            subject,
+                            labels::ZAMETKU_I_EYO_VLOZHENIYA_MOZHNO,
+                            "",
+                            labels::V_KORZINU,
+                            Icon::Discard,
+                            Tone::Danger,
+                        ),
+                        TrashAction::Restore => (
+                            labels::VOSSTANOVIT_ZAMETKU,
+                            subject,
+                            labels::ZAMETKA_VERNYOTSYA_S_PREZHNIM_NOMEROM,
+                            "",
+                            labels::VOSSTANOVIT,
+                            Icon::Archive,
+                            Tone::Primary,
+                        ),
+                        TrashAction::Purge => (
+                            labels::UDALIT_ZAMETKU_NAVSEGDA,
+                            subject,
+                            labels::FAYLY_ZAMETKI_I_EYO_SVYAZI,
+                            labels::VOSSTANOVLENIE_IZ_KORZINY_STANET_NEVOZMOZHNO,
+                            labels::UDALIT_NAVSEGDA,
+                            Icon::Discard,
+                            Tone::Danger,
+                        ),
                     }
-                    None => (
-                        labels::OCHISTIT_KORZINU_ZAMETOK,
-                        labels::format_label!(FORMAT_ZAPISEY_V_KORZINE [], self.trash.len()),
-                        labels::SVYAZI_S_ETIMI_ZAMETKAMI_TOZHE,
-                        labels::UDALENIE_NEOBRATIMO,
-                        labels::OCHISTIT_KORZINU,
-                        Icon::Discard,
-                        Tone::Danger,
-                    ),
-                };
+                }
+                None => (
+                    labels::CLEAR_ALL_TRASH,
+                    labels::format_label!(FORMAT_ZAPISEY_V_KORZINE [], self.trash.len() + self.cinema_trash().count()),
+                    labels::CLEAR_ALL_TRASH_DETAIL,
+                    labels::UDALENIE_NEOBRATIMO,
+                    labels::OCHISTIT_KORZINU,
+                    Icon::Discard,
+                    Tone::Danger,
+                ),
+            };
             let mut body = column![
                 self.confirm_heading(icon, title, subject, tone),
                 self.confirm_detail(detail)
@@ -5456,7 +5596,12 @@ impl Shell {
                     .style(tokens::panel),
                 );
             }
-            panel = panel.push(scrollable(items).height(Fill));
+            panel = panel.push(
+                scrollable(container(items).width(Fill).max_width(width - 48.))
+                    .width(Fill)
+                    .height(Fill)
+                    .spacing(scrollbar_gap),
+            );
         }
         if !self.trash_error.is_empty() {
             panel = panel.push(
@@ -5477,8 +5622,11 @@ impl Shell {
         }
         self.backdrop_with(
             container(panel)
-                .padding(24)
-                .width((self.size.width - 160.).min(580.))
+                .padding(iced::Padding {
+                    right: 24. - scrollbar_gutter,
+                    ..iced::Padding::new(24.)
+                })
+                .width(width)
                 .height((self.size.height * 0.65).min(520.))
                 .style(tokens::panel)
                 .into(),
@@ -7414,74 +7562,103 @@ impl Shell {
         )
     }
     fn media_actions(&self, id: MediaId) -> iced::widget::Row<'_, Message> {
-        row![
+        let mut controls = row![
             self.action(
-                labels::PROSMOTRET_VLOZHENIE,
+                labels::NOTE_OPEN_MEDIA,
                 Focus::MediaOpen(id),
                 Message::MediaOpen(id),
-                false,
+                true
             ),
+            iced::widget::Space::new().width(Fill),
             self.action(
                 labels::OBLOZHKA,
                 Focus::MediaCover(id),
                 Message::MediaCover(id),
-                self.media.cover == Some(id)
+                self.note_cover_id() == Some(id)
             ),
             self.action(
-                labels::PEREMESTIT_VPERYOD,
+                labels::NOTE_MOVE_MEDIA_UP,
                 Focus::MediaEarlier(id),
                 Message::MediaEarlier(id),
                 false
             ),
             self.action(
-                labels::PEREMESTIT_NAZAD,
+                labels::NOTE_MOVE_MEDIA_DOWN,
                 Focus::MediaLater(id),
                 Message::MediaLater(id),
                 false
             ),
-            self.action(
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center);
+        if self.editing {
+            controls = controls.push(self.action(
                 labels::UBRAT_VLOZHENIE,
                 Focus::MediaRemove(id),
                 Message::MediaRemove(id),
-                false
-            )
-        ]
-        .spacing(2)
-    }
-    fn media_strip(&self) -> Element<'_, Message> {
-        let progress = 1. - self.media_collapse.value();
-        let show_ribbon = self.description_visible();
-        let selected = self.media.items.iter().find(|item| {
-            !self.media_collapsed && show_ribbon && self.selected_media == Some(item.id)
-        });
-        let mut controls = row![
-            self.action(
-                if self.media_collapsed {
-                    labels::RAZVERNUT_BLOK_MEDIA
-                } else {
-                    labels::SVERNUT_BLOK_MEDIA
-                },
-                Focus::ToggleMediaSection,
-                Message::ToggleMediaSection,
                 false,
-            ),
-            text(labels::format_label!(FORMAT_FOTO_I_VIDEO_20 [], self.media.items.len())).size(13),
+            ));
+        }
+        controls
+    }
+
+    fn note_cover_id(&self) -> Option<MediaId> {
+        self.media
+            .cover
+            .or_else(|| self.media.items.first().map(|item| item.id))
+    }
+
+    fn attachment_selection(&self) -> Option<MediaId> {
+        self.selected_media
+            .filter(|id| self.media.items.iter().any(|item| item.id == *id))
+            .or_else(|| self.note_cover_id())
+    }
+
+    fn attachment_thumbnail(
+        &self,
+        id: MediaId,
+        width: f32,
+        height: f32,
+        fit: iced::ContentFit,
+    ) -> Element<'static, Message> {
+        if let Some(handle) = self.media.posters.get(&id) {
+            iced::widget::image(handle.clone())
+                .width(width)
+                .height(height)
+                .border_radius(8)
+                .content_fit(fit)
+                .into()
+        } else {
+            container(Icon::Attach.view().width(22).height(22))
+                .center_x(width)
+                .center_y(height)
+                .style(tokens::panel)
+                .into()
+        }
+    }
+
+    fn media_strip(&self) -> Element<'_, Message> {
+        let mut controls = row![
+            text(labels::format_label!(FORMAT_FOTO_I_VIDEO [], self.media.items.len())).size(13),
+            iced::widget::Space::new().width(Fill),
         ]
         .spacing(8)
         .align_y(iced::Alignment::Center);
-        if !self.media_collapsed {
-            controls = controls
-                .push(
-                    text(labels::PRIKREPIT)
-                        .size(13)
-                        .color(tokens::muted(self.light_theme)),
-                )
-                .push(self.action(
-                    labels::PRIKREPIT_FOTO_ILI_VIDEO,
-                    Focus::MediaAttach,
-                    Message::MediaAttach,
-                    false,
-                ));
+        if !self.attachments_open && !self.media.items.is_empty() {
+            controls = controls.push(self.action(
+                labels::NOTE_ALL_ATTACHMENTS,
+                Focus::Attachments,
+                Message::ToggleAttachments,
+                false,
+            ));
+        }
+        if self.editing {
+            controls = controls.push(self.action(
+                labels::PRIKREPIT_FOTO_ILI_VIDEO,
+                Focus::MediaAttach,
+                Message::MediaAttach,
+                false,
+            ));
         }
         if self.import_cancel.is_some() {
             controls = controls.push(self.action(
@@ -7491,123 +7668,276 @@ impl Shell {
                 false,
             ));
         }
-        if let Some(item) = selected {
-            controls = controls
+        let mut body = column![controls].spacing(5);
+        if !self.import_status.is_empty() {
+            body = body.push(
+                text(&self.import_status)
+                    .size(12)
+                    .color(tokens::muted(self.light_theme)),
+            );
+        }
+        body.into()
+    }
+
+    fn attachments_overlay(&self) -> Element<'_, Message> {
+        let width = (self.size.width - 48.).min(1040.);
+        let height = (self.size.height - 76.).min(630.);
+        let browser_width = width * 0.60 - 18.;
+        let tile_gap = 8.;
+        let tile_preview_width = ((browser_width - 14. - 3. * tile_gap) / 4. - 10.).floor();
+        let selected = self.attachment_selection();
+        let muted = tokens::muted(self.light_theme);
+        let close = self.accessible_control(
+            "note-attachments-close".into(),
+            labels::ZAKRYT,
+            !self.nav.saving,
+            Message::ToggleAttachments,
+            framed_icon(
+                labels::ZAKRYT,
+                Icon::Close,
+                (!self.nav.saving).then_some(Message::ToggleAttachments),
+                self.keyboard_focus && self.focus == Some(Focus::Attachments),
+            ),
+        );
+        let heading = stack![
+            row![
+                text(labels::format_label!(FORMAT_FOTO_I_VIDEO [], self.media.items.len()))
+                    .size(14)
+                    .width(Fill),
+                close,
+            ]
+            .align_y(iced::Alignment::Center),
+            container(
+                container(
+                    row![
+                        self.action(
+                            labels::NOTE_MEDIA_LIST,
+                            Focus::AttachmentLayout(false),
+                            Message::AttachmentLayout(false),
+                            !self.attachment_grid
+                        ),
+                        self.action(
+                            labels::NOTE_MEDIA_GRID,
+                            Focus::AttachmentLayout(true),
+                            Message::AttachmentLayout(true),
+                            self.attachment_grid
+                        ),
+                    ]
+                    .spacing(3)
+                )
+                .id("note-attachments-switch")
+                .padding(3)
+                .style(tokens::card_frame)
+            )
+            .center_x(Fill),
+        ];
+        let mut grid = column![].spacing(tile_gap);
+        let mut list = column![].spacing(6);
+        let mut tiles = row![].spacing(tile_gap);
+        for (index, item) in self.media.items.iter().enumerate() {
+            let id = item.id;
+            let active = selected == Some(id);
+            let poster = self.attachment_thumbnail(
+                id,
+                if self.attachment_grid {
+                    tile_preview_width
+                } else {
+                    48.
+                },
+                if self.attachment_grid { 83. } else { 38. },
+                iced::ContentFit::Cover,
+            );
+            let poster: Element<'_, Message> = if self.note_cover_id() == Some(id) {
+                stack![
+                    poster,
+                    container(
+                        container(text("★").size(13).style(|theme: &iced::Theme| {
+                            iced::widget::text::Style {
+                                color: Some(theme.palette().primary),
+                            }
+                        }))
+                        .center(19)
+                        .style(tokens::panel)
+                    )
+                    .padding(3)
+                    .align_right(Fill)
+                    .align_top(Fill),
+                ]
+                .into()
+            } else {
+                poster
+            };
+            let label = text(&item.original_name)
+                .size(12)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph);
+            let kind = if item.kind == crate::domain::model::MediaKind::Video {
+                labels::VIDEO
+            } else {
+                labels::FOTO
+            };
+            let content: Element<'_, Message> = if self.attachment_grid {
+                column![
+                    poster,
+                    container(label)
+                        .width(tile_preview_width)
+                        .height(36)
+                        .clip(true)
+                ]
+                .spacing(4)
+                .into()
+            } else {
+                row![
+                    poster,
+                    column![label, text(kind).size(11).color(muted)].width(Fill)
+                ]
+                .align_y(iced::Alignment::Center)
+                .spacing(8)
+                .into()
+            };
+            let action = Message::MediaSelect(id);
+            let focused = self.keyboard_focus && self.focus == Some(Focus::MediaSelect(id));
+            let control = button(content)
+                .width(if self.attachment_grid {
+                    iced::Length::Shrink
+                } else {
+                    Fill
+                })
+                .padding(5)
+                .on_press_maybe((!self.nav.saving).then_some(action.clone()))
+                .style(move |theme, status| {
+                    let mut style = tokens::control(theme, status, active, focused);
+                    style.border.color = if active || focused {
+                        theme.palette().primary
+                    } else {
+                        tokens::panel(theme).border.color
+                    };
+                    style
+                });
+            let control = self.accessible_control(
+                format!("attachment:{id}"),
+                &item.original_name,
+                !self.nav.saving,
+                action,
+                control,
+            );
+            if self.attachment_grid {
+                tiles = tiles.push(control);
+                if index % 4 == 3 {
+                    grid = grid.push(tiles);
+                    tiles = row![].spacing(tile_gap);
+                }
+            } else {
+                list = list.push(control);
+            }
+        }
+        let entries: Element<'_, Message> = if self.attachment_grid {
+            if !self.media.items.len().is_multiple_of(4) {
+                grid = grid.push(tiles);
+            }
+            grid.into()
+        } else {
+            list.into()
+        };
+        let browser = scrollable(entries)
+            .id("note-attachments-scroll")
+            .spacing(8)
+            .width(browser_width)
+            .height(Fill);
+        let mut inspector = column![].spacing(8);
+        if let Some(item) = self
+            .media
+            .items
+            .iter()
+            .find(|item| Some(item.id) == selected)
+        {
+            let id = item.id;
+            let image: Element<'_, Message> = if let Some(handle) = self.media.posters.get(&id) {
+                iced::widget::image(handle.clone())
+                    .width(Fill)
+                    .height(Fill)
+                    .border_radius(8)
+                    .content_fit(iced::ContentFit::Contain)
+                    .into()
+            } else {
+                container(Icon::Attach.view().width(22).height(22))
+                    .center_x(Fill)
+                    .center_y(Fill)
+                    .into()
+            };
+            inspector = inspector
+                .push(
+                    self.accessible_control(
+                        format!("attachment-open:{id}"),
+                        &item.original_name,
+                        !self.nav.saving,
+                        Message::MediaOpen(id),
+                        button(image)
+                            .width(Fill)
+                            .height(Fill)
+                            .padding(0)
+                            .on_press_maybe((!self.nav.saving).then_some(Message::MediaOpen(id)))
+                            .style(tokens::note_card),
+                    ),
+                )
                 .push(
                     container(
                         text(&item.original_name)
-                            .size(12)
-                            .wrapping(iced::widget::text::Wrapping::None),
+                            .size(13)
+                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                     )
-                    .align_right(Fill)
+                    .max_height(40.)
                     .clip(true),
                 )
-                .push(self.media_actions(item.id));
+                .push(iced::widget::rule::horizontal(1))
+                .push(self.media_actions(id));
         }
-        let mut content = column![controls];
-        if !self.import_status.is_empty() && progress > 0. {
-            content = content.push(
-                container(
-                    text(&self.import_status)
-                        .size(12)
-                        .color(tokens::muted(self.light_theme)),
-                )
-                .padding(iced::Padding {
-                    top: 5.,
-                    ..iced::Padding::ZERO
-                })
-                .height(22. * progress)
-                .clip(true),
+        let mut body = column![
+            heading,
+            iced::widget::rule::horizontal(1),
+            row![
+                browser,
+                container(inspector)
+                    .padding(10)
+                    .width(Fill)
+                    .height(Fill)
+                    .style(tokens::card_frame)
+            ]
+            .spacing(12)
+            .height(Fill)
+        ]
+        .spacing(12);
+        if self.editing {
+            body = body.push(
+                row![
+                    self.media_strip(),
+                    self.action(
+                        labels::OTMENIT_IZMENENIYA,
+                        Focus::CancelEdit,
+                        Message::CancelEdit,
+                        false
+                    ),
+                    self.action(
+                        labels::SOKHRANIT_KARTOCHKU,
+                        Focus::Save,
+                        Message::Save,
+                        true
+                    )
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
             );
         }
-        if show_ribbon && !self.media.items.is_empty() && progress > 0. {
-            let mut strip = row![].spacing(12);
-            let compact =
-                Density::for_window(self.size.width, self.size.height) == Density::Compact;
-            let preview_height = if compact { 48 } else { 64 };
-            for item in &self.media.items {
-                let preview: Element<'_, Message> =
-                    if let Some(handle) = self.media.posters.get(&item.id) {
-                        iced::widget::image(handle.clone())
-                            .width(120)
-                            .height(preview_height)
-                            .border_radius(tokens::RADIUS - 3.)
-                            .content_fit(iced::ContentFit::Contain)
-                            .into()
-                    } else {
-                        container(
-                            text(if item.kind == crate::domain::model::MediaKind::Video {
-                                labels::VIDEO
-                            } else {
-                                labels::FOTO
-                            })
-                            .size(13),
-                        )
-                        .center_x(120)
-                        .center_y(preview_height)
-                        .into()
-                    };
-                let highlighted = self.selected_media == Some(item.id);
-                let focused =
-                    self.keyboard_focus && self.focus == Some(Focus::MediaSelect(item.id));
-                let enabled = !self.nav.saving && !self.media_collapsed;
-                let message = Message::MediaSelect(item.id);
-                let preview = button(preview)
-                    .padding(3)
-                    .on_press_maybe(enabled.then_some(message.clone()))
-                    .style(move |theme, status| {
-                        let mut style = tokens::note_card(theme, status);
-                        if highlighted || focused {
-                            style.border.color = theme.palette().primary;
-                            style.border.width = if focused { 2. } else { 1. };
-                        }
-                        style
-                    });
-                strip = strip.push(
-                    column![
-                        self.accessible_control(
-                            format!("attachment:{}", item.id),
-                            &format!(
-                                "{} {}",
-                                if highlighted {
-                                    labels::SNYAT_VYBOR
-                                } else {
-                                    labels::VYBRAT
-                                },
-                                item.original_name
-                            ),
-                            enabled,
-                            message,
-                            preview,
-                        ),
-                        container(text(&item.original_name).size(12))
-                            .width(126)
-                            .height(18)
-                            .clip(true),
-                    ]
-                    .spacing(4),
-                );
-            }
-            let height = if compact { 80. } else { 96. };
-            content = content
-                .push(iced::widget::Space::new().height(6. * progress))
-                .push(
-                    scrollable(strip)
-                        .id("edit-media-ribbon")
-                        .direction(if self.media_collapse.active() {
-                            iced::widget::scrollable::Direction::Both {
-                                horizontal: scrollbar(),
-                                vertical: iced::widget::scrollable::Scrollbar::hidden(),
-                            }
-                        } else {
-                            iced::widget::scrollable::Direction::Horizontal(scrollbar())
-                        })
-                        .width(Fill)
-                        .height(height * progress),
-                );
-        }
-        content.into()
+        self.backdrop_with(
+            container(body)
+                .padding(18)
+                .width(width)
+                .height(height)
+                .style(tokens::panel)
+                .into(),
+            Message::ToggleAttachments,
+        )
     }
+
     fn format_toolbar(&self) -> iced::widget::Row<'_, Message> {
         let mut toolbar = row![].spacing(tokens::COMPACT_ACTION_GAP);
         for (index, label) in [
@@ -7831,6 +8161,9 @@ impl Shell {
     }
 
     fn card_overlay(&self, overlay: Overlay) -> Element<'_, Message> {
+        if self.attachments_open {
+            return self.attachments_overlay();
+        }
         let saved = match overlay {
             Overlay::Card(id) => self.cards.iter().find(|card| card.manifest.id == id),
             _ => None,
@@ -7881,25 +8214,7 @@ impl Shell {
                 ));
             }
         }
-        if self.editing {
-            let cancel = self.action(
-                labels::OTMENIT_IZMENENIYA,
-                Focus::CancelEdit,
-                Message::CancelEdit,
-                false,
-            );
-            let save = self.action(
-                labels::SOKHRANIT_KARTOCHKU,
-                Focus::Save,
-                Message::Save,
-                true,
-            );
-            controls = if overlay == Overlay::NewCard {
-                controls.push(save).push(cancel)
-            } else {
-                controls.push(cancel).push(save)
-            };
-        } else {
+        if !self.editing {
             controls = controls.push(self.action(
                 labels::ZAKRYT,
                 Focus::Close,
@@ -7972,7 +8287,58 @@ impl Shell {
             ]
         }
         .align_y(iced::Alignment::Center);
-        let mut body = column![heading].spacing(12);
+        let compact_height = self.size.height < 740.;
+        let mut body = column![heading].spacing(if compact_height { 8. } else { 12. });
+        if let Some(id) = self.note_cover_id()
+            && let Some(handle) = self.media.posters.get(&id).or_else(|| {
+                saved
+                    .filter(|card| {
+                        card.manifest
+                            .cover
+                            .or_else(|| card.manifest.media.first().map(|item| item.id))
+                            == Some(id)
+                    })
+                    .and_then(|card| self.covers.get(&card.manifest.id))
+            })
+        {
+            let cover = iced::widget::image(handle.clone())
+                .width(Fill)
+                .height(if compact_height {
+                    78.
+                } else {
+                    (self.size.height * 0.15).min(124.)
+                })
+                .border_radius(tokens::RADIUS)
+                .content_fit(iced::ContentFit::Cover);
+            let cover: Element<'_, Message> = if self.editing {
+                stack![
+                    cover,
+                    container(self.action(
+                        labels::VYBRAT_OBLOZHKU,
+                        Focus::Attachments,
+                        Message::ToggleAttachments,
+                        false
+                    ))
+                    .padding(8)
+                    .align_right(Fill)
+                    .align_bottom(Fill)
+                ]
+                .into()
+            } else {
+                self.accessible_control(
+                    format!("note-banner:{id}"),
+                    labels::PROSMOTRET_VLOZHENIE,
+                    true,
+                    Message::MediaOpen(id),
+                    button(cover)
+                        .padding(0)
+                        .width(Fill)
+                        .on_press(Message::MediaOpen(id))
+                        .style(tokens::note_card),
+                )
+            };
+            body = body.push(container(cover).id("note-cover-banner").width(Fill));
+        }
         if self.editing {
             body = body
                 .push(self.card_title_input().size(18).width(Fill))
@@ -7999,11 +8365,7 @@ impl Shell {
                     .max_height(90),
             );
         }
-        let document: Element<'_, Message> = if self.card_expansion.active()
-            || self.gallery_motion.active()
-            || self.media_collapse.active()
-            || self.nav.saving
-        {
+        let document: Element<'_, Message> = if self.card_expansion.active() || self.nav.saving {
             container(text(self.description.plain_preview(1600)).size(20))
                 .padding([8, 28])
                 .clip(true)
@@ -8162,12 +8524,29 @@ impl Shell {
                 body = body.push(description);
             }
         }
-        if self.editing && self.card_expansion.value() >= 0.8 {
-            body = body.push(
-                container(self.media_strip())
-                    .padding(10)
-                    .width(Fill)
-                    .style(tokens::panel),
+        if self.editing || !self.media.items.is_empty() {
+            body = body
+                .push(iced::widget::rule::horizontal(1))
+                .push(self.media_strip());
+        }
+        if self.editing {
+            body = body.push(iced::widget::rule::horizontal(1)).push(
+                row![
+                    iced::widget::Space::new().width(Fill),
+                    self.action(
+                        labels::OTMENIT_IZMENENIYA,
+                        Focus::CancelEdit,
+                        Message::CancelEdit,
+                        false
+                    ),
+                    self.action(
+                        labels::SOKHRANIT_KARTOCHKU,
+                        Focus::Save,
+                        Message::Save,
+                        true
+                    ),
+                ]
+                .spacing(8),
             );
         }
         if self.nav.saving {
@@ -8183,10 +8562,12 @@ impl Shell {
             .is_some_and(|notes| !notes.items.is_empty());
         let note_column = if has_notes { note_gap + note_width } else { 0. };
         let base_width = (window_width - note_column - 16.).clamp(1., 690.);
-        let composite_width = base_width + note_column;
-        let gallery_width = (composite_width + 100.).min(window_width);
         let width = (base_width + (note_width + note_gap) * expansion).min(window_width);
-        let height = self.size.height * (0.68 + 0.14 * expansion);
+        let height = if compact_height && self.note_cover_id().is_some() {
+            self.size.height * (0.84 + 0.11 * expansion)
+        } else {
+            self.size.height * (0.73 + 0.15 * expansion)
+        };
         let panel = container(body.height(Fill))
             .height(height)
             .width(width)
@@ -8233,162 +8614,8 @@ impl Shell {
                     .height(height),
             );
         }
-        let frame: Element<'_, Message> = if self.media.items.is_empty() {
-            composite.into()
-        } else {
-            let progress = self.gallery_motion.value();
-            let excursion = 1. - (2. * progress - 1.).abs();
-            let gallery_raise = 16.;
-            let card = container(column![
-                iced::widget::Space::new().height(66. + gallery_raise + 38. * excursion),
-                opaque(composite)
-            ])
-            .center_x(gallery_width)
-            .height(height + 104. + 2. * gallery_raise);
-            let mut posters = row![].spacing(12);
-            let poster_height = (self.size.height * 0.43).clamp(160., 420.);
-            let media_count = self.media.items.len();
-            let rail_width = if media_count > 2 { 40. } else { 0. };
-            let media_width = gallery_width - 2. * rail_width;
-            let poster_width = if media_count == 1 {
-                media_width
-            } else {
-                (media_width - 12.) / 2.
-            };
-            for item in &self.media.items {
-                let image: Element<'_, Message> =
-                    if let Some(handle) = self.media.posters.get(&item.id) {
-                        iced::widget::image(handle.clone())
-                            .width(poster_width)
-                            .height(poster_height)
-                            .border_radius(tokens::RADIUS)
-                            .content_fit(iced::ContentFit::Cover)
-                            .into()
-                    } else {
-                        container(text(&item.original_name).size(12))
-                            .center_x(poster_width)
-                            .center_y(poster_height)
-                            .clip(true)
-                            .into()
-                    };
-                let focused = self.keyboard_focus && self.focus == Some(Focus::MediaOpen(item.id));
-                posters = posters.push(
-                    self.accessible_control(
-                        format!("gallery:{}", item.id),
-                        &labels::format_label!(FORMAT_OTKRYT [], item.original_name),
-                        true,
-                        Message::MediaOpen(item.id),
-                        button(image)
-                            .padding(0)
-                            .on_press(Message::MediaOpen(item.id))
-                            .style(move |theme, _| {
-                                let panel = tokens::panel(theme);
-                                button::Style {
-                                    background: panel.background,
-                                    border: if focused {
-                                        panel.border.color(theme.palette().primary).width(2)
-                                    } else {
-                                        panel.border
-                                    },
-                                    text_color: theme.palette().text,
-                                    ..Default::default()
-                                }
-                            }),
-                    ),
-                );
-            }
-            let posters_width = self.media.items.len() as f32 * (poster_width + 12.) - 12.;
-            let gallery_lift = 24.;
-            let offset = self
-                .gallery_scroll_x
-                .clamp(0., (posters_width - media_width).max(0.));
-            let start = offset < 0.5;
-            let end = posters_width - media_width - offset < 0.5;
-            let rail = |next, visible| {
-                let arrow: Element<'_, Message> = if visible {
-                    container(text(if next { "›" } else { "‹" }).size(40).style(
-                        |theme: &iced::Theme| iced::widget::text::Style {
-                            color: Some(theme.palette().text.scale_alpha(0.65)),
-                        },
-                    ))
-                    .id(if next {
-                        "gallery-next"
-                    } else {
-                        "gallery-previous"
-                    })
-                    .center(40)
-                    .into()
-                } else {
-                    iced::widget::Space::new().into()
-                };
-                container(stack![
-                    container(arrow).center_x(Fill).center_y(Fill),
-                    if next && start && visible {
-                        Element::from(
-                            container(text(format!("+{}", media_count - 2)).size(12))
-                                .center_x(Fill)
-                                .center_y(Fill)
-                                .padding(iced::Padding {
-                                    bottom: 66.,
-                                    ..iced::Padding::ZERO
-                                }),
-                        )
-                    } else {
-                        Element::from(iced::widget::Space::new())
-                    },
-                ])
-                .width(rail_width)
-                .height(poster_height)
-            };
-            let media = scrollable(posters)
-                .id("card-gallery-scroll")
-                .direction(iced::widget::scrollable::Direction::Horizontal(
-                    iced::widget::scrollable::Scrollbar::hidden(),
-                ))
-                .on_scroll(|viewport| Message::GalleryScrolled(viewport.absolute_offset().x))
-                .width(media_width);
-            let strip = container(row![rail(false, !start), media, rail(true, !end)])
-                .center_x(gallery_width)
-                .height(poster_height)
-                .id("card-gallery")
-                .clip(true);
-            let gallery = container(column![
-                iced::widget::Space::new().height(gallery_lift * (1. - excursion)),
-                strip,
-            ])
-            .width(gallery_width)
-            .height(poster_height + gallery_lift);
-            let scene = if progress >= 0.5 {
-                stack![card, gallery]
-            } else {
-                stack![card].push_under(gallery)
-            };
-            // Track the pointer in the stationary scene, independently of poster travel and z-order.
-            // Both states share the same top edge, so leaving above the media cannot re-enter.
-            let hit_bottom = if self.gallery_front {
-                poster_height + gallery_lift
-            } else {
-                66. + gallery_raise
-            };
-            let hotspot = mouse_area(
-                container(iced::widget::Space::new())
-                    .id("gallery-hitbox")
-                    .width(media_width)
-                    .height(hit_bottom - gallery_lift),
-            )
-            .on_enter(Message::GalleryFront(true))
-            .on_exit(Message::GalleryFront(false));
-            scene
-                .push(
-                    container(column![
-                        iced::widget::Space::new().height(gallery_lift),
-                        hotspot
-                    ])
-                    .center_x(Fill),
-                )
-                .into()
-        };
-        let mut layers = stack![self.backdrop_with(frame, Message::Navigate(Intent::Close))];
+        let mut layers =
+            stack![self.backdrop_with(composite.into(), Message::Navigate(Intent::Close))];
 
         if self.note_editor.is_some() {
             self.accessible.borrow_mut().clear();

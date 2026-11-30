@@ -111,11 +111,11 @@ fn ordered_seasons_share_release_dates_but_keep_personal_status() {
     a.status = 1;
     let mut b = a.clone();
     b.id = uuid::Uuid::new_v4();
-    b.end = "2016-11-24".into();
+    b.end = "2020-11-24".into();
     assert!(!b.downloaded);
     let mut c = b.clone();
     c.id = uuid::Uuid::new_v4();
-    c.end = "2016-11-25".into();
+    c.end = "2020-11-25".into();
     for t in [&a, &b, &c] {
         data.titles.insert(t.id, t.clone());
     }
@@ -550,4 +550,46 @@ fn legacy_ui_open_waits_for_consent_bound_to_the_library() {
         Session::boot_with_consent(settings.path()).unwrap().0,
         LibraryOpen::Ready(_)
     ));
+}
+
+#[test]
+fn clearing_shared_trash_removes_only_deleted_notes_and_titles() {
+    use dreamlist::app::maintenance;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut library = Library::create(root.path()).unwrap();
+    let mut draft = DraftCard::new("2026-11-25T08:00:00+03:00".parse().unwrap());
+    draft.note = "Удалённая заметка".into();
+    library.save_new(&draft, &[], &HashMap::new()).unwrap();
+    library.move_card(draft.id, Action::Trash).unwrap();
+
+    let baseline = library.cinema().unwrap();
+    let mut next = baseline.clone();
+    let mut active = Title::new("Фильмы".into());
+    active.name = "Активный фильм".into();
+    let mut deleted = Title::new("Фильмы".into());
+    deleted.name = "Удалённый фильм".into();
+    for title in [&active, &deleted] {
+        next.catalog.ids.push(title.id);
+        next.titles.insert(title.id, title.clone());
+    }
+    next.catalog.links.add_work(active.id, "Цикл", deleted.id);
+    let saved = library.save_cinema(&baseline, next, None).unwrap();
+    let mut next = saved.clone();
+    next.catalog.trash.push(deleted.id);
+    library.save_cinema(&saved, next, None).unwrap();
+
+    let result = maintenance::clear_trash(&mut library, &[draft.id], &[deleted.id]).unwrap();
+    assert!(result.snapshot.warning.is_none());
+    assert!(result.snapshot.trash.is_empty());
+    let cinema = result.cinema.unwrap();
+    assert!(cinema.catalog.trash.is_empty());
+    assert_eq!(cinema.catalog.ids, [active.id]);
+    assert_eq!(cinema.links().find(active.id).unwrap().0.order, [active.id]);
+    assert!(
+        !root
+            .path()
+            .join(format!(".dreamlist/trash/titles/{}", deleted.id))
+            .exists()
+    );
 }

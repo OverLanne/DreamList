@@ -51,10 +51,14 @@ pub struct NoteFile {
     path: String,
     hash: String,
     replacement: Option<Vec<u8>>,
+    converted: Option<crate::domain::model::Media>,
 }
 
-fn png_note(m: &crate::domain::model::Media) -> bool {
-    m.kind == MediaKind::Photo && m.path.ends_with(".png")
+fn compressible_photo(m: &crate::domain::model::Media) -> bool {
+    m.kind == MediaKind::Photo
+        && [".jpg", ".jpeg", ".png"]
+            .iter()
+            .any(|s| m.path.ends_with(s))
 }
 
 fn legacy_cover(root: &Path, cinema: &Cinema, title: &Title) -> Option<PathBuf> {
@@ -68,7 +72,7 @@ fn legacy_cover(root: &Path, cinema: &Cinema, title: &Title) -> Option<PathBuf> 
         title.cover_digest.as_deref(),
     )
     .find(|path| path.is_file())
-    .filter(|path| path.extension().is_some_and(|ext| ext == "png"))
+    .filter(|path| path.extension().is_some_and(|ext| ext != "webp"))
 }
 
 pub fn plan(root: &Path, notes: Vec<CardId>, cinema: &Cinema, cancel: &AtomicBool) -> Result<Plan> {
@@ -96,7 +100,7 @@ pub fn plan(root: &Path, notes: Vec<CardId>, cinema: &Cinema, cancel: &AtomicBoo
             }
             let preview = checked_path(root, &format!("{id}/previews/{}.png", media.id))?;
             if preview.is_file()
-                || (png_note(media)
+                || (compressible_photo(media)
                     && fs::metadata(&original)?.len() <= super::png_compaction::MAX_FILE_BYTES
                     && !cache.file_checked(&relative, &original)?)
             {
@@ -158,7 +162,7 @@ pub(crate) fn prepare(
                 if checked_path(root, &preview)?.is_file() {
                     previews.push(preview);
                 }
-                if !png_note(media)
+                if !compressible_photo(media)
                     || fs::metadata(&original)?.len() > super::png_compaction::MAX_FILE_BYTES
                 {
                     continue;
@@ -166,12 +170,23 @@ pub(crate) fn prepare(
                 let original = fs::read(original)?;
                 let hash = transaction::hash(&original);
                 if !cache.checked(&path, &hash) {
-                    // A single fast pass keeps automatic startup work bounded.
-                    let replacement = super::png_compaction::optimize(&original, 0)?;
+                    let png = media.path.ends_with(".png");
+                    let webp = if png {
+                        super::png_compaction::lossless_webp(&original)?
+                    } else {
+                        None
+                    };
+                    let converted = webp.as_ref().map(|_| media.clone());
+                    let replacement = match webp {
+                        Some(bytes) => Some(bytes),
+                        None if png => super::png_compaction::optimize(&original, 2)?,
+                        None => super::jpeg_compaction::optimize(&original)?,
+                    };
                     files.push(NoteFile {
                         path,
                         hash,
                         replacement,
+                        converted,
                     });
                 }
             }
@@ -231,25 +246,61 @@ impl Library {
                 files,
                 previews,
             } => {
-                if transaction::hash_file(&checked_path(root, manifest)?)? != *fingerprint {
+                let manifest_bytes = fs::read(checked_path(root, manifest)?)?;
+                if transaction::hash(&manifest_bytes) != *fingerprint {
                     return Ok(None);
                 }
                 let mut writes = Vec::new();
                 let mut expected = HashMap::new();
+                let mut changed: CardManifest = serde_json::from_slice(&manifest_bytes)?;
+                let mut removed = Vec::new();
+                let mut source_hashes = HashMap::new();
                 for file in files {
                     if let Some(bytes) = &file.replacement {
-                        cache.record(&file.path, transaction::hash(bytes));
-                        expected.insert(file.path.clone(), Some(file.hash.clone()));
+                        let destination = if let Some(old) = &file.converted {
+                            let media = changed
+                                .media
+                                .iter_mut()
+                                .find(|m| *m == old)
+                                .ok_or("Вложение изменено")?;
+                            media.path = format!("media/{}.webp", media.id);
+                            removed.push(old.clone());
+                            source_hashes.insert(old.path.clone(), file.hash.clone());
+                            let path = format!("{}/{}", changed.id, media.path);
+                            expected.insert(path.clone(), None);
+                            path
+                        } else {
+                            cache.record(&file.path, transaction::hash(bytes));
+                            expected.insert(file.path.clone(), Some(file.hash.clone()));
+                            file.path.clone()
+                        };
                         writes.push(WriteFile {
-                            path: file.path.clone(),
+                            path: destination,
                             bytes: bytes.clone(),
                         });
                     } else {
                         cache.record(&file.path, file.hash.clone());
                     }
                 }
+                if !removed.is_empty() {
+                    changed.validate()?;
+                    expected.insert(manifest.clone(), Some(fingerprint.clone()));
+                    writes.push(WriteFile {
+                        path: manifest.clone(),
+                        bytes: serde_json::to_vec_pretty(&changed)?,
+                    });
+                    if let Some((cleanup, previous)) =
+                        super::media_cleanup::prepare(root, changed.id, &removed, &source_hashes)?
+                    {
+                        expected.insert(cleanup.path.clone(), previous);
+                        writes.push(cleanup);
+                    }
+                }
                 if !writes.is_empty() {
                     transaction::commit_checked(root, writes, &expected, |_| {})?;
+                }
+                if !removed.is_empty() {
+                    super::media_cleanup::run(root, changed.id)?;
                 }
                 for file in previews {
                     match fs::remove_file(checked_path(root, file)?) {
@@ -300,6 +351,81 @@ mod tests {
         ids::MediaId,
         model::{DraftCard, Media},
     };
+
+    #[test]
+    fn lossless_conversion_preserves_attachment_identity_cover_and_cached_preview() {
+        use image::{
+            ImageEncoder,
+            codecs::png::{CompressionType, FilterType, PngEncoder},
+        };
+        let temporary = tempfile::tempdir().unwrap();
+        let mut library = Library::create_for_ui(temporary.path()).unwrap();
+        let mut draft = DraftCard::new("2026-11-25T08:00:00+03:00".parse().unwrap());
+        let id = MediaId::new();
+        let media = Media {
+            id,
+            path: format!("media/{id}.png"),
+            original_name: "original.png".into(),
+            kind: MediaKind::Photo,
+            width: 256,
+            height: 256,
+            duration_ms: None,
+        };
+        draft.note = "Fixture".into();
+        draft.cover = Some(id);
+        draft.media.push(media.clone());
+        let pixels = image::RgbaImage::from_pixel(256, 256, image::Rgba([10, 20, 30, 200]));
+        let mut bytes = Vec::new();
+        PngEncoder::new_with_quality(
+            &mut bytes,
+            CompressionType::Uncompressed,
+            FilterType::NoFilter,
+        )
+        .write_image(&pixels, 256, 256, image::ExtendedColorType::Rgba8)
+        .unwrap();
+        library
+            .save_new(&draft, &[], &HashMap::from([(id, bytes)]))
+            .unwrap();
+        let root = library.root();
+        let original = checked_path(root, &format!("{}/{}", draft.id, media.path)).unwrap();
+        let preview = super::super::media_assets::cache_poster(
+            root,
+            draft.id,
+            id,
+            &original,
+            b"fixture poster",
+        )
+        .unwrap();
+
+        library.optimize_media_storage().unwrap();
+
+        let card = library.read_card(draft.id).unwrap();
+        let manifest = &card.card().manifest;
+        assert_eq!(manifest.cover, Some(id));
+        assert_eq!(
+            manifest.media,
+            [Media {
+                path: format!("media/{id}.webp"),
+                ..media
+            }]
+        );
+        let destination =
+            checked_path(root, &format!("{}/{}", draft.id, manifest.media[0].path)).unwrap();
+        assert_eq!(image::open(destination).unwrap().into_rgba8(), pixels);
+        assert!(!original.exists());
+        assert_eq!(fs::read(preview).unwrap(), b"fixture poster");
+        assert!(
+            plan(
+                root,
+                vec![draft.id],
+                &library.cinema().unwrap(),
+                &AtomicBool::new(false)
+            )
+            .unwrap()
+            .items
+            .is_empty()
+        );
+    }
 
     #[test]
     fn cache_skips_checked_assets_and_changed_media_return_to_the_queue() {

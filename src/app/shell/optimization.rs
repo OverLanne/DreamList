@@ -17,9 +17,16 @@ use uuid::Uuid;
 pub enum Event {
     Planned(Uuid, Result<Arc<Plan>, String>),
     Prepared(Uuid, Result<Arc<Prepared>, String>),
-    Applied(Uuid, Result<Option<Box<Cinema>>, String>),
+    Applied(Uuid, Result<Box<Applied>, String>),
     Pulse,
     Cancel,
+}
+
+#[derive(Debug, Clone)]
+pub struct Applied {
+    cinema: Option<Cinema>,
+    manifest: Option<crate::domain::model::CardManifest>,
+    warning: Option<String>,
 }
 
 enum Phase {
@@ -113,12 +120,24 @@ impl Shell {
         let LoadState::Ready(session) = &self.loader.state else {
             return Task::none();
         };
-        if self.demo || self.optimization.is_some() {
+        if self.demo
+            || session.partial
+            || self
+                .optimization
+                .as_ref()
+                .is_some_and(|run| run.path == session.path)
+        {
             return Task::none();
         }
         let id = Uuid::new_v4();
         let path = session.path.clone();
-        let library = session.library.clone();
+        self.stop_old_optimization(&path);
+        let notes = self
+            .cards
+            .iter()
+            .rev()
+            .map(|card| card.manifest.id)
+            .collect();
         let cinema = self.cinema.optimization_snapshot();
         let cancelled = Arc::new(AtomicBool::new(false));
         self.optimization = Some(Run {
@@ -138,12 +157,6 @@ impl Shell {
         });
         super::super::worker::run(
             move || {
-                let mut notes = library
-                    .lock()
-                    .map_err(|_| labels::BIBLIOTEKA_NEDOSTUPNA.to_owned())?
-                    .indexed_card_ids()
-                    .map_err(|error| error.to_string())?;
-                notes.reverse();
                 queued_optimization::plan(&path, notes, &cinema, &cancelled)
                     .map(Arc::new)
                     .map_err(|error| error.to_string())
@@ -223,7 +236,30 @@ impl Shell {
                     self.cinema.saving = false;
                 }
                 match result {
-                    Ok(Some(data)) if current_session => self.cinema.replace_data(*data),
+                    Ok(applied) if current_session => {
+                        if let Some(warning) = applied.warning {
+                            run.first_error.get_or_insert(warning);
+                        }
+                        if let Some(data) = applied.cinema {
+                            self.cinema.replace_data(data);
+                        }
+                        if let Some(manifest) = applied.manifest
+                            && let LoadState::Ready(session) = &mut self.loader.state
+                        {
+                            for card in self
+                                .cards
+                                .iter_mut()
+                                .chain(session.cards.iter_mut())
+                                .filter(|c| c.manifest.id == manifest.id)
+                            {
+                                card.manifest.media.clone_from(&manifest.media);
+                            }
+                            if self.nav.overlay == Some(Overlay::Card(manifest.id)) && !self.editing
+                            {
+                                self.media.items.clone_from(&manifest.media);
+                            }
+                        }
+                    }
                     Ok(_) => {}
                     Err(error) => {
                         run.first_error.get_or_insert(error);
@@ -272,11 +308,17 @@ impl Shell {
             } else {
                 self.activity_toast(labels::FONOVAYA_OPTIMIZATSIYA_ZAVERSHENA, false);
             }
-            return if refresh_covers {
+            let covers = if refresh_covers {
                 self.load_covers()
             } else {
                 Task::none()
             };
+            let storage = if self.nav.dialog == Some(Dialog::Storage) && !self.nav.saving {
+                self.storage_operation(None)
+            } else {
+                Task::none()
+            };
+            return Task::batch([covers, storage]);
         }
         if self.nav.saving || self.cinema.saving {
             return Task::none();
@@ -294,12 +336,27 @@ impl Shell {
             let library = session.library.clone();
             return super::super::worker::run(
                 move || {
-                    library
+                    let library = library
                         .lock()
-                        .map_err(|_| labels::BIBLIOTEKA_NEDOSTUPNA.to_owned())?
-                        .apply_queued_optimization(&prepared)
-                        .map(|value| value.map(Box::new))
-                        .map_err(|error| error.to_string())
+                        .map_err(|_| labels::BIBLIOTEKA_NEDOSTUPNA.to_owned())?;
+                    let result = library.apply_queued_optimization(&prepared);
+                    // Refresh the attachment paths even if cleanup after commit was deferred.
+                    let manifest = match item {
+                        Item::Note(id) => library
+                            .read_card(id)
+                            .ok()
+                            .map(|card| card.card().manifest.clone()),
+                        Item::Title(_) => None,
+                    };
+                    let (cinema, warning) = match result {
+                        Ok(cinema) => (cinema, None),
+                        Err(error) => (None, Some(error.to_string())),
+                    };
+                    Ok(Box::new(Applied {
+                        cinema,
+                        manifest,
+                        warning,
+                    }))
                 },
                 move |result| Message::Optimization(Event::Applied(id, result)),
             );
@@ -329,25 +386,27 @@ impl Shell {
             .filter(|_| self.startup_optimization_running())?;
         let processed = run.completed + run.skipped;
         let cancelled = run.cancelled.load(Ordering::Relaxed);
+        let planning = matches!(run.phase, Phase::Planning);
+        let percent = (processed.saturating_mul(100) / run.total.max(1)).min(100);
         let detail = if cancelled {
             labels::OSTANAVLIVAEM.into()
-        } else if matches!(run.phase, Phase::Planning) {
+        } else if planning {
             labels::PROVERYAEM_BIBLIOTEKU.into()
         } else {
-            let eta = run.estimate().map_or_else(
-                || labels::OTSENIVAEM_VREMYA.into(),
-                |duration| {
-                    if duration.as_secs() >= 60 {
-                        labels::format_label!(FORMAT_MIN [], duration.as_secs().div_ceil(60))
-                    } else if duration.as_secs() < 5 {
-                        labels::MEN_SHE_5_S.into()
-                    } else {
-                        labels::format_label!(FORMAT_S_2 [], duration.as_secs().div_ceil(5) * 5)
-                    }
-                },
-            );
-            format!("{processed} / {} · {eta}", run.total)
+            format!("{processed} / {}", run.total)
         };
+        let eta = (!planning && !cancelled)
+            .then(|| run.estimate())
+            .flatten()
+            .map(|duration| {
+                if duration.as_secs() >= 60 {
+                    labels::format_label!(FORMAT_MIN [], duration.as_secs().div_ceil(60))
+                } else if duration.as_secs() < 5 {
+                    labels::MEN_SHE_5_S.into()
+                } else {
+                    labels::format_label!(FORMAT_S_2 [], duration.as_secs().div_ceil(5) * 5)
+                }
+            });
         Some(
             container(
                 column![
@@ -368,13 +427,30 @@ impl Shell {
                     ]
                     .spacing(8)
                     .align_y(iced::Alignment::Center),
+                    row![
+                        column![
+                            text(if planning {
+                                "—".into()
+                            } else {
+                                format!("{percent}%")
+                            })
+                            .size(26),
+                            text(detail).size(12).color(tokens::muted(self.light_theme)),
+                        ]
+                        .width(Fill)
+                        .spacing(2),
+                        eta.map(|eta| container(text(format!("≈ {eta}")).size(12))
+                            .padding([4, 8])
+                            .style(tokens::chip_surface)),
+                    ]
+                    .align_y(iced::Alignment::Center)
+                    .spacing(8),
                     iced::widget::progress_bar(0.0..=run.total.max(1) as f32, processed as f32)
                         .girth(4),
-                    text(detail).size(12).color(tokens::muted(self.light_theme)),
                 ]
                 .spacing(7),
             )
-            .width(260)
+            .width(290)
             .padding([8, 12])
             .style(tokens::panel)
             .into(),

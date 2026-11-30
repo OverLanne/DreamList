@@ -175,7 +175,7 @@ pub(crate) fn cache_poster(
 }
 
 // Bump the filename when the optimization policy changes.
-const OPTIMIZATION_CACHE: &str = ".dreamlist/media-optimization-v1.json";
+const OPTIMIZATION_CACHE: &str = ".dreamlist/media-optimization-v2.json";
 
 #[derive(Debug, Default)]
 pub(crate) struct OptimizationCache {
@@ -232,17 +232,28 @@ impl super::library::Library {
     pub fn optimize_media_storage(&self) -> Result<()> {
         self.prepare_archive_management()?;
         self.ensure_readable()?;
-        let mut cache = OptimizationCache::load(self.root())?;
-        let results = [
-            self.remove_previews(|path| path.extension().is_some_and(|ext| ext == "png")),
-            super::png_compaction::run(self.root(), &mut cache),
-            self.compact_cinema_covers_with_cache(&mut cache),
-            cache.save(self.root()),
-        ];
-        let warnings = results
-            .into_iter()
-            .filter_map(|result| result.err().map(|error| error.to_string()))
-            .collect::<Vec<_>>();
+        use super::queued_optimization;
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut cinema = self.cinema()?;
+        let plan =
+            queued_optimization::plan(self.root(), self.indexed_card_ids()?, &cinema, &cancel)?;
+        let mut warnings = Vec::new();
+        for item in plan.items {
+            let result = queued_optimization::prepare(
+                self.root(),
+                item,
+                Some(&cinema),
+                &plan.cache,
+                &cancel,
+            )
+            .and_then(|prepared| self.apply_queued_optimization(&prepared));
+            match result {
+                Ok(Some(updated)) => cinema = updated,
+                Ok(None) => {}
+                Err(error) => warnings.push(format!("{item:?}: {error}")),
+            }
+        }
+        self.remove_previews(|p| p.extension().is_some_and(|ext| ext == "png"))?;
         if warnings.is_empty() {
             Ok(())
         } else {

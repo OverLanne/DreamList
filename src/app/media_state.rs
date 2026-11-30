@@ -63,18 +63,25 @@ impl MediaState {
         }
     }
 }
+pub fn cached_poster(root: &Path, card: CardId, id: MediaId) -> Option<Handle> {
+    for ext in ["webp", "png"] {
+        if let Ok(path) = checked_path(root, &format!("{card}/previews/{id}.{ext}"))
+            && path.is_file()
+        {
+            return Some(Handle::from_path(path));
+        }
+    }
+    None
+}
+
 pub fn stored_poster(
     root: &Path,
     library: &Mutex<crate::storage::library::Library>,
     card: CardId,
     item: &Media,
 ) -> Option<Handle> {
-    for ext in ["webp", "png"] {
-        if let Ok(path) = checked_path(root, &format!("{card}/previews/{}.{ext}", item.id))
-            && path.is_file()
-        {
-            return Some(Handle::from_path(path));
-        }
+    if let Some(handle) = cached_poster(root, card, item.id) {
+        return Some(handle);
     }
     let original = checked_path(root, &format!("{card}/{}", item.path)).ok()?;
     let bytes = match item.kind {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::storage::{cinema::Cinema, compatibility::StorageInfo};
+use crate::storage::compatibility::StorageInfo;
 use crate::ui::labels;
 use iced::widget::column;
 use uuid::Uuid;
@@ -37,7 +37,6 @@ pub enum Action {
 #[derive(Debug, Clone)]
 pub struct Refresh {
     info: StorageInfo,
-    cinema: Option<Cinema>,
     warning: Option<String>,
 }
 
@@ -103,6 +102,13 @@ impl Shell {
                     return Task::none();
                 };
                 self.focus = Some(Focus::Close);
+                if control == Control::Optimize {
+                    if self.startup_optimization_running() {
+                        return Task::none();
+                    }
+                    self.optimization = None;
+                    return self.startup_optimize();
+                }
                 self.storage_operation(Some(control))
             }
             Action::Cancel if !self.nav.saving => {
@@ -116,9 +122,6 @@ impl Shell {
                     Ok(refresh) => {
                         self.storage.info = Some(refresh.info);
                         self.storage.warning = refresh.warning;
-                        if let Some(cinema) = refresh.cinema {
-                            self.cinema.replace_data(cinema);
-                        }
                     }
                     Err(error) => self.storage.warning = Some(error),
                 }
@@ -128,7 +131,7 @@ impl Shell {
         }
     }
 
-    fn storage_operation(&mut self, control: Option<Control>) -> Task<Message> {
+    pub(super) fn storage_operation(&mut self, control: Option<Control>) -> Task<Message> {
         let LoadState::Ready(session) = &self.loader.state else {
             return Task::none();
         };
@@ -153,30 +156,15 @@ impl Shell {
                 let result = match control {
                     None => library.prepare_archive_management(),
                     Some(Control::ClearPreviews) => library.clear_previews(),
-                    Some(Control::Optimize) => library.optimize_media_storage(),
+                    Some(Control::Optimize) => unreachable!("uses the optimization queue"),
                     Some(Control::Zip(id)) => library.compress_library_archive(id),
                     Some(Control::Delete(id)) => library.delete_library_archives(&[id]),
                     Some(Control::ClearAll) => library.delete_library_archives(&archive_ids),
                     Some(Control::Confirm | Control::Cancel) => unreachable!(),
                 };
-                let mut warning = result.err().map(|error| error.to_string());
-                let cinema = if control == Some(Control::Optimize) {
-                    match library.cinema() {
-                        Ok(data) => Some(data),
-                        Err(error) => {
-                            warning.get_or_insert_with(|| error.to_string());
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
+                let warning = result.err().map(|error| error.to_string());
                 let info = library.storage_info().map_err(|error| error.to_string())?;
-                Ok(Box::new(Refresh {
-                    info,
-                    cinema,
-                    warning,
-                }))
+                Ok(Box::new(Refresh { info, warning }))
             },
             |result| Message::Storage(Action::Loaded(result)),
         )
@@ -241,7 +229,7 @@ impl Shell {
             let (title, summary, confirm) = match action {
                 Control::Optimize => (
                     labels::OPTIMIZIROVAT_BIBLIOTEKU,
-                    labels::PREV_YU_BUDUT_PERESOZDANY_PNG_VLOZHENIYA,
+                    labels::STORAGE_OPTIMIZE_DESCRIPTION,
                     labels::OPTIMIZIROVAT,
                 ),
                 Control::Delete(_) => (

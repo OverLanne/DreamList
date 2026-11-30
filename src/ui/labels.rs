@@ -1,6 +1,20 @@
 //! Russian interface copy. Stable keys are shared by controls and tooltips when their text matches.
 //! Keep format templates with their named arguments for the future locale catalog.
 
+pub const NOTE_ALL_ATTACHMENTS: &str = "Все вложения";
+pub const NOTE_MEDIA_LIST: &str = "Список";
+pub const NOTE_MEDIA_GRID: &str = "Карточки";
+pub const NOTE_OPEN_MEDIA: &str = "Открыть";
+pub const NOTE_MOVE_MEDIA_UP: &str = "Переместить выше";
+pub const NOTE_MOVE_MEDIA_DOWN: &str = "Переместить ниже";
+pub const CINEMA_SEARCH_TITLE_OR_CHRONOLOGY: &str = "Поиск по названию тайтла или хронологии";
+pub const CINEMA_RATING_FILTER: &str = "Рейтинг";
+pub const CINEMA_RATING_INVALID: &str = "Введите число от 0 до 10 с точностью до десятых";
+pub const CINEMA_RATING_PLACEHOLDER: &str = "0–10";
+pub const CLEAR_ALL_TRASH: &str = "Очистить всю корзину?";
+pub const CLEAR_ALL_TRASH_DETAIL: &str =
+    "Заметки и тайтлы из корзины будут удалены вместе с вложениями, обложками и связями.";
+
 pub const ABZATS: &str = "Абзац";
 pub const ANIME: &str = "Аниме";
 pub const ANONSIROVAN_SEZON: &str = "Анонсирован сезон";
@@ -58,7 +72,6 @@ pub const DOBAV_TE_OPISANIE_NAZVANIE_ILI_ZAMECHANIE: &str =
     "Добавьте описание, название или замечание";
 pub const DOBAV_TE_PERVYY_FIL_M_ILI_SEZON: &str = "Добавьте первый фильм или сезон.";
 pub const DOSMOTRET: &str = "Досмотреть";
-pub const DOSTIGNUT_LIMIT_20_VLOZHENIY: &str = "Достигнут лимит 20 вложений";
 pub const DREAMLIST: &str = "DreamList";
 pub const DREAMLIST_SNACHALA_SOKHRANIT_ARKHIV_ZATEM: &str =
     "DreamList сначала сохранит архив, затем перенесёт заметки и вложения в отдельную папку.";
@@ -133,6 +146,13 @@ pub const NACHAT_PROSMOTR: &str = "Начать просмотр";
 pub const NASTROIT_SVYAZI: &str = "Настроить связи";
 pub const NASTROYKI: &str = "Настройки";
 pub const NASTROYKI_SOKHRANENY: &str = "Настройки сохранены";
+pub const PROIZVEDENIYA: &str = "Произведения";
+pub const PORYADOK_POKAZA: &str = "Порядок показа";
+pub const WATCH_ORDER_CARD: &str = "карточка";
+pub const WATCH_ORDER_CARDS_FEW: &str = "карточки";
+pub const WATCH_ORDER_CARDS_MANY: &str = "карточек";
+pub const TRASHED_TITLE: &str = "В корзине";
+pub const PRIMENIT: &str = "Применить";
 pub const NASTROYKI_SVYAZEY: &str = "Настройки связей";
 pub const NAYTI_ILI_SOZDAT: &str = "Найти или создать";
 pub const NAYTI_PO_NAZVANIYU_V_KINOTEKE: &str = "Найти по названию в Кинотеке";
@@ -255,7 +275,7 @@ pub const PREDYDUSHCHIY_MESYATS: &str = "Предыдущий месяц";
 pub const PREKRASHCHYON: &str = "Прекращён";
 pub const PREM_ERA: &str = "Премьера";
 pub const PREV_YU: &str = "Превью";
-pub const PREV_YU_BUDUT_PERESOZDANY_PNG_VLOZHENIYA: &str = "Превью будут пересозданы. PNG-вложения заметок сжимаются с сохранением пикселей и метаданных. Старые обложки Кинотеки могут быть заменены компактными копиями для просмотра.";
+pub const STORAGE_OPTIMIZE_DESCRIPTION: &str = "Вложения заметок сжимаются с сохранением пикселей и метаданных. Старые превью будут пересозданы, а старые обложки Кинотеки могут быть заменены компактными копиями.";
 pub const PRIKREPIT: &str = "Прикрепить";
 pub const PRIKREPIT_FOTO_ILI_VIDEO: &str = "Прикрепить фото или видео";
 pub const PRODOLZHAETSYA: &str = "Продолжается";
@@ -430,6 +450,7 @@ pub const V_KORZINU: &str = "В корзину";
 pub const V_OTDEL_NUYU_PAPKU: &str = "В отдельную папку";
 pub const YANVAR: &str = "Январь";
 pub const ZAGRUZHAEM_BIBLIOTEKU: &str = "Загружаем библиотеку…";
+pub const COVER_STILL_LOADING: &str = "Обложка ещё загружается. Сохраните карточку после загрузки.";
 pub const ZAGRUZHAEM_OBLOZHKU: &str = "Загружаем обложку…";
 pub const ZAGRUZKA_BIBLIOTEKI: &str = "Загрузка библиотеки…";
 pub const ZAGRUZKA_FOTO: &str = "Загрузка фото…";
@@ -461,8 +482,7 @@ pub const ANIMATED_SERIES: &str = "Мультсериал";
 pub const ANIMATION: &str = "Мультипликация";
 pub const ANIME_FILM: &str = "Аниме-фильм";
 pub const ANIME_SERIES: &str = "Аниме-сериал";
-pub const CHOOSE_ATTACHMENTS: &str =
-    "Выберите фото JPEG, PNG, WebP или видео MP4. Всего до 20 вложений.";
+pub const CHOOSE_ATTACHMENTS: &str = "Выберите фото JPEG, PNG, WebP или видео MP4.";
 pub const CHOOSE_COVER_IMAGE: &str = "Выберите изображение для обложки (JPEG, PNG или WebP).";
 pub const CHOOSE_EMPTY_LIBRARY_FOLDER: &str = "Выберите пустую папку для новой библиотеки";
 pub const COPY: &str = "Копировать";
@@ -513,8 +533,8 @@ macro_rules! format_label {
     (FORMAT_FOTO [$photos:expr] $(, $args:expr)* $(,)?) => {
         format!("{photos} фото" $(, $args)*, photos = $photos)
     };
-    (FORMAT_FOTO_I_VIDEO_20 [] $(, $args:expr)* $(,)?) => {
-        format!("Фото и видео · {}/20" $(, $args)*)
+    (FORMAT_FOTO_I_VIDEO [] $(, $args:expr)* $(,)?) => {
+        format!("Фото и видео · {}" $(, $args)*)
     };
     (FORMAT_GRUPPY_NA [$letter:expr] $(, $args:expr)* $(,)?) => {
         format!("Группы на {letter}" $(, $args)*, letter = $letter)
