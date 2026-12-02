@@ -3,6 +3,7 @@ use crate::ui::labels;
 pub mod cinema;
 mod confirm;
 mod optimization;
+mod quality;
 use crate::storage::queued_optimization::Item as OptimizationItem;
 use confirm::{Tone, UpgradeChoice};
 pub mod storage_manager;
@@ -63,6 +64,24 @@ fn scrollbar() -> iced::widget::scrollable::Scrollbar {
     iced::widget::scrollable::Scrollbar::new()
         .width(6)
         .scroller_width(4)
+}
+
+fn recommendation_style(theme: &iced::Theme, status: button::Status) -> button::Style {
+    let mut style = tokens::note_card(theme, status);
+    style.text_color = theme.palette().text;
+    if status == button::Status::Disabled {
+        style.border = tokens::panel(theme).border;
+    }
+    style
+}
+
+fn search_filter_panel<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content)
+        .id("search-filter-panel")
+        .padding(16)
+        .width(Fill)
+        .style(tokens::panel)
+        .into()
 }
 
 fn scrollable<'a>(
@@ -137,6 +156,7 @@ enum Focus {
     TrashOpen,
     StorageOpen,
     StorageControl(storage_manager::Control),
+    Quality(quality::Action),
     CinemaRestore(uuid::Uuid),
     CinemaPurge(uuid::Uuid),
     UpgradeOption(UpgradeChoice),
@@ -220,6 +240,7 @@ pub enum Message {
     CinemaPurgeCancel,
     CinemaPurgeConfirm,
     Optimization(optimization::Event),
+    Quality(quality::Action),
     AxRefresh,
     AxLayout(Vec<crate::platform::accessible::Node>),
     AxPress(String),
@@ -400,6 +421,8 @@ pub struct Shell {
     settings_notice: Option<(String, Instant)>,
     activity_notice: Option<(String, bool, Instant)>,
     optimization: Option<optimization::Run>,
+    quality: quality::State,
+    quality_requeue: bool,
     trash_all: bool,
     storage: storage_manager::State,
     trash_dates: HashMap<CardId, chrono::DateTime<chrono::Utc>>,
@@ -510,6 +533,8 @@ impl Default for Shell {
     }
 }
 impl Shell {
+    pub const MIN_WINDOW_SIZE: Size = Size::new(900., 640.);
+
     pub fn with_demo(demo: bool) -> Self {
         let tabs = crate::domain::model::Catalog::default().tabs;
         let mut cards = vec![];
@@ -599,6 +624,8 @@ impl Shell {
             settings_notice: None,
             activity_notice: None,
             optimization: None,
+            quality: quality::State::default(),
+            quality_requeue: false,
             trash_all: false,
             storage: storage_manager::State::default(),
             trash_dates: HashMap::new(),
@@ -841,6 +868,12 @@ impl Shell {
                 || (self.description_visible() && !self.card_expansion.active()))
     }
     fn targets(&self) -> Vec<Focus> {
+        if matches!(
+            self.nav.dialog,
+            Some(Dialog::QualityForecast | Dialog::QualityReview)
+        ) {
+            return self.quality_targets();
+        }
         if self.compatibility_restore.is_some() && self.nav.dialog.is_none() {
             return vec![Focus::ConfirmSave, Focus::OpenLibrary, Focus::Cancel];
         }
@@ -915,6 +948,18 @@ impl Shell {
                     .map(|item| Focus::MediaSelect(item.id)),
             );
             if let Some(id) = self.attachment_selection() {
+                if self.media.quality.get(&id).is_some_and(|decision| {
+                    matches!(
+                        decision.mode,
+                        crate::storage::media_quality::Mode::Original
+                            | crate::storage::media_quality::Mode::Compact
+                    )
+                }) {
+                    targets.push(Focus::Quality(quality::Action::Shield(id)));
+                }
+                if self.quality.upload_notice {
+                    targets.push(Focus::Quality(quality::Action::ConfigureImport));
+                }
                 targets.push(Focus::MediaOpen(id));
                 targets.extend([
                     Focus::MediaCover(id),
@@ -1056,6 +1101,9 @@ impl Shell {
                         targets.extend(self.tabs.iter().map(|t| Focus::Membership(t.id)));
                     }
                     targets.push(Focus::MediaAttach);
+                    if self.quality.upload_notice {
+                        targets.push(Focus::Quality(quality::Action::ConfigureImport));
+                    }
                     if !self.media.items.is_empty() {
                         targets.push(Focus::Attachments);
                     }
@@ -1327,6 +1375,7 @@ impl Shell {
             Some(Focus::FilterPhoto) => Message::FilterPhoto,
             Some(Focus::FilterVideo) => Message::FilterVideo,
             Some(Focus::FilterReset) => Message::FilterReset,
+            Some(Focus::Quality(action)) => Message::Quality(action),
             Some(Focus::Close) if self.nav.dialog.is_some() => Message::Dismiss,
             Some(Focus::Close) => Message::Navigate(Intent::Close),
             Some(Focus::Details) => Message::ToggleDetails,
@@ -1582,6 +1631,13 @@ impl Shell {
         cover: Option<MediaId>,
     ) -> Task<Message> {
         self.media.load(items, cover);
+        self.quality.upload_notice = false;
+        if let (Some(Overlay::Card(id)), LoadState::Ready(session)) =
+            (self.nav.overlay, &self.loader.state)
+            && let Ok(policy) = crate::storage::media_quality::Policies::load(&session.path)
+        {
+            self.media.quality = policy.for_note(id);
+        }
         self.selected_media = None;
         self.media_generation += 1;
         self.import_status.clear();
@@ -1652,6 +1708,7 @@ impl Shell {
                     || card.note != self.note
                     || card.description != self.description
                     || card.manifest.media != self.media.items
+                    || self.media.quality_dirty
                     || card.manifest.cover != self.media.cover
                     || card.manifest.outgoing != self.outgoing
                     || !self.incoming_edits.is_empty()
@@ -1718,6 +1775,13 @@ impl Shell {
         let media = self.media.items.clone();
         let cover = self.media.cover;
         let payloads = self.media.payloads.clone();
+        let quality: crate::storage::media_quality::Edits = self
+            .media
+            .quality
+            .iter()
+            .filter(|(id, _)| media.iter().any(|m| m.id == **id))
+            .map(|(id, entry)| (*id, entry.clone()))
+            .collect();
         let jobs = self.media.jobs.clone();
         self.nav.saving = true;
         super::worker::run(
@@ -1740,8 +1804,11 @@ impl Shell {
                 let mut library = library
                     .lock()
                     .map_err(|_| labels::SESSIYA_BIBLIOTEKI_NEDOSTUPNA.to_string())?;
-                let (notice, linked) =
-                    editor.save_payloads_with_incoming(&mut library, &payloads, &incoming)?;
+                let (notice, linked) = editor.save_payloads_with_quality(
+                    &mut library,
+                    &payloads,
+                    (&incoming, &quality),
+                )?;
                 Ok((
                     editor
                         .saved()
@@ -2307,7 +2374,10 @@ impl Shell {
                         match result {
                             Ok(report) if !cancelled => {
                                 let count = report.attachments.len();
+                                let flagged =
+                                    report.attachments.iter().any(|file| file.quality.is_some());
                                 let failures = self.media.apply(report);
+                                self.quality.upload_notice |= flagged;
                                 self.import_status =
                                     labels::format_label!(FORMAT_DOBAVLENO_VLOZHENIY[count]);
                                 self.update_dirty();
@@ -2567,6 +2637,8 @@ impl Shell {
                 match result {
                     Ok(session) => {
                         self.stop_old_optimization(&session.path);
+                        self.quality_requeue = false;
+                        self.quality = quality::State::default();
                         self.migration = None;
                         self.compatibility_restore = None;
                         self.cinema = cinema::State::load(&session.cinema);
@@ -2812,6 +2884,7 @@ impl Shell {
             }
 
             Message::Optimization(event) => task = self.update_optimization(event),
+            Message::Quality(action) => task = self.update_quality(action),
             Message::Loaded(token, result, reduce) => {
                 if self.loader.complete(token, result) {
                     if let Some(reduce) = reduce {
@@ -2975,6 +3048,14 @@ impl Shell {
                     }
                     _ => {}
                 }
+            }
+            Message::Dismiss
+                if matches!(
+                    self.nav.dialog,
+                    Some(Dialog::QualityForecast | Dialog::QualityReview)
+                ) =>
+            {
+                return self.update(Message::Quality(quality::Action::Back));
             }
             Message::Dismiss if self.migration.is_some() && self.nav.dialog.is_none() => {}
             Message::Dismiss => {
@@ -4262,6 +4343,8 @@ impl Shell {
                         false,
                     );
                     self.reserve_optimization_item(OptimizationItem::Note(card.manifest.id));
+                    let review_saved =
+                        self.media.quality_dirty || !self.media.candidates.is_empty();
                     let id = card.manifest.id;
                     self.nav.overlay = Some(Overlay::Card(id));
                     // The committed snapshot may normalize title or resolve tag IDs.
@@ -4296,6 +4379,18 @@ impl Shell {
                     self.focus = Some(Focus::Edit);
                     let effect = self.nav.saved(true);
                     task = Task::batch([task, self.effect(effect)]);
+                    if review_saved
+                        && self.media.quality.values().any(|decision| {
+                            decision.mode == crate::storage::media_quality::Mode::Compact
+                        })
+                    {
+                        if self.startup_optimization_running() {
+                            self.quality_requeue = true;
+                        } else {
+                            self.optimization = None;
+                            task = Task::batch([task, self.startup_optimize()]);
+                        }
+                    }
                     if notice.cleanup_pending {
                         self.error =
                             labels::KARTOCHKA_SOKHRANENA_OCHISTKA_SLUZHEBNYKH_FAYLOV.into();
@@ -4318,7 +4413,12 @@ impl Shell {
                 }
             },
             Message::Save => {
-                if self.nav.saving {
+                if self.nav.saving
+                    || matches!(
+                        self.nav.dialog,
+                        Some(Dialog::QualityForecast | Dialog::QualityReview)
+                    )
+                {
                     return Task::none();
                 }
                 if !self.demo && self.nav.overlay == Some(Overlay::Settings) {
@@ -4586,6 +4686,12 @@ impl Shell {
                 Some(Dialog::LinkPicker) => Some(Focus::LinkSearch),
                 Some(Dialog::Calendar) => Some(Focus::CalendarMonth(false)),
                 Some(Dialog::ConfirmLeave) => Some(Focus::Cancel),
+                Some(Dialog::QualityForecast) => {
+                    Some(Focus::Quality(quality::Action::ConfigureRun))
+                }
+                Some(Dialog::QualityReview) => {
+                    Some(Focus::Quality(quality::Action::Select(self.quality.index)))
+                }
                 Some(_) => Some(Focus::Close),
                 None if old_overlay == self.nav.overlay => self.dialog_focus.take(),
                 None => {
@@ -6277,19 +6383,16 @@ impl Shell {
                     .height(Fill),
             ]);
         }
-        container(panel)
-            .padding(16)
-            .width(Fill)
-            .style(tokens::panel)
-            .into()
+        search_filter_panel(panel)
     }
-    fn featured_content(&self) -> Element<'_, Message> {
+    fn featured_content(&self, width: f32) -> Element<'_, Message> {
+        const PADDING: f32 = 12.;
         let card = self
             .featured
             .and_then(|id| self.cards.iter().find(|card| card.manifest.id == id));
         let ready = !matches!(&self.loader.state, LoadState::Ready(session) if session.partial)
             && !matches!(&self.loader.state, LoadState::Loading);
-        let body: Element<'_, Message> = match card.filter(|_| ready) {
+        match card.filter(|_| ready) {
             Some(card) => {
                 let id = card.manifest.id;
                 let date = card
@@ -6297,51 +6400,65 @@ impl Shell {
                     .created_at
                     .with_timezone(&chrono::Local)
                     .format("%d.%m.%Y");
-                let mut content = row![
-                    column![
-                        row![
-                            text(format!("{date}"))
-                                .size(19)
-                                .color(tokens::accent(self.light_theme)),
-                            container(
-                                text(card.manifest.title.as_deref().unwrap_or(""))
-                                    .size(18)
-                                    .wrapping(iced::widget::text::Wrapping::None)
+                let mut content = column![text(labels::ZAMETKA).size(17)]
+                    .spacing(5)
+                    .width(Fill);
+                let cover = self.covers.get(&id).cloned().or_else(|| {
+                    self.demo.then(|| {
+                        static COVER: std::sync::LazyLock<iced::widget::image::Handle> =
+                            std::sync::LazyLock::new(|| {
+                                iced::widget::image::Handle::from_bytes(
+                                    include_bytes!("../../assets/cinema/backgrounds/city.png")
+                                        .as_slice(),
+                                )
+                            });
+                        COVER.clone()
+                    })
+                });
+                if let Some(cover) = cover {
+                    content = content.push(crate::ui::poster::Poster {
+                        handle: cover,
+                        size: Size::new(width - 2. * PADDING, 82.),
+                        fit: iced::ContentFit::Cover,
+                        radius: 8.,
+                    });
+                }
+                content = content
+                    .push(
+                        text(format!("{date}"))
+                            .size(12)
+                            .color(tokens::accent(self.light_theme)),
+                    )
+                    .push(
+                        container(
+                            text(
+                                card.manifest
+                                    .title
+                                    .as_deref()
+                                    .unwrap_or(labels::BEZ_NAZVANIYA),
                             )
-                            .width(Fill)
-                            .height(23)
-                            .clip(true)
-                        ]
-                        .spacing(16)
-                        .align_y(iced::Alignment::Center),
+                            .size(18),
+                        )
+                        .width(Fill)
+                        .height(24)
+                        .clip(true),
+                    )
+                    .push(
                         container(
                             text(
                                 card.description
                                     .plain_preview(160)
                                     .split_whitespace()
                                     .collect::<Vec<_>>()
-                                    .join(" ")
+                                    .join(" "),
                             )
-                            .size(14)
+                            .size(13)
+                            .color(tokens::muted(self.light_theme)),
                         )
                         .width(Fill)
-                        .height(36)
+                        .height(34)
                         .clip(true),
-                    ]
-                    .spacing(8)
-                    .width(Fill)
-                ]
-                .spacing(18)
-                .height(72)
-                .align_y(iced::Alignment::Center);
-                if let Some(cover) = self.covers.get(&id) {
-                    content = content.push(crate::ui::poster::Poster {
-                        handle: cover.clone(),
-                        size: Size::new(120., 72.),
-                        fit: iced::ContentFit::Cover,
-                        radius: tokens::RADIUS,
-                    });
-                }
+                    );
                 let message = Message::Navigate(Intent::Open(Overlay::Card(id)));
                 self.accessible_control(
                     format!("featured:{id}"),
@@ -6349,31 +6466,61 @@ impl Shell {
                     true,
                     message.clone(),
                     button(content)
-                        .width(Fill)
-                        .padding(8)
+                        .width(width)
+                        .height(Fill)
+                        .padding(PADDING)
                         .on_press(message)
                         .style(move |theme, status| {
-                            tokens::control(
-                                theme,
-                                status,
-                                false,
-                                self.keyboard_focus && self.focus == Some(Focus::Card(id)),
-                            )
+                            if self.keyboard_focus && self.focus == Some(Focus::Card(id)) {
+                                tokens::control(theme, status, false, true)
+                            } else {
+                                recommendation_style(theme, status)
+                            }
                         }),
                 )
             }
-            None => text(if ready {
-                labels::PODBORKA_POYAVITSYA_POSLE_PERVOY_ZAPISI
-            } else {
-                labels::ZAGRUZHAEM_BIBLIOTEKU
-            })
-            .size(14)
-            .into(),
-        };
-        container(column![text(labels::PODBORKA).size(19), body].spacing(6))
-            .padding(12)
-            .width(Fill)
+            None => container(
+                column![
+                    text(labels::ZAMETKA).size(17),
+                    text(if ready {
+                        labels::PODBORKA_POYAVITSYA_POSLE_PERVOY_ZAPISI
+                    } else {
+                        labels::ZAGRUZHAEM_BIBLIOTEKU
+                    })
+                    .size(13)
+                    .color(tokens::muted(self.light_theme)),
+                ]
+                .spacing(6),
+            )
+            .padding(PADDING)
+            .width(width)
+            .height(Fill)
             .style(tokens::panel)
+            .into(),
+        }
+    }
+
+    fn home_recommendations(&self, width: f32) -> Element<'_, Message> {
+        const GAP: f32 = 12.;
+        let suggestions: Vec<_> = self.cinema_suggestions().collect();
+        let note_width = if suggestions.is_empty() {
+            width
+        } else {
+            ((width - GAP) * 5. / 9.).floor()
+        };
+        let mut cards = row![self.featured_content(note_width)]
+            .spacing(GAP)
+            .height(240);
+        if !suggestions.is_empty() {
+            let count = suggestions.len() as f32;
+            let width = (width - note_width - count * GAP) / count;
+            for (title, label) in suggestions {
+                cards = cards.push(self.cinema_suggestion(title, label, width));
+            }
+        }
+        container(column![text(labels::PODBORKI).size(17), cards].spacing(9))
+            .id("home-recommendations")
+            .width(Fill)
             .into()
     }
 
@@ -6627,10 +6774,7 @@ impl Shell {
                         .style(tokens::panel),
                     );
                 }
-                content = content
-                    .push(summary)
-                    .push(iced::widget::Space::new().height(tokens::SECTION_GAP - 20.))
-                    .push(self.featured_content());
+                content = content.push(summary);
             }
             let cards = if self.nav.page == Page::List {
                 self.visible_cards()
@@ -6785,17 +6929,25 @@ impl Shell {
                 }
                 content = content.push(container(grid).id("catalog-grid"));
             }
-            if self.nav.page == Page::Home {
+            if home {
+                let width = (self.size.width - 2. * padding).min(Self::MIN_WINDOW_SIZE.width);
                 content = content
                     .push(iced::widget::Space::new().height(tokens::SECTION_GAP - 20.))
-                    .push(self.cinema_summary());
+                    .push(self.cinema_summary())
+                    .push(iced::widget::Space::new().height(tokens::SECTION_GAP - 20.))
+                    .push(self.home_recommendations(width));
             }
             if home {
-                container(content)
-                    .padding([12., padding])
-                    .width(Fill)
-                    .height(Fill)
-                    .into()
+                container(
+                    container(content)
+                        .id("home-content")
+                        .width(Fill)
+                        .max_width(Self::MIN_WINDOW_SIZE.width),
+                )
+                .padding([12., padding])
+                .center_x(Fill)
+                .height(Fill)
+                .into()
             } else {
                 scrollable(container(content).padding(padding).width(Fill))
                     .id(if self.nav.page == Page::List {
@@ -6908,6 +7060,16 @@ impl Shell {
         }
         if self.nav.dialog == Some(Dialog::Storage) {
             layers = layers.push(self.storage_dialog());
+        }
+        if matches!(
+            self.nav.dialog,
+            Some(Dialog::QualityForecast | Dialog::QualityReview)
+        ) {
+            if self.quality.returning == Some(Dialog::Storage) {
+                layers = layers.push(self.storage_dialog());
+                self.accessible.borrow_mut().clear();
+            }
+            layers = layers.push(self.quality_dialog());
         }
         if self.nav.dialog == Some(Dialog::Catalog) {
             layers = layers.push(self.catalog_dialog());
@@ -7120,7 +7282,26 @@ impl Shell {
                 .align_bottom(Fill),
             );
         }
-        if let Some(toast) = self.optimization_toast() {
+        if let Some(toast) = self.quality_import_toast() {
+            layers = layers.push(
+                container(toast)
+                    .padding(iced::Padding {
+                        right: 18.,
+                        bottom: if self.activity_notice.is_some() {
+                            96.
+                        } else {
+                            18.
+                        },
+                        ..iced::Padding::ZERO
+                    })
+                    .align_right(Fill)
+                    .align_bottom(Fill),
+            );
+        }
+        if let Some(toast) = self
+            .optimization_toast()
+            .filter(|_| self.quality_import_toast().is_none())
+        {
             layers = layers.push(
                 container(toast)
                     .padding(iced::Padding {
@@ -7622,12 +7803,13 @@ impl Shell {
         fit: iced::ContentFit,
     ) -> Element<'static, Message> {
         if let Some(handle) = self.media.posters.get(&id) {
-            iced::widget::image(handle.clone())
-                .width(width)
-                .height(height)
-                .border_radius(8)
-                .content_fit(fit)
-                .into()
+            crate::ui::poster::Poster {
+                handle: handle.clone(),
+                size: Size::new(width, height),
+                fit,
+                radius: 8.,
+            }
+            .into()
         } else {
             container(Icon::Attach.view().width(22).height(22))
                 .center_x(width)
@@ -7686,6 +7868,7 @@ impl Shell {
         let tile_gap = 8.;
         let tile_preview_width = ((browser_width - 14. - 3. * tile_gap) / 4. - 10.).floor();
         let selected = self.attachment_selection();
+        let cover = self.note_cover_id();
         let muted = tokens::muted(self.light_theme);
         let close = self.accessible_control(
             "note-attachments-close".into(),
@@ -7747,21 +7930,48 @@ impl Shell {
                 if self.attachment_grid { 83. } else { 38. },
                 iced::ContentFit::Cover,
             );
-            let poster: Element<'_, Message> = if self.note_cover_id() == Some(id) {
+            let is_cover = cover == Some(id);
+            let protected = self.media.quality.get(&id).is_some_and(|decision| {
+                decision.mode == crate::storage::media_quality::Mode::Original
+            });
+            let poster: Element<'_, Message> = if is_cover || protected {
+                // Both marks must fit inside the compact list thumbnail.
+                let badge_size = if self.attachment_grid { 19. } else { 16. };
+                let icon_size = badge_size - 6.;
+                let mut badges = column![].spacing(2);
+                if is_cover {
+                    badges =
+                        badges.push(
+                            container(text("★").size(badge_size - 6.).style(
+                                |theme: &iced::Theme| iced::widget::text::Style {
+                                    color: Some(theme.palette().primary),
+                                },
+                            ))
+                            .center(badge_size)
+                            .style(tokens::panel),
+                        );
+                }
+                if protected {
+                    badges = badges.push(
+                        container(
+                            Icon::Shield
+                                .view()
+                                .width(icon_size)
+                                .height(icon_size)
+                                .style(|theme, _| iced::widget::svg::Style {
+                                    color: Some(theme.palette().primary),
+                                }),
+                        )
+                        .center(badge_size)
+                        .style(tokens::panel),
+                    );
+                }
                 stack![
                     poster,
-                    container(
-                        container(text("★").size(13).style(|theme: &iced::Theme| {
-                            iced::widget::text::Style {
-                                color: Some(theme.palette().primary),
-                            }
-                        }))
-                        .center(19)
-                        .style(tokens::panel)
-                    )
-                    .padding(3)
-                    .align_right(Fill)
-                    .align_top(Fill),
+                    container(badges)
+                        .padding([if self.attachment_grid { 3 } else { 2 }, 3])
+                        .align_right(Fill)
+                        .align_top(Fill),
                 ]
                 .into()
             } else {
@@ -7813,9 +8023,18 @@ impl Shell {
                     };
                     style
                 });
+            let accessible_label = if protected {
+                format!(
+                    "{} · {}",
+                    item.original_name,
+                    labels::QUALITY_ORIGINAL_BUTTON
+                )
+            } else {
+                item.original_name.clone()
+            };
             let control = self.accessible_control(
                 format!("attachment:{id}"),
-                &item.original_name,
+                &accessible_label,
                 !self.nav.saving,
                 action,
                 control,
@@ -7888,8 +8107,11 @@ impl Shell {
                     .max_height(40.)
                     .clip(true),
                 )
-                .push(iced::widget::rule::horizontal(1))
-                .push(self.media_actions(id));
+                .push(iced::widget::rule::horizontal(1));
+            if let Some(shield) = self.quality_shield(id) {
+                inspector = inspector.push(shield);
+            }
+            inspector = inspector.push(self.media_actions(id));
         }
         let mut body = column![
             heading,

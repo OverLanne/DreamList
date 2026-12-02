@@ -21,6 +21,7 @@ pub struct Attachment {
     pub media: Media,
     pub source: PreparedFile,
     pub poster: Option<Vec<u8>>,
+    pub quality: Option<crate::storage::media_quality::Candidate>,
 }
 #[derive(Debug, Clone)]
 pub struct Report {
@@ -90,10 +91,36 @@ fn prepare(
             })
             .cloned();
         let decoded = prepared.and_then(|source| {
-            decode(&source).map(|decoded| Attachment {
-                media: decoded.media,
-                source,
-                poster: decoded.poster,
+            decode(&source).map(|decoded| {
+                use crate::storage::media_quality::{self, Candidate};
+                let quality = if decoded.media.kind == crate::domain::model::MediaKind::Photo
+                    && media_quality::supports_size(source.bytes)
+                {
+                    std::fs::read(&source.path)
+                        .ok()
+                        .and_then(|bytes| media_quality::compact(&bytes, false).ok().flatten())
+                        .map(|encoded| {
+                            Candidate::from_encoded(
+                                None,
+                                decoded.media.clone(),
+                                source.sha256.clone(),
+                                source.bytes,
+                                encoded,
+                                decoded
+                                    .poster
+                                    .clone()
+                                    .map(iced::widget::image::Handle::from_bytes),
+                            )
+                        })
+                } else {
+                    None
+                };
+                Attachment {
+                    media: decoded.media,
+                    source,
+                    poster: decoded.poster,
+                    quality,
+                }
             })
         });
         match decoded {

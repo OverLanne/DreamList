@@ -1,20 +1,27 @@
 use super::*;
 use crate::storage::{
     cinema::Cinema,
+    media_quality::{self, Mode, RecordedQuality, Scan},
     queued_optimization::{self, Item, Plan, Prepared},
 };
 use crate::ui::labels;
-use iced::widget::column;
+use iced::widget::{column, svg};
 use std::{
     collections::{HashSet, VecDeque},
     path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
 };
 use uuid::Uuid;
 
+// Image inspection takes most of the time. Reserve the final tenth for queue planning.
+const SCAN_PROGRESS_END: usize = 900;
+const CHECK_PROGRESS_END: usize = 1000;
+
 #[derive(Debug, Clone)]
 pub enum Event {
+    Scanned(Uuid, Result<Arc<Scan>, String>),
+    QualityRecorded(Uuid, Result<RecordedQuality, String>),
     Planned(Uuid, Result<Arc<Plan>, String>),
     Prepared(Uuid, Result<Arc<Prepared>, String>),
     Applied(Uuid, Result<Box<Applied>, String>),
@@ -26,10 +33,15 @@ pub enum Event {
 pub struct Applied {
     cinema: Option<Cinema>,
     manifest: Option<crate::domain::model::CardManifest>,
+    reload_previews: bool,
+    quality: Option<media_quality::Edits>,
     warning: Option<String>,
 }
 
 enum Phase {
+    Checking,
+    AwaitingQuality(Arc<Scan>),
+    RecordingQuality(HashSet<CardId>),
     Planning,
     Idle,
     Preparing(Item, Instant),
@@ -43,6 +55,7 @@ pub(super) struct Run {
     path: PathBuf,
     phase: Phase,
     cancelled: Arc<AtomicBool>,
+    check_progress: Arc<AtomicUsize>,
     cache: Option<Arc<Plan>>,
     queue: VecDeque<Item>,
     excluded: HashSet<Item>,
@@ -55,6 +68,40 @@ pub(super) struct Run {
 }
 
 impl Run {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            path,
+            phase: Phase::Checking,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            check_progress: Arc::new(AtomicUsize::new(0)),
+            cache: None,
+            queue: VecDeque::new(),
+            excluded: HashSet::new(),
+            total: 0,
+            completed: 0,
+            skipped: 0,
+            seconds_per_item: None,
+            first_error: None,
+            refresh_covers: false,
+        }
+    }
+
+    fn checking(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Checking | Phase::RecordingQuality(_) | Phase::Planning
+        )
+    }
+
+    fn progress_percent(&self) -> f32 {
+        if self.checking() {
+            self.check_progress.load(Ordering::Relaxed) as f32 * 100.0 / CHECK_PROGRESS_END as f32
+        } else {
+            (self.completed + self.skipped) as f32 * 100.0 / self.total.max(1) as f32
+        }
+    }
+
     fn active(&self) -> Option<(Item, Instant)> {
         match self.phase {
             Phase::Preparing(item, start)
@@ -100,6 +147,44 @@ pub(super) fn pulses() -> impl iced::futures::Stream<Item = Message> {
     receiver
 }
 
+fn progress_ring(progress: f32, light: bool) -> Element<'static, Message> {
+    const SIZE: f32 = 49.;
+    const CENTER: f32 = SIZE / 2.;
+    const RADIUS: f32 = 22.5;
+
+    let progress = progress.clamp(0., 100.);
+    let color = |color: iced::Color| {
+        let [r, g, b, _] = color.into_rgba8();
+        format!("#{r:02x}{g:02x}{b:02x}")
+    };
+    let track = color(tokens::muted(light));
+    let accent = color(tokens::accent(light));
+    let arc = if progress > 0. {
+        let circumference = std::f32::consts::TAU * RADIUS;
+        let filled = circumference * (progress / 100.);
+        let empty = circumference - filled;
+        format!(
+            r#"<circle cx="{CENTER}" cy="{CENTER}" r="{RADIUS}" stroke="{accent}"
+                 stroke-dasharray="{filled:.4} {empty:.4}" transform="rotate(-90 {CENTER} {CENTER})"/>"#
+        )
+    } else {
+        String::new()
+    };
+    let graphic = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {SIZE} {SIZE}" fill="none" stroke-width="4">
+            <circle cx="{CENTER}" cy="{CENTER}" r="{RADIUS}" stroke="{track}" stroke-opacity="0.24"/>
+            {arc}
+        </svg>"#
+    );
+    stack![
+        svg(svg::Handle::from_memory(graphic.into_bytes()))
+            .width(SIZE)
+            .height(SIZE),
+        container(text(format!("{}%", progress as u32)).size(14)).center(SIZE),
+    ]
+    .into()
+}
+
 impl Shell {
     pub(super) fn startup_optimization_running(&self) -> bool {
         self.optimization.as_ref().is_some_and(|run| {
@@ -129,39 +214,92 @@ impl Shell {
         {
             return Task::none();
         }
-        let id = Uuid::new_v4();
         let path = session.path.clone();
         self.stop_old_optimization(&path);
-        let notes = self
+        let notes: Vec<_> = self
             .cards
             .iter()
             .rev()
             .map(|card| card.manifest.id)
             .collect();
-        let cinema = self.cinema.optimization_snapshot();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        self.optimization = Some(Run {
-            id,
-            path: path.clone(),
-            phase: Phase::Planning,
-            cancelled: cancelled.clone(),
-            cache: None,
-            queue: VecDeque::new(),
-            excluded: HashSet::new(),
-            total: 0,
-            completed: 0,
-            skipped: 0,
-            seconds_per_item: None,
-            first_error: None,
-            refresh_covers: false,
-        });
+        let run = Run::new(path.clone());
+        let id = run.id;
+        let cancelled = run.cancelled.clone();
+        let check_progress = run.check_progress.clone();
+        self.optimization = Some(run);
         super::super::worker::run(
             move || {
-                queued_optimization::plan(&path, notes, &cinema, &cancelled)
-                    .map(Arc::new)
-                    .map_err(|error| error.to_string())
+                media_quality::scan(&path, &notes, &cancelled, |fraction| {
+                    check_progress.store(
+                        (fraction * SCAN_PROGRESS_END as f64) as usize,
+                        Ordering::Relaxed,
+                    );
+                })
+                .map(Arc::new)
+                .map_err(|error| error.to_string())
             },
-            move |result| Message::Optimization(Event::Planned(id, result)),
+            move |result| Message::Optimization(Event::Scanned(id, result)),
+        )
+    }
+
+    pub(super) fn pending_quality_files(&self) -> Option<Vec<media_quality::Candidate>> {
+        let run = self.optimization.as_ref()?;
+        let Phase::AwaitingQuality(scan) = &run.phase else {
+            return None;
+        };
+        Some(
+            scan.candidates
+                .iter()
+                .filter(|file| {
+                    file.card
+                        .is_some_and(|id| !run.excluded.contains(&Item::Note(id)))
+                })
+                .cloned()
+                .collect(),
+        )
+    }
+
+    pub(super) fn confirm_optimization_quality(
+        &mut self,
+        choices: HashMap<MediaId, Mode>,
+    ) -> Task<Message> {
+        let Some(run) = self.optimization.as_mut() else {
+            return Task::none();
+        };
+        let Phase::AwaitingQuality(scan) = &run.phase else {
+            return Task::none();
+        };
+        let LoadState::Ready(session) = &self.loader.state else {
+            return Task::none();
+        };
+        if session.path != run.path || run.cancelled.load(Ordering::Relaxed) {
+            return Task::none();
+        }
+        let library = session.library.clone();
+        let scan = scan.clone();
+        let excluded: HashSet<_> = run
+            .excluded
+            .iter()
+            .filter_map(|item| match item {
+                Item::Note(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let id = run.id;
+        let cancelled = run.cancelled.clone();
+        run.phase = Phase::RecordingQuality(
+            scan.external_cards()
+                .filter(|id| !excluded.contains(id))
+                .collect(),
+        );
+        super::super::worker::run(
+            move || {
+                Ok(library
+                    .lock()
+                    .map_err(|_| labels::BIBLIOTEKA_NEDOSTUPNA.to_owned())?
+                    .record_media_quality(&scan, &choices, &excluded, &cancelled))
+            },
+            move |result| Message::Optimization(Event::QualityRecorded(id, result)),
         )
     }
 
@@ -171,7 +309,9 @@ impl Shell {
             return true;
         }
         let run = self.optimization.as_mut().unwrap();
-        if run.active().is_some_and(|(current, _)| current == item) {
+        let registering = matches!((&run.phase, item),
+            (Phase::RecordingQuality(cards), Item::Note(id)) if cards.contains(&id));
+        if registering || run.active().is_some_and(|(current, _)| current == item) {
             self.activity_toast(
                 labels::ETA_KARTOCHKA_SEYCHAS_OPTIMIZIRUETSYA_POPROBUYTE,
                 false,
@@ -189,21 +329,75 @@ impl Shell {
         let Some(run) = &mut self.optimization else {
             return Task::none();
         };
+        let mut reload_gallery = false;
         match event {
             Event::Cancel => run.cancelled.store(true, Ordering::Relaxed),
             Event::Pulse => {}
+            Event::Scanned(id, result) if run.id == id && matches!(run.phase, Phase::Checking) => {
+                match result {
+                    Ok(scan) => run.phase = Phase::AwaitingQuality(scan),
+                    Err(error) => {
+                        run.first_error = Some(error);
+                        run.phase = Phase::Idle;
+                    }
+                }
+            }
+            Event::QualityRecorded(id, result)
+                if run.id == id && matches!(run.phase, Phase::RecordingQuality(_)) =>
+            {
+                run.phase = Phase::Idle;
+                match result {
+                    Err(error) => run.first_error = Some(error),
+                    Ok(report) => {
+                        let LoadState::Ready(session) = &mut self.loader.state else {
+                            return self.advance_optimization();
+                        };
+                        if session.path != run.path {
+                            return self.advance_optimization();
+                        }
+                        run.refresh_covers |= !report.cards.is_empty();
+                        for updated in report.cards.into_values() {
+                            self.search_index.update(&updated);
+                            session.search_index.update(&updated);
+                            for card in self
+                                .cards
+                                .iter_mut()
+                                .chain(session.cards.iter_mut())
+                                .filter(|card| card.manifest.id == updated.manifest.id)
+                            {
+                                *card = updated.clone();
+                            }
+                            if self.nav.overlay == Some(Overlay::Card(updated.manifest.id))
+                                && !self.editing
+                            {
+                                self.media.items.clone_from(&updated.manifest.media);
+                                reload_gallery = self.attachments_open;
+                            }
+                        }
+                        run.first_error = report.warning;
+                        if run.first_error.is_none() && !run.cancelled.load(Ordering::Relaxed) {
+                            let plan = self.plan_optimization();
+                            let gallery = if reload_gallery {
+                                self.load_media_previews(true)
+                            } else {
+                                Task::none()
+                            };
+                            return Task::batch([plan, gallery]);
+                        }
+                    }
+                }
+            }
             Event::Planned(id, result) if run.id == id && matches!(run.phase, Phase::Planning) => {
                 run.phase = Phase::Idle;
                 match result {
                     Ok(plan) => {
-                        run.total = plan.items.len();
                         run.queue.extend(
                             plan.items
                                 .iter()
                                 .copied()
                                 .filter(|item| !run.excluded.contains(item)),
                         );
-                        run.skipped = run.total - run.queue.len();
+                        run.total = run.queue.len();
                         run.cache = Some(plan);
                     }
                     Err(error) => run.first_error = Some(error),
@@ -257,6 +451,14 @@ impl Shell {
                             if self.nav.overlay == Some(Overlay::Card(manifest.id)) && !self.editing
                             {
                                 self.media.items.clone_from(&manifest.media);
+                                if let Some(decisions) = applied.quality {
+                                    self.media.quality = decisions;
+                                }
+                                if applied.reload_previews {
+                                    self.media.posters.clear();
+                                    self.media_generation += 1;
+                                    reload_gallery = true;
+                                }
                             }
                         }
                     }
@@ -269,7 +471,46 @@ impl Shell {
             }
             _ => return Task::none(),
         }
-        self.advance_optimization()
+        let gallery = if reload_gallery {
+            self.load_media_previews(self.attachments_open)
+        } else {
+            Task::none()
+        };
+        Task::batch([gallery, self.advance_optimization()])
+    }
+
+    fn plan_optimization(&mut self) -> Task<Message> {
+        let run = self.optimization.as_mut().unwrap();
+        let notes = self
+            .cards
+            .iter()
+            .rev()
+            .map(|card| card.manifest.id)
+            .collect();
+        let cinema = self.cinema.optimization_snapshot();
+        let id = run.id;
+        let path = run.path.clone();
+        let cancelled = run.cancelled.clone();
+        let check_progress = run.check_progress.clone();
+        run.phase = Phase::Planning;
+        super::super::worker::run(
+            move || {
+                queued_optimization::plan_with_progress(
+                    &path,
+                    notes,
+                    &cinema,
+                    &cancelled,
+                    |fraction| {
+                        let remaining = CHECK_PROGRESS_END - SCAN_PROGRESS_END;
+                        let done = SCAN_PROGRESS_END + (fraction * remaining as f64) as usize;
+                        check_progress.store(done, Ordering::Relaxed);
+                    },
+                )
+                .map(Arc::new)
+                .map_err(|error| error.to_string())
+            },
+            move |result| Message::Optimization(Event::Planned(id, result)),
+        )
     }
 
     fn advance_optimization(&mut self) -> Task<Message> {
@@ -278,7 +519,12 @@ impl Shell {
         };
         if matches!(
             run.phase,
-            Phase::Finished | Phase::Planning | Phase::Preparing(..) | Phase::Applying(..)
+            Phase::Finished
+                | Phase::Checking
+                | Phase::RecordingQuality(_)
+                | Phase::Planning
+                | Phase::Preparing(..)
+                | Phase::Applying(..)
         ) {
             return Task::none();
         }
@@ -318,7 +564,32 @@ impl Shell {
             } else {
                 Task::none()
             };
-            return Task::batch([covers, storage]);
+            let next = if std::mem::take(&mut self.quality_requeue) && !cancelled {
+                self.optimization = None;
+                self.startup_optimize()
+            } else {
+                Task::none()
+            };
+            return Task::batch([covers, storage, next]);
+        }
+        if matches!(run.phase, Phase::AwaitingQuality(_)) {
+            if self
+                .pending_quality_files()
+                .is_none_or(|files| files.is_empty())
+            {
+                return self.confirm_optimization_quality(HashMap::new());
+            }
+            if !self.editing
+                && !self.nav.saving
+                && !self.cinema.saving
+                && !self.cinema_present()
+                && !self.cinema_upgrade_prompt()
+                && self.migration.is_none()
+                && matches!(self.nav.dialog, None | Some(Dialog::Storage))
+            {
+                self.show_quality_forecast();
+            }
+            return Task::none();
         }
         if self.nav.saving || self.cinema.saving {
             return Task::none();
@@ -329,7 +600,8 @@ impl Shell {
             std::mem::replace(&mut run.phase, Phase::Idle)
         {
             run.phase = Phase::Applying(item, started);
-            run.refresh_covers |= matches!(prepared.as_ref(), Prepared::Note { previews, .. } if !previews.is_empty());
+            let reload_previews = matches!(prepared.as_ref(), Prepared::Note { previews, .. } if !previews.is_empty());
+            run.refresh_covers |= reload_previews;
             if matches!(item, Item::Title(_)) {
                 self.cinema.saving = true;
             }
@@ -352,9 +624,16 @@ impl Shell {
                         Ok(cinema) => (cinema, None),
                         Err(error) => (None, Some(error.to_string())),
                     };
+                    let quality = manifest.as_ref().and_then(|card| {
+                        media_quality::Policies::load(library.root())
+                            .ok()
+                            .map(|policy| policy.for_note(card.id))
+                    });
                     Ok(Box::new(Applied {
                         cinema,
                         manifest,
+                        reload_previews,
+                        quality,
                         warning,
                     }))
                 },
@@ -386,16 +665,24 @@ impl Shell {
             .filter(|_| self.startup_optimization_running())?;
         let processed = run.completed + run.skipped;
         let cancelled = run.cancelled.load(Ordering::Relaxed);
-        let planning = matches!(run.phase, Phase::Planning);
-        let percent = (processed.saturating_mul(100) / run.total.max(1)).min(100);
+        if matches!(run.phase, Phase::AwaitingQuality(_)) {
+            return None;
+        }
+        let checking = run.checking();
+        let progress = run.progress_percent();
+        let stage = if checking {
+            labels::OPTIMIZATION_CHECK_STAGE
+        } else {
+            labels::OPTIMIZATION_APPLY_STAGE
+        };
         let detail = if cancelled {
             labels::OSTANAVLIVAEM.into()
-        } else if planning {
+        } else if checking {
             labels::PROVERYAEM_BIBLIOTEKU.into()
         } else {
-            format!("{processed} / {}", run.total)
+            labels::format_label!(FORMAT_OBRABOTANO_IZ[processed, run.total])
         };
-        let eta = (!planning && !cancelled)
+        let eta = (!checking && !cancelled)
             .then(|| run.estimate())
             .flatten()
             .map(|duration| {
@@ -411,7 +698,15 @@ impl Shell {
             container(
                 column![
                     row![
-                        text(labels::OPTIMIZATSIYA_V_FONE).size(14).width(Fill),
+                        row![
+                            text(labels::OPTIMIZATSIYA_V_FONE).size(14),
+                            container(text(stage).size(11))
+                                .padding([3, 7])
+                                .style(tokens::chip_surface),
+                        ]
+                        .spacing(7)
+                        .align_y(iced::Alignment::Center)
+                        .width(Fill),
                         self.accessible_control(
                             "cancel-optimization".into(),
                             labels::OTMENIT_OPTIMIZATSIYU,
@@ -428,30 +723,22 @@ impl Shell {
                     .spacing(8)
                     .align_y(iced::Alignment::Center),
                     row![
+                        progress_ring(progress, self.light_theme),
                         column![
-                            text(if planning {
-                                "—".into()
-                            } else {
-                                format!("{percent}%")
-                            })
-                            .size(26),
-                            text(detail).size(12).color(tokens::muted(self.light_theme)),
+                            text(detail).size(14),
+                            eta.map(|eta| text(eta)
+                                .size(12)
+                                .color(tokens::muted(self.light_theme))),
                         ]
-                        .width(Fill)
                         .spacing(2),
-                        eta.map(|eta| container(text(format!("≈ {eta}")).size(12))
-                            .padding([4, 8])
-                            .style(tokens::chip_surface)),
                     ]
                     .align_y(iced::Alignment::Center)
-                    .spacing(8),
-                    iced::widget::progress_bar(0.0..=run.total.max(1) as f32, processed as f32)
-                        .girth(4),
+                    .spacing(10),
                 ]
-                .spacing(7),
+                .spacing(9),
             )
-            .width(290)
-            .padding([8, 12])
+            .width(292)
+            .padding([10, 12])
             .style(tokens::panel)
             .into(),
         )
@@ -475,21 +762,11 @@ mod tests {
             Item::Note(CardId::new()),
             Item::Title(Uuid::new_v4()),
         );
-        shell.optimization = Some(Run {
-            id: Uuid::new_v4(),
-            path,
-            phase: Phase::Preparing(first, Instant::now()),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            cache: None,
-            queue: VecDeque::from([second, third]),
-            excluded: HashSet::new(),
-            total: 3,
-            completed: 0,
-            skipped: 0,
-            seconds_per_item: None,
-            first_error: None,
-            refresh_covers: false,
-        });
+        let mut run = Run::new(path);
+        run.phase = Phase::Preparing(first, Instant::now());
+        run.queue = VecDeque::from([second, third]);
+        run.total = 3;
+        shell.optimization = Some(run);
         assert!(!shell.reserve_optimization_item(first));
         assert!(shell.reserve_optimization_item(second));
         let newly_created = Item::Note(CardId::new());
@@ -503,5 +780,71 @@ mod tests {
         let _ = shell.update_optimization(Event::Prepared(id, Ok(Arc::new(Prepared::Unchanged))));
         assert!(!shell.startup_optimization_running());
         assert_eq!(shell.optimization.as_ref().unwrap().queue, [third]);
+    }
+
+    #[test]
+    fn completed_check_resets_progress_for_the_actual_optimization_queue() {
+        let settings = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::connect(settings.path(), root.path(), true, false).unwrap();
+        let mut run = Run::new(session.path.clone());
+        assert_eq!(run.progress_percent(), 0.0);
+        run.check_progress.store(450, Ordering::Relaxed);
+        assert_eq!(run.progress_percent(), 45.0);
+        run.phase = Phase::Planning;
+        run.check_progress
+            .store(CHECK_PROGRESS_END, Ordering::Relaxed);
+        assert_eq!(run.progress_percent(), 100.0);
+
+        let excluded = Item::Note(CardId::new());
+        let first = Item::Note(CardId::new());
+        let second = Item::Note(CardId::new());
+        run.excluded.insert(excluded);
+        let mut plan = queued_optimization::plan(
+            &session.path,
+            Vec::new(),
+            &Cinema::default(),
+            &run.cancelled,
+        )
+        .unwrap();
+        plan.items = vec![excluded, first, second];
+        let id = run.id;
+        let mut shell = Shell::with_demo(false);
+        shell.loader.state = LoadState::Ready(session);
+        shell.nav.saving = true;
+        shell.optimization = Some(run);
+        let _ = shell.update_optimization(Event::Planned(id, Ok(Arc::new(plan))));
+        let run = shell.optimization.as_mut().unwrap();
+        assert_eq!(run.queue, [first, second]);
+        assert_eq!(run.progress_percent(), 0.0);
+        run.queue.pop_front();
+        run.complete(Instant::now());
+        assert_eq!(run.progress_percent(), 50.0);
+    }
+
+    #[test]
+    #[ignore = "render the background optimization toast in both stages"]
+    fn render_optimization_progress() {
+        let settings = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::connect(settings.path(), root.path(), true, false).unwrap();
+        let run = Run::new(session.path.clone());
+        run.check_progress.store(460, Ordering::Relaxed);
+        let mut shell = Shell::with_demo(true);
+        shell.size = Size::new(900., 640.);
+        shell.loader.state = LoadState::Ready(session);
+        shell.optimization = Some(run);
+        super::super::visual_tests::render(&shell, "optimization-check");
+
+        let run = shell.optimization.as_mut().unwrap();
+        run.phase = Phase::Idle;
+        run.completed = 42;
+        run.total = 100;
+        run.queue = (0..58).map(|_| Item::Note(CardId::new())).collect();
+        run.seconds_per_item = Some(0.6);
+        super::super::visual_tests::render(&shell, "optimization-apply");
+
+        shell.light_theme = true;
+        super::super::visual_tests::render(&shell, "optimization-apply-light");
     }
 }

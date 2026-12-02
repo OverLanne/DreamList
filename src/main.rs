@@ -12,7 +12,7 @@ fn main() -> iced::Result {
         .subscription(Shell::subscription)
         .window(iced::window::Settings {
             size: iced::Size::new(1280., 850.),
-            min_size: Some(iced::Size::new(900., 640.)),
+            min_size: Some(Shell::MIN_WINDOW_SIZE),
             exit_on_close_request: false,
             ..Default::default()
         })

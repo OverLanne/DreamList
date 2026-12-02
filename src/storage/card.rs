@@ -72,6 +72,7 @@ impl MediaPayload {
         }
     }
 }
+pub(crate) type SaveChanges<'a> = (&'a BTreeMap<CardId, bool>, &'a super::media_quality::Edits);
 const FILES: [&str; 4] = [
     "card.json",
     "description.json",
@@ -223,7 +224,14 @@ impl Library {
             .iter()
             .map(|(id, bytes)| (*id, MediaPayload::Bytes(bytes.clone())))
             .collect();
-        self.save_edit_payloads_with_hook(base, draft, new_tags, &media, &BTreeMap::new(), hook)
+        self.save_edit_payloads_with_hook(
+            base,
+            draft,
+            new_tags,
+            &media,
+            (&BTreeMap::new(), &BTreeMap::new()),
+            hook,
+        )
     }
     pub fn save_edit_payloads(
         &mut self,
@@ -232,17 +240,23 @@ impl Library {
         new_tags: &[crate::domain::model::Tag],
         media: &std::collections::HashMap<crate::domain::ids::MediaId, MediaPayload>,
     ) -> Result<SaveOutcome> {
-        self.save_edit_payloads_with_incoming(base, draft, new_tags, media, &BTreeMap::new())
+        self.save_edit_payloads_with_quality(
+            base,
+            draft,
+            new_tags,
+            media,
+            (&BTreeMap::new(), &BTreeMap::new()),
+        )
     }
-    pub(crate) fn save_edit_payloads_with_incoming(
+    pub(crate) fn save_edit_payloads_with_quality(
         &mut self,
         base: &LoadedCard,
         draft: &crate::domain::model::DraftCard,
         new_tags: &[crate::domain::model::Tag],
         media: &std::collections::HashMap<crate::domain::ids::MediaId, MediaPayload>,
-        incoming: &BTreeMap<CardId, bool>,
+        changes: SaveChanges<'_>,
     ) -> Result<SaveOutcome> {
-        self.save_edit_payloads_with_hook(base, draft, new_tags, media, incoming, |_| {})
+        self.save_edit_payloads_with_hook(base, draft, new_tags, media, changes, |_| {})
     }
     fn save_edit_payloads_with_hook(
         &mut self,
@@ -250,9 +264,10 @@ impl Library {
         draft: &crate::domain::model::DraftCard,
         new_tags: &[crate::domain::model::Tag],
         media: &std::collections::HashMap<crate::domain::ids::MediaId, MediaPayload>,
-        incoming: &BTreeMap<CardId, bool>,
+        changes: SaveChanges<'_>,
         hook: impl FnMut(&str),
     ) -> Result<SaveOutcome> {
+        let (incoming, quality) = changes;
         let mut sources = vec![];
         use super::transaction::{self, WriteFile};
         use crate::domain::model::{Catalog, normalized_title};
@@ -362,6 +377,14 @@ impl Library {
         expected.insert(".dreamlist/catalog.json".into(), Some(hash(&catalog_bytes)));
         let updated_links =
             self.stage_incoming_links(draft.id, incoming, &mut files, &mut expected)?;
+        if !quality.is_empty() {
+            super::media_quality::Policies::load(self.root())?.stage(
+                draft.id,
+                quality.clone(),
+                &mut files,
+                &mut expected,
+            )?;
+        }
         let outcome =
             transaction::commit_with_sources(self.root(), files, sources, &expected, hook)?;
         let media_cleanup_pending =
@@ -405,7 +428,13 @@ impl Library {
             .iter()
             .map(|(id, bytes)| (*id, MediaPayload::Bytes(bytes.clone())))
             .collect();
-        self.save_new_payloads_with_hook(draft, new_tags, &media, &BTreeMap::new(), hook)
+        self.save_new_payloads_with_hook(
+            draft,
+            new_tags,
+            &media,
+            (&BTreeMap::new(), &BTreeMap::new()),
+            hook,
+        )
     }
     pub fn save_new_payloads(
         &mut self,
@@ -413,25 +442,31 @@ impl Library {
         new_tags: &[crate::domain::model::Tag],
         media: &std::collections::HashMap<crate::domain::ids::MediaId, MediaPayload>,
     ) -> Result<SaveOutcome> {
-        self.save_new_payloads_with_incoming(draft, new_tags, media, &BTreeMap::new())
+        self.save_new_payloads_with_quality(
+            draft,
+            new_tags,
+            media,
+            (&BTreeMap::new(), &BTreeMap::new()),
+        )
     }
-    pub(crate) fn save_new_payloads_with_incoming(
+    pub(crate) fn save_new_payloads_with_quality(
         &mut self,
         draft: &crate::domain::model::DraftCard,
         new_tags: &[crate::domain::model::Tag],
         media: &std::collections::HashMap<crate::domain::ids::MediaId, MediaPayload>,
-        incoming: &BTreeMap<CardId, bool>,
+        changes: SaveChanges<'_>,
     ) -> Result<SaveOutcome> {
-        self.save_new_payloads_with_hook(draft, new_tags, media, incoming, |_| {})
+        self.save_new_payloads_with_hook(draft, new_tags, media, changes, |_| {})
     }
     fn save_new_payloads_with_hook(
         &mut self,
         draft: &crate::domain::model::DraftCard,
         new_tags: &[crate::domain::model::Tag],
         media: &std::collections::HashMap<crate::domain::ids::MediaId, MediaPayload>,
-        incoming: &BTreeMap<CardId, bool>,
+        changes: SaveChanges<'_>,
         hook: impl FnMut(&str),
     ) -> Result<SaveOutcome> {
+        let (incoming, quality) = changes;
         let mut sources = vec![];
         use super::transaction::{self, WriteFile};
         use crate::domain::{
@@ -516,6 +551,14 @@ impl Library {
         }
         let updated_links =
             self.stage_incoming_links(draft.id, incoming, &mut files, &mut expected)?;
+        if !quality.is_empty() {
+            super::media_quality::Policies::load(self.root())?.stage(
+                draft.id,
+                quality.clone(),
+                &mut files,
+                &mut expected,
+            )?;
+        }
         let outcome = transaction::commit_new_card_with_sources(
             self.root(),
             &draft.id.to_string(),

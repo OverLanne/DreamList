@@ -6,6 +6,7 @@ use iced::widget::column;
 pub(super) enum Tone {
     Neutral,
     Primary,
+    Warning,
     Danger,
 }
 
@@ -21,10 +22,12 @@ impl UpgradeChoice {
     pub(super) const ALL: [Self; 3] = [Self::Here, Self::Copy, Self::Other];
 }
 
-fn accent(light: bool, tone: Tone) -> iced::Color {
+pub(super) fn accent(light: bool, tone: Tone) -> iced::Color {
     match (light, tone) {
         (true, Tone::Danger) => iced::Color::from_rgb8(151, 38, 55),
         (false, Tone::Danger) => iced::Color::from_rgb8(248, 161, 175),
+        (true, Tone::Warning) => iced::Color::from_rgb8(115, 70, 29),
+        (false, Tone::Warning) => iced::Color::from_rgb8(237, 194, 138),
         (_, Tone::Primary) => tokens::accent(light),
         (_, Tone::Neutral) => tokens::muted(light),
     }

@@ -192,6 +192,14 @@ impl CardSession {
         media: &HashMap<MediaId, crate::storage::card::MediaPayload>,
         incoming: &std::collections::BTreeMap<crate::domain::ids::CardId, bool>,
     ) -> Result<(SaveNotice, Vec<crate::domain::model::CardManifest>), String> {
+        self.save_payloads_with_quality(library, media, (incoming, &Default::default()))
+    }
+    pub(crate) fn save_payloads_with_quality(
+        &mut self,
+        library: &mut Library,
+        media: &HashMap<MediaId, crate::storage::card::MediaPayload>,
+        changes: crate::storage::card::SaveChanges<'_>,
+    ) -> Result<(SaveNotice, Vec<crate::domain::model::CardManifest>), String> {
         let Mode::Edit { base, session } = &self.mode else {
             return Err("Нет изменений для сохранения".into());
         };
@@ -221,9 +229,9 @@ impl CardSession {
         draft.tags.retain(|id| seen.insert(*id));
         let outcome = match base {
             Some(base) => {
-                library.save_edit_payloads_with_incoming(base, &draft, &new_tags, media, incoming)
+                library.save_edit_payloads_with_quality(base, &draft, &new_tags, media, changes)
             }
-            None => library.save_new_payloads_with_incoming(&draft, &new_tags, media, incoming),
+            None => library.save_new_payloads_with_quality(&draft, &new_tags, media, changes),
         }
         .map_err(|e| crate::storage::errors::describe(&*e))?;
         let notice = SaveNotice {

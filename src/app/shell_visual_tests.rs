@@ -26,9 +26,18 @@ impl iced::advanced::widget::Operation for Bounds {
             self.0.insert("catalog-entries", bounds);
             self.0.insert("catalog-entries-content", content_bounds);
         }
+        if id == Some(&iced::advanced::widget::Id::new("attachment-quality-rail")) {
+            self.0.insert("attachment-quality-rail", bounds);
+            self.0
+                .insert("attachment-quality-rail-content", content_bounds);
+        }
     }
     fn container(&mut self, id: Option<&iced::advanced::widget::Id>, bounds: iced::Rectangle) {
         for key in [
+            "home-content",
+            "home-cinema-summary",
+            "home-recommendations",
+            "search-filter-panel",
             "description",
             "description-frame",
             "card-title-view",
@@ -396,6 +405,35 @@ fn render_notes_sort_menu() {
         let sort = layout.0["notes-sort"];
         assert!(sort.x > options.x && sort.x + sort.width < options.x + options.width);
         assert_eq!(options.height, layout.0["filter-tags"].height);
+    }
+}
+
+#[test]
+#[ignore = "render the centered home content at compact and wide window sizes"]
+fn render_home_max_width() {
+    let mut shell = Shell::with_demo(true);
+    shell.featured = shell.cards.first().map(|card| card.manifest.id);
+    let minimum = Shell::MIN_WINDOW_SIZE;
+    for (window_width, window_height, content_width) in [
+        (
+            minimum.width,
+            minimum.height,
+            minimum.width - 2. * tokens::COMPACT_PADDING,
+        ),
+        (1280., 850., minimum.width),
+        (1600., 850., minimum.width),
+    ] {
+        resize(&mut shell, window_width, window_height);
+        let layout = render(&shell, "home-max-width").0;
+        let bounds = layout["home-content"];
+        let stats = layout["home-cinema-summary"];
+        let recommendations = layout["home-recommendations"];
+        assert_eq!(bounds.width, content_width);
+        assert_eq!(bounds.center_x(), window_width / 2.);
+        assert_eq!(stats.width, bounds.width);
+        assert_eq!(recommendations.width, bounds.width);
+        assert!(stats.y + stats.height <= recommendations.y);
+        assert!(recommendations.y + recommendations.height <= window_height);
     }
 }
 
@@ -777,8 +815,11 @@ fn render_cinema_status_exclusions() {
     for (width, height) in [(900., 640.), (1280., 850.)] {
         resize(&mut shell, width, height);
         let layout = render(&shell, "cinema-filter-two-columns");
+        let panel = layout.0["search-filter-panel"];
         let options = layout.0["cinema-filter-options"];
         let statuses = layout.0["cinema-filter-statuses"];
+        assert!((options.x - panel.x - 16.).abs() < 0.1);
+        assert!((panel.x + panel.width - statuses.x - statuses.width - 16.).abs() < 0.1);
         assert!((statuses.x - options.x - options.width - 10.).abs() < 0.1);
         assert!((options.y - statuses.y).abs() < 0.1);
         assert!((options.height - statuses.height).abs() < 0.1);
@@ -912,4 +953,138 @@ fn render_cinema_editor_options() {
     )));
     let _ = shell.update(Message::Cinema(Action::Close));
     render(&shell, "cinema-unsaved");
+}
+
+#[test]
+#[ignore = "render attachment quality comparisons on demo data"]
+fn render_media_quality_flow() {
+    use crate::domain::model::{Media, MediaKind};
+    use crate::storage::media_quality::{Candidate, Decision, Encoded, Mode};
+
+    let mut shell = Shell::with_demo(true);
+    resize(&mut shell, 900., 640.);
+    shell.nav.page = Page::List;
+    let fixtures = [
+        (
+            "Орбита.jpg",
+            4800,
+            3200,
+            14_200_000,
+            1_100_000,
+            include_bytes!("../../assets/cinema/backgrounds/orbit.png").as_slice(),
+        ),
+        (
+            "Закат.jpg",
+            4000,
+            3000,
+            8_400_000,
+            1_000_000,
+            include_bytes!("../../assets/cinema/backgrounds/tide.png").as_slice(),
+        ),
+        (
+            "Город.png",
+            3200,
+            2400,
+            6_800_000,
+            900_000,
+            include_bytes!("../../assets/cinema/backgrounds/city.png").as_slice(),
+        ),
+        (
+            "Сигнал.jpg",
+            3600,
+            2400,
+            5_100_000,
+            800_000,
+            include_bytes!("../../assets/cinema/backgrounds/ether.png").as_slice(),
+        ),
+    ];
+    for (name, width, height, before, after, image) in fixtures {
+        let id = MediaId::new();
+        let media = Media {
+            id,
+            path: format!("media/{id}.jpg"),
+            original_name: name.into(),
+            kind: MediaKind::Photo,
+            width,
+            height,
+            duration_ms: None,
+        };
+        let preview = iced::widget::image::Handle::from_bytes(image.to_vec());
+        let encoded = Encoded {
+            bytes: vec![0; after],
+            width: 2560,
+            height: (height * 2560 + width / 2) / width,
+            source_size: (width, height),
+            preview: None,
+        };
+        let candidate = Candidate::from_encoded(
+            None,
+            media.clone(),
+            "fixture".into(),
+            before,
+            encoded,
+            Some(preview.clone()),
+        );
+        shell.media.items.push(media);
+        shell.media.posters.insert(id, preview);
+        shell.media.quality.insert(
+            id,
+            Decision {
+                hash: "fixture".into(),
+                mode: Mode::Compact,
+            },
+        );
+        shell.media.candidates.push(candidate);
+    }
+    shell.nav.overlay = Some(Overlay::NewCard);
+    shell.editing = true;
+    shell.title = "Орбита над станцией".into();
+    shell.attachments_open = true;
+    let first = shell.media.items[0].id;
+    let second = shell.media.items[1].id;
+    let _ = shell.update(Message::Quality(quality::Action::Shield(first)));
+    let _ = shell.update(Message::Quality(quality::Action::Shield(second)));
+    assert_eq!(shell.media.quality[&first].mode, Mode::Original);
+    render(&shell, "quality-shield");
+    let _ = shell.update(Message::AttachmentLayout(false));
+    render(&shell, "quality-shield-list");
+    let _ = shell.update(Message::AttachmentLayout(true));
+
+    let _ = shell.update(Message::Quality(quality::Action::Shield(first)));
+    let _ = shell.update(Message::Quality(quality::Action::Shield(second)));
+    shell.media.quality_reviewed.clear();
+    shell.quality.upload_notice = true;
+    render(&shell, "quality-import-toast");
+    let _ = shell.update(Message::Quality(quality::Action::ConfigureImport));
+    assert_eq!(shell.nav.dialog, Some(Dialog::QualityReview));
+    assert_eq!(shell.quality.summary(), "Настроено 0 из 4 · 0 без потерь");
+    let _ = shell.update(Message::Quality(quality::Action::Choose(Mode::Original)));
+    assert_eq!(shell.quality.summary(), "Настроено 1 из 4 · 1 без потерь");
+    render(&shell, "quality-review");
+
+    shell.editing = false;
+    shell.attachments_open = false;
+    shell.nav.overlay = None;
+    shell.nav.dialog = None;
+    shell.show_quality_forecast();
+    shell.quality.files = shell.media.candidates[..3].to_vec();
+    render(&shell, "quality-startup-forecast");
+
+    let _ = shell.update(Message::Quality(quality::Action::ConfigureRun));
+    assert_eq!(shell.quality.mode_for(first), Mode::Compact);
+    assert_eq!(shell.quality.summary(), "Настроено 0 из 3 · 0 без потерь");
+    let _ = shell.update(Message::Quality(quality::Action::Choose(Mode::Original)));
+    assert_eq!(shell.quality.mode_for(first), Mode::Original);
+    assert_eq!(shell.quality.mode_for(second), Mode::Compact);
+    assert_eq!(shell.quality.summary(), "Настроено 1 из 3 · 1 без потерь");
+
+    for mut candidate in shell.media.candidates.iter().take(3).cloned() {
+        candidate.media.id = MediaId::new();
+        shell.quality.files.push(candidate);
+    }
+    let bounds = render(&shell, "quality-scrollbar-gap").0;
+    let rail = bounds["attachment-quality-rail"];
+    let thumbs = bounds["attachment-quality-rail-content"];
+    assert!(thumbs.width > rail.width);
+    assert_eq!(rail.height - thumbs.height, 12.0);
 }

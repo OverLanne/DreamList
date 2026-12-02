@@ -3,6 +3,7 @@ use super::{
     cinema::{Cinema, Title, cover_paths},
     library::Library,
     media_assets::{OptimizationCache, compact_cover},
+    media_quality::{self, Decision, Mode, Policies},
     transaction::{self, Result, WriteFile, checked_path},
 };
 use crate::domain::{
@@ -52,6 +53,8 @@ pub struct NoteFile {
     hash: String,
     replacement: Option<Vec<u8>>,
     converted: Option<crate::domain::model::Media>,
+    decision: Option<Mode>,
+    media_id: crate::domain::ids::MediaId,
 }
 
 fn compressible_photo(m: &crate::domain::model::Media) -> bool {
@@ -76,12 +79,31 @@ fn legacy_cover(root: &Path, cinema: &Cinema, title: &Title) -> Option<PathBuf> 
 }
 
 pub fn plan(root: &Path, notes: Vec<CardId>, cinema: &Cinema, cancel: &AtomicBool) -> Result<Plan> {
+    plan_with_progress(root, notes, cinema, cancel, |_| {})
+}
+
+pub(crate) fn plan_with_progress(
+    root: &Path,
+    notes: Vec<CardId>,
+    cinema: &Cinema,
+    cancel: &AtomicBool,
+    mut report_progress: impl FnMut(f64),
+) -> Result<Plan> {
     let cache = OptimizationCache::load(root)?;
+    let policies = Policies::load(root)?;
     let mut items = Vec::new();
-    for id in notes {
+    let titles = if cinema.needs_link_upgrade() {
+        &[][..]
+    } else {
+        cinema.catalog.ids.as_slice()
+    };
+    let note_count = notes.len();
+    let total = (note_count + titles.len()) as f64;
+    for (index, id) in notes.into_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
-            break;
+            return Ok(Plan { items, cache });
         }
+        report_progress(index as f64 / total);
         let manifest = checked_path(root, &format!("{id}/card.json"))?;
         let Ok(bytes) = fs::read(manifest) else {
             continue;
@@ -99,7 +121,14 @@ pub fn plan(root: &Path, notes: Vec<CardId>, cinema: &Cinema, cancel: &AtomicBoo
                 continue;
             }
             let preview = checked_path(root, &format!("{id}/previews/{}.png", media.id))?;
+            let stamp = policies.decision(id, media.id);
+            let approved = if let Some(stamp) = stamp.filter(|stamp| stamp.mode == Mode::Compact) {
+                transaction::hash_file(&original)? == stamp.hash
+            } else {
+                false
+            };
             if preview.is_file()
+                || approved
                 || (compressible_photo(media)
                     && fs::metadata(&original)?.len() <= super::png_compaction::MAX_FILE_BYTES
                     && !cache.file_checked(&relative, &original)?)
@@ -109,21 +138,21 @@ pub fn plan(root: &Path, notes: Vec<CardId>, cinema: &Cinema, cancel: &AtomicBoo
             }
         }
     }
-    if !cinema.needs_link_upgrade() {
-        for &id in &cinema.catalog.ids {
-            if cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            if let Some(path) = cinema
-                .titles
-                .get(&id)
-                .and_then(|title| legacy_cover(root, cinema, title))
-                && !cache.file_checked(&path.strip_prefix(root)?.to_string_lossy(), &path)?
-            {
-                items.push(Item::Title(id));
-            }
+    for (index, &id) in titles.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(Plan { items, cache });
+        }
+        report_progress((note_count + index) as f64 / total);
+        if let Some(path) = cinema
+            .titles
+            .get(&id)
+            .and_then(|title| legacy_cover(root, cinema, title))
+            && !cache.file_checked(&path.strip_prefix(root)?.to_string_lossy(), &path)?
+        {
+            items.push(Item::Title(id));
         }
     }
+    report_progress(1.0);
     Ok(Plan { items, cache })
 }
 
@@ -149,6 +178,7 @@ pub(crate) fn prepare(
             }
             let mut files = Vec::new();
             let mut previews = Vec::new();
+            let policies = Policies::load(root)?;
             for media in &note.media {
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(Prepared::Unchanged);
@@ -162,21 +192,50 @@ pub(crate) fn prepare(
                 if checked_path(root, &preview)?.is_file() {
                     previews.push(preview);
                 }
-                if !compressible_photo(media)
+                let possible_compact = policies
+                    .decision(id, media.id)
+                    .is_some_and(|decision| decision.mode == Mode::Compact);
+                if (!compressible_photo(media) && !possible_compact)
                     || fs::metadata(&original)?.len() > super::png_compaction::MAX_FILE_BYTES
                 {
                     continue;
                 }
                 let original = fs::read(original)?;
                 let hash = transaction::hash(&original);
-                if !cache.checked(&path, &hash) {
+                let mode = policies.get(id, media.id, &hash);
+                if mode == Some(Mode::Compact) {
+                    let encoded = media_quality::compact(&original, false)?;
+                    let converted = encoded.as_ref().map(|result| {
+                        let mut updated = media.clone();
+                        updated.path = format!("media/{}.webp", media.id);
+                        (updated.width, updated.height) = (result.width, result.height);
+                        updated
+                    });
+                    if converted.is_some() {
+                        previews.push(format!("{id}/previews/{}.webp", media.id));
+                    }
+                    files.push(NoteFile {
+                        path,
+                        hash,
+                        replacement: encoded.map(|result| result.bytes),
+                        converted,
+                        decision: Some(Mode::Finished),
+                        media_id: media.id,
+                    });
+                    continue;
+                }
+                if compressible_photo(media) && !cache.checked(&path, &hash) {
                     let png = media.path.ends_with(".png");
                     let webp = if png {
                         super::png_compaction::lossless_webp(&original)?
                     } else {
                         None
                     };
-                    let converted = webp.as_ref().map(|_| media.clone());
+                    let converted = webp.as_ref().map(|_| {
+                        let mut updated = media.clone();
+                        updated.path = format!("media/{}.webp", media.id);
+                        updated
+                    });
                     let replacement = match webp {
                         Some(bytes) => Some(bytes),
                         None if png => super::png_compaction::optimize(&original, 2)?,
@@ -187,6 +246,8 @@ pub(crate) fn prepare(
                         hash,
                         replacement,
                         converted,
+                        decision: mode,
+                        media_id: media.id,
                     });
                 }
             }
@@ -255,25 +316,37 @@ impl Library {
                 let mut changed: CardManifest = serde_json::from_slice(&manifest_bytes)?;
                 let mut removed = Vec::new();
                 let mut source_hashes = HashMap::new();
+                let mut edits = media_quality::Edits::new();
+                let mut manifest_changed = false;
                 for file in files {
+                    if let Some(mode) = file.decision {
+                        let hash = file
+                            .replacement
+                            .as_deref()
+                            .map(transaction::hash)
+                            .unwrap_or_else(|| file.hash.clone());
+                        edits.insert(file.media_id, Decision { hash, mode });
+                    }
                     if let Some(bytes) = &file.replacement {
-                        let destination = if let Some(old) = &file.converted {
+                        let mut destination = file.path.clone();
+                        let mut fingerprint = Some(file.hash.clone());
+                        if let Some(updated) = &file.converted {
                             let media = changed
                                 .media
                                 .iter_mut()
-                                .find(|m| *m == old)
+                                .find(|m| m.id == updated.id)
                                 .ok_or("Вложение изменено")?;
-                            media.path = format!("media/{}.webp", media.id);
-                            removed.push(old.clone());
-                            source_hashes.insert(old.path.clone(), file.hash.clone());
-                            let path = format!("{}/{}", changed.id, media.path);
-                            expected.insert(path.clone(), None);
-                            path
-                        } else {
-                            cache.record(&file.path, transaction::hash(bytes));
-                            expected.insert(file.path.clone(), Some(file.hash.clone()));
-                            file.path.clone()
-                        };
+                            if media.path != updated.path {
+                                removed.push(media.clone());
+                                source_hashes.insert(media.path.clone(), file.hash.clone());
+                                destination = format!("{}/{}", changed.id, updated.path);
+                                fingerprint = None;
+                            }
+                            manifest_changed |= *media != *updated;
+                            *media = updated.clone();
+                        }
+                        cache.record(&destination, transaction::hash(bytes));
+                        expected.insert(destination.clone(), fingerprint);
                         writes.push(WriteFile {
                             path: destination,
                             bytes: bytes.clone(),
@@ -282,19 +355,23 @@ impl Library {
                         cache.record(&file.path, file.hash.clone());
                     }
                 }
-                if !removed.is_empty() {
+                if manifest_changed {
                     changed.validate()?;
                     expected.insert(manifest.clone(), Some(fingerprint.clone()));
                     writes.push(WriteFile {
                         path: manifest.clone(),
                         bytes: serde_json::to_vec_pretty(&changed)?,
                     });
-                    if let Some((cleanup, previous)) =
+                }
+                if !edits.is_empty() {
+                    Policies::load(root)?.stage(changed.id, edits, &mut writes, &mut expected)?;
+                }
+                if !removed.is_empty()
+                    && let Some((cleanup, previous)) =
                         super::media_cleanup::prepare(root, changed.id, &removed, &source_hashes)?
-                    {
-                        expected.insert(cleanup.path.clone(), previous);
-                        writes.push(cleanup);
-                    }
+                {
+                    expected.insert(cleanup.path.clone(), previous);
+                    writes.push(cleanup);
                 }
                 if !writes.is_empty() {
                     transaction::commit_checked(root, writes, &expected, |_| {})?;

@@ -42,6 +42,10 @@ fn annotations(bytes: &[u8]) -> Option<Vec<&[u8]>> {
     }
 }
 
+pub(super) fn is_single_image(bytes: &[u8]) -> bool {
+    annotations(bytes).is_some()
+}
+
 pub(super) fn optimize(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     let Some(metadata) = annotations(bytes) else {
         return Ok(None);

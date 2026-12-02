@@ -90,7 +90,10 @@ impl Shell {
                     }
                     Control::Delete(id) if info.archives.iter().any(|a| a.id == id) => {}
                     Control::ClearAll if !info.archives.is_empty() => {}
-                    Control::Optimize if !self.startup_optimization_running() => {}
+                    Control::Optimize if !self.startup_optimization_running() => {
+                        self.optimization = None;
+                        return self.startup_optimize();
+                    }
                     _ => return Task::none(),
                 }
                 self.storage.confirmation = Some(control);
@@ -102,13 +105,6 @@ impl Shell {
                     return Task::none();
                 };
                 self.focus = Some(Focus::Close);
-                if control == Control::Optimize {
-                    if self.startup_optimization_running() {
-                        return Task::none();
-                    }
-                    self.optimization = None;
-                    return self.startup_optimize();
-                }
                 self.storage_operation(Some(control))
             }
             Action::Cancel if !self.nav.saving => {
@@ -227,11 +223,6 @@ impl Shell {
         };
         if let Some(action) = self.storage.confirmation {
             let (title, summary, confirm) = match action {
-                Control::Optimize => (
-                    labels::OPTIMIZIROVAT_BIBLIOTEKU,
-                    labels::STORAGE_OPTIMIZE_DESCRIPTION,
-                    labels::OPTIMIZIROVAT,
-                ),
                 Control::Delete(_) => (
                     labels::UDALIT_ARKHIV,
                     labels::VOSSTANOVIT_BIBLIOTEKU_IZ_ETOGO_ARKHIVA,
@@ -244,29 +235,10 @@ impl Shell {
                 ),
                 _ => unreachable!(),
             };
-            let destructive = self.storage.confirming_deletion();
-            let tone = if destructive {
-                Tone::Danger
-            } else {
-                Tone::Primary
-            };
-            let info = if destructive {
-                self.confirm_warning(summary, tone)
-            } else {
-                self.confirm_detail(summary)
-            };
+            let tone = Tone::Danger;
             let body = column![
-                self.confirm_heading(
-                    if destructive {
-                        Icon::Discard
-                    } else {
-                        Icon::Archive
-                    },
-                    title,
-                    "",
-                    tone
-                ),
-                info
+                self.confirm_heading(Icon::Discard, title, "", tone),
+                self.confirm_warning(summary, tone)
             ];
             let actions = row![
                 self.confirm_action(
@@ -467,7 +439,7 @@ fn storage_panel(theme: &iced::Theme) -> container::Style {
     style
 }
 
-fn size_text(bytes: u64) -> String {
+pub(super) fn size_text(bytes: u64) -> String {
     if bytes < 1_000 {
         labels::format_label!(FORMAT_B[bytes])
     } else {
@@ -495,6 +467,22 @@ fn archive_count(count: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optimize_now_enters_the_shared_preflight_without_an_extra_confirmation() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = tempfile::tempdir().unwrap();
+        let session = Session::connect(settings.path(), root.path(), true, false).unwrap();
+        let info = session.library.lock().unwrap().storage_info().unwrap();
+        let mut shell = Shell::with_demo(false);
+        shell.loader.state = LoadState::Ready(session);
+        shell.nav.overlay = Some(Overlay::Settings);
+        shell.nav.dialog = Some(Dialog::Storage);
+        shell.storage.info = Some(info);
+        let _ = shell.update(Message::Storage(Action::Request(Control::Optimize)));
+        assert!(shell.startup_optimization_running());
+        assert!(shell.storage.confirmation.is_none());
+    }
 
     #[test]
     #[ignore = "uses a disposable copy of a local library for measurements and screenshots"]

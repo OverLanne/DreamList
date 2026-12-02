@@ -2,7 +2,7 @@ use super::*;
 use crate::domain::query::Direction;
 use crate::storage::cinema::{
     CRITERIA, Cinema, DEFAULT_CATEGORIES, Links, PLANNED, ProjectStyle, STATUSES, Title, WATCHED,
-    neighbor,
+    WATCHING, neighbor,
 };
 use crate::ui::icons::Icon;
 use crate::ui::labels;
@@ -556,10 +556,9 @@ impl State {
         ]
         .height(Fill)
         .spacing(10);
-        container(stack![row![options, statuses].spacing(10)].push_under(frames))
-            .padding(16)
+        stack![row![options, statuses].spacing(10)]
+            .push_under(frames)
             .width(Fill)
-            .style(tokens::panel)
             .into()
     }
 
@@ -2520,77 +2519,79 @@ impl Shell {
         self.cinema.suggestion_seed = Uuid::new_v4().as_u128();
     }
 
-    pub(super) fn cinema_summary(&self) -> Element<'_, Message> {
+    pub(super) fn cinema_suggestions(&self) -> impl Iterator<Item = (&Title, &'static str)> {
         let c = &self.cinema;
-        let mut summary = column![text(labels::KINOTEKA).size(20)].spacing(10);
-        let mut suggestions = row![].spacing(tokens::GAP);
-        let mut has_suggestions = false;
-        for (status, label, seed) in [
+        [
+            (WATCHING, labels::DOSMOTRET, c.suggestion_seed),
             (
-                0,
+                PLANNED,
                 labels::NACHAT_PROSMOTR,
                 c.suggestion_seed.rotate_left(64),
             ),
-            (1, labels::DOSMOTRET, c.suggestion_seed),
-        ] {
+        ]
+        .into_iter()
+        .filter_map(|(status, label, seed)| {
             let titles: Vec<_> = c
                 .data
                 .active_titles()
                 .filter(|title| title.status == status)
                 .collect();
-            if titles.is_empty() {
-                continue;
-            }
-            let title = titles[(seed % titles.len() as u128) as usize];
-            let details = column![
-                text(label).size(13).color(tokens::accent(self.light_theme)),
-                container(
-                    text(&title.name)
-                        .size(17)
-                        .wrapping(iced::widget::text::Wrapping::None)
-                )
-                .width(Fill)
-                .height(23)
-                .clip(true),
-                text(if status == 1 {
-                    progress(title)
-                } else {
-                    display_date(&title.premiere)
-                })
-                .size(13),
-            ]
-            .spacing(4)
-            .width(Fill);
-            suggestions = suggestions.push(
-                button(
-                    row![details, self.poster(title, 43., 64., tokens::RADIUS)]
-                        .spacing(12)
-                        .align_y(iced::Alignment::Center),
-                )
-                .padding(8)
-                .width(Fill)
-                .style(tokens::note_card)
-                .on_press(msg(Action::Open(title.id))),
-            );
-            has_suggestions = true;
-        }
-        if has_suggestions {
-            summary = summary.push(suggestions);
-        }
+            (!titles.is_empty()).then(|| (titles[(seed % titles.len() as u128) as usize], label))
+        })
+    }
+
+    pub(super) fn cinema_suggestion<'a>(
+        &'a self,
+        title: &'a Title,
+        label: &'static str,
+        width: f32,
+    ) -> Element<'a, Message> {
+        let detail = if title.status == WATCHING {
+            progress(title)
+        } else {
+            display_date(&title.premiere)
+        };
+        let action = msg(Action::Open(title.id));
+        self.accessible_control(
+            format!("home-cinema:{}", title.id),
+            &format!("{label} · {}", title.name),
+            true,
+            action.clone(),
+            button(
+                column![
+                    self.poster(title, width - 16., 128., 8.),
+                    text(label).size(12).color(tokens::accent(self.light_theme)),
+                    container(text(&title.name).size(15)).height(34).clip(true),
+                    text(detail).size(12).color(tokens::muted(self.light_theme)),
+                ]
+                .spacing(4)
+                .width(Fill),
+            )
+            .padding(8)
+            .width(width)
+            .height(Fill)
+            .style(recommendation_style)
+            .on_press(action),
+        )
+    }
+
+    pub(super) fn cinema_summary(&self) -> Element<'_, Message> {
         let mut counts = [0; 3];
         let mut total = 0;
-        for title in c.data.active_titles() {
+        for title in self.cinema.data.active_titles() {
             total += 1;
             if let Some(count) = counts.get_mut(title.status) {
                 *count += 1;
             }
         }
-        let mut stats = row![].spacing(16).align_y(iced::Alignment::Center);
+        let mut stats = row![text(labels::KINOTEKA).size(17)]
+            .spacing(12)
+            .align_y(iced::Alignment::Center);
         let metrics = [
             (labels::VSEGO, total),
-            (STATUSES[1], counts[1]),
-            (STATUSES[0], counts[0]),
-            (STATUSES[2], counts[2]),
+            (STATUSES[WATCHING], counts[WATCHING]),
+            (STATUSES[PLANNED], counts[PLANNED]),
+            (STATUSES[WATCHED], counts[WATCHED]),
         ];
         for (index, (label, count)) in metrics.into_iter().enumerate() {
             if index > 0 {
@@ -2601,22 +2602,25 @@ impl Shell {
                     }
                 }));
             }
+            let mut value = text(count.to_string()).size(18);
+            if index == 0 {
+                value = value.color(tokens::accent(self.light_theme));
+            }
             stats = stats.push(
-                row![
-                    text(label).size(12).color(tokens::muted(self.light_theme)),
-                    Space::new().width(Fill),
-                    text(count.to_string()).size(21).font(iced::Font {
-                        weight: iced::font::Weight::Bold,
-                        ..crate::ui::fonts::FAMILY
-                    }),
-                ]
-                .align_y(iced::Alignment::Center)
-                .width(Fill),
+                container(
+                    row![
+                        value,
+                        text(label).size(12).color(tokens::muted(self.light_theme))
+                    ]
+                    .align_y(iced::Alignment::Center)
+                    .spacing(7),
+                )
+                .center_x(Fill),
             );
         }
-        let summary = summary.push(iced::widget::rule::horizontal(1)).push(stats);
-        container(summary)
-            .padding(12)
+        container(stats)
+            .id("home-cinema-summary")
+            .padding([10, 14])
             .width(Fill)
             .style(tokens::panel)
             .into()
@@ -2669,14 +2673,15 @@ impl Shell {
 
     pub(super) fn cinema_page(&self) -> Element<'_, Message> {
         let c = &self.cinema;
+        let counts = c.category_counts();
+        let total: usize = counts.values().sum();
         let mut cats = row![self.action(
-            labels::VSE,
+            &format!("{} · {total}", labels::VSE),
             Focus::Tab(0),
             msg(Action::Category(None)),
             c.category.is_none()
         )]
         .spacing(8);
-        let counts = c.category_counts();
         for (index, name) in c.data.catalog.categories.iter().enumerate() {
             let count = counts.get(name.as_str()).copied().unwrap_or_default();
             cats = cats.push(self.action(
@@ -2829,7 +2834,7 @@ impl Shell {
                 .style(tokens::panel),
             );
         }
-        page = page.push(controls);
+        page = page.push(search_filter_panel(controls));
         if titles.is_empty() {
             page = page.push(text(if !c.load_error.is_empty() {
                 &c.load_error

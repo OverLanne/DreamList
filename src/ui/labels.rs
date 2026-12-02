@@ -199,10 +199,11 @@ pub const OCHISTIT_ZAPISI: &str = "Очистить записи";
 pub const OKTYABR: &str = "Октябрь";
 pub const OPISANIE: &str = "Описание";
 pub const OPTIMIZATSIYA_V_FONE: &str = "Оптимизация в фоне";
+pub const OPTIMIZATION_CHECK_STAGE: &str = "1 из 2";
+pub const OPTIMIZATION_APPLY_STAGE: &str = "2 из 2";
 pub const OPTIMIZATSIYA_ZAVERSHENA_FAYLY_UZHE_PROVERENY: &str =
     "Оптимизация завершена. Файлы уже проверены.";
 pub const OPTIMIZIROVAT: &str = "Оптимизировать";
-pub const OPTIMIZIROVAT_BIBLIOTEKU: &str = "Оптимизировать библиотеку?";
 pub const ORGANIZATSIYA: &str = "Организация";
 pub const OSHIBKA: &str = "Ошибка";
 pub const OSNOVNAYA_OTSENKA: &str = "Основная оценка";
@@ -246,7 +247,7 @@ pub const PERENESTI_BIBLIOTEKU: &str = "Перенести библиотеку"
 pub const PERENESTI_BIBLIOTEKU_V_NOVYY_FORMAT: &str = "Перенести библиотеку в новый формат?";
 pub const PERESTROIT_INDEKS: &str = "Перестроить индекс";
 pub const PN: &str = "Пн";
-pub const PODBORKA: &str = "Подборка";
+pub const PODBORKI: &str = "Подборки";
 pub const PODBORKA_POYAVITSYA_POSLE_PERVOY_ZAPISI: &str = "Подборка появится после первой записи";
 pub const PODGOTOVKA_VLOZHENIY: &str = "Подготовка вложений…";
 pub const PODKHODYASHCHIKH_KARTOCHEK_NET: &str = "Подходящих карточек нет";
@@ -275,7 +276,6 @@ pub const PREDYDUSHCHIY_MESYATS: &str = "Предыдущий месяц";
 pub const PREKRASHCHYON: &str = "Прекращён";
 pub const PREM_ERA: &str = "Премьера";
 pub const PREV_YU: &str = "Превью";
-pub const STORAGE_OPTIMIZE_DESCRIPTION: &str = "Вложения заметок сжимаются с сохранением пикселей и метаданных. Старые превью будут пересозданы, а старые обложки Кинотеки могут быть заменены компактными копиями.";
 pub const PRIKREPIT: &str = "Прикрепить";
 pub const PRIKREPIT_FOTO_ILI_VIDEO: &str = "Прикрепить фото или видео";
 pub const PRODOLZHAETSYA: &str = "Продолжается";
@@ -596,6 +596,9 @@ macro_rules! format_label {
     (FORMAT_NAZNACHENIE_BUDET_SNYATO_S_ZAMETOK [$count:expr] $(, $args:expr)* $(,)?) => {
         format!("Назначение будет снято с {count} заметок, включая корзину. Заметки сохранятся." $(, $args)*, count = $count)
     };
+    (FORMAT_OBRABOTANO_IZ [$processed:expr, $total:expr]) => {
+        format!("Обработано {} из {}", $processed, $total)
+    };
     (FORMAT_NE_UDALOS_OBNOVIT_KORZINU [$error:expr] $(, $args:expr)* $(,)?) => {
         format!("Не удалось обновить корзину: {error}" $(, $args)*, error = $error)
     };
@@ -688,3 +691,31 @@ macro_rules! format_label {
     };
 }
 pub(crate) use format_label;
+
+pub const QUALITY_ORIGINAL_BUTTON: &str = "Исходное качество";
+pub const QUALITY_FILE: &str = "Качество файла";
+pub const QUALITY_IMPORT_LOSSY: &str = "Сжатие с потерями после сохранения";
+pub const QUALITY_MORE: &str = "и ещё";
+pub const QUALITY_CONFIGURE: &str = "Настроить";
+pub const QUALITY_BEFORE: &str = "Сейчас";
+pub const QUALITY_AFTER: &str = "После сжатия";
+pub const QUALITY_FORECAST_TITLE: &str = "Сжать найденные изображения?";
+pub const QUALITY_FOUND: &str = "В библиотеке";
+pub const QUALITY_IMAGES_ONE: &str = "изображение";
+pub const QUALITY_IMAGES_FEW: &str = "изображения";
+pub const QUALITY_IMAGES_MANY: &str = "изображений";
+pub const QUALITY_CHOOSE_MODE: &str = "Выберите режим оптимизации.";
+pub const QUALITY_LOSS_WARNING: &str =
+    "Сжатие с потерями может уменьшить разрешение и чёткость деталей.";
+pub const QUALITY_COMPRESS: &str = "Сжать с потерями";
+pub const QUALITY_ORIGINAL: &str = "Сохранить исходное качество";
+pub const QUALITY_LOSSLESS: &str = "Исходное разрешение · сжатие без потерь";
+pub const QUALITY_REVIEW_TITLE: &str = "Качество вложений";
+pub const QUALITY_REVIEWED: &str = "Настроено";
+pub const QUALITY_OUT_OF: &str = "из";
+pub const QUALITY_WITHOUT_LOSS: &str = "без потерь";
+pub const QUALITY_NEXT: &str = "Далее";
+pub const QUALITY_APPLY_AND_START: &str = "Применить и запустить";
+pub const QUALITY_CURRENT: &str = "Текущее вложение";
+pub const QUALITY_MODE_COMPACT: &str = "С потерями";
+pub const QUALITY_MODE_ORIGINAL: &str = "Исходное";

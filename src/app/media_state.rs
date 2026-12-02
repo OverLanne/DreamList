@@ -5,11 +5,15 @@ use crate::{
         ids::{CardId, MediaId},
         model::{Media, MediaKind},
     },
-    storage::{card::MediaPayload, transaction::checked_path},
+    storage::{
+        card::MediaPayload,
+        media_quality::{Candidate, Decision, Edits, Mode},
+        transaction::checked_path,
+    },
 };
 use iced::widget::image::Handle;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -20,6 +24,10 @@ pub struct MediaState {
     pub payloads: HashMap<MediaId, MediaPayload>,
     pub posters: HashMap<MediaId, Handle>,
     pub jobs: Vec<Arc<ImportJob>>,
+    pub(crate) quality: Edits,
+    pub(crate) quality_dirty: bool,
+    pub(crate) quality_reviewed: HashSet<MediaId>,
+    pub(crate) candidates: Vec<Candidate>,
 }
 impl MediaState {
     pub fn load(&mut self, items: Vec<Media>, cover: Option<MediaId>) {
@@ -35,6 +43,16 @@ impl MediaState {
         }
         for attachment in report.attachments {
             let id = attachment.media.id;
+            if let Some(candidate) = attachment.quality {
+                self.quality.insert(
+                    id,
+                    Decision {
+                        hash: candidate.hash.clone(),
+                        mode: Mode::Compact,
+                    },
+                );
+                self.candidates.push(candidate);
+            }
             if let Some(poster) = &attachment.poster {
                 self.posters.insert(id, Handle::from_bytes(poster.clone()));
             }
@@ -56,6 +74,9 @@ impl MediaState {
     }
     pub fn remove(&mut self, id: MediaId) {
         self.items.retain(|m| m.id != id);
+        self.candidates.retain(|file| file.media.id != id);
+        self.quality.remove(&id);
+        self.quality_reviewed.remove(&id);
         self.payloads.remove(&id);
         self.posters.remove(&id);
         if self.cover == Some(id) {

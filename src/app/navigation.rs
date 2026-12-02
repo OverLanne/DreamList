@@ -80,6 +80,8 @@ pub enum Dialog {
     Catalog,
     Trash,
     Storage,
+    QualityForecast,
+    QualityReview,
     ConfirmLeave,
     Error,
 }

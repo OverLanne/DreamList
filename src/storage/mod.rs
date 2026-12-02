@@ -27,6 +27,7 @@ pub mod compatibility;
 mod jpeg_compaction;
 mod layout;
 pub(crate) mod media_assets;
+pub mod media_quality;
 mod png_compaction;
 pub mod queued_optimization;
 mod zip_snapshot;
