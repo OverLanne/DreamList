@@ -88,6 +88,8 @@ pub enum Action {
     Style(ProjectStyle),
     Announced(bool),
     Downloaded(bool),
+    Favorite(Uuid, bool),
+    HoverTicket(Uuid, bool),
     FilmWatched(bool),
     Rate(usize, u8),
     Query(String),
@@ -97,6 +99,7 @@ pub enum Action {
     Filter(Option<usize>),
     StatusExclusion(bool),
     FilterDownloaded(bool),
+    FilterFavorite(bool),
     FilterAnnounced(bool),
     Sort(CinemaSort),
     ReverseSort,
@@ -321,6 +324,9 @@ pub(super) struct State {
     category: Option<String>,
     filter: StatusFilter,
     downloaded_only: bool,
+    favorites_only: bool,
+    ticket_reveal: Transition,
+    ticket_star: Transition,
     announced_only: bool,
     sort: CinemaSort,
     sort_direction: Direction,
@@ -379,6 +385,7 @@ impl State {
         self.data.active_titles().filter(move |t| {
             self.filter.matches(t.status)
                 && (!self.downloaded_only || t.downloaded)
+                && (!self.favorites_only || t.favorite)
                 && (!self.announced_only || (!t.film && t.announced))
                 && self.category.as_ref().is_none_or(|cat| cat == &t.category)
                 && (self.rating_query.trim().is_empty()
@@ -487,12 +494,18 @@ impl State {
                 self.downloaded_only
             ),
             btn(
+                "Избранное",
+                Action::FilterFavorite(!self.favorites_only),
+                self.favorites_only
+            ),
+            btn(
                 labels::S_ANONSOM_SEZONA,
                 Action::FilterAnnounced(!self.announced_only),
                 self.announced_only
             ),
         ]
         .spacing(8)
+        .wrap()
         .into()
     }
 
@@ -648,6 +661,8 @@ impl State {
     pub(super) fn animating(&self) -> bool {
         self.loading_cover()
             || self.format_motion.active()
+            || self.ticket_reveal.active()
+            || self.ticket_star.active()
             || self.tile_motion.values().any(Transition::active)
     }
 
@@ -657,6 +672,8 @@ impl State {
                 .rem_euclid(std::f32::consts::TAU);
         }
         self.format_motion.tick(seconds);
+        self.ticket_reveal.tick(seconds);
+        self.ticket_star.tick(seconds);
         self.tile_motion.retain(|_, motion| {
             motion.tick(seconds);
             motion.active() || motion.value() > 0.
@@ -788,6 +805,9 @@ impl State {
     fn show(&mut self, id: Uuid) {
         self.current = Some(id);
         let title = &self.data.titles[&id];
+        self.ticket_reveal = Transition::default();
+        self.ticket_star
+            .target(u8::from(title.favorite) as f32, 0., true);
         self.viewed_title = text_editor::Content::with_text(&title.name);
         self.viewed_description = text_editor::Content::with_text(&title.description);
     }
@@ -1361,6 +1381,52 @@ fn status_badge(i: usize) -> Element<'static, Message> {
     })
     .into()
 }
+fn ticket_width(reveal: f32, star: f32) -> f32 {
+    let stub = 13. + 30. * star;
+    stub + (111. - stub) * reveal
+}
+
+fn favorite_ticket(reveal: f32, star: f32) -> Element<'static, Message> {
+    use iced::widget::svg;
+    let width = ticket_width(reveal, star);
+    let ink = iced::Color::from_rgb8(27, 73, 55);
+    let paper = iced::Color::from_rgb8(167, 224, 201);
+    let edge =
+        |bytes: &'static [u8], width| svg(svg::Handle::from_memory(bytes)).width(width).height(26);
+    let background = row![
+        edge(include_bytes!("../../../assets/icons/ticket-edge.svg"), 5),
+        container(Space::new())
+            .width(Fill)
+            .height(26)
+            .style(move |_| container::Style {
+                background: Some(paper.into()),
+                ..Default::default()
+            }),
+        edge(include_bytes!("../../../assets/icons/ticket-stub.svg"), 8),
+    ]
+    .width(width);
+    let label = text("В избранное")
+        .size(13)
+        .wrapping(iced::widget::text::Wrapping::None)
+        .color(ink.scale_alpha(reveal * (1. - star)));
+    let mut ticket = stack![
+        background,
+        container(label)
+            .padding(iced::Padding::ZERO.left(8))
+            .center_y(26)
+            .width(width)
+            .clip(true)
+    ];
+    if star > 0. {
+        ticket = ticket.push(
+            container(text("★").size(8. + 11. * star).color(ink.scale_alpha(star)))
+                .center_x((width - 7.).max(1.))
+                .center_y(26),
+        );
+    }
+    ticket.into()
+}
+
 fn downloaded_badge() -> Element<'static, Message> {
     let (foreground, background) = status_colors(0);
     crate::ui::tooltip::hint(
@@ -1668,7 +1734,7 @@ impl Shell {
             Action::Edit | Action::Downloaded(_) | Action::Status(_) | Action::Rate(..) => {
                 self.cinema.current
             }
-            Action::RequestTrash(id) | Action::Trash(id, _) => Some(*id),
+            Action::Favorite(id, _) | Action::RequestTrash(id) | Action::Trash(id, _) => Some(*id),
             _ => None,
         };
         if let Some(id) = editing_title
@@ -1709,6 +1775,7 @@ impl Shell {
                 | Action::Filter(_)
                 | Action::StatusExclusion(_)
                 | Action::FilterDownloaded(_)
+                | Action::FilterFavorite(_)
                 | Action::FilterAnnounced(_)
                 | Action::Sort(_)
                 | Action::ReverseSort
@@ -1729,6 +1796,7 @@ impl Shell {
                 | Action::Filter(_)
                 | Action::StatusExclusion(_)
                 | Action::FilterDownloaded(_)
+                | Action::FilterFavorite(_)
                 | Action::FilterAnnounced(_)
                 | Action::Sort(_)
                 | Action::ReverseSort
@@ -1781,6 +1849,11 @@ impl Shell {
                 c.saving = false;
                 match result {
                     Ok(next) => {
+                        let ticket_change = c.current.and_then(|id| {
+                            let before = c.data.titles.get(&id)?.favorite;
+                            let after = next.titles.get(&id)?.favorite;
+                            (before != after).then_some((after, c.ticket_reveal, c.ticket_star))
+                        });
                         c.replace_data(*next);
                         c.upgrade_prompt = false;
                         c.upgrade_error.clear();
@@ -1791,6 +1864,13 @@ impl Shell {
                         }
                         if let Some(id) = c.current {
                             c.show(id);
+                            if let Some((favorite, mut reveal, mut star)) = ticket_change {
+                                let reduce = self.reduce || self.system_reduce;
+                                reveal.target(0., 0.28, reduce);
+                                star.target(u8::from(favorite) as f32, 0.32, reduce);
+                                c.ticket_reveal = reveal;
+                                c.ticket_star = star;
+                            }
                         }
                         let intent = c.pending_exit;
                         c.clear_editor();
@@ -2217,6 +2297,26 @@ impl Shell {
                     c.dirty = true;
                 }
             }
+            Action::HoverTicket(id, hover) => {
+                if c.current == Some(id) && c.draft.is_none() && !c.data.titles[&id].favorite {
+                    c.ticket_reveal.target(
+                        u8::from(hover) as f32,
+                        0.28,
+                        self.reduce || self.system_reduce,
+                    );
+                }
+            }
+            Action::Favorite(id, favorite) => {
+                if c.current == Some(id) && c.draft.is_none() && !c.data.needs_link_upgrade() {
+                    let mut next = c.data.clone();
+                    if let Some(t) = next.titles.get_mut(&id)
+                        && t.favorite != favorite
+                    {
+                        t.favorite = favorite;
+                        return self.persist_cinema(next, None, labels::OTMETKA_OBNOVLENA);
+                    }
+                }
+            }
             Action::Downloaded(downloaded) => {
                 if c.draft.is_none()
                     && let Some(id) = c.current
@@ -2262,6 +2362,7 @@ impl Shell {
             Action::Category(cat) => c.category = cat,
             Action::Filter(status) => c.filter.select(status),
             Action::StatusExclusion(excluding) => c.filter.excluding = excluding,
+            Action::FilterFavorite(v) => c.favorites_only = v,
             Action::FilterDownloaded(v) => c.downloaded_only = v,
             Action::FilterAnnounced(v) => c.announced_only = v,
             Action::Sort(sort) => {
@@ -2283,6 +2384,7 @@ impl Shell {
                 c.rating_operator = RatingOperator::default();
                 c.filter = StatusFilter::default();
                 c.downloaded_only = false;
+                c.favorites_only = false;
                 c.announced_only = false;
             }
 
@@ -2750,6 +2852,7 @@ impl Shell {
         if c.filters_open {
             controls = controls.push(c.filter_panel());
         } else if c.filter.has_selection()
+            || c.favorites_only
             || c.downloaded_only
             || c.announced_only
             || !c.rating_query.trim().is_empty()
@@ -2770,6 +2873,9 @@ impl Shell {
                     (format!("{label}  ×"), Action::Filter(None))
                 };
                 chips = chips.push(btn(label, action, true));
+            }
+            if c.favorites_only {
+                chips = chips.push(btn("Избранное  ×", Action::FilterFavorite(false), true));
             }
             if c.downloaded_only {
                 chips = chips.push(btn(
@@ -2973,6 +3079,13 @@ impl Shell {
             );
         if hover > 0. {
             face = face.push(Self::tile_accent(hover * 0.65, 1.));
+        }
+        if t.favorite {
+            face = face.push(
+                container(favorite_ticket(0., 1.))
+                    .padding(iced::Padding::ZERO.top(20))
+                    .align_right(w),
+            );
         }
         let tile = button(face)
             .width(w)
@@ -4201,6 +4314,40 @@ impl Shell {
                     .align_bottom(h)
                     .padding(8),
             )
+        };
+        let cover = if !editing && !read_only {
+            let reveal = c.ticket_reveal.value();
+            let star = c.ticket_star.value();
+            let ticket = button(
+                container(favorite_ticket(reveal, star))
+                    .id("cinema-favorite")
+                    .height(44)
+                    .align_y(iced::Alignment::Center)
+                    .align_right(ticket_width(reveal, star).max(44.)),
+            )
+            .padding(0)
+            .on_press(msg(Action::Favorite(t.id, !t.favorite)))
+            .style(|_, _| button::Style::default());
+            let area = mouse_area(ticket)
+                .on_enter(msg(Action::HoverTicket(t.id, true)))
+                .on_exit(msg(Action::HoverTicket(t.id, false)));
+            stack![
+                cover,
+                container(area)
+                    .padding(iced::Padding::ZERO.top(6))
+                    .align_right(w)
+            ]
+            .into()
+        } else if t.favorite {
+            stack![
+                cover,
+                container(favorite_ticket(0., 1.))
+                    .padding(iced::Padding::ZERO.top(15))
+                    .align_right(w)
+            ]
+            .into()
+        } else {
+            cover
         };
         let mut cover_column = column![Space::new().height(cover_top), cover]
             .spacing(0)
@@ -5472,6 +5619,33 @@ mod tests {
         assert_eq!(progress(&shell.cinema.data.titles[&id]), "1 / 1");
         let _ = shell.update(msg(Action::Status(0)));
         assert_eq!(progress(&shell.cinema.data.titles[&id]), "0 / 1");
+    }
+
+    #[test]
+    fn favorite_ticket_pins_only_in_view_and_refreshes_filtered_results() {
+        let mut shell = Shell::with_demo(true);
+        let id = Uuid::from_u128(100);
+        let _ = shell.update(msg(Action::FilterFavorite(true)));
+        assert!(shell.cinema.sorted_ids().is_empty());
+        let _ = shell.update(msg(Action::Open(id)));
+        let _ = shell.update(msg(Action::HoverTicket(id, true)));
+        shell.cinema.tick(0.3);
+        assert_eq!(shell.cinema.ticket_reveal.value(), 1.);
+        let _ = shell.update(msg(Action::HoverTicket(id, false)));
+        shell.cinema.tick(0.3);
+        assert_eq!(shell.cinema.ticket_reveal.value(), 0.);
+        let _ = shell.update(msg(Action::Favorite(id, true)));
+        shell.cinema.tick(0.4);
+        assert_eq!(shell.cinema.ticket_star.value(), 1.);
+        assert_eq!(shell.cinema.sorted_ids(), &[id]);
+        let _ = shell.update(msg(Action::Edit));
+        let _ = shell.update(msg(Action::Favorite(id, false)));
+        assert!(shell.cinema.data.titles[&id].favorite);
+        let _ = shell.update(msg(Action::Close));
+        let _ = shell.update(msg(Action::Favorite(id, false)));
+        assert!(shell.cinema.sorted_ids().is_empty());
+        let _ = shell.update(msg(Action::ResetFilters));
+        assert!(shell.cinema.sorted_ids().contains(&id));
     }
 
     #[test]

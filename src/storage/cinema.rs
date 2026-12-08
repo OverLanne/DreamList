@@ -78,6 +78,8 @@ pub struct Title {
     pub announced: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub downloaded: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub favorite: bool,
     pub cover: bool,
     #[serde(default)]
     pub cover_digest: Option<String>,
@@ -107,6 +109,7 @@ impl Title {
             release: "Автоматически".into(),
             announced: false,
             downloaded: false,
+            favorite: false,
             cover: false,
             cover_digest: None,
             updated: chrono::Utc::now(),

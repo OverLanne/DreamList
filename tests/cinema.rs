@@ -46,6 +46,7 @@ fn upgrade_preserves_notes_trash_counters_and_cinema_across_reopen() {
     assert_eq!(t.project_style(), ProjectStyle::Anime);
     t.style = Some(ProjectStyle::Animation);
     t.downloaded = true;
+    t.favorite = true;
     t.ratings = [9, 4, 4, 3, 3];
     new.catalog.ids.push(t.id);
     new.titles.insert(t.id, t.clone());

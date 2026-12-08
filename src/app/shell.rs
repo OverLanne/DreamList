@@ -6654,7 +6654,7 @@ impl Shell {
                 labels::ZAMETKI
             };
             let mut tabs = row![self.action(
-                labels::VSE,
+                &format!("{} · {}", labels::VSE, self.cards.len()),
                 Focus::Tab(0),
                 Message::Tab(0),
                 self.nav.list.tab.is_none()
