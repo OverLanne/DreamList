@@ -1,21 +1,35 @@
-# Сборки Cargo, визуальные отчёты, установщики и патчи релизов
+# Cargo, визуальные прогоны и локальные релизы
 /target/
 /dist/*
 !/dist/README.md
+*.app/
+*.dSYM/
+*.pkg
+*.profraw
 
-# Папка для локальных копий библиотек DreamList
+# Рабочие библиотеки и настройки. Локальные копии помещайте в .local/
+# целиком, включая заметки, обложки и вложения.
 /.local/
+/library.json
+/notes/
+/titles/
+.dreamlist/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite-journal
 
-# Служебные файлы macOS
-.DS_Store
-._*
-
-# Локальные настройки редакторов и временные файлы
+# Локальное окружение и редакторы
+.env
+.env.*
+!.env.example
 /.idea/
 /.vscode/
 *.swp
 *.swo
 *~
-
-# Журналы
 *.log
+
+# Служебные файлы macOS
+.DS_Store
+._*
