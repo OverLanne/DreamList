@@ -594,3 +594,106 @@ fn clearing_shared_trash_removes_only_deleted_notes_and_titles() {
             .exists()
     );
 }
+
+#[test]
+fn announcement_index_and_agent_import_follow_active_project_members() {
+    use dreamlist::storage::cinema::review::PATH;
+    use serde_json::{Value, json};
+    let root = tempfile::tempdir().unwrap();
+    let lib = Library::create_for_ui(root.path()).unwrap();
+    let empty = lib.cinema().unwrap();
+    let rows = || -> Vec<Value> {
+        std::fs::read_to_string(root.path().join(PATH))
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect()
+    };
+    assert_eq!(rows().len(), 1);
+    let mut data = empty.clone();
+    let mut a = Title::new("Фильмы".into());
+    a.name = "Первый фильм".into();
+    let mut b = Title::new("Фильмы".into());
+    b.name = "Спешл".into();
+    b.upcoming = true;
+    for t in [&a, &b] {
+        data.catalog.ids.push(t.id);
+        data.titles.insert(t.id, t.clone());
+    }
+    data.join(a.id, b.id);
+    let saved = lib.save_cinema(&empty, data, None).unwrap();
+    assert_eq!(saved.announcement(&a), Some(false));
+    assert_eq!(saved.announcement(&b), Some(true));
+    let projection = rows();
+    let season = projection
+        .iter()
+        .find(|r| r["kind"] == "title" && r["id"] == json!(b.id))
+        .unwrap();
+    let project = projection.iter().find(|r| r["kind"] == "project").unwrap();
+    let evidence = json!({"source":"https://example.org/film","checked_at":"2026-12-10"});
+    let batch = |changes: Value| {
+        serde_json::to_vec(&json!({"library_id":lib.manifest().id,"changes":changes})).unwrap()
+    };
+    let change = json!({"kind":"title","id":b.id,"revision":season["revision"],"upcoming":false,"premiere":"2027","evidence":evidence});
+    let invalid = json!({"kind":"project","id":project["id"],"revision":project["revision"],"state":"?","evidence":evidence});
+    assert!(
+        lib.apply_cinema_review(&batch(json!([change, invalid])))
+            .is_err()
+    );
+    assert_eq!(projection, rows());
+    assert!(
+        lib.apply_cinema_review(&batch(json!([change])))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        lib.apply_cinema_review(&batch(json!([change])))
+            .unwrap()
+            .len(),
+        1
+    );
+    let updated = lib.cinema().unwrap();
+    assert_eq!(updated.announcement(&a), None);
+    let mut removed = updated.clone();
+    removed.catalog.trash.push(b.id);
+    let trashed = lib.save_cinema(&updated, removed, None).unwrap();
+    assert!(!rows().iter().any(|r| r["id"] == json!(b.id)));
+    let mut restore = trashed.clone();
+    restore.catalog.trash.clear();
+    lib.save_cinema(&trashed, restore, None).unwrap();
+    let before = rows();
+    std::fs::remove_file(root.path().join(PATH)).unwrap();
+    lib.cinema().unwrap();
+    assert_eq!(rows(), before);
+    let project = before.iter().find(|r| r["kind"] == "project").unwrap();
+    let patch = root.path().join("review-test.json");
+    std::fs::write(
+        &patch,
+        batch(
+            json!([{"kind":"project","id":project["id"],"revision":project["revision"],
+        "announced":true, "state":"Прекращён","evidence":evidence}]),
+        ),
+    )
+    .unwrap();
+    drop(lib);
+    let import = std::process::Command::new(env!("CARGO_BIN_EXE_dreamlist"))
+        .arg("cinema-review")
+        .arg(root.path())
+        .arg(&patch)
+        .output()
+        .unwrap();
+    assert!(
+        import.status.success(),
+        "{}",
+        String::from_utf8_lossy(&import.stderr)
+    );
+    let reopened = Library::open(root.path()).unwrap().cinema().unwrap();
+    assert_eq!(reopened.announcement(&a), Some(false));
+    let persisted = rows();
+    let project = persisted.iter().find(|r| r["kind"] == "project").unwrap();
+    assert_eq!(project["state"], "Прекращён");
+    assert_eq!(
+        project["evidence"],
+        json!({"source":"https://example.org/film","checked_at":"2026-12-10","published_at":null})
+    );
+}

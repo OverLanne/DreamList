@@ -12,6 +12,7 @@ fn service_file(relative: &str) -> bool {
     const EXCLUDED: &[&str] = &[
         ".dreamlist/lock",
         ".dreamlist/staging",
+        super::cinema::review::PATH,
         ".dreamlist/index.sqlite",
         ".dreamlist/index.sqlite-shm",
         ".dreamlist/index.sqlite-wal",

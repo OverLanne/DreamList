@@ -12,6 +12,7 @@ use std::{
 };
 use uuid::Uuid;
 mod links;
+pub mod review;
 pub use links::{Chronology, Links, Work, neighbor};
 
 pub const STATUSES: [&str; 5] = [
@@ -77,6 +78,10 @@ pub struct Title {
     pub release: String,
     pub announced: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub upcoming: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<review::Evidence>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub downloaded: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub favorite: bool,
@@ -108,6 +113,8 @@ impl Title {
             latest_season_end: String::new(),
             release: "Автоматически".into(),
             announced: false,
+            upcoming: false,
+            review: None,
             downloaded: false,
             favorite: false,
             cover: false,
@@ -248,6 +255,8 @@ pub struct Catalog {
     pub links: Links,
     #[serde(default)]
     pub trash: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_reviews: BTreeMap<Uuid, review::ProjectReview>,
 }
 impl Default for Catalog {
     fn default() -> Self {
@@ -258,6 +267,7 @@ impl Default for Catalog {
             legacy_groups: vec![],
             links: Links::default(),
             trash: vec![],
+            project_reviews: BTreeMap::new(),
         }
     }
 }
@@ -338,9 +348,40 @@ impl Cinema {
             .map(|(c, w)| c.ordered_parts(w).collect())
             .unwrap_or_default()
     }
+    pub fn announcement(&self, t: &Title) -> Option<bool> {
+        if t.upcoming {
+            return Some(true);
+        }
+        let linked = self.links().find(t.id);
+        let project_id = linked.map_or(t.id, |(c, _)| c.id);
+        let project_notice = self
+            .catalog
+            .project_reviews
+            .get(&project_id)
+            .is_some_and(|r| r.announced);
+        let related = linked.is_some_and(|(chronology, _)| {
+            chronology.order.iter().any(|id| {
+                !self.catalog.trash.contains(id)
+                    && self
+                        .titles
+                        .get(id)
+                        .is_some_and(|part| part.upcoming || part.announced)
+            })
+        });
+        (t.announced || related || project_notice).then_some(false)
+    }
     pub fn release_label(&self, t: &Title, today: NaiveDate) -> String {
         if t.film {
             return String::new();
+        }
+        let project = self.links().find(t.id).map_or(t.id, |(c, _)| c.id);
+        if let Some(state) = self
+            .catalog
+            .project_reviews
+            .get(&project)
+            .and_then(|r| r.state.as_deref())
+        {
+            return state.to_owned();
         }
         let mut members = vec![t];
         let key = crate::domain::model::name_key(&t.series);
@@ -555,6 +596,7 @@ impl Library {
         let mut data = Cinema::default();
         let path = checked_path(self.root(), CATALOG)?;
         if !path.try_exists()? {
+            self.refresh_cinema_review(&mut data)?;
             return Ok(data);
         }
         let bytes = fs::read(path)?;
@@ -580,6 +622,9 @@ impl Library {
         }
         for id in data.catalog.ids.clone() {
             data.refresh_cover_path(self.root(), id);
+        }
+        if !data.needs_link_upgrade() {
+            self.refresh_cinema_review(&mut data)?;
         }
         Ok(data)
     }
@@ -639,6 +684,7 @@ impl Library {
             ]),
             |_| {},
         )?;
+        self.refresh_cinema_review(&mut next)?;
         Ok(next)
     }
 
@@ -739,7 +785,12 @@ impl Library {
         } else {
             None
         };
+        next.catalog.project_reviews.retain(|id, _| {
+            next.titles.contains_key(id)
+                || next.catalog.links.chronologies.iter().any(|c| c.id == *id)
+        });
         next.validate()?;
+        let registry = next.review_bytes(self.manifest().id)?;
         let mut files = vec![];
         let mut expected = HashMap::new();
         let mut add = |path: String, bytes: Vec<u8>| {
@@ -748,6 +799,9 @@ impl Library {
                 .insert(path.clone(), Some(transaction::hash(&bytes)));
             files.push(WriteFile { path, bytes });
         };
+        if Some(transaction::hash(&registry)) != old.hashes.get(review::PATH).cloned().flatten() {
+            add(review::PATH.into(), registry);
+        }
         if old.catalog != next.catalog {
             add(CATALOG.into(), serde_json::to_vec_pretty(&next.catalog)?);
         }

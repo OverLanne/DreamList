@@ -87,9 +87,11 @@ pub enum Action {
     Film(bool),
     Style(ProjectStyle),
     Announced(bool),
+    Upcoming(bool),
     Downloaded(bool),
     Favorite(Uuid, bool),
     HoverTicket(Uuid, bool),
+    HoverAnnouncement(Uuid, bool),
     FilmWatched(bool),
     Rate(usize, u8),
     Query(String),
@@ -101,6 +103,7 @@ pub enum Action {
     FilterDownloaded(bool),
     FilterFavorite(bool),
     FilterAnnounced(bool),
+    FilterUpcoming(Option<bool>),
     Sort(CinemaSort),
     ReverseSort,
     ToggleFilters,
@@ -327,7 +330,9 @@ pub(super) struct State {
     favorites_only: bool,
     ticket_reveal: Transition,
     ticket_star: Transition,
+    announcement_motion: HashMap<Uuid, Transition>,
     announced_only: bool,
+    upcoming_filter: Option<bool>,
     sort: CinemaSort,
     sort_direction: Direction,
     filters_open: bool,
@@ -386,7 +391,10 @@ impl State {
             self.filter.matches(t.status)
                 && (!self.downloaded_only || t.downloaded)
                 && (!self.favorites_only || t.favorite)
-                && (!self.announced_only || (!t.film && t.announced))
+                && (!self.announced_only || self.data.announcement(t).is_some())
+                && self
+                    .upcoming_filter
+                    .is_none_or(|wanted| t.upcoming == wanted)
                 && self.category.as_ref().is_none_or(|cat| cat == &t.category)
                 && (self.rating_query.trim().is_empty()
                     || rating.zip(t.score()).is_some_and(|(threshold, score)| {
@@ -499,9 +507,19 @@ impl State {
                 self.favorites_only
             ),
             btn(
-                labels::S_ANONSOM_SEZONA,
+                "Есть анонс в проекте",
                 Action::FilterAnnounced(!self.announced_only),
                 self.announced_only
+            ),
+            btn(
+                "Только анонсированные",
+                Action::FilterUpcoming((self.upcoming_filter != Some(true)).then_some(true)),
+                self.upcoming_filter == Some(true)
+            ),
+            btn(
+                "Исключить анонсированные",
+                Action::FilterUpcoming((self.upcoming_filter != Some(false)).then_some(false)),
+                self.upcoming_filter == Some(false)
             ),
         ]
         .spacing(8)
@@ -663,6 +681,7 @@ impl State {
             || self.format_motion.active()
             || self.ticket_reveal.active()
             || self.ticket_star.active()
+            || self.announcement_motion.values().any(Transition::active)
             || self.tile_motion.values().any(Transition::active)
     }
 
@@ -674,6 +693,10 @@ impl State {
         self.format_motion.tick(seconds);
         self.ticket_reveal.tick(seconds);
         self.ticket_star.tick(seconds);
+        self.announcement_motion.retain(|_, motion| {
+            motion.tick(seconds);
+            motion.active() || motion.value() > 0.
+        });
         self.tile_motion.retain(|_, motion| {
             motion.tick(seconds);
             motion.active() || motion.value() > 0.
@@ -682,6 +705,7 @@ impl State {
 
     pub(super) fn clear_tile_hover(&mut self) {
         self.tile_motion.clear();
+        self.announcement_motion.clear();
     }
 
     fn hover_tile(&mut self, id: Uuid, hovered: bool, reduce: bool) {
@@ -1224,12 +1248,15 @@ fn link_icon(
     )
 }
 
-fn score(t: &Title) -> Element<'static, Message> {
+fn score(t: &Title, opacity: f32) -> Element<'static, Message> {
     let numeral = |label: String| {
-        text(label).size(33).font(iced::Font {
-            weight: iced::font::Weight::Bold,
-            ..crate::ui::fonts::FAMILY
-        })
+        text(label)
+            .color(iced::Color::WHITE.scale_alpha(opacity))
+            .size(33)
+            .font(iced::Font {
+                weight: iced::font::Weight::Bold,
+                ..crate::ui::fonts::FAMILY
+            })
     };
     let Some(value) = t.score() else {
         return numeral("—".into()).into();
@@ -1240,13 +1267,18 @@ fn score(t: &Title) -> Element<'static, Message> {
         format!("{},{}", value / 10, value % 10)
     };
     row![
-        text("★").size(13).color(if value >= 90 {
-            iced::Color::from_rgb8(244, 203, 108)
-        } else {
-            iced::Color::WHITE
-        }),
+        text("★").size(13).color(
+            if value >= 90 {
+                iced::Color::from_rgb8(244, 203, 108)
+            } else {
+                iced::Color::WHITE
+            }
+            .scale_alpha(opacity)
+        ),
         numeral(n),
-        text("/10").size(12)
+        text("/10")
+            .size(12)
+            .color(iced::Color::WHITE.scale_alpha(opacity))
     ]
     .spacing(3)
     .align_y(iced::Alignment::Center)
@@ -1312,6 +1344,123 @@ fn status_colors(i: usize) -> (iced::Color, iced::Color) {
             Color::from_rgb8(38, 38, 44),
         ),
     }
+}
+
+fn measured_width(value: &str, size: f32) -> f32 {
+    use iced::advanced::text::{Paragraph, Renderer, Text};
+
+    <iced::Renderer as Renderer>::Paragraph::with_text(Text {
+        content: value,
+        bounds: Size::INFINITE,
+        size: size.into(),
+        line_height: Default::default(),
+        font: crate::ui::fonts::FAMILY,
+        align_x: Default::default(),
+        align_y: iced::alignment::Vertical::Top,
+        shaping: Default::default(),
+        wrapping: iced::widget::text::Wrapping::None,
+    })
+    .min_width()
+}
+
+fn announcement_ticket(own: bool, reveal: f32) -> Element<'static, Message> {
+    use iced::{Color, widget::svg};
+    let (paper, ink, icon, label) = if own {
+        (
+            Color::from_rgb8(239, 180, 101),
+            Color::from_rgb8(67, 41, 11),
+            Icon::Calendar,
+            "Анонс тайтла",
+        )
+    } else {
+        (
+            Color::from_rgb8(162, 183, 210),
+            Color::from_rgb8(31, 49, 75),
+            Icon::Links,
+            "Анонс в проекте",
+        )
+    };
+    // 14 px before the icon, a 16 px icon, a 7 px gap and 12 px after the text.
+    let width = 43. + (37. + measured_width(label, 13.).ceil() + 12. - 43.) * reveal;
+    let edge = |bytes: &'static [u8], w| {
+        svg(svg::Handle::from_memory(bytes))
+            .width(w)
+            .height(26)
+            .style(move |_, _| svg::Style { color: Some(paper) })
+    };
+    let paper_row = row![
+        edge(
+            include_bytes!("../../../assets/icons/announcement-stub.svg"),
+            8
+        ),
+        container(Space::new())
+            .width(Fill)
+            .height(26)
+            .style(move |_| container::Style {
+                background: Some(paper.into()),
+                ..Default::default()
+            }),
+        edge(
+            include_bytes!("../../../assets/icons/announcement-edge.svg"),
+            5
+        )
+    ]
+    .width(width);
+    let icon = icon
+        .view()
+        .width(16)
+        .height(16)
+        .style(move |_, _| svg::Style { color: Some(ink) });
+    let label = text(label)
+        .size(13)
+        .wrapping(iced::widget::text::Wrapping::None)
+        .color(ink.scale_alpha(((reveal - 0.16) / 0.84).clamp(0., 1.)));
+    stack![
+        paper_row,
+        container(
+            row![icon, label]
+                .spacing(7)
+                .align_y(iced::Alignment::Center)
+        )
+        .width(width - 5.)
+        .padding(iced::Padding::ZERO.left(14))
+        .center_y(26)
+        .clip(true)
+    ]
+    .into()
+}
+
+fn announcement_mark(own: bool) -> Element<'static, Message> {
+    let ink = if own {
+        iced::Color::from_rgb8(255, 216, 150)
+    } else {
+        iced::Color::from_rgb8(192, 210, 234)
+    };
+    let icon = if own { Icon::Calendar } else { Icon::Links };
+    let mark = row![
+        icon.view()
+            .width(14)
+            .height(14)
+            .style(move |_, _| iced::widget::svg::Style { color: Some(ink) }),
+        text(if own {
+            "Анонс тайтла"
+        } else {
+            "Анонс в проекте"
+        })
+        .size(13)
+        .color(ink)
+    ]
+    .align_y(iced::Alignment::Center)
+    .spacing(5);
+    container(mark)
+        .width(Fill)
+        .padding([9, 12])
+        .style(move |_| container::Style {
+            background: Some(iced::Color::from_rgba(0.03, 0.05, 0.07, 0.73).into()),
+            border: iced::border::rounded(iced::border::bottom(tokens::RADIUS)),
+            ..Default::default()
+        })
+        .into()
 }
 
 fn release_badge(label: String, light: bool) -> Element<'static, Message> {
@@ -1777,6 +1926,7 @@ impl Shell {
                 | Action::FilterDownloaded(_)
                 | Action::FilterFavorite(_)
                 | Action::FilterAnnounced(_)
+                | Action::FilterUpcoming(_)
                 | Action::Sort(_)
                 | Action::ReverseSort
                 | Action::ResetFilters
@@ -1798,6 +1948,7 @@ impl Shell {
                 | Action::FilterDownloaded(_)
                 | Action::FilterFavorite(_)
                 | Action::FilterAnnounced(_)
+                | Action::FilterUpcoming(_)
                 | Action::Sort(_)
                 | Action::ReverseSort
                 | Action::ToggleFilters
@@ -2285,6 +2436,12 @@ impl Shell {
                     c.dirty = true;
                 }
             }
+            Action::Upcoming(v) => {
+                if let Some(t) = &mut c.draft {
+                    t.upcoming = v;
+                    c.dirty = true;
+                }
+            }
             Action::Announced(v) => {
                 if let Some(t) = &mut c.draft {
                     t.announced = v;
@@ -2295,6 +2452,22 @@ impl Shell {
                 if c.draft.as_ref().is_some_and(|t| t.film) {
                     c.film_watched = v;
                     c.dirty = true;
+                }
+            }
+            Action::HoverAnnouncement(id, hover) => {
+                if c.current.is_none() {
+                    if hover {
+                        for (other, motion) in &mut c.announcement_motion {
+                            if *other != id {
+                                motion.target(0., 0.3, self.reduce || self.system_reduce);
+                            }
+                        }
+                    }
+                    c.announcement_motion.entry(id).or_default().target(
+                        u8::from(hover) as f32,
+                        0.34,
+                        self.reduce || self.system_reduce,
+                    );
                 }
             }
             Action::HoverTicket(id, hover) => {
@@ -2364,6 +2537,7 @@ impl Shell {
             Action::StatusExclusion(excluding) => c.filter.excluding = excluding,
             Action::FilterFavorite(v) => c.favorites_only = v,
             Action::FilterDownloaded(v) => c.downloaded_only = v,
+            Action::FilterUpcoming(v) => c.upcoming_filter = v,
             Action::FilterAnnounced(v) => c.announced_only = v,
             Action::Sort(sort) => {
                 if c.sort != sort {
@@ -2386,6 +2560,7 @@ impl Shell {
                 c.downloaded_only = false;
                 c.favorites_only = false;
                 c.announced_only = false;
+                c.upcoming_filter = None;
             }
 
             Action::LinkQuery(v) => {
@@ -2855,6 +3030,7 @@ impl Shell {
             || c.favorites_only
             || c.downloaded_only
             || c.announced_only
+            || c.upcoming_filter.is_some()
             || !c.rating_query.trim().is_empty()
             || ordered
         {
@@ -2884,9 +3060,20 @@ impl Shell {
                     true,
                 ));
             }
+            if let Some(include) = c.upcoming_filter {
+                chips = chips.push(btn(
+                    if include {
+                        "Только анонсированные  ×"
+                    } else {
+                        "Исключить анонсированные  ×"
+                    },
+                    Action::FilterUpcoming(None),
+                    true,
+                ));
+            }
             if c.announced_only {
                 chips = chips.push(btn(
-                    labels::S_ANONSOM_SEZONA_2,
+                    "Есть анонс в проекте  ×",
                     Action::FilterAnnounced(false),
                     true,
                 ));
@@ -3012,24 +3199,30 @@ impl Shell {
         if t.downloaded {
             badges = badges.push(downloaded_badge());
         }
-        let mut bottom = column![
-            badges,
-            tile_label(&t.name, w - 32.),
+        let notice = self.cinema.data.announcement(t);
+        let reveal = self
+            .cinema
+            .announcement_motion
+            .get(&t.id)
+            .map_or(0., Transition::value);
+        let mut bottom = column![badges, tile_label(&t.name, w - 32.)].spacing(5);
+        bottom = bottom.extend([
             container(category_badge(if custom_category(&t.category) {
                 &t.category
             } else {
                 t.format_label()
             }))
-            .padding([3, 0]),
+            .padding([3, 0])
+            .into(),
             text(format!(
                 "{}   ·   {}",
                 display_date(&t.premiere),
                 progress(t)
             ))
-            .size(13),
+            .size(13)
+            .into(),
             tile_link_counts(&self.cinema.data, t),
-        ]
-        .spacing(5);
+        ]);
         if hover > 0. && !t.description.trim().is_empty() {
             let preview: String = t.description.trim().chars().take(144).collect();
             bottom = bottom.push(
@@ -3059,7 +3252,7 @@ impl Shell {
         face = face
             .push(
                 column![
-                    container(score(t))
+                    container(score(t, (1. - reveal * 1.65).max(0.)))
                         .padding(10)
                         .center_x(Fill)
                         .style(|_| container::Style {
@@ -3086,6 +3279,12 @@ impl Shell {
                     .padding(iced::Padding::ZERO.top(20))
                     .align_right(w),
             );
+        }
+        if let Some(own) = notice {
+            let flag = mouse_area(announcement_ticket(own, reveal))
+                .on_enter(msg(Action::HoverAnnouncement(t.id, true)))
+                .on_exit(msg(Action::HoverAnnouncement(t.id, false)));
+            face = face.push(container(flag).padding(iced::Padding::ZERO.top(20)));
         }
         let tile = button(face)
             .width(w)
@@ -3697,6 +3896,7 @@ impl Shell {
             return self.cinema_link_editor(t, settings);
         }
         let editing = c.draft.is_some();
+        let notice = c.data.announcement(t).filter(|_| !editing);
         let header_save = cfg!(test) && {
             #[cfg(test)]
             {
@@ -3917,11 +4117,6 @@ impl Shell {
                 .menu_style(tokens::dropdown_menu)
                 .text_size(13)
                 .padding([6, 10]);
-                let announcement = btn(
-                    labels::ANONS_NOVOGO_SEZONA,
-                    Action::Announced(!t.announced),
-                    t.announced,
-                );
                 let series_fields = column![
                     Space::new(),
                     row![
@@ -3933,7 +4128,6 @@ impl Shell {
                     row![
                         column![text(labels::SOSTOYANIE_VYPUSKA).size(12), release].spacing(3),
                         Space::new().width(Fill),
-                        announcement,
                     ]
                     .spacing(8)
                     .align_y(iced::Alignment::End),
@@ -3955,24 +4149,34 @@ impl Shell {
                     .max_height(reveal_height),
                 );
             }
-            fields = fields.push(dates);
+            fields = fields.push(dates).push(
+                row![
+                    btn("Анонс тайтла", Action::Upcoming(!t.upcoming), t.upcoming),
+                    btn(
+                        "Анонс другого тайтла в проекте",
+                        Action::Announced(!t.announced),
+                        t.announced
+                    ),
+                ]
+                .spacing(8)
+                .wrap(),
+            );
         } else {
             let mut badges = row![category_badge(t.format_label())];
             if custom_category(&t.category) {
                 badges = badges.push(category_badge(&t.category));
             }
-            fields = fields
-                .push(selectable_text(&c.viewed_title, ViewText::Title))
-                .push(
-                    badges
-                        .push(if read_only {
-                            status_badge(t.status)
-                        } else {
-                            status_picker(t.status)
-                        })
-                        .spacing(10)
-                        .align_y(iced::Alignment::Center),
-                );
+            fields = fields.push(selectable_text(&c.viewed_title, ViewText::Title));
+            fields = fields.push(
+                badges
+                    .push(if read_only {
+                        status_badge(t.status)
+                    } else {
+                        status_picker(t.status)
+                    })
+                    .spacing(10)
+                    .align_y(iced::Alignment::Center),
+            );
         }
         if !editing {
             let dates = if t.film || t.end.is_empty() {
@@ -4289,16 +4493,14 @@ impl Shell {
         } else {
             let cover = button(stack![
                 self.poster(t, w, h, tokens::RADIUS),
-                container(
-                    container(score(t))
-                        .padding([4, 8])
-                        .style(|_| container::Style {
-                            border: iced::Border::default().rounded(8),
-                            background: Some(iced::Color::from_rgba(0., 0., 0., 0.7).into()),
-                            text_color: Some(iced::Color::WHITE),
-                            ..Default::default()
-                        })
-                )
+                container(container(score(t, 1.)).padding([4, 8]).style(|_| {
+                    container::Style {
+                        border: iced::Border::default().rounded(8),
+                        background: Some(iced::Color::from_rgba(0., 0., 0., 0.7).into()),
+                        text_color: Some(iced::Color::WHITE),
+                        ..Default::default()
+                    }
+                }))
                 .padding(12)
             ])
             .padding(0)
@@ -4344,6 +4546,15 @@ impl Shell {
                 container(favorite_ticket(0., 1.))
                     .padding(iced::Padding::ZERO.top(15))
                     .align_right(w)
+            ]
+            .into()
+        } else {
+            cover
+        };
+        let cover = if let Some(own) = notice {
+            stack![
+                cover,
+                container(announcement_mark(own)).width(w).align_bottom(h)
             ]
             .into()
         } else {
@@ -4426,23 +4637,8 @@ fn paragraph_height(
 
 // Measure with the same renderer and font as the actual tile; split only at grapheme boundaries.
 pub(super) fn tile_label<'a>(title: &'a str, width: f32) -> Element<'a, Message> {
-    use iced::advanced::text::{Paragraph, Renderer, Text};
     use unicode_segmentation::UnicodeSegmentation;
-    let fits = |value: &str| {
-        <iced::Renderer as Renderer>::Paragraph::with_text(Text {
-            content: value,
-            bounds: Size::INFINITE,
-            size: 22.into(),
-            line_height: Default::default(),
-            font: crate::ui::fonts::FAMILY,
-            align_x: Default::default(),
-            align_y: iced::alignment::Vertical::Top,
-            shaping: Default::default(),
-            wrapping: iced::widget::text::Wrapping::None,
-        })
-        .min_width()
-            <= width
-    };
+    let fits = |value: &str| measured_width(value, 22.) <= width;
     if fits(title) {
         return text(title).size(22).into();
     }
@@ -5122,6 +5318,24 @@ mod tests {
         assert_eq!(ids(&shell), [101, 105]);
         let _ = shell.update(msg(Action::ResetFilters));
         assert_eq!(shell.cinema.sort, CinemaSort::Title);
+        assert_eq!(ids(&shell).len(), 7);
+    }
+
+    #[test]
+    fn filtering_announcements_keeps_released_parts_when_upcoming_titles_are_excluded() {
+        let mut shell = Shell::with_demo(true);
+        let a = Uuid::from_u128(100);
+        let b = Uuid::from_u128(101);
+        shell.cinema.data.join(a, b);
+        shell.cinema.data.titles.get_mut(&b).unwrap().upcoming = true;
+        let _ = shell.update(msg(Action::FilterAnnounced(true)));
+        let _ = shell.update(msg(Action::FilterUpcoming(Some(false))));
+        let ids = |s: &Shell| s.cinema.filtered_titles().map(|t| t.id).collect::<Vec<_>>();
+        assert!(ids(&shell).contains(&a));
+        assert!(!ids(&shell).contains(&b));
+        let _ = shell.update(msg(Action::FilterUpcoming(Some(true))));
+        assert_eq!(ids(&shell), [b]);
+        let _ = shell.update(msg(Action::ResetFilters));
         assert_eq!(ids(&shell).len(), 7);
     }
 

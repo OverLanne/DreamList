@@ -235,6 +235,7 @@ fn validate_destination(path: &str) -> Result<()> {
         ".dreamlist/catalog.json",
         ".dreamlist/titles-catalog.json",
         ".dreamlist/titles-catalog-v1.json",
+        super::cinema::review::PATH,
         ".dreamlist/compatibility.json",
         ".dreamlist/title-move.json",
         ".dreamlist/media-optimization-v1.json",
