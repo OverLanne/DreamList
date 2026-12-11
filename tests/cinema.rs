@@ -130,7 +130,7 @@ fn ordered_seasons_share_release_dates_but_keep_personal_status() {
         data.release_label(&a, anniversary.succ_opt().unwrap())
             .contains("Завершён")
     );
-    data.titles.get_mut(&b.id).unwrap().announced = true;
+    data.titles.get_mut(&b.id).unwrap().upcoming = true;
     assert!(data.release_label(&a, anniversary).contains("Анонс"));
     data.catalog.trash.push(b.id);
     let after_anniversary = anniversary.succ_opt().unwrap();
@@ -624,6 +624,17 @@ fn announcement_index_and_agent_import_follow_active_project_members() {
     let saved = lib.save_cinema(&empty, data, None).unwrap();
     assert_eq!(saved.announcement(&a), Some(false));
     assert_eq!(saved.announcement(&b), Some(true));
+    // An old project flag cannot keep a notice alive after its last upcoming member disappears.
+    let mut flags = saved.clone();
+    flags.titles.get_mut(&a.id).unwrap().announced = true;
+    flags.catalog.trash.push(b.id);
+    assert_eq!(flags.announcement(&flags.titles[&a.id]), None);
+    assert!(flags.titles_in_announced_projects().is_empty());
+    flags.catalog.trash.clear();
+    assert_eq!(flags.announcement(&flags.titles[&a.id]), Some(false));
+    flags.titles.get_mut(&b.id).unwrap().upcoming = false;
+    assert_eq!(flags.announcement(&flags.titles[&a.id]), None);
+    assert!(flags.titles_in_announced_projects().is_empty());
     let projection = rows();
     let season = projection
         .iter()
@@ -671,7 +682,7 @@ fn announcement_index_and_agent_import_follow_active_project_members() {
         &patch,
         batch(
             json!([{"kind":"project","id":project["id"],"revision":project["revision"],
-        "announced":true, "state":"Прекращён","evidence":evidence}]),
+        "state":"Прекращён","evidence":evidence}]),
         ),
     )
     .unwrap();
@@ -688,7 +699,7 @@ fn announcement_index_and_agent_import_follow_active_project_members() {
         String::from_utf8_lossy(&import.stderr)
     );
     let reopened = Library::open(root.path()).unwrap().cinema().unwrap();
-    assert_eq!(reopened.announcement(&a), Some(false));
+    assert_eq!(reopened.announcement(&a), None);
     let persisted = rows();
     let project = persisted.iter().find(|r| r["kind"] == "project").unwrap();
     assert_eq!(project["state"], "Прекращён");

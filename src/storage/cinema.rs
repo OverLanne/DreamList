@@ -352,23 +352,32 @@ impl Cinema {
         if t.upcoming {
             return Some(true);
         }
-        let linked = self.links().find(t.id);
-        let project_id = linked.map_or(t.id, |(c, _)| c.id);
-        let project_notice = self
-            .catalog
-            .project_reviews
-            .get(&project_id)
-            .is_some_and(|r| r.announced);
-        let related = linked.is_some_and(|(chronology, _)| {
-            chronology.order.iter().any(|id| {
-                !self.catalog.trash.contains(id)
-                    && self
-                        .titles
-                        .get(id)
-                        .is_some_and(|part| part.upcoming || part.announced)
+        self.links()
+            .find(t.id)
+            .is_some_and(|(c, _)| {
+                c.order.iter().any(|id| {
+                    !self.catalog.trash.contains(id)
+                        && self.titles.get(id).is_some_and(|part| part.upcoming)
+                })
             })
-        });
-        (t.announced || related || project_notice).then_some(false)
+            .then_some(false)
+    }
+
+    pub fn titles_in_announced_projects(&self) -> HashSet<Uuid> {
+        let trash: HashSet<_> = self.catalog.trash.iter().copied().collect();
+        let upcoming: HashSet<_> = self
+            .titles
+            .values()
+            .filter(|t| t.upcoming && !trash.contains(&t.id))
+            .map(|t| t.id)
+            .collect();
+        let mut titles = upcoming.clone();
+        for c in &self.links().chronologies {
+            if c.order.iter().any(|id| upcoming.contains(id)) {
+                titles.extend(c.order.iter().filter(|id| !trash.contains(id)).copied());
+            }
+        }
+        titles
     }
     pub fn release_label(&self, t: &Title, today: NaiveDate) -> String {
         if t.film {
@@ -423,7 +432,7 @@ impl Cinema {
         {
             return manual.release.clone();
         }
-        if members.iter().any(|other| other.announced) {
+        if self.announcement(t).is_some() {
             return labels::ANONSIROVAN_SEZON.into();
         }
         let explicit = members

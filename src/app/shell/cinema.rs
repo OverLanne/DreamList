@@ -86,7 +86,6 @@ pub enum Action {
     Status(usize),
     Film(bool),
     Style(ProjectStyle),
-    Announced(bool),
     Upcoming(bool),
     Downloaded(bool),
     Favorite(Uuid, bool),
@@ -102,8 +101,6 @@ pub enum Action {
     StatusExclusion(bool),
     FilterDownloaded(bool),
     FilterFavorite(bool),
-    FilterAnnounced(bool),
-    FilterUpcoming(Option<bool>),
     Sort(CinemaSort),
     ReverseSort,
     ToggleFilters,
@@ -278,10 +275,19 @@ fn rating_threshold(value: &str) -> Option<u16> {
         .filter(|score| *score <= 100)
 }
 
+const TITLE_ANNOUNCEMENT: usize = STATUSES.len();
+const PROJECT_ANNOUNCEMENT: usize = TITLE_ANNOUNCEMENT + 1;
+
+const ANNOUNCEMENT_LABELS: [&str; 2] = ["Анонс тайтла", "Есть анонс в проекте"];
+
+fn filter_labels() -> impl Iterator<Item = &'static str> {
+    STATUSES.into_iter().chain(ANNOUNCEMENT_LABELS)
+}
+
 #[derive(Default)]
 struct StatusFilter {
     only: Option<usize>,
-    excluded: [bool; STATUSES.len()],
+    excluded: [bool; PROJECT_ANNOUNCEMENT + 1],
     excluding: bool,
 }
 
@@ -294,11 +300,14 @@ impl StatusFilter {
         }
     }
 
-    fn matches(&self, status: usize) -> bool {
+    fn matches(&self, title: &Title, project: bool) -> bool {
+        let selected = self.selected(title.status)
+            || (title.upcoming && self.selected(TITLE_ANNOUNCEMENT))
+            || (project && self.selected(PROJECT_ANNOUNCEMENT));
         if self.excluding {
-            !self.selected(status)
+            !selected
         } else {
-            self.only.is_none() || self.selected(status)
+            self.only.is_none() || selected
         }
     }
 
@@ -311,7 +320,7 @@ impl StatusFilter {
     }
 
     fn has_selection(&self) -> bool {
-        (0..STATUSES.len()).any(|status| self.selected(status))
+        (0..=PROJECT_ANNOUNCEMENT).any(|status| self.selected(status))
     }
 }
 
@@ -333,8 +342,6 @@ pub(super) struct State {
     ticket_reveal: Transition,
     ticket_star: Transition,
     announcement_motion: HashMap<Uuid, Transition>,
-    announced_only: bool,
-    upcoming_filter: Option<bool>,
     sort: CinemaSort,
     sort_direction: Direction,
     filters_open: bool,
@@ -389,14 +396,15 @@ impl State {
             })
             .flat_map(|chronology| chronology.order.iter().copied())
             .collect();
+        let projects = self
+            .filter
+            .selected(PROJECT_ANNOUNCEMENT)
+            .then(|| self.data.titles_in_announced_projects());
         self.data.active_titles().filter(move |t| {
-            self.filter.matches(t.status)
+            self.filter
+                .matches(t, projects.as_ref().is_some_and(|ids| ids.contains(&t.id)))
                 && (!self.downloaded_only || t.downloaded)
                 && (!self.favorites_only || t.favorite)
-                && (!self.announced_only || self.data.announcement(t).is_some())
-                && self
-                    .upcoming_filter
-                    .is_none_or(|wanted| t.upcoming == wanted)
                 && self.category.as_ref().is_none_or(|cat| cat == &t.category)
                 && (self.rating_query.trim().is_empty()
                     || rating.zip(t.score()).is_some_and(|(threshold, score)| {
@@ -484,16 +492,14 @@ impl State {
         .into()
     }
 
-    fn status_choices(&self) -> Element<'static, Message> {
-        STATUSES
+    fn status_choices(&self, choices: &[&'static str], first: usize) -> Element<'static, Message> {
+        choices
             .iter()
+            .copied()
             .enumerate()
+            .map(|(i, label)| (first + i, label))
             .fold(row![].spacing(8), |choices, (i, label)| {
-                choices.push(btn(
-                    *label,
-                    Action::Filter(Some(i)),
-                    self.filter.selected(i),
-                ))
+                choices.push(btn(label, Action::Filter(Some(i)), self.filter.selected(i)))
             })
             .wrap()
             .into()
@@ -510,21 +516,6 @@ impl State {
                 "Избранное",
                 Action::FilterFavorite(!self.favorites_only),
                 self.favorites_only
-            ),
-            btn(
-                "Есть анонс в проекте",
-                Action::FilterAnnounced(!self.announced_only),
-                self.announced_only
-            ),
-            btn(
-                "Только анонсированные",
-                Action::FilterUpcoming((self.upcoming_filter != Some(true)).then_some(true)),
-                self.upcoming_filter == Some(true)
-            ),
-            btn(
-                "Исключить анонсированные",
-                Action::FilterUpcoming((self.upcoming_filter != Some(false)).then_some(false)),
-                self.upcoming_filter == Some(false)
             ),
         ]
         .spacing(8)
@@ -571,7 +562,10 @@ impl State {
         let statuses = container(
             column![
                 filter_line(labels::STATUSY, self.status_mode()),
-                self.status_choices()
+                self.status_choices(&STATUSES, 0),
+                iced::widget::rule::horizontal(1),
+                text("Анонсы").size(13),
+                self.status_choices(&ANNOUNCEMENT_LABELS, TITLE_ANNOUNCEMENT)
             ]
             .spacing(10),
         )
@@ -802,7 +796,7 @@ impl State {
             if i == 0 {
                 t.description="Экипаж орбитальной станции принимает сигнал из сектора, который считался пустым.".into();
                 t.end = "2024-06-20".into();
-                t.announced = true;
+                t.upcoming = true;
             }
             data.catalog.ids.push(t.id);
             data.titles.insert(t.id, t);
@@ -1434,6 +1428,9 @@ fn announcement_ticket(
     .into()
 }
 
+const COVER_ZOOM_SIZE: f32 = 32.;
+const COVER_ZOOM_INSET: f32 = 8.;
+
 fn announcement_mark(own: bool) -> Element<'static, Message> {
     let ink = if own {
         iced::Color::from_rgb8(255, 216, 150)
@@ -1457,10 +1454,10 @@ fn announcement_mark(own: bool) -> Element<'static, Message> {
     .align_y(iced::Alignment::Center)
     .spacing(5);
     container(mark)
-        .width(Fill)
-        .padding([9, 12])
+        .center_x(Fill)
+        .center_y(COVER_ZOOM_SIZE + 2. * COVER_ZOOM_INSET)
         .style(move |_| container::Style {
-            background: Some(iced::Color::from_rgba(0.03, 0.05, 0.07, 0.73).into()),
+            background: Some(iced::Color::from_rgba(0.03, 0.05, 0.07, 0.56).into()),
             border: iced::border::rounded(iced::border::bottom(tokens::RADIUS)),
             ..Default::default()
         })
@@ -1929,8 +1926,6 @@ impl Shell {
                 | Action::StatusExclusion(_)
                 | Action::FilterDownloaded(_)
                 | Action::FilterFavorite(_)
-                | Action::FilterAnnounced(_)
-                | Action::FilterUpcoming(_)
                 | Action::Sort(_)
                 | Action::ReverseSort
                 | Action::ResetFilters
@@ -1951,8 +1946,6 @@ impl Shell {
                 | Action::StatusExclusion(_)
                 | Action::FilterDownloaded(_)
                 | Action::FilterFavorite(_)
-                | Action::FilterAnnounced(_)
-                | Action::FilterUpcoming(_)
                 | Action::Sort(_)
                 | Action::ReverseSort
                 | Action::ToggleFilters
@@ -2446,12 +2439,6 @@ impl Shell {
                     c.dirty = true;
                 }
             }
-            Action::Announced(v) => {
-                if let Some(t) = &mut c.draft {
-                    t.announced = v;
-                    c.dirty = true
-                }
-            }
             Action::FilmWatched(v) => {
                 if c.draft.as_ref().is_some_and(|t| t.film) {
                     c.film_watched = v;
@@ -2541,8 +2528,6 @@ impl Shell {
             Action::StatusExclusion(excluding) => c.filter.excluding = excluding,
             Action::FilterFavorite(v) => c.favorites_only = v,
             Action::FilterDownloaded(v) => c.downloaded_only = v,
-            Action::FilterUpcoming(v) => c.upcoming_filter = v,
-            Action::FilterAnnounced(v) => c.announced_only = v,
             Action::Sort(sort) => {
                 if c.sort != sort {
                     c.sort = sort;
@@ -2563,8 +2548,6 @@ impl Shell {
                 c.filter = StatusFilter::default();
                 c.downloaded_only = false;
                 c.favorites_only = false;
-                c.announced_only = false;
-                c.upcoming_filter = None;
             }
 
             Action::LinkQuery(v) => {
@@ -3033,14 +3016,11 @@ impl Shell {
         } else if c.filter.has_selection()
             || c.favorites_only
             || c.downloaded_only
-            || c.announced_only
-            || c.upcoming_filter.is_some()
             || !c.rating_query.trim().is_empty()
             || ordered
         {
             let mut chips = row![].spacing(8);
-            for (i, label) in STATUSES
-                .iter()
+            for (i, label) in filter_labels()
                 .enumerate()
                 .filter(|(i, _)| c.filter.selected(*i))
             {
@@ -3061,24 +3041,6 @@ impl Shell {
                 chips = chips.push(btn(
                     labels::SKACHANO_2,
                     Action::FilterDownloaded(false),
-                    true,
-                ));
-            }
-            if let Some(include) = c.upcoming_filter {
-                chips = chips.push(btn(
-                    if include {
-                        "Только анонсированные  ×"
-                    } else {
-                        "Исключить анонсированные  ×"
-                    },
-                    Action::FilterUpcoming(None),
-                    true,
-                ));
-            }
-            if c.announced_only {
-                chips = chips.push(btn(
-                    "Есть анонс в проекте  ×",
-                    Action::FilterAnnounced(false),
                     true,
                 ));
             }
@@ -4119,20 +4081,6 @@ impl Shell {
                 ]
             };
             if !t.film || series_reveal > 0. {
-                let release = pick_list(
-                    [
-                        labels::AVTOMATICHESKI,
-                        labels::PRODOLZHAETSYA,
-                        labels::ZAVERSHYON,
-                        labels::PREKRASHCHYON,
-                    ],
-                    Some(t.release.as_str()),
-                    |v| msg(Action::Field(Field::Release, v.into())),
-                )
-                .style(tokens::dropdown)
-                .menu_style(tokens::dropdown_menu)
-                .text_size(13)
-                .padding([6, 10]);
                 let series_fields = column![
                     Space::new(),
                     row![
@@ -4140,18 +4088,11 @@ impl Shell {
                         field(labels::VSEGO_SERIY, &c.total, Field::Episodes)
                     ]
                     .spacing(8),
-                    iced::widget::rule::horizontal(1),
-                    row![
-                        column![text(labels::SOSTOYANIE_VYPUSKA).size(12), release].spacing(3),
-                        Space::new().width(Fill),
-                    ]
-                    .spacing(8)
-                    .align_y(iced::Alignment::End),
                 ]
                 .spacing(10);
                 // Keep the fields at their natural size while their viewport opens.
                 let reveal_height = if c.format_motion.active() {
-                    136. * series_reveal
+                    68. * series_reveal
                 } else {
                     f32::INFINITY
                 };
@@ -4165,18 +4106,7 @@ impl Shell {
                     .max_height(reveal_height),
                 );
             }
-            fields = fields.push(dates).push(
-                row![
-                    btn("Анонс тайтла", Action::Upcoming(!t.upcoming), t.upcoming),
-                    btn(
-                        "Анонс другого тайтла в проекте",
-                        Action::Announced(!t.announced),
-                        t.announced
-                    ),
-                ]
-                .spacing(8)
-                .wrap(),
-            );
+            fields = fields.push(dates);
         } else {
             let mut badges = row![category_badge(t.format_label())];
             if custom_category(&t.category) {
@@ -4304,7 +4234,34 @@ impl Shell {
                     .push(btn(labels::OTMENA, Action::Close, false))
                     .push(btn(labels::SOKHRANIT, Action::Save, true));
             }
+            let mut release_row = row![].spacing(8).align_y(iced::Alignment::End);
+            if !t.film {
+                let release = pick_list(
+                    [
+                        labels::AVTOMATICHESKI,
+                        labels::PRODOLZHAETSYA,
+                        labels::ZAVERSHYON,
+                        labels::PREKRASHCHYON,
+                    ],
+                    Some(t.release.as_str()),
+                    |v| msg(Action::Field(Field::Release, v.into())),
+                )
+                .style(tokens::dropdown)
+                .menu_style(tokens::dropdown_menu)
+                .text_size(13)
+                .padding([6, 10]);
+                release_row = release_row
+                    .push(column![text(labels::SOSTOYANIE_VYPUSKA).size(12), release].spacing(3));
+            }
+            release_row = release_row.push(Space::new().width(Fill)).push(btn(
+                "Анонс тайтла",
+                Action::Upcoming(!t.upcoming),
+                t.upcoming,
+            ));
             article = article
+                .push(iced::widget::rule::horizontal(1))
+                .push(release_row)
+                .push(iced::widget::rule::horizontal(1))
                 .push(rating_panel(t))
                 .push(
                     container(iced::widget::rule::horizontal(1)).padding(iced::Padding {
@@ -4507,7 +4464,7 @@ impl Shell {
             .style(tokens::panel)
             .into()
         } else {
-            let cover = button(stack![
+            let artwork = stack![
                 self.poster(t, w, h, tokens::RADIUS),
                 container(container(score(t, 1.)).padding([4, 8]).style(|_| {
                     container::Style {
@@ -4518,19 +4475,40 @@ impl Shell {
                     }
                 }))
                 .padding(12)
-            ])
-            .padding(0)
-            .width(w)
-            .height(h)
-            .clip(true)
-            .style(tokens::note_card)
-            .on_press(msg(Action::Cover));
+            ];
+            let artwork = if let Some(own) = notice {
+                artwork.push(container(announcement_mark(own)).width(w).align_bottom(h))
+            } else {
+                artwork
+            };
+            let cover = button(artwork)
+                .padding(0)
+                .width(w)
+                .height(h)
+                .clip(true)
+                .style(tokens::note_card)
+                .on_press(msg(Action::Cover));
+            let zoom =
+                button(container(Icon::ZoomIn.view().width(17).height(17)).center(COVER_ZOOM_SIZE))
+                    .padding(0)
+                    .on_press(msg(Action::Cover))
+                    .style(|theme, status| {
+                        let mut style = tokens::control(theme, status, true, false);
+                        style.text_color = iced::Color::WHITE;
+                        style.background =
+                            Some(iced::Color::from_rgba(0.10, 0.11, 0.13, 0.94).into());
+                        style
+                    });
             iced::widget::hover(
                 cover,
-                container(icon(labels::OTKRYT_OBLOZHKU, Icon::ZoomIn, Action::Cover))
-                    .align_right(w)
-                    .align_bottom(h)
-                    .padding(8),
+                container(crate::ui::tooltip::hint(
+                    zoom,
+                    labels::OTKRYT_OBLOZHKU,
+                    tooltip::Position::Bottom,
+                ))
+                .align_right(w)
+                .align_bottom(h)
+                .padding(COVER_ZOOM_INSET),
             )
         };
         let cover = if !editing && !read_only {
@@ -4562,15 +4540,6 @@ impl Shell {
                 container(favorite_ticket(0., 1.))
                     .padding(iced::Padding::ZERO.top(15))
                     .align_right(w)
-            ]
-            .into()
-        } else {
-            cover
-        };
-        let cover = if let Some(own) = notice {
-            stack![
-                cover,
-                container(announcement_mark(own)).width(w).align_bottom(h)
             ]
             .into()
         } else {
@@ -5350,13 +5319,16 @@ mod tests {
         let b = Uuid::from_u128(101);
         shell.cinema.data.join(a, b);
         shell.cinema.data.titles.get_mut(&b).unwrap().upcoming = true;
-        let _ = shell.update(msg(Action::FilterAnnounced(true)));
-        let _ = shell.update(msg(Action::FilterUpcoming(Some(false))));
         let ids = |s: &Shell| s.cinema.filtered_titles().map(|t| t.id).collect::<Vec<_>>();
-        assert!(ids(&shell).contains(&a));
-        assert!(!ids(&shell).contains(&b));
-        let _ = shell.update(msg(Action::FilterUpcoming(Some(true))));
-        assert_eq!(ids(&shell), [b]);
+        let _ = shell.update(msg(Action::Filter(Some(PROJECT_ANNOUNCEMENT))));
+        assert!(ids(&shell).contains(&a) && ids(&shell).contains(&b));
+        let _ = shell.update(msg(Action::StatusExclusion(true)));
+        let _ = shell.update(msg(Action::Filter(Some(PROJECT_ANNOUNCEMENT))));
+        assert!(!ids(&shell).contains(&a) && !ids(&shell).contains(&b));
+        let _ = shell.update(msg(Action::Filter(Some(PROJECT_ANNOUNCEMENT))));
+        let _ = shell.update(msg(Action::Filter(Some(TITLE_ANNOUNCEMENT))));
+        shell.cinema.data.titles.get_mut(&a).unwrap().upcoming = false;
+        assert!(ids(&shell).contains(&a) && !ids(&shell).contains(&b));
         let _ = shell.update(msg(Action::ResetFilters));
         assert_eq!(ids(&shell).len(), 7);
     }
@@ -5385,7 +5357,6 @@ mod tests {
         let first = Uuid::from_u128(100);
         shell.cinema.data.titles.get_mut(&first).unwrap().downloaded = true;
         let _ = shell.update(msg(Action::FilterDownloaded(true)));
-        let _ = shell.update(msg(Action::FilterAnnounced(true)));
         let _ = shell.update(msg(Action::Category(Some("Аниме".into()))));
         let _ = shell.update(msg(Action::Query("орбита".into())));
         assert_eq!(

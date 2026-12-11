@@ -49,21 +49,7 @@ impl Cinema {
                 }
             }
         }
-        let project_id = |id: Uuid| membership.get(&id).map_or(id, |(c, _, _)| c.id);
-        let mut announced_projects: HashSet<_> = self
-            .catalog
-            .project_reviews
-            .iter()
-            .filter(|(_, p)| p.announced)
-            .map(|(id, _)| *id)
-            .collect();
-        for t in self
-            .titles
-            .values()
-            .filter(|t| !trash.contains(&t.id) && (t.upcoming || t.announced))
-        {
-            announced_projects.insert(project_id(t.id));
-        }
+        let announced_titles = self.titles_in_announced_projects();
         for title in self.titles.values().filter(|t| !trash.contains(&t.id)) {
             let link = membership.get(&title.id).copied();
             let (project, name) = link.map_or((title.id, title.name.as_str()), |(c, _, _)| {
@@ -78,8 +64,8 @@ impl Cinema {
                 "work_id":link.map(|(_,w,_)|w.id),"work_name":link.map(|(c,w,_)|self.work_name(c,w)),
                 "part":link.map(|(_,_,part)|part),
                 "format":title.format_label(),"category":title.category,"premiere":title.premiere,"end":title.end,
-                "release":title.release,"upcoming":title.upcoming,"announced":title.announced,
-                "project_has_announcement":announced_projects.contains(&project),"evidence":title.review,"updated":title.updated});
+                "release":title.release,"upcoming":title.upcoming,
+                "project_has_announcement":announced_titles.contains(&title.id),"evidence":title.review,"updated":title.updated});
             row["revision"] = json!(transaction::hash(row.to_string().as_bytes()));
             rows.push(row);
         }
@@ -90,9 +76,11 @@ impl Cinema {
                 .get(&id)
                 .cloned()
                 .unwrap_or_default();
-            let announced = announced_projects.contains(&id);
+            let announced = members
+                .iter()
+                .any(|member| announced_titles.contains(member));
             let mut row = json!({"kind":"project","id":id,"name":name,"title_ids":members,
-                "has_announcement":announced,"announced":review.announced,"state":review.state,"aliases":review.aliases,"external_ids":review.external_ids,"official_url":review.official_url,"evidence":review.evidence});
+                "has_announcement":announced,"state":review.state,"aliases":review.aliases,"external_ids":review.external_ids,"official_url":review.official_url,"evidence":review.evidence});
             row["revision"] = json!(transaction::hash(row.to_string().as_bytes()));
             rows.push(row);
         }
@@ -190,9 +178,6 @@ impl Library {
                     if let Some(v) = item.upcoming {
                         t.upcoming = v;
                     }
-                    if let Some(v) = item.announced {
-                        t.announced = v;
-                    }
                     if let Some(v) = item.premiere {
                         t.premiere = v;
                     }
@@ -206,9 +191,6 @@ impl Library {
                     if item.upcoming.is_none() && item.premiere.is_none() && item.end.is_none() =>
                 {
                     let p = next.catalog.project_reviews.entry(item.id).or_default();
-                    if let Some(v) = item.announced {
-                        p.announced = v;
-                    }
                     if let Some(v) = item.aliases {
                         p.aliases = v;
                     }
@@ -256,7 +238,6 @@ struct Change {
     revision: String,
     evidence: Evidence,
     upcoming: Option<bool>,
-    announced: Option<bool>,
     premiere: Option<String>,
     end: Option<String>,
     state: Option<String>,
