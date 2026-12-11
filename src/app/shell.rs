@@ -842,6 +842,10 @@ impl Shell {
     }
     fn animating(&self) -> bool {
         self.cinema.animating()
+            || self
+                .exchange
+                .as_deref()
+                .is_some_and(|s| s.archive_motion.active())
             || self.card_expansion.active()
             || self.card_timestamp_motion.active()
             || self.native_snapshot_at.is_some()
@@ -4647,6 +4651,9 @@ impl Shell {
                 self.last = Some(now);
                 self.density.tick(dt);
                 self.cinema.tick(dt);
+                if let Some(s) = self.exchange.as_deref_mut() {
+                    s.archive_motion.tick(dt);
+                }
                 self.card_timestamp_motion.tick(dt);
                 self.card_expansion.tick(dt);
                 for transition in self

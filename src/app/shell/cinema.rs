@@ -387,6 +387,37 @@ impl State {
         self.data.clone()
     }
 
+    pub(super) fn exchange_conditions(&self) -> Vec<String> {
+        let mut out: Vec<_> = filter_labels()
+            .enumerate()
+            .filter(|(i, _)| self.filter.selected(*i))
+            .map(|(_, name)| {
+                if self.filter.excluding {
+                    format!("Кроме: {name}")
+                } else {
+                    name.to_owned()
+                }
+            })
+            .collect();
+        if self.favorites_only {
+            out.push("Избранное".into())
+        }
+        if self.downloaded_only {
+            out.push("Скачано".into())
+        }
+        if !self.rating_query.trim().is_empty() {
+            out.push(format!(
+                "Оценка {} {}",
+                self.rating_operator,
+                self.rating_query.trim()
+            ))
+        }
+        if !self.query.trim().is_empty() {
+            out.push(format!("Поиск: {}", self.query.trim()))
+        }
+        out
+    }
+
     fn filtered_titles(&self) -> impl Iterator<Item = &Title> {
         let needle = crate::domain::model::name_key(&self.query);
         let rating = rating_threshold(&self.rating_query);
