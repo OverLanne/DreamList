@@ -19,6 +19,9 @@ pub(super) struct Job {
     pub quit_after: bool,
 }
 impl Job {
+    pub(super) fn filename(&self) -> &str {
+        &self.name
+    }
     fn ask(&mut self, prompt: Prompt) {
         if self.prompt.is_none() {
             self.was_paused = self.progress.snapshot().paused;
@@ -213,40 +216,45 @@ impl State {
             "Экспорт"
         };
         let stage = if p.paused {
-            "Приостановлено"
+            "На паузе"
         } else if p.stage.is_empty() {
             "Подготовка…"
         } else {
             p.stage
         };
-        let mut counts = if p.total > 0 {
+        let counts = if p.total_bytes > 0 {
+            format!(
+                "{:.1} / {:.1} МБ",
+                p.bytes as f64 / 1048576.,
+                p.total_bytes as f64 / 1048576.
+            )
+        } else if p.total > 0 {
             format!("{} из {}", p.done, p.total)
         } else {
             String::new()
         };
-        if p.total_bytes > 0 {
-            counts = format!(
-                "{:.1} / {:.1} МБ   {}",
-                p.bytes as f64 / 1048576.,
-                p.total_bytes as f64 / 1048576.,
-                counts
-            );
-        }
-        let enabled = !p.committing && !p.cancelled;
-        let bar = row![
-            text(stage).size(13).width(Fill),
-            text(if p.total > 0 || p.total_bytes > 0 {
-                format!("{percent}%")
+        let known = p.total_bytes > 0 || p.total > 0;
+        let pct = if known {
+            format!("{percent}%")
+        } else {
+            "…".into()
+        };
+        let color = if p.paused {
+            if shell.light_theme {
+                iced::Color::from_rgb8(144, 94, 36)
             } else {
-                String::new()
-            })
-            .size(13)
-        ];
+                iced::Color::from_rgb8(232, 184, 125)
+            }
+        } else {
+            tokens::accent(shell.light_theme)
+        };
+        let muted = tokens::muted(shell.light_theme);
+        let bold = iced::Font {
+            weight: iced::font::Weight::Bold,
+            ..crate::ui::fonts::FAMILY
+        };
+        let enabled = !p.committing && !p.cancelled;
         let controls = row![
-            text(counts)
-                .size(12)
-                .width(Fill)
-                .color(tokens::muted(shell.light_theme)),
             shell.exchange_icon(
                 "transfer-pause",
                 if p.paused { Icon::Play } else { Icon::Pause },
@@ -264,39 +272,81 @@ impl State {
                 "Прервать…",
                 Action::Stop,
                 enabled
+            ),
+            shell.exchange_icon(
+                "transfer-collapse",
+                Icon::ChevronDown,
+                "Свернуть в кружок",
+                Action::Collapse,
+                true
             )
         ]
-        .spacing(3)
-        .align_y(iced::Alignment::Center);
-        Some(
-            container(
-                column![
-                    row![
-                        column![
-                            text(title).size(16),
-                            text(&job.name)
-                                .size(12)
-                                .color(tokens::muted(shell.light_theme))
-                        ]
-                        .width(Fill),
-                        shell.exchange_icon(
-                            "transfer-collapse",
-                            Icon::ChevronDown,
-                            "Свернуть в кружок",
-                            Action::Collapse,
-                            true
-                        )
-                    ],
-                    bar,
-                    progress_bar(0.0..=100., percent).girth(4),
+        .spacing(1);
+        let bar = progress_bar(0.0..=100., percent).girth(4).style(move |t| {
+            let mut style = progress_bar::primary(t);
+            style.bar = color.into();
+            style
+        });
+        let file = || {
+            text(&job.name)
+                .size(15)
+                .font(bold)
+                .wrapping(iced::widget::text::Wrapping::None)
+        };
+        let layout = transfer_layout();
+        let state = text(stage).size(12).color(color);
+        let amount = text(counts).size(12).color(muted);
+        let info: Element<'_, Message> = match layout {
+            2 => {
+                let ring =
+                    super::super::optimization::progress_ring(percent, shell.light_theme, false);
+                row![
+                    ring,
+                    column![file(), state, amount].spacing(1).width(Fill),
                     controls
                 ]
-                .spacing(6),
-            )
-            .width(332)
-            .padding([10, 14])
-            .style(tokens::panel)
+                .spacing(10)
+                .align_y(iced::Alignment::Center)
+                .into()
+            }
+            3 => column![
+                row![
+                    text(if p.paused { "Пауза" } else { title })
+                        .size(12)
+                        .color(color)
+                        .width(Fill),
+                    controls
+                ]
+                .align_y(iced::Alignment::Center),
+                row![
+                    text(pct).size(30).font(bold).color(color),
+                    column![file(), amount].spacing(2).width(Fill)
+                ]
+                .align_y(iced::Alignment::Center)
+                .spacing(12),
+                bar
+            ]
+            .spacing(5)
             .into(),
+            _ => column![
+                row![column![file(), state].spacing(2).width(Fill), controls]
+                    .align_y(iced::Alignment::Center),
+                bar,
+                row![amount.width(Fill), text(pct).size(12).font(bold)]
+            ]
+            .spacing(6)
+            .into(),
+        };
+        Some(
+            container(info)
+                .width(match layout {
+                    2 => 416.,
+                    3 => 280.,
+                    _ => 310.,
+                })
+                .padding([9, 12])
+                .style(tokens::panel)
+                .into(),
         )
     }
     pub(in crate::app::shell) fn confirmation(

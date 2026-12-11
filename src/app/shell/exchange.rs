@@ -11,6 +11,19 @@ mod operation;
 use operation::Job;
 pub(super) use operation::pulses;
 const PAGE: usize = 8;
+
+// Preview alternatives for the transfer window; the default is the compact strip.
+fn transfer_layout() -> u8 {
+    static LAYOUT: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LAYOUT.get_or_init(
+        || match std::env::var("DREAMLIST_TRANSFER_LAYOUT").as_deref() {
+            Ok("2") => 2,
+            Ok("3") => 3,
+            _ => 1,
+        },
+    )
+}
+
 #[derive(Debug, Clone)]
 pub enum Action {
     Open(bool),
@@ -765,6 +778,77 @@ impl State {
             ))
             .align_right(Fill),
         );
+        if let Some(job) = self.job.as_ref().filter(|_| self.backup) {
+            let layout = transfer_layout();
+            let archive = crate::ui::icons::Icon::Archive.view();
+            let subtitle = text("Заметки, кинотека и вложения").size(13).color(muted);
+            let file = job.filename();
+            let hide = control("Свернуть", Action::Collapse, false);
+            let cross = shell.exchange_icon(
+                "archive-close",
+                Icon::Close,
+                "Закрыть окно обмена",
+                Action::Close,
+                true,
+            );
+            let headline = || text("Архив библиотеки").size(18).font(bold);
+            let content: Element<'_, Message> = match layout {
+                2 => column![
+                    row![headline().width(Fill), cross].align_y(iced::Alignment::Center),
+                    container(
+                        row![
+                            archive.width(27).height(27),
+                            column![text(file).size(16).font(bold), subtitle].spacing(3)
+                        ]
+                        .align_y(iced::Alignment::Center)
+                        .spacing(12)
+                    )
+                    .width(Fill)
+                    .padding(12)
+                    .style(tokens::card_frame),
+                    container(hide).align_right(Fill)
+                ]
+                .spacing(8)
+                .into(),
+                3 => column![
+                    row![archive.width(18).height(18), headline().width(Fill), cross]
+                        .spacing(8)
+                        .align_y(iced::Alignment::Center),
+                    iced::widget::rule::horizontal(1),
+                    row![
+                        column![text(file).size(14), subtitle]
+                            .spacing(2)
+                            .width(Fill),
+                        hide
+                    ]
+                    .align_y(iced::Alignment::Center)
+                ]
+                .spacing(8)
+                .into(),
+                _ => row![
+                    container(archive.width(22).height(22))
+                        .center(40)
+                        .style(tokens::card_frame),
+                    column![headline(), text(file).size(13).color(muted)]
+                        .width(Fill)
+                        .spacing(2),
+                    hide,
+                    cross
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center)
+                .into(),
+            };
+            return container(content)
+                .padding([12, 16])
+                .width((shell.size.width - 40.).min(match layout {
+                    2 => 374.,
+                    3 => 400.,
+                    _ => 440.,
+                }))
+                .style(tokens::panel)
+                .into();
+        }
         let next = if self.backup {
             "Сохранить ZIP…"
         } else if self.step < 2 {
@@ -839,8 +923,12 @@ impl State {
                     muted.scale_alpha(0.4)
                 };
                 let step = column![
-                    text(format!("{:02}", i + 1)).size(11).font(bold).color(ink),
-                    text(*label).size(14).color(ink),
+                    row![
+                        text(format!("{:02}", i + 1)).size(11).font(bold).color(ink),
+                        text(*label).size(14).color(ink)
+                    ]
+                    .spacing(6)
+                    .align_y(iced::Alignment::Center),
                     container(Space::new())
                         .height(2)
                         .width(Fill)
@@ -897,21 +985,36 @@ impl State {
                     .padding([8, 10])
                     .text_size(14)
                     .width(Fill);
+                    let group_label = text(if self.section == Section::Cinema {
+                        "Группа"
+                    } else {
+                        "Коллекция"
+                    })
+                    .font(bold)
+                    .size(13);
+                    let filter_label = text("Фильтр").font(bold).size(13);
+                    let fields: Element<'_, Message> = match transfer_layout() {
+                        2 => row![
+                            column![group_label, group].spacing(5).width(Fill),
+                            column![filter_label, filter].spacing(5).width(Fill)
+                        ]
+                        .spacing(10)
+                        .into(),
+                        3 => column![
+                            row![group_label.width(84), group].align_y(iced::Alignment::Center),
+                            row![filter_label.width(84), filter].align_y(iced::Alignment::Center)
+                        ]
+                        .spacing(7)
+                        .into(),
+                        _ => column![
+                            column![group_label, group].spacing(5),
+                            column![filter_label, filter].spacing(5)
+                        ]
+                        .spacing(9)
+                        .into(),
+                    };
                     main = main
-                        .push(
-                            column![
-                                text(if self.section == Section::Cinema {
-                                    "Группа"
-                                } else {
-                                    "Коллекция"
-                                })
-                                .font(bold)
-                                .size(13),
-                                group
-                            ]
-                            .spacing(6),
-                        )
-                        .push(column![text("Фильтр").font(bold).size(13), filter].spacing(6))
+                        .push(fields)
                         .push(iced::widget::rule::horizontal(1))
                         .push(
                             row![
@@ -1497,7 +1600,7 @@ impl State {
                 .push(iced::widget::themer(
                     Some(tokens::palette(false)),
                     container(side.height(Fill))
-                        .width(246)
+                        .width(if transfer_layout() == 2 { 212 } else { 226 })
                         .height(Fill)
                         .padding(iced::Padding {
                             top: 16.,
@@ -1513,12 +1616,19 @@ impl State {
                 ))
         }
         let mut panel = column![
-            container(heading).padding([14, 20]),
+            container(heading).padding([9, 16]),
             iced::widget::rule::horizontal(1),
             split.height(if self.backup {
                 104.
             } else {
-                (shell.size.height - 194.).clamp(310., 440.)
+                (shell.size.height - 160.).clamp(
+                    310.,
+                    if self.selected.len() >= 7 || self.inspect.is_some() || self.step > 0 {
+                        424.
+                    } else {
+                        322.
+                    },
+                )
             })
         ]
         .spacing(0);
@@ -1530,10 +1640,18 @@ impl State {
         container(
             panel
                 .push(iced::widget::rule::horizontal(1))
-                .push(container(footer).padding([12, 20])),
+                .push(container(footer).padding([8, 16])),
         )
         .padding(1)
-        .width((shell.size.width - 70.).min(848.))
+        .width((shell.size.width - 70.).min(if self.backup {
+            456.
+        } else {
+            match transfer_layout() {
+                2 => 704.,
+                3 => 760.,
+                _ => 730.,
+            }
+        }))
         .style(tokens::panel)
         .into()
     }
