@@ -31,8 +31,8 @@ pub struct Work {
 
 impl Work {
     pub fn display_name<'a>(&'a self, title: &'a Title) -> &'a str {
-        if self.short.trim().is_empty() {
-            &title.name
+        if !title.link_name.trim().is_empty() || self.short.trim().is_empty() {
+            title.name_in_links()
         } else {
             &self.short
         }

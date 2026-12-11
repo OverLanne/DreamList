@@ -627,7 +627,13 @@ fn announcement_index_and_agent_import_follow_active_project_members() {
     let mut named = work.clone();
     named.short = "Общее короткое имя".into();
     assert_eq!(named.display_name(&b), "Общее короткое имя");
+    let member = data.titles.get_mut(&b.id).unwrap();
+    member.link_name = "Специальный выпуск".into();
+    assert_eq!(named.display_name(member), "Специальный выпуск");
     let saved = lib.save_cinema(&empty, data, None).unwrap();
+    let reloaded = lib.cinema().unwrap();
+    assert_eq!(reloaded.titles[&b.id].name_in_links(), "Специальный выпуск");
+    assert_eq!(reloaded.titles[&a.id].name_in_links(), a.name);
     assert_eq!(saved.announcement(&a), Some(false));
     assert_eq!(saved.announcement(&b), Some(true));
     // An old project flag cannot keep a notice alive after its last upcoming member disappears.

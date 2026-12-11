@@ -914,6 +914,18 @@ fn render_cinema_dates() {
     let _ = shell.update(Message::Tick(start + std::time::Duration::from_millis(75)));
     render(&shell, "cinema-format-transition");
     let _ = shell.update(Message::Tick(start + std::time::Duration::from_millis(300)));
+    let _ = shell.update(Message::Cinema(Action::Field(
+        cinema::Field::Name,
+        "Дальний берег".into(),
+    )));
+    let _ = shell.update(Message::Cinema(Action::Field(
+        cinema::Field::Episodes,
+        "12".into(),
+    )));
+    let _ = shell.update(Message::Cinema(Action::Field(
+        cinema::Field::Seen,
+        "10".into(),
+    )));
     render(&shell, "cinema-new-series");
     let _ = shell.update(Message::Cinema(Action::Calendar(ReleaseDate::End)));
     render(&shell, "cinema-date-picker");

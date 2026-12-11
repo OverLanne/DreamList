@@ -60,6 +60,8 @@ impl std::fmt::Display for ProjectStyle {
 pub struct Title {
     pub id: Uuid,
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub link_name: String,
     pub description: String,
     pub category: String,
     pub film: bool,
@@ -91,6 +93,11 @@ pub struct Title {
     pub updated: chrono::DateTime<chrono::Utc>,
 }
 impl Title {
+    pub fn name_in_links(&self) -> &str {
+        let name = self.link_name.trim();
+        if name.is_empty() { &self.name } else { name }
+    }
+
     pub(crate) fn premiere_date(&self) -> Option<NaiveDate> {
         date_bound(&self.premiere, false)
     }
@@ -99,6 +106,7 @@ impl Title {
         Self {
             id: Uuid::new_v4(),
             name: String::new(),
+            link_name: String::new(),
             description: String::new(),
             category,
             film: true,
@@ -164,23 +172,13 @@ impl Title {
     }
 
     pub fn set_series_progress(&mut self, seen: u32, total: Option<u32>) {
-        if self.seen == seen && self.episodes == total {
-            return;
-        }
-        // A watched series with an unknown count can be filled once its
-        // episode count is supplied, unless the user also entered progress.
-        let fill_total = self.status == WATCHED && self.episodes.is_none() && self.seen == seen;
+        self.seen = seen;
         self.episodes = total;
-        self.seen = if fill_total {
-            total.unwrap_or(seen)
-        } else {
-            seen
-        };
         if let Some(total) = total {
             if total > 0 && self.seen == total {
                 self.status = WATCHED;
             } else if self.status == WATCHED && self.seen < total {
-                self.status = if self.seen == 0 { PLANNED } else { WATCHING };
+                self.status = WATCHING;
             }
         }
     }

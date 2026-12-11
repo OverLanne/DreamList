@@ -1,8 +1,8 @@
 # Noto Sans
 
-Source: https://github.com/notofonts/noto-fonts/tree/ffebf8c1ee449e544955a7e813c54f9b73848eac/hinted/ttf/NotoSans
+DreamList bundles the regular, bold, italic and bold italic faces of Noto Sans. [Pinned upstream source](https://github.com/notofonts/noto-fonts/tree/ffebf8c1ee449e544955a7e813c54f9b73848eac/hinted/ttf/NotoSans)
 
-Unmodified files, SIL Open Font License 1.1. Copyright and complete license: [OFL.txt](OFL.txt). Include this license in distributed app resources. System fallback (including Apple Color Emoji) is resolved on macOS, never copied into the app. Product Sans is not distributed.
+Unmodified files, SIL Open Font License 1.1. Copyright and complete license: [OFL.txt](OFL.txt). The release script installs the license as `DreamList.app/Contents/Resources/NotoSans-OFL.txt`. System fallback (including Apple Color Emoji) is resolved on macOS, never copied into the app. Product Sans is not distributed.
 
 | File | SHA-256 |
 | --- | --- |
