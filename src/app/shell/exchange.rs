@@ -10,7 +10,7 @@ use std::{collections::HashSet, path::PathBuf};
 mod operation;
 use operation::Job;
 pub(super) use operation::pulses;
-const PAGE: usize = 3;
+const PAGE: usize = 4;
 
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -1818,7 +1818,11 @@ impl State {
             body = column![
                 heading,
                 iced::widget::rule::horizontal(1),
-                scrollable(side).height(Fill),
+                if self.inspect.is_some() {
+                    Element::from(scrollable(side).height(Fill))
+                } else {
+                    Element::from(side)
+                },
                 pagebar
             ]
             .spacing(9)
