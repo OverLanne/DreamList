@@ -215,13 +215,6 @@ impl State {
         } else {
             "Экспорт"
         };
-        let stage = if p.paused {
-            "На паузе"
-        } else if p.stage.is_empty() {
-            "Подготовка…"
-        } else {
-            p.stage
-        };
         let counts = if p.total_bytes > 0 {
             format!(
                 "{:.1} / {:.1} МБ",
@@ -287,63 +280,32 @@ impl State {
             style.bar = color.into();
             style
         });
-        let file = || {
-            text(&job.name)
-                .size(15)
-                .font(bold)
-                .wrapping(iced::widget::text::Wrapping::None)
-        };
-        let layout = transfer_layout();
-        let state = text(stage).size(12).color(color);
+        let file = text(&job.name)
+            .size(15)
+            .font(bold)
+            .wrapping(iced::widget::text::Wrapping::None);
         let amount = text(counts).size(12).color(muted);
-        let info: Element<'_, Message> = match layout {
-            2 => {
-                let ring =
-                    super::super::optimization::progress_ring(percent, shell.light_theme, false);
-                row![
-                    ring,
-                    column![file(), state, amount].spacing(1).width(Fill),
-                    controls
-                ]
-                .spacing(10)
-                .align_y(iced::Alignment::Center)
-                .into()
-            }
-            3 => column![
-                row![
-                    text(if p.paused { "Пауза" } else { title })
-                        .size(12)
-                        .color(color)
-                        .width(Fill),
-                    controls
-                ]
-                .align_y(iced::Alignment::Center),
-                row![
-                    text(pct).size(30).font(bold).color(color),
-                    column![file(), amount].spacing(2).width(Fill)
-                ]
-                .align_y(iced::Alignment::Center)
-                .spacing(12),
-                bar
+        let info = column![
+            row![
+                text(if p.paused { "Пауза" } else { title })
+                    .size(12)
+                    .color(color)
+                    .width(Fill),
+                controls
             ]
-            .spacing(5)
-            .into(),
-            _ => column![
-                row![column![file(), state].spacing(2).width(Fill), controls]
-                    .align_y(iced::Alignment::Center),
-                bar,
-                row![amount.width(Fill), text(pct).size(12).font(bold)]
+            .align_y(iced::Alignment::Center),
+            row![
+                text(pct).size(30).font(bold).color(color),
+                column![file, amount].spacing(2).width(Fill)
             ]
-            .spacing(6)
-            .into(),
-        };
+            .align_y(iced::Alignment::Center)
+            .spacing(12),
+            bar
+        ]
+        .spacing(5);
         Some(
             container(info)
-                .width(match layout {
-                    2 => 416.,
-                    3 => 280.,
-                    _ => 310.,
-                })
+                .width(280)
                 .padding([9, 12])
                 .style(tokens::panel)
                 .into(),
