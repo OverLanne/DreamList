@@ -355,7 +355,7 @@ impl Shell {
                 error: String::new(),
             }));
             return if backup {
-                self.exchange_update(Action::Finish)
+                Task::none()
             } else {
                 super::super::worker::run(
                     move || {
@@ -606,11 +606,7 @@ impl Shell {
                     |r| msg(Action::Done(r)),
                 );
             }
-            Action::Picked(None) => {
-                if s.backup {
-                    self.exchange = None
-                }
-            }
+            Action::Picked(None) => {}
             Action::Read(_, r) => {
                 s.busy = false;
                 match r {
@@ -800,7 +796,7 @@ impl State {
                 .into();
         }
         let next = if self.backup {
-            "Сохранить ZIP…"
+            "Сохранить в ZIP…"
         } else if self.step < 2 {
             "Далее →"
         } else if self.importing {
@@ -856,7 +852,7 @@ impl State {
             .align_y(iced::Alignment::Center);
         let mut main = column![].spacing(10);
         if self.backup {
-            main=main.push(text("Заметки и кинотека, оригинальные вложения, обложки, связи и корзина. Выберите папку для полной копии библиотеки.").size(15));
+            main=main.push(text("В архив войдут заметки, кинотека, вложения, обложки, связи и корзина. Место сохранения вы выберете на следующем шаге.").size(15));
         } else {
             let steps = if self.importing {
                 ["Источник", "Файл", "Проверка"]
@@ -1587,6 +1583,23 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_waits_for_confirmation_before_opening_the_picker() {
+        let profile = Shell::create_demo_profile().unwrap();
+        let mut shell = Shell::with_demo(false);
+        shell.loader.state = LoadState::Ready(
+            Session::from_settings(&profile.path().join("settings"))
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(shell.exchange_update(Action::Open(true)).units(), 0);
+        let state = shell.exchange.as_ref().unwrap();
+        assert!(state.backup && state.visible() && !state.running());
+        assert!(shell.exchange_update(Action::Finish).units() > 0);
+        let _ = shell.exchange_update(Action::Picked(None));
+        assert!(shell.exchange.as_ref().unwrap().visible());
+    }
 
     #[test]
     fn collision_preview_limits_long_lines_and_repeated_hits() {
