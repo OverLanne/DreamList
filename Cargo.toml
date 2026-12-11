@@ -5,6 +5,9 @@ edition = "2024"
 rust-version = "1.96"
 
 [dependencies]
+calamine = "=0.38.0"
+rust_xlsxwriter = "=0.98.2"
+tempfile = "=3.27.0"
 chrono = { version = "=0.4.45", features = ["serde"] }
 iced = { version = "=0.14.0", features = ["advanced", "image-without-codecs", "svg"] }
 raw-window-handle = "0.6.2"

@@ -1,4 +1,5 @@
 //! Streaming ZIP snapshots of physical library paths, including both layout versions.
+use super::exchange::Progress;
 use super::{media_assets, transaction::Result};
 use std::{
     collections::HashSet,
@@ -24,21 +25,62 @@ fn service_file(relative: &str) -> bool {
 }
 
 pub(super) fn create(root: &Path, target: &Path) -> Result<()> {
+    create_with(root, target, None)
+}
+pub(super) fn create_with(root: &Path, target: &Path, progress: Option<&Progress>) -> Result<()> {
     let previews = media_assets::previews(root)?;
     let output = File::options().write(true).create_new(true).open(target)?;
     let mut zip = ZipWriter::new(BufWriter::new(output));
-    add_directory(root, root, &previews, &mut zip)?;
+    let mut entries = Vec::new();
+    if let Some(p) = progress {
+        p.start("Подготовка архива", 0)?;
+    }
+    collect(root, root, &previews, &mut entries, progress)?;
+    let files = entries.iter().filter(|(_, size)| size.is_some()).count();
+    if let Some(p) = progress {
+        p.start("Архивация библиотеки", files)?;
+        p.set_total_bytes(entries.iter().filter_map(|(_, size)| *size).sum())?;
+    }
+    let mut done = 0;
+    for (relative, length) in entries {
+        let options = SimpleFileOptions::default();
+        if let Some(length) = length {
+            let mut input = File::open(super::transaction::physical_path(root, &relative)?)?;
+            zip.start_file(
+                &relative,
+                options
+                    .compression_method(CompressionMethod::Deflated)
+                    .compression_level(Some(3))
+                    .large_file(length >= 4_000_000_000),
+            )?;
+            let bytes = if let Some(p) = progress {
+                p.copy(&mut input, &mut zip, true)?
+            } else {
+                io::copy(&mut input, &mut zip)?
+            };
+            if bytes != length {
+                return Err(format!("Размер файла изменился при архивации: {relative}").into());
+            }
+            done += 1;
+            if let Some(p) = progress {
+                p.record(done)?;
+            }
+        } else {
+            zip.add_directory(relative, options)?;
+        }
+    }
     let mut output = zip.finish()?;
     io::Write::flush(&mut output)?;
     output.get_ref().sync_all()?;
     Ok(())
 }
 
-fn add_directory(
+fn collect(
     root: &Path,
     directory: &Path,
     previews: &HashSet<PathBuf>,
-    zip: &mut ZipWriter<BufWriter<File>>,
+    result: &mut Vec<(String, Option<u64>)>,
+    progress: Option<&Progress>,
 ) -> Result<()> {
     let mut entries = fs::read_dir(directory)?.collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_unstable_by_key(|entry| entry.file_name());
@@ -53,24 +95,14 @@ fn add_directory(
         }
         validate_name(relative)?;
         let kind = entry.file_type()?;
-        let options = SimpleFileOptions::default();
+        if let Some(p) = progress {
+            p.check()?;
+        }
         if kind.is_dir() {
-            zip.add_directory(relative, options)?;
-            add_directory(root, &path, previews, zip)?;
+            result.push((relative.to_owned(), None));
+            collect(root, &path, previews, result, progress)?;
         } else if kind.is_file() {
-            let mut input = File::open(&path)?;
-            let length = input.metadata()?.len();
-            // ZIP64 must be selected before streaming and allows the DEFLATE overhead too.
-            zip.start_file(
-                relative,
-                options
-                    .compression_method(CompressionMethod::Deflated)
-                    .compression_level(Some(3))
-                    .large_file(length >= 4_000_000_000),
-            )?;
-            if io::copy(&mut input, zip)? != length {
-                return Err(format!("Размер файла изменился при архивации: {relative}").into());
-            }
+            result.push((relative.to_owned(), Some(entry.metadata()?.len())));
         } else {
             return Err(format!("В архив можно добавить только файл или папку: {relative}").into());
         }
@@ -120,6 +152,12 @@ fn sync_tree(dir: &Path) -> Result<()> {
 
 /// Read every entry to EOF to check CRC, then validate the library manifests.
 pub(super) fn verify(source: &Path) -> Result<(String, Option<String>)> {
+    verify_with(source, None)
+}
+pub(super) fn verify_with(
+    source: &Path,
+    progress: Option<&Progress>,
+) -> Result<(String, Option<String>)> {
     let mut library = None;
     let mut cinema = None;
     visit(source, |path, entry| {
@@ -132,11 +170,19 @@ pub(super) fn verify(source: &Path) -> Result<(String, Option<String>)> {
         let len = entry.size();
         let read = if let Some(output) = fingerprint {
             let mut digest = Sha256::new();
-            let read = io::copy(entry, &mut digest)?;
+            let read = if let Some(p) = progress {
+                p.copy(entry, &mut digest, true)?
+            } else {
+                io::copy(entry, &mut digest)?
+            };
             *output = Some(format!("{:x}", digest.finalize()));
             read
         } else {
-            io::copy(entry, &mut io::sink())?
+            if let Some(p) = progress {
+                p.copy(entry, io::sink(), true)?
+            } else {
+                io::copy(entry, &mut io::sink())?
+            }
         };
         if read != len {
             return Err("Размер файла не совпал с ZIP-архивом.".into());

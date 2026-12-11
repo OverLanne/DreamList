@@ -16,6 +16,11 @@ pub struct SettingsStore {
 }
 impl SettingsStore {
     pub fn application_support_path() -> Result<PathBuf> {
+        if let Some(directory) =
+            std::env::var_os("DREAMLIST_SETTINGS_DIR").filter(|p| !p.is_empty())
+        {
+            return Ok(PathBuf::from(directory));
+        }
         let home = std::env::var_os("HOME").ok_or("Не удалось найти домашнюю папку")?;
         Ok(PathBuf::from(home).join("Library/Application Support/DreamList"))
     }

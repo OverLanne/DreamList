@@ -147,7 +147,7 @@ pub(super) fn pulses() -> impl iced::futures::Stream<Item = Message> {
     receiver
 }
 
-fn progress_ring(progress: f32, light: bool) -> Element<'static, Message> {
+pub(super) fn progress_ring(progress: f32, light: bool, paused: bool) -> Element<'static, Message> {
     const SIZE: f32 = 49.;
     const CENTER: f32 = SIZE / 2.;
     const RADIUS: f32 = 22.5;
@@ -180,7 +180,12 @@ fn progress_ring(progress: f32, light: bool) -> Element<'static, Message> {
         svg(svg::Handle::from_memory(graphic.into_bytes()))
             .width(SIZE)
             .height(SIZE),
-        container(text(format!("{}%", progress as u32)).size(14)).center(SIZE),
+        container(if paused {
+            Element::from(Icon::Pause.view().width(17).height(17))
+        } else {
+            Element::from(text(format!("{}%", progress as u32)).size(14))
+        })
+        .center(SIZE),
     ]
     .into()
 }
@@ -723,7 +728,7 @@ impl Shell {
                     .spacing(8)
                     .align_y(iced::Alignment::Center),
                     row![
-                        progress_ring(progress, self.light_theme),
+                        progress_ring(progress, self.light_theme, false),
                         column![
                             text(detail).size(14),
                             eta.map(|eta| text(eta)

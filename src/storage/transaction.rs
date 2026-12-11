@@ -667,6 +667,22 @@ pub fn recover(root: &Path, mut hook: impl FnMut(&str)) -> Result<usize> {
                 hook(&format!("recover.{index}"));
             }
         }
+        // Batch note imports create all four files in fresh UUID directories.
+        // After rollback remove only directories left empty by those creations.
+        if !committed && journal.new_card.is_none() {
+            for entry in &journal.entries {
+                if entry.old_hash.is_none()
+                    && let Some(id) = entry.path.strip_suffix("/card.json")
+                    && Uuid::parse_str(id).is_ok()
+                {
+                    let dir = checked_path(root, id)?;
+                    if dir.is_dir() && fs::read_dir(&dir)?.next().is_none() {
+                        fs::remove_dir(&dir)?;
+                        sync_dir(dir.parent().ok_or("Нет родительской папки")?)?;
+                    }
+                }
+            }
+        }
         if !committed && let Some(card) = &journal.new_card {
             let target = checked_path(root, card)?;
             if target.exists() {

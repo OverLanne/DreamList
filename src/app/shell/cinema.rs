@@ -421,7 +421,7 @@ impl State {
         })
     }
 
-    fn sorted_ids(&self) -> &[Uuid] {
+    pub(super) fn sorted_ids(&self) -> &[Uuid] {
         self.ordered_ids.get_or_init(|| {
             let mut titles = self.filtered_titles().collect::<Vec<_>>();
             self.sort.sort(&mut titles, self.sort_direction);
@@ -3019,6 +3019,7 @@ impl Shell {
         ]
         .spacing(tokens::SECTION_GAP)
         .align_y(iced::Alignment::Center);
+        heading = heading.push(self.exchange_button(false));
         if self.can_create() && c.load_error.is_empty() && !c.data.needs_link_upgrade() {
             heading = heading.push(self.action(
                 labels::DOBAVIT_TAYTL,
@@ -5182,7 +5183,10 @@ mod tests {
         let rows = 1200_usize.div_ceil(columns);
         let first = crate::ui::virtual_rows::visible(rows, 0., 0., shell.size.height, stride);
         assert!((first.end - first.start) * columns < 50);
+        let opened = std::time::Instant::now();
         let (height, viewport) = layout_height(&shell);
+        let open_time = opened.elapsed();
+
         let header = height - tokens::PAGE_PADDING - (rows as f32 * stride - tokens::SECTION_GAP);
         let last =
             crate::ui::virtual_rows::visible(rows, header, height - viewport, viewport, stride);
@@ -5190,6 +5194,23 @@ mod tests {
         assert!((last.end - last.start) * columns < 50 && last.start > first.end);
         let _ = shell.update(msg(Action::ListScrolled(height - viewport, header)));
         assert_eq!(layout_height(&shell), (height, viewport));
+        if std::env::var_os("DREAMLIST_SCROLL_TIMING").is_some() {
+            let mut times = Vec::new();
+            for i in 0..240 {
+                let start = std::time::Instant::now();
+                let _ = shell.update(msg(Action::ListScrolled(
+                    (height - viewport) * i as f32 / 239.,
+                    header,
+                )));
+                std::hint::black_box(layout_height(&shell));
+                times.push(start.elapsed());
+            }
+            times.sort();
+            eprintln!(
+                "1200 titles: first layout {open_time:?}, scroll p50 {:?}, p95 {:?}",
+                times[120], times[228]
+            );
+        }
     }
 
     #[test]

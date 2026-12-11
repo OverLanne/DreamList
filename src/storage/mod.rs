@@ -24,6 +24,7 @@ pub mod notes;
 
 pub mod cinema;
 pub mod compatibility;
+pub mod exchange;
 mod jpeg_compaction;
 mod layout;
 pub(crate) mod media_assets;

@@ -14,6 +14,7 @@ pub enum Icon {
     Play,
     Check,
     Pause,
+    Stop,
     Sort,
     Direction,
     DirectionReverse,
@@ -26,6 +27,7 @@ pub enum Icon {
     Folder,
     FolderPlus,
     Archive,
+    FileText,
     Tag,
     Details,
     Links,
@@ -55,6 +57,7 @@ pub enum Icon {
 impl Icon {
     pub fn view(self) -> svg::Svg<'static> {
         let path = match self {
+            Self::FileText => r#"<path d="M14 2H5v20h14V7Zm0 0v5h5M8 12h8m-8 4h6"/>"#,
             Self::Shield => r#"<path d="M12 22s7-4 7-11V5l-7-3-7 3v6c0 7 7 11 7 11Z"/>"#,
             Self::Warning => r#"<path d="M12 3 2 20h20L12 3Zm0 6v4m0 3h.01"/>"#,
             Self::Calendar => {
@@ -63,6 +66,7 @@ impl Icon {
             Self::Loader => r#"<path d="M12 3a9 9 0 1 1-9 9"/>"#,
             Self::Clock => r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>"#,
             Self::Play => r##"<path d="M8 5v14l10-7Z" fill="#dedce6"/>"##,
+            Self::Stop => r#"<rect x="6" y="6" width="12" height="12" rx="2"/>"#,
             Self::Check => r#"<path d="m5 12 4 4 10-8"/>"#,
             Self::Pause => r#"<path d="M9 6v12m6-12v12"/>"#,
             Self::Sort => r#"<path d="M4 5h16M4 12h11M4 19h6"/>"#,

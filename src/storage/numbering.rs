@@ -25,6 +25,13 @@ impl Library {
     /// Fault-injection hook; production callers use reserve_number.
     #[doc(hidden)]
     pub fn reserve_number_with_hook(&mut self, hook: impl FnMut(&str)) -> Result<CardNumber> {
+        self.reserve_numbers(1, hook)
+    }
+    pub(super) fn reserve_numbers(
+        &mut self,
+        count: u64,
+        hook: impl FnMut(&str),
+    ) -> Result<CardNumber> {
         // Finish a failed prior operation before computing the next bound.
         transaction::recover(self.root(), |_| {})?;
         self.ensure_readable()?;
@@ -94,7 +101,7 @@ impl Library {
         }
         let number = CardNumber::new(next).ok_or("Неверная граница номеров")?;
         manifest.next_number =
-            CardNumber::new(next.checked_add(1).ok_or("Номера исчерпаны")?).unwrap();
+            CardNumber::new(next.checked_add(count).ok_or("Номера исчерпаны")?).unwrap();
         let reservations = Reservations {
             version: SCHEMA,
             library_id: manifest.id,

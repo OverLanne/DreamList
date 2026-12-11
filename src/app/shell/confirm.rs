@@ -107,7 +107,8 @@ impl Shell {
         tone: Tone,
     ) -> Element<'a, Message> {
         let color = accent(self.light_theme, tone);
-        let enabled = !self.nav.saving && !self.cinema.saving;
+        let enabled =
+            matches!(&message, Message::Exchange(_)) || (!self.nav.saving && !self.cinema.saving);
         let focused = self.keyboard_focus && self.focus.as_ref() == Some(&focus);
         let control = button(container(text(label.to_owned()).size(14)).center_x(Fill))
             .width(Fill)

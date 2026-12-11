@@ -443,7 +443,7 @@ impl Cinema {
             .map_or(labels::WORK, |title| title.name.as_str());
         self.catalog.links.add_part(anchor, name, other);
     }
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         let c = &self.catalog;
         let ids: HashSet<_> = c.ids.iter().copied().collect();
         let mut members = HashSet::new();

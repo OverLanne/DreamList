@@ -172,16 +172,25 @@ impl Session {
             total_hint,
         })
     }
-    pub fn finish_scan(mut session: Self) -> Result<Self, String> {
+    pub fn finish_scan(session: Self) -> Result<Self, String> {
+        Self::read_indexed(session, true)
+    }
+    pub(super) fn read_indexed(mut session: Self, recover: bool) -> Result<Self, String> {
         let (cards, tabs, tags, diagnostics) = {
             let mut library = session
                 .library
                 .lock()
                 .map_err(|_| "Библиотека недоступна".to_string())?;
-            let report = library.retry_access().map_err(|e| e.to_string())?;
+            let diagnostics = if recover || library.index_error.is_some() {
+                library
+                    .retry_access()
+                    .map_err(|e| e.to_string())?
+                    .diagnostics
+            } else {
+                library.diagnostics.clone()
+            };
             let mut cards = vec![];
-            let mut diagnostics: Vec<_> = report
-                .diagnostics
+            let mut diagnostics: Vec<_> = diagnostics
                 .into_iter()
                 .map(|d| format!("{}: {}", d.path, d.reason))
                 .collect();

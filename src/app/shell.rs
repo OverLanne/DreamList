@@ -2,6 +2,7 @@
 use crate::ui::labels;
 pub mod cinema;
 mod confirm;
+pub mod exchange;
 mod optimization;
 mod quality;
 use crate::storage::queued_optimization::Item as OptimizationItem;
@@ -232,6 +233,7 @@ enum Focus {
 }
 #[derive(Debug, Clone)]
 pub enum Message {
+    Exchange(exchange::Action),
     Cinema(cinema::Action),
     Storage(storage_manager::Action),
     SelectUpgrade(UpgradeChoice),
@@ -402,6 +404,7 @@ struct AccessibleControl {
 }
 
 pub struct Shell {
+    exchange: Option<Box<exchange::State>>,
     cinema: cinema::State,
     accessible: RefCell<HashMap<iced::advanced::widget::Id, AccessibleControl>>,
     nav: Navigation,
@@ -575,6 +578,7 @@ impl Shell {
         #[cfg(not(target_os = "macos"))]
         let system_reduce = false;
         Self {
+            exchange: None,
             accessible: RefCell::new(HashMap::new()),
             cinema: if demo {
                 cinema::State::demo()
@@ -842,6 +846,15 @@ impl Shell {
             iced::window::close_requests().map(|_| Message::Navigate(Intent::Quit)),
             if self.startup_optimization_running() {
                 Subscription::run(optimization::pulses)
+            } else {
+                Subscription::none()
+            },
+            if self
+                .exchange
+                .as_deref()
+                .is_some_and(exchange::State::needs_tick)
+            {
+                Subscription::run(exchange::pulses)
             } else {
                 Subscription::none()
             },
@@ -1454,6 +1467,9 @@ impl Shell {
         }
     }
     fn scan_catalog(&mut self) -> Task<Message> {
+        self.scan_catalog_with(true)
+    }
+    fn scan_catalog_with(&mut self, recover: bool) -> Task<Message> {
         let LoadState::Ready(session) = &self.loader.state else {
             return Task::none();
         };
@@ -1464,7 +1480,7 @@ impl Shell {
         let epoch = self.catalog_epoch;
         let session = session.clone();
         super::worker::run(
-            move || Session::finish_scan(session),
+            move || Session::read_indexed(session, recover),
             move |result| Message::CatalogScanned(generation, epoch, result),
         )
     }
@@ -2056,6 +2072,7 @@ impl Shell {
         let refresh_accessibility = !matches!(
             message,
             Message::Tick(_)
+                | Message::Exchange(exchange::Action::Pulse)
                 | Message::Hover(_)
                 | Message::TileDeleteHover(..)
                 | Message::LetterHover(..)
@@ -2099,6 +2116,35 @@ impl Shell {
                         Message::Save
                     };
                 }
+            }
+        }
+        if let Some(state) = self.exchange.as_deref() {
+            match message {
+                Message::Navigate(Intent::Quit) if state.running() => {
+                    return self.exchange_update(exchange::Action::Quit);
+                }
+                Message::Navigate(Intent::Quit) => {
+                    self.exchange = None;
+                }
+                Message::Dismiss | Message::Navigate(Intent::Close)
+                    if state.visible() || state.confirming() =>
+                {
+                    return self.exchange_update(exchange::Action::Close);
+                }
+                Message::ChooseLibrary(_) | Message::Navigate(Intent::SwitchLibrary)
+                    if state.running() =>
+                {
+                    return Task::none();
+                }
+                Message::Key(..)
+                | Message::Navigate(_)
+                | Message::ChooseLibrary(_)
+                | Message::Save
+                    if state.visible() || state.confirming() =>
+                {
+                    return Task::none();
+                }
+                _ => {}
             }
         }
         if self.cinema.saving
@@ -2223,6 +2269,7 @@ impl Shell {
         let was_animating = self.animating();
         let mut task = Task::none();
         match message {
+            Message::Exchange(action) => return self.exchange_update(action),
             Message::Cinema(action) => {
                 let opens_media = matches!(action, cinema::Action::Cover);
                 if matches!(action, cinema::Action::Filter(_) | cinema::Action::Open(_))
@@ -6745,6 +6792,9 @@ impl Shell {
             ]
             .spacing(24)
             .align_y(iced::Alignment::Center);
+            if self.nav.page == Page::List {
+                controls = controls.push(self.exchange_button(false));
+            }
             if self.can_create() {
                 controls = controls.push(self.action(
                     labels::DOBAVIT_ZAMETKU,
@@ -7369,6 +7419,27 @@ impl Shell {
                     .align_bottom(Fill),
             );
         }
+        if let Some(state) = self.exchange.as_deref() {
+            if state.visible() {
+                self.accessible.borrow_mut().clear();
+                layers = layers.push(self.backdrop_with(
+                    state.panel(self),
+                    Message::Exchange(exchange::Action::Close),
+                ));
+            }
+            if let Some(toast) = state.toast(self) {
+                layers = layers.push(
+                    container(opaque(toast))
+                        .padding(18)
+                        .align_right(Fill)
+                        .align_bottom(Fill),
+                );
+            }
+            if let Some(prompt) = state.confirmation(self) {
+                layers = layers
+                    .push(self.backdrop_with(prompt, Message::Exchange(exchange::Action::Stay)));
+            }
+        }
         layers.into()
     }
     fn blur_frame(frame: iced::window::Screenshot) -> Option<iced::widget::image::Handle> {
@@ -7514,6 +7585,9 @@ impl Shell {
                     false,
                 ));
         }
+        if matches!(self.loader.state, LoadState::Ready(_)) {
+            heading = heading.push(self.exchange_button(true));
+        }
         let mut library = column![heading].spacing(10);
         if let LoadState::Ready(session) = &self.loader.state {
             library = library.push(
@@ -7543,6 +7617,7 @@ impl Shell {
                     .color(tokens::muted(self.light_theme)),
             );
         }
+
         let theme = self.setting_cell(
             labels::SVETLAYA_TEMA,
             Focus::Theme,

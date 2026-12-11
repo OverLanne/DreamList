@@ -215,3 +215,39 @@ pub fn open_library_in_finder(
         }
     }
 }
+
+/// Ask for an interchange file on the AppKit window thread.
+pub fn transfer_path(
+    _main: MainThreadMarker,
+    name: Option<&str>,
+    extensions: &[&str],
+) -> Option<std::path::PathBuf> {
+    // SAFETY: the modal panel and its selected URL are used only on the main thread.
+    unsafe {
+        let panel: *mut AnyObject = if let Some(name) = name {
+            let panel: *mut AnyObject = msg_send![class!(NSSavePanel), savePanel];
+            let _: () = msg_send![panel,setNameFieldStringValue:&*NSString::from_str(name)];
+            panel
+        } else {
+            let panel: *mut AnyObject = msg_send![class!(NSOpenPanel), openPanel];
+            let _: () = msg_send![panel,setCanChooseDirectories:false];
+            let _: () = msg_send![panel,setAllowsMultipleSelection:false];
+            panel
+        };
+        let strings: Vec<_> = extensions.iter().map(|s| NSString::from_str(s)).collect();
+        let refs: Vec<_> = strings.iter().map(|s| &**s).collect();
+        let types = objc2_foundation::NSArray::from_slice(&refs);
+        let _: () = msg_send![panel,setAllowedFileTypes:&*types];
+        let response: isize = msg_send![panel, runModal];
+        if response != 1 {
+            return None;
+        }
+        let url: *mut AnyObject = msg_send![panel, URL];
+        if url.is_null() {
+            return None;
+        }
+        let path: *mut NSString = msg_send![url, path];
+        path.as_ref()
+            .map(|s| std::path::PathBuf::from(s.to_string()))
+    }
+}
