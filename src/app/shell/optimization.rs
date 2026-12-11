@@ -5,7 +5,7 @@ use crate::storage::{
     queued_optimization::{self, Item, Plan, Prepared},
 };
 use crate::ui::labels;
-use iced::widget::{column, svg};
+use iced::widget::svg;
 use std::{
     collections::{HashSet, VecDeque},
     path::PathBuf,
@@ -27,6 +27,7 @@ pub enum Event {
     Applied(Uuid, Result<Box<Applied>, String>),
     Pulse,
     Cancel,
+    ToggleCollapsed,
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +66,7 @@ pub(super) struct Run {
     seconds_per_item: Option<f64>,
     first_error: Option<String>,
     refresh_covers: bool,
+    collapsed: bool,
 }
 
 impl Run {
@@ -84,6 +86,7 @@ impl Run {
             seconds_per_item: None,
             first_error: None,
             refresh_covers: false,
+            collapsed: false,
         }
     }
 
@@ -337,6 +340,10 @@ impl Shell {
         let mut reload_gallery = false;
         match event {
             Event::Cancel => run.cancelled.store(true, Ordering::Relaxed),
+            Event::ToggleCollapsed => {
+                run.collapsed = !run.collapsed;
+                return Task::none();
+            }
             Event::Pulse => {}
             Event::Scanned(id, result) if run.id == id && matches!(run.phase, Phase::Checking) => {
                 match result {
@@ -680,13 +687,31 @@ impl Shell {
         } else {
             labels::OPTIMIZATION_APPLY_STAGE
         };
-        let detail = if cancelled {
-            labels::OSTANAVLIVAEM.into()
-        } else if checking {
-            labels::PROVERYAEM_BIBLIOTEKU.into()
-        } else {
-            labels::format_label!(FORMAT_OBRABOTANO_IZ[processed, run.total])
-        };
+        let toggle = Message::Optimization(Event::ToggleCollapsed);
+        if run.collapsed {
+            let open = button(progress_ring(progress, self.light_theme, false))
+                .padding(2)
+                .style(|t, _| button::Style {
+                    background: Some(tokens::surface(t).into()),
+                    border: iced::Border::default().rounded(32),
+                    ..Default::default()
+                })
+                .on_press(toggle.clone());
+            return Some(
+                crate::ui::tooltip::hint(
+                    self.accessible_control(
+                        "optimization-expand".into(),
+                        "Развернуть оптимизацию",
+                        true,
+                        toggle,
+                        open,
+                    ),
+                    "Развернуть оптимизацию",
+                    iced::widget::tooltip::Position::Left,
+                )
+                .into(),
+            );
+        }
         let eta = (!checking && !cancelled)
             .then(|| run.estimate())
             .flatten()
@@ -699,54 +724,54 @@ impl Shell {
                     labels::format_label!(FORMAT_S_2 [], duration.as_secs().div_ceil(5) * 5)
                 }
             });
-        Some(
-            container(
-                column![
-                    row![
-                        row![
-                            text(labels::OPTIMIZATSIYA_V_FONE).size(14),
-                            container(text(stage).size(11))
-                                .padding([3, 7])
-                                .style(tokens::chip_surface),
-                        ]
-                        .spacing(7)
-                        .align_y(iced::Alignment::Center)
-                        .width(Fill),
-                        self.accessible_control(
-                            "cancel-optimization".into(),
-                            labels::OTMENIT_OPTIMIZATSIYU,
-                            !cancelled,
-                            Message::Optimization(Event::Cancel),
-                            framed_icon(
-                                labels::OTMENIT_OPTIMIZATSIYU,
-                                Icon::Close,
-                                (!cancelled).then_some(Message::Optimization(Event::Cancel)),
-                                false
-                            ),
-                        ),
-                    ]
-                    .spacing(8)
-                    .align_y(iced::Alignment::Center),
-                    row![
-                        progress_ring(progress, self.light_theme, false),
-                        column![
-                            text(detail).size(14),
-                            eta.map(|eta| text(eta)
-                                .size(12)
-                                .color(tokens::muted(self.light_theme))),
-                        ]
-                        .spacing(2),
-                    ]
-                    .align_y(iced::Alignment::Center)
-                    .spacing(10),
-                ]
-                .spacing(9),
+        let title = if cancelled {
+            labels::OSTANAVLIVAEM
+        } else if checking {
+            labels::PROVERYAEM_BIBLIOTEKU
+        } else {
+            "Обработка файлов"
+        };
+        let detail = if checking {
+            format!("Этап {stage}")
+        } else {
+            let count = format!("{processed} из {}", run.total);
+            match eta {
+                Some(eta) => format!("{count} · {eta}"),
+                None => count,
+            }
+        };
+        let header = if checking {
+            labels::OPTIMIZATSIYA_V_FONE.to_owned()
+        } else {
+            format!("{} · {stage}", labels::OPTIMIZATSIYA_V_FONE)
+        };
+        let controls = row![
+            self.progress_icon(
+                "cancel-optimization",
+                Icon::Stop,
+                labels::OTMENIT_OPTIMIZATSIYU,
+                Message::Optimization(Event::Cancel),
+                !cancelled
+            ),
+            self.progress_icon(
+                "optimization-collapse",
+                Icon::ChevronDown,
+                "Свернуть в кружок",
+                toggle,
+                true
             )
-            .width(292)
-            .padding([10, 12])
-            .style(tokens::panel)
-            .into(),
-        )
+        ]
+        .spacing(1);
+        Some(self.progress_card(
+            progress::Card {
+                header: header.into(),
+                title,
+                detail,
+                percent: Some(progress),
+                attention: cancelled,
+            },
+            controls.into(),
+        ))
     }
 }
 

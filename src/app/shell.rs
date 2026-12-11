@@ -4,6 +4,7 @@ pub mod cinema;
 mod confirm;
 pub mod exchange;
 mod optimization;
+mod progress;
 mod quality;
 use crate::storage::queued_optimization::Item as OptimizationItem;
 use confirm::{Tone, UpgradeChoice};

@@ -1,5 +1,5 @@
 use super::*;
-use iced::widget::{column, progress_bar, tooltip};
+use iced::widget::{column, tooltip};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Prompt {
@@ -95,16 +95,7 @@ impl Shell {
         enabled: bool,
     ) -> Element<'static, Message> {
         let message = msg(action);
-        let button = button(container(icon.view().width(16).height(16)).center(32))
-            .padding(0)
-            .style(|t, s| tokens::control(t, s, false, false))
-            .on_press_maybe(enabled.then_some(message.clone()));
-        tooltip(
-            self.accessible_control(id.into(), label, enabled, message, button),
-            text(label.to_owned()).size(12),
-            tooltip::Position::Top,
-        )
-        .into()
+        self.progress_icon(id, icon, label, message, enabled)
     }
 }
 impl State {
@@ -227,25 +218,6 @@ impl State {
             String::new()
         };
         let known = p.total_bytes > 0 || p.total > 0;
-        let pct = if known {
-            format!("{percent}%")
-        } else {
-            "…".into()
-        };
-        let color = if p.paused {
-            if shell.light_theme {
-                iced::Color::from_rgb8(144, 94, 36)
-            } else {
-                iced::Color::from_rgb8(232, 184, 125)
-            }
-        } else {
-            tokens::accent(shell.light_theme)
-        };
-        let muted = tokens::muted(shell.light_theme);
-        let bold = iced::Font {
-            weight: iced::font::Weight::Bold,
-            ..crate::ui::fonts::FAMILY
-        };
         let enabled = !p.committing && !p.cancelled;
         let controls = row![
             shell.exchange_icon(
@@ -275,41 +247,16 @@ impl State {
             )
         ]
         .spacing(1);
-        let bar = progress_bar(0.0..=100., percent).girth(4).style(move |t| {
-            let mut style = progress_bar::primary(t);
-            style.bar = color.into();
-            style
-        });
-        let file = text(&job.name)
-            .size(15)
-            .font(bold)
-            .wrapping(iced::widget::text::Wrapping::None);
-        let amount = text(counts).size(12).color(muted);
-        let info = column![
-            row![
-                text(if p.paused { "Пауза" } else { title })
-                    .size(12)
-                    .color(color)
-                    .width(Fill),
-                controls
-            ]
-            .align_y(iced::Alignment::Center),
-            row![
-                text(pct).size(30).font(bold).color(color),
-                column![file, amount].spacing(2).width(Fill)
-            ]
-            .align_y(iced::Alignment::Center)
-            .spacing(12),
-            bar
-        ]
-        .spacing(5);
-        Some(
-            container(info)
-                .width(280)
-                .padding([9, 12])
-                .style(tokens::panel)
-                .into(),
-        )
+        Some(shell.progress_card(
+            progress::Card {
+                header: (if p.paused { "Пауза" } else { title }).into(),
+                title: &job.name,
+                detail: counts,
+                percent: known.then_some(percent),
+                attention: p.paused,
+            },
+            controls.into(),
+        ))
     }
     pub(in crate::app::shell) fn confirmation(
         &self,
