@@ -405,6 +405,7 @@ struct AccessibleControl {
 }
 
 pub struct Shell {
+    demo_directory: Option<tempfile::TempDir>,
     exchange: Option<Box<exchange::State>>,
     cinema: cinema::State,
     accessible: RefCell<HashMap<iced::advanced::widget::Id, AccessibleControl>>,
@@ -541,44 +542,18 @@ impl Shell {
 
     pub fn with_demo(demo: bool) -> Self {
         let tabs = crate::domain::model::Catalog::default().tabs;
-        let mut cards = vec![];
-        if demo {
-            let source: CardManifest =
-                serde_json::from_str(include_str!("../../tests/fixtures/no_title/card.json"))
-                    .expect("fixture");
-            for (index, title) in [
-                Some(labels::TIKHIY_BEREG),
-                None,
-                Some(labels::LESTNITSA_V_OBLAKAKH),
-                Some(labels::VOZVRASHCHENIE),
-                Some(labels::SVET_V_OKNE),
-                Some(labels::NOCHNOY_POEZD),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let mut manifest = source.clone();
-                manifest.id = CardId::new();
-                manifest.number = crate::domain::ids::CardNumber::new(index as u64 + 1).unwrap();
-                manifest.title = title.map(str::to_owned);
-                manifest.tabs = if index % 3 == 0 {
-                    vec![]
-                } else {
-                    vec![tabs[index % 2].id]
-                };
-                cards.push(SavedCard {
-                    manifest,
-                    description: Document::from_plain(labels::NEBOL_SHOY_FRAGMENT_SNA_N_NZDES),
-                    note: labels::ZAMECHANIE_K_VOSPOMINANIYU.into(),
-                });
-            }
-        }
+        let cards = if demo {
+            Self::demo_cards(&tabs)
+        } else {
+            Vec::new()
+        };
         #[cfg(target_os = "macos")]
         let system_reduce =
             objc2::MainThreadMarker::new().is_some_and(crate::platform::macos::reduced_motion);
         #[cfg(not(target_os = "macos"))]
         let system_reduce = false;
         Self {
+            demo_directory: None,
             exchange: None,
             accessible: RefCell::new(HashMap::new()),
             cinema: if demo {
@@ -712,9 +687,79 @@ impl Shell {
     }
 }
 impl Shell {
+    fn demo_cards(tabs: &[crate::domain::model::Tab]) -> Vec<SavedCard> {
+        let mut cards = Vec::new();
+        let source: CardManifest =
+            serde_json::from_str(include_str!("../../tests/fixtures/no_title/card.json"))
+                .expect("fixture");
+        for (index, title) in [
+            Some(labels::TIKHIY_BEREG),
+            None,
+            Some(labels::LESTNITSA_V_OBLAKAKH),
+            Some(labels::VOZVRASHCHENIE),
+            Some(labels::SVET_V_OKNE),
+            Some(labels::NOCHNOY_POEZD),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut manifest = source.clone();
+            manifest.id = CardId::new();
+            manifest.number = crate::domain::ids::CardNumber::new(index as u64 + 1).unwrap();
+            manifest.title = title.map(str::to_owned);
+            manifest.tabs = if index % 3 == 0 {
+                vec![]
+            } else {
+                vec![tabs[index % 2].id]
+            };
+            cards.push(SavedCard {
+                manifest,
+                description: Document::from_plain(labels::NEBOL_SHOY_FRAGMENT_SNA_N_NZDES),
+                note: labels::ZAMECHANIE_K_VOSPOMINANIYU.into(),
+            });
+        }
+        cards
+    }
+
+    fn create_demo_profile() -> crate::storage::transaction::Result<tempfile::TempDir> {
+        use crate::storage::{
+            library::Library,
+            settings::{Settings, SettingsStore},
+        };
+        let directory = tempfile::Builder::new()
+            .prefix("dreamlist-demo-")
+            .tempdir()?;
+        let path = directory.path().join("Демонстрационная библиотека");
+        let mut library = Library::create_for_ui(&path)?;
+        for card in Self::demo_cards(&library.catalog().tabs) {
+            library.save_new(&(&card).into(), &[], &HashMap::new())?;
+        }
+        library.save_cinema(
+            &library.cinema()?,
+            cinema::State::demo().optimization_snapshot(),
+            None,
+        )?;
+        SettingsStore::open(&directory.path().join("settings"))?.save(&Settings {
+            library_path: Some(path),
+            reduce_motion: false,
+        })?;
+        Ok(directory)
+    }
+
     pub fn boot_demo() -> (Self, Task<Message>) {
-        let task = Self::window_setup();
-        (Self::with_demo(true), task)
+        match Self::create_demo_profile() {
+            Ok(directory) => {
+                let (mut shell, task) = Self::boot_with_settings(directory.path().join("settings"));
+                shell.demo_directory = Some(directory);
+                (shell, task)
+            }
+            Err(error) => {
+                let mut shell = Self::with_demo(false);
+                shell.settings_dir = None;
+                shell.loader.state = LoadState::Failed(error.to_string());
+                (shell, Self::window_setup())
+            }
+        }
     }
     fn window_setup() -> Task<Message> {
         iced::window::latest().then(|id| match id {
@@ -737,13 +782,12 @@ impl Shell {
         })
     }
     pub fn boot() -> (Self, Task<Message>) {
+        if std::env::args_os().any(|arg| arg == "--demo") {
+            return Self::boot_demo();
+        }
         let task = Self::window_setup();
-        let mut shell = Self::default();
-        let load = if shell.demo {
-            Task::none()
-        } else {
-            shell.load_library()
-        };
+        let mut shell = Self::with_demo(false);
+        let load = shell.load_library();
         let appearance = shell.load_theme();
         (shell, Task::batch([task, load, appearance]))
     }
@@ -9635,6 +9679,19 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn demo_profile_provides_library_records_for_exchange() {
+        use crate::storage::exchange::{self, Section};
+        let directory = Shell::create_demo_profile().unwrap();
+        let session = Session::from_settings(&directory.path().join("settings"))
+            .unwrap()
+            .unwrap();
+        assert!(!session.partial);
+        let library = session.library.lock().unwrap();
+        assert_eq!(exchange::load(&library, Section::Notes).unwrap().len(), 6);
+        assert_eq!(exchange::load(&library, Section::Cinema).unwrap().len(), 7);
+    }
+
     #[test]
     fn settings_open_before_blur_and_ignore_an_old_backdrop() {
         let mut shell = Shell::with_demo(false);
