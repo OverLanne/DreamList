@@ -292,24 +292,6 @@ impl Cinema {
         }
     }
 
-    pub fn work_name<'a>(&'a self, chronology: &Chronology, work: &'a Work) -> &'a str {
-        if !work.short.is_empty() {
-            return &work.short;
-        }
-        chronology
-            .ordered_parts(work)
-            .find_map(|id| {
-                self.titles.get(&id).map(|title| {
-                    if title.series.trim().is_empty() {
-                        title.name.as_str()
-                    } else {
-                        title.series.as_str()
-                    }
-                })
-            })
-            .unwrap_or(labels::WORK)
-    }
-
     pub(crate) fn cover_path(&self, id: Uuid) -> Option<&std::path::Path> {
         self.cover_paths.get(&id).map(|path| path.as_path())
     }

@@ -621,6 +621,12 @@ fn announcement_index_and_agent_import_follow_active_project_members() {
         data.titles.insert(t.id, t.clone());
     }
     data.join(a.id, b.id);
+    let (_, work) = data.links().find(b.id).unwrap();
+    assert_eq!(work.display_name(&a), a.name);
+    assert_eq!(work.display_name(&b), b.name);
+    let mut named = work.clone();
+    named.short = "Общее короткое имя".into();
+    assert_eq!(named.display_name(&b), "Общее короткое имя");
     let saved = lib.save_cinema(&empty, data, None).unwrap();
     assert_eq!(saved.announcement(&a), Some(false));
     assert_eq!(saved.announcement(&b), Some(true));

@@ -29,6 +29,16 @@ pub struct Work {
     pub unresolved: bool,
 }
 
+impl Work {
+    pub fn display_name<'a>(&'a self, title: &'a Title) -> &'a str {
+        if self.short.trim().is_empty() {
+            &title.name
+        } else {
+            &self.short
+        }
+    }
+}
+
 impl Chronology {
     fn work(&self, title: Uuid) -> Option<&Work> {
         self.works.iter().find(|work| work.titles.contains(&title))

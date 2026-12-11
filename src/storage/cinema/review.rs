@@ -61,7 +61,7 @@ impl Cinema {
                 .1
                 .push(title.id);
             let mut row = json!({"kind":"title","id":title.id,"name":title.name,"project_id":project,
-                "work_id":link.map(|(_,w,_)|w.id),"work_name":link.map(|(c,w,_)|self.work_name(c,w)),
+                "work_id":link.map(|(_,w,_)|w.id),"work_name":link.map(|(_,w,_)|w.display_name(title)),
                 "part":link.map(|(_,_,part)|part),
                 "format":title.format_label(),"category":title.category,"premiere":title.premiere,"end":title.end,
                 "release":title.release,"upcoming":title.upcoming,

@@ -17,7 +17,6 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy)]
 pub enum Field {
     Name,
-    Description,
     Date(ReleaseDate),
     Seen,
     Episodes,
@@ -79,6 +78,7 @@ pub enum Action {
     CoverPrepared(Uuid, Result<DraftCover, String>),
     RemoveCover,
     SelectText(ViewText, text_editor::Action),
+    EditDescription(text_editor::Action),
     Field(Field, String),
     Calendar(ReleaseDate),
     CalendarMonth(bool),
@@ -356,7 +356,7 @@ pub(super) struct State {
     trail: Vec<Uuid>,
     draft: Option<Title>,
     viewed_title: text_editor::Content,
-    viewed_description: text_editor::Content,
+    description_editor: text_editor::Content,
     draft_links: Links,
     short_name: String,
     seen: String,
@@ -832,7 +832,7 @@ impl State {
         self.ticket_star
             .target(u8::from(title.favorite) as f32, 0., true);
         self.viewed_title = text_editor::Content::with_text(&title.name);
-        self.viewed_description = text_editor::Content::with_text(&title.description);
+        self.description_editor = text_editor::Content::with_text(&title.description);
     }
 
     fn edit(&mut self, t: Title) {
@@ -855,6 +855,7 @@ impl State {
             .find(t.id)
             .map_or(String::new(), |(_, w)| w.short.clone());
         self.link_settings = None;
+        self.description_editor = text_editor::Content::with_text(&t.description);
         self.draft = Some(t);
         self.draft_cover = None;
         self.cover_request = None;
@@ -955,10 +956,12 @@ impl State {
                     .draft_links
                     .find(id)
                     .and_then(|(c, _)| {
-                        c.works
-                            .iter()
-                            .find(|w| w.id == work)
-                            .map(|w| self.data.work_name(c, w).to_owned())
+                        c.works.iter().find(|w| w.id == work).and_then(|w| {
+                            c.ordered_parts(w).find_map(|part| {
+                                self.title_for_links(part)
+                                    .map(|t| w.display_name(t).to_owned())
+                            })
+                        })
                     })
                     .unwrap_or_default();
                 self.draft_links.unlink_work(id, work, &name)
@@ -1168,7 +1171,7 @@ fn tile_links(data: &Cinema, title: &Title) -> Vec<(String, String)> {
             };
             links.push((
                 format!("{label} {}/{}", index + 1, parts.len()),
-                data.work_name(chronology, work).to_owned(),
+                work.display_name(title).to_owned(),
             ));
         }
         links.push((
@@ -2341,11 +2344,21 @@ impl Shell {
                     c.dirty = true
                 }
             }
+            Action::EditDescription(action) => {
+                if let Some(t) = &mut c.draft {
+                    let editing = action.is_edit();
+                    c.description_editor.perform(action);
+                    if editing {
+                        t.description = c.description_editor.text();
+                        c.dirty = true;
+                    }
+                }
+            }
             Action::SelectText(field, action) => {
                 if c.current.is_some() && c.draft.is_none() && !action.is_edit() {
                     match field {
                         ViewText::Title => &mut c.viewed_title,
-                        ViewText::Description => &mut c.viewed_description,
+                        ViewText::Description => &mut c.description_editor,
                     }
                     .perform(action);
                 }
@@ -2354,7 +2367,6 @@ impl Shell {
                 if let Some(t) = &mut c.draft {
                     match key {
                         Field::Name => t.name = value,
-                        Field::Description => t.description = value,
                         Field::Date(field) => c.dates[field.index()] = value,
                         Field::Seen => c.seen = value,
                         Field::Episodes => c.total = value,
@@ -3464,14 +3476,11 @@ impl Shell {
             let expands = parts.len() > 1;
             let expanded = settings.expanded.contains(&work.id);
             let first = c.title_for_links(parts[0]).unwrap();
-            let name = if work.short.is_empty()
-                && first.id == title.id
-                && first.series.trim().is_empty()
-            {
-                &title.name
+            let name = work.display_name(if parts.contains(&title.id) {
+                title
             } else {
-                c.data.work_name(chronology, work)
-            };
+                first
+            });
             let target = LinkTarget::Parts(work.id);
             let expand: Element<'_, Message> = if expands {
                 link_hint(
@@ -3686,7 +3695,7 @@ impl Shell {
             } else if selected {
                 labels::TEKUSHCHAYA_KARTOCHKA
             } else if work.titles.len() > 1 {
-                c.data.work_name(chronology, work)
+                work.display_name(member)
             } else if member.film {
                 labels::FIL_M
             } else {
@@ -4012,7 +4021,18 @@ impl Shell {
             };
             fields = fields
                 .push(field(labels::NAZVANIE, &t.name, Field::Name))
-                .push(field(labels::OPISANIE, &t.description, Field::Description));
+                .push(
+                    column![
+                        text(labels::OPISANIE).size(12),
+                        text_editor(&c.description_editor)
+                            .id("cinema-description-editor")
+                            .height(92)
+                            .padding(7)
+                            .style(tokens::note_input)
+                            .on_action(|a| msg(Action::EditDescription(a)))
+                    ]
+                    .spacing(3),
+                );
             let custom: Vec<_> = c
                 .data
                 .catalog
@@ -4163,7 +4183,7 @@ impl Shell {
                 .push(Space::new().height(4))
                 .extend(
                     (!t.description.is_empty())
-                        .then(|| selectable_text(&c.viewed_description, ViewText::Description)),
+                        .then(|| selectable_text(&c.description_editor, ViewText::Description)),
                 )
                 .push(Space::new().height(gap))
                 .push(
@@ -4276,8 +4296,21 @@ impl Shell {
         if editing {
             let mut rail = column![
                 text(labels::SVYAZI).size(13),
+                text("Название в связях").size(12).color(muted),
+                container(
+                    text(
+                        c.draft_links
+                            .find(t.id)
+                            .map_or(t.name.as_str(), |(_, w)| w.display_name(t))
+                    )
+                    .size(14)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                )
+                .width(Fill)
+                .padding([6, 7])
+                .style(tokens::card_frame),
                 text(labels::KOROTKOE_NAZVANIE).size(12).color(muted),
-                text_input(labels::DLYA_KHRONOLOGII, &c.short_name)
+                text_input("Необязательно", &c.short_name)
                     .size(12)
                     .style(tokens::input)
                     .padding([6, 7])
@@ -4345,7 +4378,7 @@ impl Shell {
             let mut works = column![].spacing(4).width(Fill);
             for (i, &(work, first)) in runs.iter().enumerate() {
                 let active = i == selected;
-                let name = c.data.work_name(chronology, work);
+                let name = work.display_name(if active { t } else { &c.data.titles[&first] });
                 let film = c.data.titles[&first].film;
                 let parts: Vec<_> = chronology
                     .ordered_parts(work)
@@ -4760,6 +4793,31 @@ mod tests {
                 .iter()
                 .any(|m| matches!(m, Message::Cinema(Action::Open(id)) if *id == parts[11]))
         );
+    }
+
+    #[test]
+    fn multiline_description_keeps_paragraphs_on_save_and_discards_cancelled_edits() {
+        use text_editor::{Action as Text, Edit};
+        let mut shell = Shell::with_demo(true);
+        let id = Uuid::from_u128(100);
+        let _ = shell.update(msg(Action::Open(id)));
+        let _ = shell.update(msg(Action::Edit));
+        for action in [
+            Text::SelectAll,
+            Text::Edit(Edit::Paste("Первая строка".to_owned().into())),
+            Text::Edit(Edit::Enter),
+            Text::Edit(Edit::Enter),
+            Text::Edit(Edit::Paste("Вторая строка".to_owned().into())),
+        ] {
+            let _ = shell.update(msg(Action::EditDescription(action)));
+        }
+        let _ = shell.update(msg(Action::Save));
+        let expected = "Первая строка\n\nВторая строка";
+        assert_eq!(shell.cinema.data.titles[&id].description, expected);
+        let _ = shell.update(msg(Action::Edit));
+        let _ = shell.update(msg(Action::EditDescription(Text::Edit(Edit::Insert('!')))));
+        let _ = shell.update(msg(Action::Discard));
+        assert_eq!(shell.cinema.description_editor.text(), expected);
     }
 
     #[test]
