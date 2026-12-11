@@ -1,6 +1,7 @@
 //! Global settings live outside the user-selected library.
 use super::transaction::{Result, checked_path};
-use rusqlite::{Connection, params};
+use crate::domain::ids::TabId;
+use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -43,8 +44,38 @@ impl SettingsStore {
             1 => {}
             _ => return Err("Настройки созданы более новой версией приложения".into()),
         }
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS selected_tabs(library_path TEXT PRIMARY KEY, notes_tab TEXT, cinema_category TEXT)")?;
         tx.commit()?;
         Ok(Self { db })
+    }
+    pub fn selected_tabs(&self, library: &Path) -> Result<(Option<TabId>, Option<String>)> {
+        let key = library
+            .to_str()
+            .ok_or("Путь библиотеки не является UTF-8")?;
+        let (tab, category): (Option<String>, Option<String>) = self
+            .db
+            .query_row(
+                "SELECT notes_tab, cinema_category FROM selected_tabs WHERE library_path=?1",
+                [key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or_default();
+        Ok((tab.map(|s| s.parse()).transpose()?, category))
+    }
+    pub fn save_selected_tabs(
+        &self,
+        library: &Path,
+        notes: Option<TabId>,
+        cinema: Option<&str>,
+    ) -> Result<()> {
+        let key = library
+            .to_str()
+            .ok_or("Путь библиотеки не является UTF-8")?;
+        self.db.execute("INSERT INTO selected_tabs(library_path,notes_tab,cinema_category) VALUES (?1,?2,?3)
+            ON CONFLICT(library_path) DO UPDATE SET notes_tab=excluded.notes_tab, cinema_category=excluded.cinema_category",
+            params![key,notes.map(|id| id.to_string()),cinema])?;
+        Ok(())
     }
     pub fn light_theme(&self) -> Result<bool> {
         let exists: bool = self.db.query_row(

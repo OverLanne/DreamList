@@ -1967,8 +1967,59 @@ impl Shell {
         })
     }
 
+    fn restore_selected_tabs(&mut self) {
+        if self.demo {
+            return;
+        }
+        let (Some(dir), LoadState::Ready(session)) = (&self.settings_dir, &self.loader.state)
+        else {
+            return;
+        };
+        match crate::storage::settings::SettingsStore::open(dir)
+            .and_then(|s| s.selected_tabs(&session.path))
+        {
+            Ok((notes, category)) => {
+                let selected = self.tabs.iter().position(|tab| Some(tab.id) == notes);
+                self.tab = selected.map_or(0, |i| i + 1);
+                self.nav.list.tab = selected.map(|i| self.tabs[i].id);
+                self.cinema.category =
+                    category.filter(|name| self.cinema_categories().contains(name));
+            }
+            Err(e) => self.settings_toast(format!("Не удалось прочитать выбранные вкладки: {e}")),
+        }
+    }
+
     pub fn update(&mut self, message: Message) -> Task<Message> {
-        self.update_inner(message, false)
+        // Only selection and catalog changes can affect this preference. Scroll and
+        // animation messages never open the settings database.
+        let tracks_tabs = !self.demo
+            && matches!(
+                &message,
+                Message::Tab(_)
+                    | Message::FilterReset
+                    | Message::TagFilter(_)
+                    | Message::Cinema(cinema::Action::Category(_))
+                    | Message::CinemaCatalogUpdated(_)
+                    | Message::CatalogUpdated(_)
+                    | Message::TrashUpdated(..)
+                    | Message::CatalogScanned(..)
+            );
+        let previous = tracks_tabs.then(|| (self.nav.list.tab, self.cinema.category.clone()));
+        let task = self.update_inner(message, false);
+        if let Some((notes, category)) = previous
+            && (notes != self.nav.list.tab || category != self.cinema.category)
+            && let (Some(dir), LoadState::Ready(session)) = (&self.settings_dir, &self.loader.state)
+            && let Err(e) = crate::storage::settings::SettingsStore::open(dir).and_then(|s| {
+                s.save_selected_tabs(
+                    &session.path,
+                    self.nav.list.tab,
+                    self.cinema.category.as_deref(),
+                )
+            })
+        {
+            self.settings_toast(format!("Не удалось сохранить выбранные вкладки: {e}"));
+        }
+        task
     }
     fn update_inner(&mut self, mut message: Message, captured: bool) -> Task<Message> {
         match message {
@@ -2667,7 +2718,7 @@ impl Shell {
                             crate::platform::editor_host::close();
                             Message::Noop
                         });
-                        self.tab = 0;
+                        self.restore_selected_tabs();
                         self.nav.dirty = false;
                         self.original_reduce = self.reduce;
                         self.catalog_generation += 1;
@@ -2896,6 +2947,7 @@ impl Shell {
                         self.tabs = session.tabs.clone();
                         self.tags = session.tags.clone();
                         self.reduce = session.reduce_motion;
+                        self.restore_selected_tabs();
                     } else {
                         self.cards.clear();
                     }

@@ -319,12 +319,14 @@ impl StatusFilter {
 pub(super) struct State {
     data: Cinema,
     ordered_ids: std::cell::OnceCell<Vec<Uuid>>,
+    tile_captions: std::cell::RefCell<HashMap<Uuid, TileCaption>>,
+    ticket_text_width: std::cell::OnceCell<f32>,
     counts: std::cell::OnceCell<HashMap<String, usize>>,
     pub(super) load_error: String,
     query: String,
     rating_operator: RatingOperator,
     rating_query: String,
-    category: Option<String>,
+    pub(super) category: Option<String>,
     filter: StatusFilter,
     downloaded_only: bool,
     favorites_only: bool,
@@ -428,6 +430,9 @@ impl State {
         self.data = data;
         self.ordered_ids.take();
         self.counts.take();
+        self.tile_captions.get_mut().clear();
+        self.announcement_motion
+            .retain(|id, _| self.data.titles.get(id).is_some_and(|t| t.upcoming));
     }
     fn sort_controls(&self) -> Element<'static, Message> {
         let ascending = matches!(self.sort_direction, Direction::Ascending);
@@ -1149,8 +1154,13 @@ fn link_chip(label: String, current: Uuid, hint: String) -> Element<'static, Mes
     )
 }
 
-fn tile_link_counts(data: &Cinema, title: &Title) -> Element<'static, Message> {
-    let mut labels = row![].spacing(5);
+struct TileCaption {
+    shortened: Option<String>,
+    links: Vec<(String, String)>,
+}
+
+fn tile_links(data: &Cinema, title: &Title) -> Vec<(String, String)> {
+    let mut links = Vec::new();
     if let Some((chronology, runs, position)) = chronology_runs(data, title.id) {
         let (_, work) = data.links().find(title.id).unwrap();
         let parts = data.visible_parts(title.id);
@@ -1162,15 +1172,13 @@ fn tile_link_counts(data: &Cinema, title: &Title) -> Element<'static, Message> {
             } else {
                 labels::SEZON
             };
-            labels = labels.push(link_chip(
+            links.push((
                 format!("{label} {}/{}", index + 1, parts.len()),
-                title.id,
                 data.work_name(chronology, work).to_owned(),
             ));
         }
-        labels = labels.push(link_chip(
+        links.push((
             labels::format_label!(FORMAT_KHRONOLOGIYA [], position + 1, runs.len()),
-            title.id,
             if chronology.name.is_empty() {
                 labels::KHRONOLOGIYA.into()
             } else {
@@ -1178,7 +1186,7 @@ fn tile_link_counts(data: &Cinema, title: &Title) -> Element<'static, Message> {
             },
         ));
     }
-    container(labels).height(38).align_bottom(38).into()
+    links
 }
 
 fn number_label(n: usize) -> String {
@@ -1363,25 +1371,20 @@ fn measured_width(value: &str, size: f32) -> f32 {
     .min_width()
 }
 
-fn announcement_ticket(own: bool, reveal: f32) -> Element<'static, Message> {
+fn announcement_ticket(
+    reveal: f32,
+    text_width: &std::cell::OnceCell<f32>,
+) -> Element<'static, Message> {
     use iced::{Color, widget::svg};
-    let (paper, ink, icon, label) = if own {
-        (
-            Color::from_rgb8(239, 180, 101),
-            Color::from_rgb8(67, 41, 11),
-            Icon::Calendar,
-            "Анонс тайтла",
-        )
+    let paper = Color::from_rgb8(239, 180, 101);
+    let ink = Color::from_rgb8(67, 41, 11);
+    let label = "Анонс тайтла";
+    let width = if reveal == 0. {
+        43.
     } else {
-        (
-            Color::from_rgb8(162, 183, 210),
-            Color::from_rgb8(31, 49, 75),
-            Icon::Links,
-            "Анонс в проекте",
-        )
+        let expanded = 37. + text_width.get_or_init(|| measured_width(label, 13.).ceil()) + 12.;
+        43. + (expanded - 43.) * reveal
     };
-    // 14 px before the icon, a 16 px icon, a 7 px gap and 12 px after the text.
-    let width = 43. + (37. + measured_width(label, 13.).ceil() + 12. - 43.) * reveal;
     let edge = |bytes: &'static [u8], w| {
         svg(svg::Handle::from_memory(bytes))
             .width(w)
@@ -1406,26 +1409,27 @@ fn announcement_ticket(own: bool, reveal: f32) -> Element<'static, Message> {
         )
     ]
     .width(width);
-    let icon = icon
+    let icon = Icon::Calendar
         .view()
         .width(16)
         .height(16)
         .style(move |_, _| svg::Style { color: Some(ink) });
-    let label = text(label)
-        .size(13)
-        .wrapping(iced::widget::text::Wrapping::None)
-        .color(ink.scale_alpha(((reveal - 0.16) / 0.84).clamp(0., 1.)));
+    let mut content = row![icon].spacing(7).align_y(iced::Alignment::Center);
+    if reveal > 0.16 {
+        content = content.push(
+            text(label)
+                .size(13)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .color(ink.scale_alpha(((reveal - 0.16) / 0.84).clamp(0., 1.))),
+        );
+    }
     stack![
         paper_row,
-        container(
-            row![icon, label]
-                .spacing(7)
-                .align_y(iced::Alignment::Center)
-        )
-        .width(width - 5.)
-        .padding(iced::Padding::ZERO.left(14))
-        .center_y(26)
-        .clip(true)
+        container(content)
+            .width(width - 5.)
+            .padding(iced::Padding::ZERO.left(14))
+            .center_y(26)
+            .clip(true)
     ]
     .into()
 }
@@ -3199,13 +3203,25 @@ impl Shell {
         if t.downloaded {
             badges = badges.push(downloaded_badge());
         }
-        let notice = self.cinema.data.announcement(t);
         let reveal = self
             .cinema
             .announcement_motion
             .get(&t.id)
             .map_or(0., Transition::value);
-        let mut bottom = column![badges, tile_label(&t.name, w - 32.)].spacing(5);
+        let mut captions = self.cinema.tile_captions.borrow_mut();
+        let caption = captions.entry(t.id).or_insert_with(|| TileCaption {
+            shortened: shortened_title(&t.name, w - 32.),
+            links: tile_links(&self.cinema.data, t),
+        });
+        let chips = caption
+            .links
+            .iter()
+            .fold(row![].spacing(5), |row, (label, hint)| {
+                row.push(link_chip(label.clone(), t.id, hint.clone()))
+            });
+        let mut bottom =
+            column![badges, title_label(&t.name, caption.shortened.clone())].spacing(5);
+        drop(captions);
         bottom = bottom.extend([
             container(category_badge(if custom_category(&t.category) {
                 &t.category
@@ -3221,7 +3237,7 @@ impl Shell {
             ))
             .size(13)
             .into(),
-            tile_link_counts(&self.cinema.data, t),
+            container(chips).height(38).align_bottom(38).into(),
         ]);
         if hover > 0. && !t.description.trim().is_empty() {
             let preview: String = t.description.trim().chars().take(144).collect();
@@ -3280,8 +3296,8 @@ impl Shell {
                     .align_right(w),
             );
         }
-        if let Some(own) = notice {
-            let flag = mouse_area(announcement_ticket(own, reveal))
+        if t.upcoming {
+            let flag = mouse_area(announcement_ticket(reveal, &self.cinema.ticket_text_width))
                 .on_enter(msg(Action::HoverAnnouncement(t.id, true)))
                 .on_exit(msg(Action::HoverAnnouncement(t.id, false)));
             face = face.push(container(flag).padding(iced::Padding::ZERO.top(20)));
@@ -4637,20 +4653,26 @@ fn paragraph_height(
 
 // Measure with the same renderer and font as the actual tile; split only at grapheme boundaries.
 pub(super) fn tile_label<'a>(title: &'a str, width: f32) -> Element<'a, Message> {
+    title_label(title, shortened_title(title, width))
+}
+
+fn shortened_title(title: &str, width: f32) -> Option<String> {
     use unicode_segmentation::UnicodeSegmentation;
     let fits = |value: &str| measured_width(value, 22.) <= width;
     if fits(title) {
-        return text(title).size(22).into();
+        return None;
     }
     let ends: Vec<_> = title.grapheme_indices(true).map(|(i, _)| i).collect();
     let n = ends.partition_point(|i| fits(&format!("{}…", &title[..*i])));
     let end = n.checked_sub(1).map_or(0, |i| ends[i]);
-    crate::ui::tooltip::hint(
-        text(format!("{}…", &title[..end])).size(22),
-        title,
-        tooltip::Position::Top,
-    )
-    .into()
+    Some(format!("{}…", &title[..end]))
+}
+
+fn title_label<'a>(title: &'a str, shortened: Option<String>) -> Element<'a, Message> {
+    let Some(shortened) = shortened else {
+        return text(title).size(22).into();
+    };
+    crate::ui::tooltip::hint(text(shortened).size(22), title, tooltip::Position::Top).into()
 }
 
 #[cfg(test)]
