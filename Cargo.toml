@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.96"
 
 [dependencies]
+async-io = "=2.6.0"
 calamine = "=0.38.0"
 rust_xlsxwriter = "=0.98.2"
 tempfile = "=3.27.0"

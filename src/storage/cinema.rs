@@ -729,6 +729,7 @@ impl Library {
             .links
             .chronologies
             .retain(|chronology| !chronology.works.is_empty());
+        next.catalog.links.prune_crossovers();
         self.save_cinema(&current, next, None)
     }
 

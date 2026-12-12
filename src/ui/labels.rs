@@ -153,7 +153,6 @@ pub const WATCH_ORDER_CARDS_FEW: &str = "карточки";
 pub const WATCH_ORDER_CARDS_MANY: &str = "карточек";
 pub const TRASHED_TITLE: &str = "В корзине";
 pub const PRIMENIT: &str = "Применить";
-pub const NASTROYKI_SVYAZEY: &str = "Настройки связей";
 pub const NAYTI_ILI_SOZDAT: &str = "Найти или создать";
 pub const NAYTI_PO_NAZVANIYU_V_KINOTEKE: &str = "Найти по названию в Кинотеке";
 pub const NAYTI_TEG: &str = "Найти тег";

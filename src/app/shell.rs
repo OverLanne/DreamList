@@ -848,18 +848,26 @@ impl Shell {
                 .is_some_and(|s| s.archive_motion.active())
             || self.card_expansion.active()
             || self.card_timestamp_motion.active()
-            || self.native_snapshot_at.is_some()
-            || self.note_notice.is_some()
-            || self.settings_notice.is_some()
-            || self.activity_notice.is_some()
-            || self.catalog_deadline.is_some()
-            || self.search_deadline.is_some()
-            || self.drop_deadline.is_some()
             || self.tile_delete.values().any(Transition::active)
             || self.letter_motion.values().any(Transition::active)
             || self.density.active()
             || self.motion.values().any(Transition::active)
     }
+    fn next_deadline(&self) -> Option<Instant> {
+        [
+            self.native_snapshot_at,
+            self.note_notice,
+            self.settings_notice.as_ref().map(|(_, end)| *end),
+            self.activity_notice.as_ref().map(|(_, _, end)| *end),
+            self.catalog_deadline.filter(|_| !self.nav.saving),
+            self.search_deadline,
+            self.drop_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
     pub fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
             Subscription::run(crate::platform::accessible::stream).map(Message::AxPress),
@@ -909,6 +917,13 @@ impl Shell {
             },
             if self.animating() {
                 iced::window::frames().map(Message::Tick)
+            } else if let Some(deadline) = self.next_deadline() {
+                Subscription::run_with(deadline, |&at| {
+                    iced::futures::stream::once(async move {
+                        async_io::Timer::at(at).await;
+                        Message::Tick(Instant::now())
+                    })
+                })
             } else {
                 Subscription::none()
             },
@@ -1588,10 +1603,14 @@ impl Shell {
                     .map(|item| (card.manifest.id, item.clone()))
             })
             .collect();
+        if covers.is_empty() {
+            return Task::none();
+        }
         let (sender, receiver) = iced::futures::channel::mpsc::unbounded();
         std::thread::spawn(move || {
             let (ready, missing): (Vec<_>, Vec<_>) = covers
                 .into_iter()
+                .take_while(|_| !sender.is_closed())
                 .map(|(card, item)| {
                     (
                         card,
@@ -1739,6 +1758,7 @@ impl Shell {
         std::thread::spawn(move || {
             let missing: Vec<_> = items
                 .into_iter()
+                .take_while(|_| !sender.is_closed())
                 .filter_map(|item| {
                     if let Some(handle) = super::media_state::cached_poster(&root, id, item.id) {
                         let _ = sender.unbounded_send(vec![(item.id, handle)]);
@@ -2316,6 +2336,7 @@ impl Shell {
         let old_page = self.nav.page;
         let old_dialog = self.nav.dialog;
         let was_animating = self.animating();
+        let previous_deadline = self.next_deadline();
         let mut task = Task::none();
         match message {
             Message::Exchange(action) => return self.exchange_update(action),
@@ -4626,7 +4647,7 @@ impl Shell {
                     && !self.nav.saving
                 {
                     self.catalog_deadline = None;
-                    task = Task::done(Message::CatalogApply);
+                    task = Task::batch([task, Task::done(Message::CatalogApply)]);
                 }
                 if self.note_notice.is_some_and(|deadline| now >= deadline) {
                     self.note_notice = None;
@@ -4635,13 +4656,16 @@ impl Shell {
                     self.search_deadline = None;
                     self.search_query.clone_from(&self.nav.list.search);
                     self.nav.list.reset_scroll();
-                    task = Self::scroll_list(0.);
+                    task = Task::batch([task, Self::scroll_list(0.)]);
                 }
                 if self.drop_deadline.is_some_and(|deadline| now >= deadline) {
                     self.drop_deadline = None;
                     let paths = std::mem::take(&mut self.dropped_paths);
                     if self.editing && !self.nav.saving && self.nav.dialog.is_none() {
-                        task = Task::done(Message::MediaPaths(self.native_generation, paths));
+                        task = Task::batch([
+                            task,
+                            Task::done(Message::MediaPaths(self.native_generation, paths)),
+                        ]);
                     }
                 }
                 let dt = self
@@ -4973,6 +4997,7 @@ impl Shell {
         }
         if (refresh_accessibility && !self.accessible.borrow().is_empty())
             || (was_animating && !self.animating())
+            || (previous_deadline.is_some() && self.next_deadline().is_none())
         {
             task = Task::batch([task, Task::done(Message::AxRefresh)]);
         }
@@ -5093,11 +5118,33 @@ impl Shell {
         } else {
             self.nav.list.direction
         };
-        cards.sort_by(|a, b| {
+        let compare = |a: &&SavedCard, b: &&SavedCard| {
             crate::domain::query::compare(&a.manifest, &b.manifest, sort, direction)
-        });
-        if self.nav.page == Page::Home {
+        };
+        if self.nav.page == Page::Home && cards.len() > 6 {
+            cards.select_nth_unstable_by(6, compare);
             cards.truncate(6);
+        }
+        if sort == crate::domain::query::SortBy::Title {
+            // The normalized Unicode title is expensive. Compute it once per note.
+            let key = |c: &&SavedCard| {
+                let m = &c.manifest;
+                (
+                    m.title.as_deref().map(crate::domain::model::name_key),
+                    m.number,
+                    m.id,
+                )
+            };
+            match direction {
+                crate::domain::query::Direction::Ascending => {
+                    cards.sort_by_cached_key(|c| (c.manifest.title.is_none(), key(c)))
+                }
+                crate::domain::query::Direction::Descending => cards.sort_by_cached_key(|c| {
+                    (c.manifest.title.is_none(), std::cmp::Reverse(key(c)))
+                }),
+            }
+        } else {
+            cards.sort_by(compare);
         }
         cards
     }
@@ -9686,6 +9733,50 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn note_list_keeps_title_ties_and_untitled_notes_in_catalog_order() {
+        use crate::domain::query::{Direction, SortBy, compare};
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::List;
+        shell.nav.list.sort = SortBy::Title;
+        for (i, c) in shell.cards.iter_mut().enumerate() {
+            c.manifest.title =
+                [None, Some("ЁЖ"), Some("ёж"), Some("Арка")][i % 4].map(str::to_owned);
+        }
+        for dir in [Direction::Ascending, Direction::Descending] {
+            shell.nav.list.direction = dir;
+            let mut expected = shell.cards.iter().collect::<Vec<_>>();
+            expected.sort_by(|a, b| compare(&a.manifest, &b.manifest, SortBy::Title, dir));
+            assert_eq!(
+                shell
+                    .visible_cards()
+                    .iter()
+                    .map(|c| c.manifest.id)
+                    .collect::<Vec<_>>(),
+                expected.iter().map(|c| c.manifest.id).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn idle_notices_and_debounce_wait_for_the_earliest_deadline_without_frames() {
+        let mut shell = Shell::with_demo(false);
+        let now = Instant::now();
+        let later = now + std::time::Duration::from_secs(1);
+        shell.settings_notice = Some(("Готово".into(), later));
+        shell.search_deadline = Some(now);
+        assert_eq!(shell.next_deadline(), Some(now));
+        assert!(!shell.animating());
+        let _ = shell.update(Message::Tick(now));
+        assert_eq!(shell.next_deadline(), Some(later));
+        let _ = shell.update(Message::Tick(later));
+        assert!(shell.next_deadline().is_none());
+        shell.nav.saving = true;
+        shell.catalog_deadline = Some(now);
+        assert!(shell.next_deadline().is_none());
+        shell.nav.saving = false;
+        assert_eq!(shell.next_deadline(), Some(now));
+    }
     #[test]
     fn demo_profile_provides_library_records_for_exchange() {
         use crate::storage::exchange::{self, Section};

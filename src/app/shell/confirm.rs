@@ -33,6 +33,24 @@ pub(super) fn accent(light: bool, tone: Tone) -> iced::Color {
     }
 }
 
+pub(super) fn tint_action(
+    style: &mut button::Style,
+    status: button::Status,
+    color: iced::Color,
+    focused: bool,
+) {
+    let alpha = if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+        0.26
+    } else {
+        0.16
+    };
+    style.background = Some(color.scale_alpha(alpha).into());
+    style.text_color = color;
+    if !focused {
+        style.border.color = color.scale_alpha(0.38);
+    }
+}
+
 impl Shell {
     pub(super) fn confirm_heading<'a>(
         &self,
@@ -117,17 +135,7 @@ impl Shell {
             .style(move |theme, status| {
                 let mut style = tokens::control(theme, status, true, focused);
                 if !matches!(tone, Tone::Neutral) {
-                    let alpha =
-                        if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-                            0.26
-                        } else {
-                            0.16
-                        };
-                    style.background = Some(color.scale_alpha(alpha).into());
-                    style.text_color = color;
-                    if !focused {
-                        style.border.color = color.scale_alpha(0.38);
-                    }
+                    tint_action(&mut style, status, color, focused);
                 }
                 if !enabled {
                     style.text_color = style.text_color.scale_alpha(0.45);

@@ -826,11 +826,7 @@ impl State {
             weight: iced::font::Weight::Bold,
             ..crate::ui::fonts::FAMILY
         };
-        let mint = if shell.light_theme {
-            iced::Color::from_rgb8(43, 105, 76)
-        } else {
-            iced::Color::from_rgb8(181, 225, 201)
-        };
+        let accent = tokens::accent(shell.light_theme);
         let tag = self.section.label();
         let mut heading = row![
             container(
@@ -963,12 +959,8 @@ impl State {
                     .style(move |t, status| {
                         let mut style = tokens::control(t, status, true, false);
                         if status != button::Status::Disabled {
-                            style.background = Some(mint.into());
-                            style.text_color = if mint.g > 0.6 {
-                                iced::Color::from_rgb8(17, 40, 27)
-                            } else {
-                                iced::Color::WHITE
-                            };
+                            style.background = Some(accent.into());
+                            style.text_color = t.extended_palette().primary.base.text;
                         }
                         style
                     })
@@ -997,9 +989,9 @@ impl State {
             let mut strip = row![].spacing(6);
             for (i, label) in steps.iter().enumerate() {
                 let current = self.step == i;
-                let ink = if i <= self.step { mint } else { muted };
+                let ink = if i <= self.step { accent } else { muted };
                 let line = if i <= self.step {
-                    mint
+                    accent
                 } else {
                     muted.scale_alpha(0.4)
                 };
@@ -1120,12 +1112,12 @@ impl State {
                             let selected = current == self.limit_current;
                             let mut style = tokens::control(t, st, selected, false);
                             style.border.color = if selected {
-                                mint.scale_alpha(0.65)
+                                accent.scale_alpha(0.65)
                             } else {
                                 muted.scale_alpha(0.35)
                             };
                             if selected {
-                                style.background = Some(mint.scale_alpha(0.16).into())
+                                style.background = Some(accent.scale_alpha(0.16).into())
                             };
                             style
                         })
@@ -1218,7 +1210,9 @@ impl State {
                                 .view()
                                 .width(16)
                                 .height(16)
-                                .style(move |_, _| iced::widget::svg::Style { color: Some(mint) })
+                                .style(move |_, _| iced::widget::svg::Style {
+                                    color: Some(accent),
+                                })
                         });
                         button(
                             row![
@@ -1243,7 +1237,7 @@ impl State {
                         .style(move |theme, status| {
                             let mut style = tokens::note_card(theme, status);
                             let fill = if selected {
-                                mint.scale_alpha(0.18)
+                                accent.scale_alpha(0.18)
                             } else {
                                 theme.palette().text.scale_alpha(0.08)
                             };
@@ -1253,7 +1247,7 @@ impl State {
                                     .rounded(7)
                                     .width(1)
                                     .color(if selected {
-                                        mint.scale_alpha(0.65)
+                                        accent.scale_alpha(0.65)
                                     } else {
                                         muted.scale_alpha(0.45)
                                     });
@@ -1357,7 +1351,7 @@ impl State {
                         .clip(true);
                         let label = row![
                             text("Содержимое архива").font(bold).size(15).width(Fill),
-                            open.then(|| button(text("Скрыть").size(13).color(mint))
+                            open.then(|| button(text("Скрыть").size(13).color(accent))
                                 .padding([2, 0])
                                 .style(button::text)
                                 .on_press(msg(Action::ArchivePreview)))
@@ -1371,13 +1365,13 @@ impl State {
                                     .width(16)
                                     .height(16)
                                     .style(move |_, _| iced::widget::svg::Style {
-                                        color: Some(mint)
+                                        color: Some(accent)
                                     }),
                                 text(self.export_name())
                                     .width(Fill)
                                     .font(bold)
                                     .size(14)
-                                    .color(mint),
+                                    .color(accent),
                                 text(if open { "▴" } else { "▾" }).size(15)
                             ]
                             .spacing(9)
@@ -1391,16 +1385,16 @@ impl State {
                                 matches!(status, button::Status::Hovered | button::Status::Pressed);
                             button::Style {
                                 background: Some(
-                                    mint.scale_alpha(if hover { 0.19 } else { 0.11 }).into(),
+                                    accent.scale_alpha(if hover { 0.19 } else { 0.11 }).into(),
                                 ),
                                 text_color: if hover {
-                                    mint
+                                    accent
                                 } else {
                                     iced::Color::TRANSPARENT
                                 },
                                 border: iced::Border::default()
                                     .width(1)
-                                    .color(mint.scale_alpha(0.26))
+                                    .color(accent.scale_alpha(0.26))
                                     .rounded(if open || progress > 0. {
                                         iced::border::top(7)
                                     } else {
@@ -1535,7 +1529,7 @@ impl State {
                             .style(move |_, _| iced::widget::svg::Style { color: Some(color) })
                     };
                     let file = row![
-                        symbol(icon, 32, mint),
+                        symbol(icon, 32, accent),
                         column![
                             text(kind).size(12).color(muted),
                             text(file_name).size(18).font(bold)
@@ -1546,7 +1540,7 @@ impl State {
                     .align_y(iced::Alignment::Center);
                     let point = |title: &'static str, detail: String| {
                         row![
-                            symbol(Icon::Check, 18, mint),
+                            symbol(Icon::Check, 18, accent),
                             column![
                                 text(title).font(bold).size(14),
                                 text(detail).size(13).color(muted)
@@ -1678,7 +1672,7 @@ impl State {
                     format!("Выбрано: {}", self.count())
                 })
                 .size(13)
-                .color(mint)
+                .color(accent)
             ]
             .align_y(iced::Alignment::Center);
             let mut side = column![].spacing(5);

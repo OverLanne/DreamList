@@ -8,6 +8,8 @@ use uuid::Uuid;
 #[serde(deny_unknown_fields)]
 pub struct Links {
     pub chronologies: Vec<Chronology>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    crossovers: std::collections::BTreeSet<[Uuid; 2]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +76,42 @@ impl Chronology {
 }
 
 impl Links {
+    pub fn related(&self, owner: Uuid) -> impl Iterator<Item = &Chronology> {
+        self.crossovers.iter().filter_map(move |pair| {
+            let other = if pair[0] == owner {
+                pair[1]
+            } else if pair[1] == owner {
+                pair[0]
+            } else {
+                return None;
+            };
+            self.chronologies.iter().find(|c| c.id == other)
+        })
+    }
+
+    pub fn set_crossover(&mut self, owner: Uuid, other: Uuid, enabled: bool) -> bool {
+        if owner == other
+            || ![owner, other]
+                .iter()
+                .all(|id| self.chronologies.iter().any(|c| c.id == *id))
+        {
+            return false;
+        }
+        let mut pair = [owner, other];
+        pair.sort();
+        if enabled {
+            self.crossovers.insert(pair)
+        } else {
+            self.crossovers.remove(&pair)
+        }
+    }
+
+    pub(super) fn prune_crossovers(&mut self) {
+        self.crossovers.retain(|edge| {
+            edge.iter()
+                .all(|id| self.chronologies.iter().any(|c| c.id == *id))
+        });
+    }
     pub fn is_empty(&self) -> bool {
         self.chronologies.is_empty()
     }
@@ -192,7 +230,8 @@ impl Links {
             .collect();
         chronology.order.retain(|id| !work.titles.contains(id));
         if chronology.order.is_empty() {
-            self.chronologies.remove(index);
+            let removed = self.chronologies.remove(index);
+            self.crossovers.retain(|pair| !pair.contains(&removed.id));
         }
         Some((work, order))
     }
@@ -459,7 +498,10 @@ impl Links {
                             && work.titles.iter().all(|id| assigned.insert(*id))
                     }) && assigned == order
                 }
-        })
+        }) && self
+            .crossovers
+            .iter()
+            .all(|[a, b]| a < b && chronology_ids.contains(a) && chronology_ids.contains(b))
     }
 }
 
@@ -468,5 +510,35 @@ pub fn neighbor(index: usize, count: usize, up: bool) -> Option<usize> {
         index.checked_sub(1)
     } else {
         (index + 1 < count).then_some(index + 1)
+    }
+}
+
+#[cfg(test)]
+mod crossover_tests {
+    use super::*;
+
+    #[test]
+    fn direct_links_survive_reload_without_combining_orders() {
+        let mut links = Links::default();
+        let titles = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        for (id, name) in titles
+            .into_iter()
+            .zip(["Квартет", "Повелитель", "Коносуба"])
+        {
+            links.prepare(id, name);
+        }
+        let [quartet, overlord, konosuba] = titles.map(|id| links.find(id).unwrap().0.id);
+        assert!(links.set_crossover(quartet, overlord, true));
+        assert!(links.set_crossover(konosuba, quartet, true));
+        assert!(!links.set_crossover(overlord, quartet, true));
+        assert!(!links.set_crossover(quartet, quartet, true));
+        let mut loaded: Links =
+            serde_json::from_slice(&serde_json::to_vec(&links).unwrap()).unwrap();
+        assert_eq!(loaded.related(quartet).count(), 2);
+        assert_eq!(loaded.related(overlord).next().unwrap().order, [titles[0]]);
+        assert_eq!(loaded.related(konosuba).count(), 1);
+        assert!(loaded.add_work(titles[0], "Квартет", titles[1]));
+        assert_eq!(loaded.related(quartet).count(), 1);
+        assert!(loaded.valid(&titles.into_iter().collect()));
     }
 }

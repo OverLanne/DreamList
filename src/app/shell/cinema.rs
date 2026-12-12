@@ -57,6 +57,13 @@ pub enum Action {
     Links,
     FinishLinks(bool),
     ShowLinkOrder(bool),
+    CrossoverTab,
+    CrossoverView(bool),
+    CrossoverSearch(String),
+    CrossoverPicker(bool),
+    CrossoverQuery(String),
+    AddCrossover(Uuid),
+    RemoveCrossover(Uuid),
     ExpandWork(Uuid),
     ShortName(String),
     ChronologyName(String),
@@ -120,9 +127,18 @@ pub enum LinkTarget {
     Parts(Uuid),
 }
 
+#[derive(Default)]
+struct CrossoverPicker {
+    query: String,
+    matches: Vec<(String, Uuid)>,
+}
+
 struct LinkSettings {
     original: Links,
     show_order: bool,
+    crossovers: bool,
+    active_filter: String,
+    picker: Option<CrossoverPicker>,
     changed: bool,
     expanded: std::collections::HashSet<Uuid>,
     target: Option<LinkTarget>,
@@ -361,6 +377,8 @@ pub(super) struct State {
     description_editor: text_editor::Content,
     detail_ratings: bool,
     draft_links: Links,
+    related_open: bool,
+    related_motion: Transition,
     short_name: String,
     seen: String,
     seen_edited: bool,
@@ -713,6 +731,7 @@ impl State {
 
     pub(super) fn animating(&self) -> bool {
         self.loading_cover()
+            || self.related_motion.active()
             || self.format_motion.active()
             || self.ticket_reveal.active()
             || self.ticket_star.active()
@@ -725,6 +744,7 @@ impl State {
             self.cover_spin = (self.cover_spin + seconds * std::f32::consts::TAU)
                 .rem_euclid(std::f32::consts::TAU);
         }
+        self.related_motion.tick(seconds);
         self.format_motion.tick(seconds);
         self.ticket_reveal.tick(seconds);
         self.ticket_star.tick(seconds);
@@ -862,6 +882,8 @@ impl State {
         }
     }
     fn show(&mut self, id: Uuid) {
+        self.related_open = false;
+        self.related_motion = Transition::default();
         self.current = Some(id);
         let title = &self.data.titles[&id];
         self.ticket_reveal = Transition::default();
@@ -902,6 +924,7 @@ impl State {
         self.error.clear();
     }
     fn close(&mut self) {
+        self.related_motion = Transition::default();
         self.trash_confirmation = None;
         self.current = None;
         self.trail.clear();
@@ -910,6 +933,7 @@ impl State {
 
     fn clear_editor(&mut self) {
         self.draft = None;
+        self.draft_links = Links::default();
         self.format_motion = Transition::default();
         self.calendar = None;
         self.link_settings = None;
@@ -1186,6 +1210,116 @@ fn chronology_runs(data: &Cinema, current: Uuid) -> Option<ChronologyRuns<'_>> {
     Some((chronology, runs, index))
 }
 
+fn crossover_matches(
+    data: &Cinema,
+    links: &Links,
+    owner: Uuid,
+    query: &str,
+) -> Vec<(String, Uuid)> {
+    use crate::domain::model::name_key;
+    let key = name_key(query);
+    if key.is_empty() {
+        return Vec::new();
+    }
+    let mut excluded: std::collections::HashSet<_> = links.related(owner).map(|p| p.id).collect();
+    excluded.insert(owner);
+    let members: std::collections::HashSet<_> = links
+        .chronologies
+        .iter()
+        .flat_map(|p| p.order.iter().copied())
+        .collect();
+    let groups = links
+        .chronologies
+        .iter()
+        .filter(|p| !excluded.contains(&p.id))
+        .filter_map(|p| {
+            let (name, id, _) = visible_project(data, p)?;
+            (name_key(name).contains(&key)
+                || p.order.iter().any(|id| {
+                    !data.catalog.trash.contains(id)
+                        && data
+                            .titles
+                            .get(id)
+                            .is_some_and(|t| name_key(&t.name).contains(&key))
+                }))
+            .then_some((name, id))
+        });
+    let standalone = data
+        .titles
+        .values()
+        .filter(|t| {
+            !members.contains(&t.id)
+                && !data.catalog.trash.contains(&t.id)
+                && name_key(&t.name).contains(&key)
+        })
+        .map(|t| (t.name.as_str(), t.id));
+    groups
+        .chain(standalone)
+        .take(31)
+        .map(|(name, id)| (name.to_owned(), id))
+        .collect()
+}
+
+fn visible_project<'a>(
+    data: &'a Cinema,
+    project: &'a crate::storage::cinema::Chronology,
+) -> Option<(&'a str, Uuid, usize)> {
+    let mut visible = project
+        .order
+        .iter()
+        .filter(|id| !data.catalog.trash.contains(id));
+    let first = *visible.next()?;
+    let name = if project.name.is_empty() {
+        data.titles.get(&first)?.name_in_links()
+    } else {
+        &project.name
+    };
+    Some((name, first, 1 + visible.count()))
+}
+
+fn chronology_row<'a>(
+    index: usize,
+    name: &'a str,
+    subtitle: String,
+    target: Uuid,
+    active: bool,
+    muted: iced::Color,
+) -> Element<'a, Message> {
+    button(
+        row![
+            container(text(index.to_string()).size(11))
+                .center(18)
+                .style(tokens::card_frame),
+            column![
+                text(name)
+                    .size(12)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                text(subtitle)
+                    .size(11)
+                    .color(muted)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(2)
+            .width(Fill)
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center),
+    )
+    .width(Fill)
+    .padding([5, 6])
+    .on_press_maybe((!active).then(|| msg(Action::Open(target))))
+    .style(move |theme, status| {
+        let mut style = tokens::control(theme, status, active, false);
+        style.border = tokens::panel(theme).border.rounded(8);
+        if active {
+            style.border.color = theme.palette().primary.scale_alpha(0.5);
+            style.background = Some(theme.palette().primary.scale_alpha(0.16).into());
+            style.text_color = theme.palette().primary;
+        }
+        style
+    })
+    .into()
+}
 fn link_chip(label: String, current: Uuid, hint: String) -> Element<'static, Message> {
     link_hint(
         button(text(label).size(11))
@@ -1269,6 +1403,21 @@ fn work_subtitle(film: bool, parts: usize, current: bool, unresolved: bool) -> S
     }
 }
 
+fn chronology_icon(light: bool) -> iced::widget::Svg<'static> {
+    let link_color = if light {
+        iced::Color::from_rgb8(23, 101, 79)
+    } else {
+        iced::Color::from_rgb8(144, 219, 196)
+    };
+    Icon::Links
+        .view()
+        .width(15)
+        .height(15)
+        .style(move |_, _| iced::widget::svg::Style {
+            color: Some(link_color),
+        })
+}
+
 fn link_icon(
     label: &'static str,
     glyph: Icon,
@@ -1276,6 +1425,7 @@ fn link_icon(
     size: f32,
 ) -> Element<'static, Message> {
     let enabled = action.is_some();
+
     let glyph = glyph
         .view()
         .width(15)
@@ -2221,6 +2371,12 @@ impl Shell {
                 if c.calendar.take().is_some() {
                     return Task::none();
                 }
+                if c.link_settings
+                    .as_mut()
+                    .is_some_and(|settings| settings.picker.take().is_some())
+                {
+                    return Task::none();
+                }
                 if let Some(settings) = c.link_settings.take() {
                     c.draft_links = settings.original;
                     c.short_name = c
@@ -2266,6 +2422,9 @@ impl Shell {
                     c.link_settings = Some(LinkSettings {
                         original,
                         show_order: false,
+                        crossovers: false,
+                        active_filter: String::new(),
+                        picker: None,
                         changed: false,
                         expanded: [work.id].into(),
                         target: None,
@@ -2275,8 +2434,67 @@ impl Shell {
                     });
                 }
             }
+            Action::CrossoverView(show) => {
+                c.related_open = show;
+                c.related_motion.target(
+                    if show { 1. } else { 0. },
+                    0.26,
+                    self.reduce || self.system_reduce,
+                );
+            }
+            Action::CrossoverTab => {
+                if let Some(s) = &mut c.link_settings {
+                    s.crossovers = true;
+                    s.show_order = false;
+                }
+            }
+            Action::CrossoverSearch(v) => {
+                if let Some(s) = &mut c.link_settings {
+                    s.active_filter = v;
+                }
+            }
+            Action::CrossoverPicker(open) => {
+                if let Some(s) = &mut c.link_settings {
+                    s.picker = open.then(CrossoverPicker::default);
+                    if open {
+                        return iced::widget::operation::focus("crossover-query");
+                    }
+                }
+            }
+            Action::CrossoverQuery(v) => {
+                if let Some(picker) = c.link_settings.as_mut().and_then(|s| s.picker.as_mut())
+                    && let Some((owner, _)) = c.current.and_then(|id| c.draft_links.find(id))
+                    && picker.query != v
+                {
+                    picker.matches = crossover_matches(&c.data, &c.draft_links, owner.id, &v);
+                    picker.query = v;
+                }
+            }
+            Action::AddCrossover(id) => {
+                if let Some(s) = &mut c.link_settings
+                    && s.picker.is_some()
+                    && let Some(title) = c.data.titles.get(&id)
+                    && !c.data.catalog.trash.contains(&id)
+                    && let Some((owner, _)) = c.current.and_then(|id| c.draft_links.find(id))
+                {
+                    let owner = owner.id;
+                    c.draft_links.prepare(id, &title.name);
+                    let other = c.draft_links.find(id).unwrap().0.id;
+                    s.changed |= c.draft_links.set_crossover(owner, other, true);
+                    s.active_filter.clear();
+                    s.picker = None;
+                }
+            }
+            Action::RemoveCrossover(other) => {
+                if let Some(s) = &mut c.link_settings
+                    && let Some((owner, _)) = c.current.and_then(|id| c.draft_links.find(id))
+                {
+                    s.changed |= c.draft_links.set_crossover(owner.id, other, false);
+                }
+            }
             Action::ShowLinkOrder(show) => {
                 if let Some(settings) = &mut c.link_settings {
+                    settings.crossovers = false;
                     settings.show_order = show;
                 }
             }
@@ -3724,11 +3942,6 @@ impl Shell {
         let (chronology, _) = c.draft_links.find(title.id).unwrap();
         let editable = settings.error.is_empty();
         let muted = tokens::muted(self.light_theme);
-        let link_color = if self.light_theme {
-            iced::Color::from_rgb8(23, 101, 79)
-        } else {
-            iced::Color::from_rgb8(144, 219, 196)
-        };
         let count = chronology.order.len();
         let noun = match (count % 10, count % 100) {
             (_, 11..=14) => labels::WATCH_ORDER_CARDS_MANY,
@@ -3738,11 +3951,7 @@ impl Shell {
         };
         let mut entries = column![
             row![
-                Icon::Links.view().width(15).height(15).style(move |_, _| {
-                    iced::widget::svg::Style {
-                        color: Some(link_color),
-                    }
-                }),
+                chronology_icon(self.light_theme),
                 text(&chronology.name)
                     .size(14)
                     .width(Fill)
@@ -3819,12 +4028,223 @@ impl Shell {
         entries
     }
 
+    fn crossover_icon(
+        &self,
+        label: &'static str,
+        icon: Icon,
+        action: Action,
+        size: f32,
+        tone: Tone,
+    ) -> Element<'static, Message> {
+        let color = confirm::accent(self.light_theme, tone);
+        let face = |color: Option<iced::Color>| {
+            container(icon.view().width(15).height(15).style(move |theme, _| {
+                iced::widget::svg::Style {
+                    color: Some(color.unwrap_or(theme.palette().text)),
+                }
+            }))
+            .center(size)
+        };
+        link_hint(
+            button(iced::widget::hover(face(None), face(Some(color))))
+                .padding(0)
+                .on_press(msg(action))
+                .style(move |theme, status| {
+                    let mut style = tokens::control(theme, status, true, false);
+                    style.border.color = tokens::panel(theme).border.color;
+                    if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                        confirm::tint_action(&mut style, status, color, false);
+                    }
+                    style
+                }),
+            label.into(),
+        )
+    }
+
+    fn crossover_entries<'a>(
+        &'a self,
+        title: &'a Title,
+        settings: &'a LinkSettings,
+    ) -> iced::widget::Column<'a, Message> {
+        let c = &self.cinema;
+        let muted = tokens::muted(self.light_theme);
+        let links = &c.draft_links;
+        let owner = links.find(title.id).unwrap().0;
+        let projects: Vec<_> = links
+            .related(owner.id)
+            .filter_map(|p| Some((p.id, visible_project(&c.data, p)?)))
+            .collect();
+        let mut rows = column![
+            row![
+                chronology_icon(self.light_theme),
+                text(if owner.name.is_empty() {
+                    title.name_in_links()
+                } else {
+                    &owner.name
+                })
+                .size(14)
+                .width(Fill),
+                text(format!("Связей: {}", projects.len()))
+                    .size(12)
+                    .color(muted)
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
+            row![
+                text_input("Поиск среди связанных хронологий", &settings.active_filter)
+                    .on_input(|v| msg(Action::CrossoverSearch(v)))
+                    .padding([7, 9])
+                    .size(14)
+                    .style(tokens::input),
+                self.crossover_icon(
+                    "Добавить хронологию",
+                    Icon::New,
+                    Action::CrossoverPicker(true),
+                    32.,
+                    Tone::Primary
+                )
+            ]
+            .spacing(8)
+        ]
+        .spacing(8);
+        if projects.is_empty() {
+            let color = confirm::accent(self.light_theme, Tone::Primary);
+            return rows.push(
+                button(text("＋ Добавить хронологию в кроссовер").size(14))
+                    .on_press(msg(Action::CrossoverPicker(true)))
+                    .style(move |theme, status| {
+                        let mut style = button::text(theme, status);
+                        if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                            style = tokens::control(theme, status, true, false);
+                            confirm::tint_action(&mut style, status, color, false);
+                        }
+                        style
+                    }),
+            );
+        }
+        let key = crate::domain::model::name_key(&settings.active_filter);
+        let mut matches = 0;
+        for (id, (name, _, count)) in projects {
+            if !crate::domain::model::name_key(name).contains(&key) {
+                continue;
+            }
+            matches += 1;
+            rows = rows.push(
+                container(
+                    row![
+                        container(Icon::Group.view().width(15).height(15)).center(24),
+                        column![
+                            text(name).size(14),
+                            text(format!("Карточек в хронологии: {count}"))
+                                .size(12)
+                                .color(muted)
+                        ]
+                        .spacing(2)
+                        .width(Fill),
+                        self.crossover_icon(
+                            "Убрать связь",
+                            Icon::Close,
+                            Action::RemoveCrossover(id),
+                            30.,
+                            Tone::Danger
+                        )
+                    ]
+                    .spacing(6)
+                    .align_y(iced::Alignment::Center),
+                )
+                .width(Fill)
+                .padding(8)
+                .style(tokens::card_frame),
+            );
+        }
+        if matches == 0 {
+            rows = rows.push(
+                text("Среди связанных хронологий совпадений нет")
+                    .size(13)
+                    .color(muted),
+            );
+        }
+        rows
+    }
+
+    fn crossover_picker<'a>(&'a self, picker: &'a CrossoverPicker) -> Element<'a, Message> {
+        let muted = tokens::muted(self.light_theme);
+        let mut results = column![].spacing(4);
+        if picker.query.trim().is_empty() {
+            results = results.push(
+                text("Введите название хронологии или тайтла")
+                    .size(13)
+                    .color(muted),
+            );
+        } else {
+            if picker.matches.is_empty() {
+                results = results.push(text("Подходящих хронологий нет").size(13).color(muted));
+            }
+            for (index, (name, id)) in picker.matches.iter().enumerate() {
+                if index == 30 {
+                    results = results.push(
+                        text("Уточните запрос, чтобы увидеть другие результаты")
+                            .size(12)
+                            .color(muted),
+                    );
+                    break;
+                }
+                results = results.push(
+                    button(
+                        row![
+                            Icon::Links.view().width(15).height(15),
+                            text(name).size(14).width(Fill),
+                            Icon::New.view().width(15).height(15)
+                        ]
+                        .spacing(8)
+                        .align_y(iced::Alignment::Center),
+                    )
+                    .width(Fill)
+                    .padding(8)
+                    .style(|t, s| tokens::control(t, s, false, false))
+                    .on_press(msg(Action::AddCrossover(*id))),
+                );
+            }
+        }
+        let panel = column![
+            row![
+                text("Добавить хронологию").size(17).width(Fill),
+                icon(labels::ZAKRYT, Icon::Close, Action::CrossoverPicker(false))
+            ]
+            .align_y(iced::Alignment::Center),
+            iced::widget::rule::horizontal(1),
+            text_input("Поиск по кинотеке", &picker.query)
+                .id("crossover-query")
+                .on_input(|v| msg(Action::CrossoverQuery(v)))
+                .size(14)
+                .padding([7, 9])
+                .style(tokens::input),
+            container(scrollable(results).height(iced::Length::Shrink)).max_height(240),
+            iced::widget::rule::horizontal(1),
+            row![
+                Space::new().width(Fill),
+                btn(labels::OTMENA, Action::CrossoverPicker(false), false)
+            ]
+        ]
+        .spacing(10);
+        self.backdrop_with(
+            container(panel)
+                .width(430)
+                .padding(18)
+                .style(tokens::panel)
+                .into(),
+            msg(Action::CrossoverPicker(false)),
+        )
+    }
+
     fn cinema_link_editor<'a>(
         &'a self,
         title: &'a Title,
         settings: &'a LinkSettings,
     ) -> Element<'a, Message> {
-        let entries = if settings.show_order {
+        let entries = if settings.crossovers {
+            self.crossover_entries(title, settings)
+        } else if settings.show_order {
             self.cinema_link_order(title, settings)
         } else {
             self.cinema_link_works(title, settings)
@@ -3832,7 +4252,7 @@ impl Shell {
         let close = msg(Action::FinishLinks(false));
         let heading = stack![
             row![
-                text(labels::NASTROYKI_SVYAZEY).size(17),
+                text(labels::SVYAZI).size(17),
                 Space::new().width(Fill),
                 icon(labels::ZAKRYT, Icon::Close, Action::FinishLinks(false)),
             ]
@@ -3843,13 +4263,14 @@ impl Shell {
                     btn(
                         labels::PROIZVEDENIYA,
                         Action::ShowLinkOrder(false),
-                        !settings.show_order
+                        !settings.show_order && !settings.crossovers
                     ),
                     btn(
                         labels::PORYADOK_POKAZA,
                         Action::ShowLinkOrder(true),
                         settings.show_order
                     ),
+                    btn("Кроссоверы", Action::CrossoverTab, settings.crossovers),
                 ]
                 .spacing(4)
             )
@@ -3954,7 +4375,11 @@ impl Shell {
             return self.backdrop_with(panel, msg(Action::Stay));
         }
         if let Some(settings) = &c.link_settings {
-            return self.cinema_link_editor(t, settings);
+            let editor = self.cinema_link_editor(t, settings);
+            if let Some(query) = &settings.picker {
+                return stack![editor, self.crossover_picker(query)].into();
+            }
+            return editor;
         }
         let editing = c.draft.is_some();
         let notice = c.data.announcement(t).filter(|_| !editing);
@@ -4518,101 +4943,69 @@ impl Shell {
             body = body.push(rail);
         } else if let Some((chronology, runs, selected)) = chronology_runs(&c.data, t.id) {
             let rail_width = 134.;
-            let mut rail = column![].spacing(8).width(rail_width);
-            let parts = c.data.visible_parts(t.id);
-            if parts.len() > 1 {
-                rail = rail
-                    .push(
-                        text(if t.film {
+            let order = || {
+                let mut rail = column![].spacing(8).width(rail_width);
+                let parts = c.data.visible_parts(t.id);
+                if parts.len() > 1 {
+                    rail = rail
+                        .push(
+                            text(if t.film {
+                                labels::CHASTI_2
+                            } else {
+                                labels::SEZONY
+                            })
+                            .size(12)
+                            .color(muted),
+                        )
+                        .push(season_strip(&c.data, t.id, &parts))
+                        .push(iced::widget::rule::horizontal(1));
+                }
+                rail = rail.push(text(labels::KHRONOLOGIYA).size(12).color(muted));
+                if !chronology.name.is_empty() {
+                    rail = rail.push(
+                        text(&chronology.name)
+                            .size(13)
+                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                    );
+                }
+                let mut works = column![].spacing(4).width(Fill);
+                for (i, &(work, first)) in runs.iter().enumerate() {
+                    let active = i == selected;
+                    let name = work.display_name(if active { t } else { &c.data.titles[&first] });
+                    let film = c.data.titles[&first].film;
+                    let parts: Vec<_> = chronology
+                        .ordered_parts(work)
+                        .filter(|id| !c.data.catalog.trash.contains(id))
+                        .collect();
+                    let from = parts.iter().position(|id| *id == first).unwrap();
+                    let next = runs[i + 1..]
+                        .iter()
+                        .find(|(next_work, _)| next_work.id == work.id)
+                        .map(|(_, id)| id);
+                    let to = next
+                        .and_then(|next| parts.iter().position(|part| part == next))
+                        .unwrap_or(parts.len());
+                    let subtitle = if from == 0 && to == parts.len() {
+                        work_subtitle(film, parts.len(), active, work.unresolved)
+                    } else if to == from + 1 {
+                        let label = if film { labels::CHAST } else { labels::SEZON };
+                        format!("{label} {to}")
+                    } else {
+                        let label = if film {
                             labels::CHASTI_2
                         } else {
                             labels::SEZONY
-                        })
-                        .size(12)
-                        .color(muted),
-                    )
-                    .push(season_strip(&c.data, t.id, &parts))
-                    .push(iced::widget::rule::horizontal(1));
-            }
-            rail = rail.push(text(labels::KHRONOLOGIYA).size(12).color(muted));
-            if !chronology.name.is_empty() {
-                rail = rail.push(
-                    text(&chronology.name)
-                        .size(13)
-                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-                );
-            }
-            let mut works = column![].spacing(4).width(Fill);
-            for (i, &(work, first)) in runs.iter().enumerate() {
-                let active = i == selected;
-                let name = work.display_name(if active { t } else { &c.data.titles[&first] });
-                let film = c.data.titles[&first].film;
-                let parts: Vec<_> = chronology
-                    .ordered_parts(work)
-                    .filter(|id| !c.data.catalog.trash.contains(id))
-                    .collect();
-                let from = parts.iter().position(|id| *id == first).unwrap();
-                let next = runs[i + 1..]
-                    .iter()
-                    .find(|(next_work, _)| next_work.id == work.id)
-                    .map(|(_, id)| id);
-                let to = next
-                    .and_then(|next| parts.iter().position(|part| part == next))
-                    .unwrap_or(parts.len());
-                let subtitle = if from == 0 && to == parts.len() {
-                    work_subtitle(film, parts.len(), active, work.unresolved)
-                } else if to == from + 1 {
-                    let label = if film { labels::CHAST } else { labels::SEZON };
-                    format!("{label} {to}")
-                } else {
-                    let label = if film {
-                        labels::CHASTI_2
-                    } else {
-                        labels::SEZONY
+                        };
+                        format!("{label} {}–{to}", from + 1)
                     };
-                    format!("{label} {}–{to}", from + 1)
-                };
-                let item = button(
-                    row![
-                        container(text((i + 1).to_string()).size(11))
-                            .center(18)
-                            .style(tokens::card_frame),
-                        column![
-                            text(name)
-                                .size(12)
-                                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-                            text(subtitle)
-                                .size(11)
-                                .color(muted)
-                                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-                        ]
-                        .spacing(2)
-                        .width(Fill)
-                    ]
-                    .spacing(6)
-                    .align_y(iced::Alignment::Center),
-                )
-                .width(Fill)
-                .padding([5, 6])
-                .on_press_maybe((!active).then(|| msg(Action::Open(first))))
-                .style(move |theme, status| {
-                    let mut style = tokens::control(theme, status, active, false);
-                    style.border = tokens::panel(theme).border.rounded(8);
-                    if active {
-                        style.border.color = theme.palette().primary.scale_alpha(0.5);
-                        style.background = Some(theme.palette().primary.scale_alpha(0.16).into());
-                        style.text_color = theme.palette().primary;
-                    }
-                    style
-                });
-                let hint = if active {
-                    labels::TEKUSHCHEE_PROIZVEDENIE.into()
-                } else {
-                    c.data.titles[&first].name_in_links().to_owned()
-                };
-                works = works.push(link_hint(item, hint));
-            }
-            body = body.push(
+                    let item = chronology_row(i + 1, name, subtitle, first, active, muted);
+                    let hint = if active {
+                        labels::TEKUSHCHEE_PROIZVEDENIE.into()
+                    } else {
+                        c.data.titles[&first].name_in_links().to_owned()
+                    };
+                    works = works.push(link_hint(item, hint));
+                }
                 column![
                     rail,
                     scrollable(container(works).max_width(rail_width))
@@ -4623,8 +5016,91 @@ impl Shell {
                 ]
                 .spacing(8)
                 .width(rail_width + scrollbar_gutter)
-                .height(Fill),
-            );
+                .height(Fill)
+            };
+            let projects: Vec<_> = c
+                .data
+                .links()
+                .related(chronology.id)
+                .filter_map(|p| visible_project(&c.data, p))
+                .collect();
+            if projects.is_empty() {
+                body = body.push(order());
+            } else {
+                let w = rail_width + scrollbar_gutter;
+                let related = || {
+                    let mut rows = column![].spacing(4).width(rail_width);
+                    for (index, (name, id, count)) in projects.iter().enumerate() {
+                        let item = chronology_row(
+                            index + 1,
+                            name,
+                            format!("Карточек: {count}"),
+                            *id,
+                            false,
+                            muted,
+                        );
+                        rows = rows.push(item);
+                    }
+                    column![
+                        text("Связанные хронологии").size(12).color(muted),
+                        scrollable(rows).height(Fill).spacing(scrollbar_gap)
+                    ]
+                    .spacing(8)
+                    .width(w)
+                    .height(Fill)
+                };
+                let viewport: Element<'_, Message> = if !c.related_motion.active() {
+                    if c.related_open {
+                        related().into()
+                    } else {
+                        order().into()
+                    }
+                } else {
+                    let pages = iced::widget::scrollable(row![order(), related()].width(w * 2.))
+                        .direction(iced::widget::scrollable::Direction::Horizontal(
+                            iced::widget::scrollable::Scrollbar::hidden(),
+                        ));
+                    container(iced::widget::pin(pages).x(-w * c.related_motion.value()))
+                        .clip(true)
+                        .into()
+                };
+                let switch = button(
+                    container(
+                        row![
+                            text(if c.related_open {
+                                "Кроссоверы"
+                            } else {
+                                "Хронология"
+                            })
+                            .size(13),
+                            Icon::Direction
+                                .view()
+                                .width(14)
+                                .height(14)
+                                .rotation(std::f32::consts::FRAC_PI_2)
+                        ]
+                        .spacing(4)
+                        .align_y(iced::Alignment::Center),
+                    )
+                    .center_x(Fill),
+                )
+                .padding([6, 7])
+                .width(Fill)
+                .on_press(msg(Action::CrossoverView(!c.related_open)))
+                .style(|theme, status| {
+                    let mut style = tokens::control(theme, status, true, false);
+                    if status == button::Status::Active {
+                        style.background = None;
+                    }
+                    style
+                });
+                body = body.push(
+                    column![container(viewport).height(Fill), switch]
+                        .spacing(8)
+                        .width(w)
+                        .height(Fill),
+                );
+            }
         }
         let panel = container(
             column![
@@ -4985,6 +5461,84 @@ mod tests {
         let _ = shell.update(msg(Action::EditDescription(Text::Edit(Edit::Insert('!')))));
         let _ = shell.update(msg(Action::Discard));
         assert_eq!(shell.cinema.description_editor.text(), expected);
+    }
+
+    #[test]
+    fn crossover_picker_limits_results_and_releases_its_draft() {
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::Cinema;
+        let anchor = Uuid::from_u128(100);
+        for i in 0..1200 {
+            let mut title = Title::new("Аниме".into());
+            title.name = format!("Демонстрационный тайтл {i}");
+            shell.cinema.data.catalog.ids.push(title.id);
+            shell.cinema.data.titles.insert(title.id, title);
+        }
+        let baseline = shell.cinema.data.catalog.links.clone();
+        for action in [
+            Action::Open(anchor),
+            Action::Edit,
+            Action::Links,
+            Action::CrossoverTab,
+            Action::CrossoverPicker(true),
+            Action::CrossoverQuery("демонстрационный".into()),
+        ] {
+            let _ = shell.cinema_update(action);
+        }
+        let picker = shell
+            .cinema
+            .link_settings
+            .as_ref()
+            .unwrap()
+            .picker
+            .as_ref()
+            .unwrap();
+        assert_eq!(picker.matches.len(), 31); // 30 rows and the overflow indicator
+        let target = picker.matches[0].1;
+        let _ = shell.cinema_update(Action::AddCrossover(target));
+        assert!(
+            shell
+                .cinema
+                .link_settings
+                .as_ref()
+                .unwrap()
+                .picker
+                .is_none()
+        );
+        let owner = shell.cinema.draft_links.find(anchor).unwrap().0.id;
+        assert_eq!(shell.cinema.draft_links.related(owner).count(), 1);
+        let _ = shell.cinema_update(Action::CrossoverPicker(true));
+        let _ = shell.cinema_update(Action::Close);
+        assert!(
+            shell
+                .cinema
+                .link_settings
+                .as_ref()
+                .unwrap()
+                .picker
+                .is_none()
+        );
+        let _ = shell.cinema_update(Action::FinishLinks(false));
+        assert_eq!(shell.cinema.draft_links, baseline);
+        let _ = shell.cinema_update(Action::Discard);
+        assert!(shell.cinema.draft_links.is_empty());
+        assert_eq!(shell.cinema.data.catalog.links, baseline);
+    }
+
+    #[test]
+    fn crossover_animation_stops_after_reversal_and_close() {
+        let mut c = State::default();
+        for i in 0..100 {
+            c.related_motion
+                .target(if i % 2 == 0 { 1. } else { 0. }, 0.26, false);
+            c.tick(0.02);
+        }
+        c.tick(0.3);
+        assert!(!c.animating());
+        assert_eq!(c.related_motion.value(), 0.);
+        c.related_motion.target(1., 0.26, false);
+        c.close();
+        assert!(!c.animating());
     }
 
     #[test]
