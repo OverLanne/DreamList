@@ -349,6 +349,7 @@ impl Library {
             ".dreamlist/trash/titles",
             ".dreamlist/titles-catalog.json",
             ".dreamlist/titles-catalog-v1.json",
+            super::cinema::SEASONS,
             super::cinema::review::PATH,
         ] {
             let path = checked_path(root, relative)?;

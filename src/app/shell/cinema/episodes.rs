@@ -127,6 +127,7 @@ impl State {
                     }
                     Edit::Apply => {
                         let Ok(links) = f.links(self) else { return };
+                        self.expanded_episodes.insert(f.source);
                         self.draft_links.episodes.extend(links);
                         self.link_settings.as_mut().unwrap().changed = true;
                         form = None;
@@ -328,31 +329,71 @@ fn number_badge(label: String) -> Element<'static, Message> {
         .into()
 }
 
-pub(super) fn by_source(
-    links: &Links,
-) -> std::collections::HashMap<Uuid, Vec<(EpisodeLink, usize)>> {
+const PAGE_SIZE: usize = 24;
+
+#[derive(Default)]
+pub(super) struct LinkedPage {
+    pub count: usize,
+    page: usize,
+    entries: Vec<(EpisodeLink, usize)>,
+}
+
+pub(super) fn by_source(c: &State, order: &[Uuid]) -> std::collections::HashMap<Uuid, LinkedPage> {
+    let mut rows = std::collections::HashMap::<Uuid, LinkedPage>::new();
+    let links = &c.draft_links.episodes;
+    if links.is_empty() {
+        return rows;
+    }
+    let members: std::collections::HashSet<_> = order.iter().copied().collect();
+    for e in links {
+        if members.contains(&e.source) {
+            rows.entry(e.source).or_default().count += 1;
+        }
+    }
+    let mut offsets = std::collections::HashMap::new();
+    for (id, group) in &mut rows {
+        if c.expanded_episodes.contains(id) {
+            group.page = c
+                .link_settings
+                .as_ref()
+                .and_then(|s| s.pages.get(id))
+                .copied()
+                .unwrap_or_default()
+                .min((group.count - 1) / PAGE_SIZE);
+            offsets.insert(*id, 0usize);
+        }
+    }
+    if offsets.is_empty() {
+        return rows;
+    }
+    // Hidden sources can share an anchor with visible ones. Count them for
+    // stable suffixes, but only copy the entries on the displayed pages.
     let mut indices = std::collections::HashMap::new();
-    let mut rows = std::collections::HashMap::new();
-    for &e in &links.episodes {
+    for &e in links {
+        if !members.contains(&e.season) {
+            continue;
+        }
         let index = indices.entry((e.season, e.anchor)).or_insert(0);
         *index += 1;
-        rows.entry(e.source)
-            .or_insert_with(Vec::new)
-            .push((e, *index));
+        if let Some(offset) = offsets.get_mut(&e.source) {
+            let group = rows.get_mut(&e.source).unwrap();
+            if *offset / PAGE_SIZE == group.page {
+                group.entries.push((e, *index));
+            }
+            *offset += 1;
+        }
     }
     rows
 }
 
 pub(super) fn linked(
     c: &State,
-    rows: &[(EpisodeLink, usize)],
-    page: usize,
+    rows: &LinkedPage,
     light: bool,
 ) -> Option<Element<'static, Message>> {
-    const PAGE_SIZE: usize = 24;
-    let source = rows.first()?.0.source;
-    let last = (rows.len() - 1) / PAGE_SIZE;
-    let page = page.min(last);
+    let source = rows.entries.first()?.0.source;
+    let last = (rows.count - 1) / PAGE_SIZE;
+    let page = rows.page;
     let mut body = column![iced::widget::rule::horizontal(1)].spacing(6);
     if last > 0 {
         body = body.push(
@@ -366,8 +407,8 @@ pub(super) fn linked(
                 text(format!(
                     "{}–{} из {}",
                     page * PAGE_SIZE + 1,
-                    ((page + 1) * PAGE_SIZE).min(rows.len()),
-                    rows.len()
+                    ((page + 1) * PAGE_SIZE).min(rows.count),
+                    rows.count
                 ))
                 .size(12),
                 link_icon(
@@ -381,7 +422,7 @@ pub(super) fn linked(
             .align_y(iced::Alignment::Center),
         );
     }
-    for &(e, index) in rows.iter().skip(page * PAGE_SIZE).take(PAGE_SIZE) {
+    for &(e, index) in &rows.entries {
         let title = c.title_for_links(e.season)?.name_in_links();
         body = body.push(
             row![
@@ -633,8 +674,10 @@ pub(super) fn strip(
     } else {
         34. + 7. * total.ilog10().saturating_sub(2) as f32
     };
-    let available = if edit.is_some() || c.data.links().find(t.id).is_some() {
+    let available = if edit.is_some() {
         410.
+    } else if c.data.links().find(t.id).is_some() {
+        410. + 100. * c.rail_motion.value()
     } else {
         510.
     };
@@ -761,7 +804,10 @@ pub(super) fn strip(
             ))
             .height(39)
             .width(Fill);
-        let scroll = if virtualize || extras.len() > 1 {
+        // Resizing the viewport also fires on_scroll. During the panel slide
+        // the overscan covers the entire width change. Publish the final
+        // offset once the viewport settles instead of rebuilding every frame.
+        let scroll = if !c.rail_motion.active() && (virtualize || extras.len() > 1) {
             scroll.on_scroll(|v| msg(Action::EpisodeOffset(v.absolute_offset().x)))
         } else {
             scroll
@@ -891,8 +937,14 @@ mod tests {
         let links = form.links(&state).unwrap();
         assert_eq!(links.len(), 10000);
         state.draft_links.episodes = links;
-        let rows = by_source(&state.draft_links);
-        assert!(linked(&state, &rows[&source.id], usize::MAX, false).is_some());
+        let order = [season.id, source.id];
+        let rows = by_source(&state, &order);
+        assert_eq!(rows[&source.id].count, 10000);
+        assert!(rows[&source.id].entries.is_empty());
+        state.expanded_episodes.insert(source.id);
+        let rows = by_source(&state, &order);
+        assert_eq!(rows[&source.id].entries.len(), PAGE_SIZE);
+        assert!(linked(&state, &rows[&source.id], false).is_some());
     }
 
     #[test]
@@ -998,6 +1050,7 @@ mod tests {
             crate::app::session::Session::connect(&base.join("settings"), &root, false, true)
                 .unwrap();
         let mut shell = Shell::with_demo(false);
+        shell.settings_dir = Some(base.join("settings"));
         let _ = shell.update(Message::Connected(Ok(session)));
         shell.size = iced::Size::new(1120., 760.);
         shell.nav.page = Page::Cinema;
@@ -1029,6 +1082,11 @@ mod tests {
             let _ = shell.update(msg(a));
         }
         render(&shell, "episodes-view");
+        let _ = shell.update(msg(Action::ToggleRail));
+        shell.cinema.tick(1.);
+        render(&shell, "episodes-hidden");
+        let _ = shell.update(msg(Action::ToggleRail));
+        shell.cinema.tick(1.);
         let _ = shell.update(msg(Action::Edit));
         render(&shell, "episodes-edit");
         shell.cinema.total = "15".into();
@@ -1038,6 +1096,8 @@ mod tests {
         shell.cinema.total = "13".into();
         let _ = shell.update(msg(Action::Links));
         let _ = shell.update(msg(Action::ShowLinkOrder(true)));
+        render(&shell, "episodes-folded");
+        let _ = shell.update(msg(Action::ToggleLinked(ids[1])));
         render(&shell, "episodes-list");
         render(&shell, "ep-help");
         for e in shell.cinema.draft_links.episodes.clone() {

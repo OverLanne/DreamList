@@ -1,4 +1,5 @@
 mod episodes;
+mod seasons;
 use super::*;
 use crate::domain::query::Direction;
 use crate::storage::cinema::{
@@ -19,6 +20,8 @@ use uuid::Uuid;
 pub enum Field {
     Name,
     LinkName,
+    Season,
+    Part,
     Date(ReleaseDate),
     Seen,
     Episodes,
@@ -66,6 +69,8 @@ pub enum Action {
     AddCrossover(Uuid),
     RemoveCrossover(Uuid),
     ExpandWork(Uuid),
+    ToggleRail,
+    ToggleLinked(Uuid),
     ShortName(String),
     ChronologyName(String),
     LinkFinder(Option<LinkTarget>),
@@ -384,6 +389,11 @@ pub(super) struct State {
     description_editor: text_editor::Content,
     detail_ratings: bool,
     draft_links: Links,
+    pub(super) rail_hidden: bool,
+    rail_motion: Transition,
+    expanded_episodes: std::collections::HashSet<Uuid>,
+    season: String,
+    part: String,
     related_open: bool,
     related_motion: Transition,
     short_name: String,
@@ -738,6 +748,7 @@ impl State {
 
     pub(super) fn animating(&self) -> bool {
         self.loading_cover()
+            || self.rail_motion.active()
             || self.related_motion.active()
             || self.format_motion.active()
             || self.ticket_reveal.active()
@@ -751,6 +762,7 @@ impl State {
             self.cover_spin = (self.cover_spin + seconds * std::f32::consts::TAU)
                 .rem_euclid(std::f32::consts::TAU);
         }
+        self.rail_motion.tick(seconds);
         self.related_motion.tick(seconds);
         self.format_motion.tick(seconds);
         self.ticket_reveal.tick(seconds);
@@ -893,6 +905,8 @@ impl State {
             self.episode_offset = 0.;
         }
         self.related_open = false;
+        self.rail_motion
+            .target(u8::from(self.rail_hidden) as f32, 0., true);
         self.related_motion = Transition::default();
         self.current = Some(id);
         let title = &self.data.titles[&id];
@@ -904,6 +918,14 @@ impl State {
     }
 
     fn edit(&mut self, t: Title) {
+        self.rail_motion
+            .target(u8::from(self.rail_hidden) as f32, 0., true);
+        let custom = self.data.season_numbers.get(&t.id);
+        self.season = custom.map(|v| v.season.to_string()).unwrap_or_default();
+        self.part = custom
+            .and_then(|v| v.part)
+            .map(|v| v.to_string())
+            .unwrap_or_default();
         self.detail_ratings = false;
         self.seen_edited = false;
         self.total_edited = false;
@@ -934,6 +956,8 @@ impl State {
         self.error.clear();
     }
     fn close(&mut self) {
+        self.rail_motion
+            .target(u8::from(self.rail_hidden) as f32, 0., true);
         self.related_motion = Transition::default();
         self.trash_confirmation = None;
         self.current = None;
@@ -1135,27 +1159,31 @@ fn icon(label: &'static str, glyph: Icon, a: Action) -> Element<'static, Message
 const PART_BUTTON_SIZE: f32 = 26.;
 const PART_BUTTON_GAP: f32 = 3.;
 
-fn part_button(position: usize, id: Uuid, current: Uuid) -> Element<'static, Message> {
+fn part_button(position: seasons::Label, id: Uuid, current: Uuid) -> Element<'static, Message> {
     let selected = id == current;
-    button(container(text(position.to_string()).size(13)).center(PART_BUTTON_SIZE))
-        .padding(0)
-        .on_press(msg(Action::Open(id)))
-        .style(move |theme, status| {
-            let mut style = tokens::note_card(theme, status);
-            style.border.radius = 6.into();
-            style.border.width = 1.;
-            style.border.color = if selected {
-                theme.palette().primary
-            } else {
-                tokens::MUTED
-            };
-            if selected {
-                style.background = Some(theme.palette().primary.into());
-                style.text_color = tokens::surface(theme);
-            }
-            style
-        })
-        .into()
+    button(
+        container(text(position.chip()).size(13))
+            .center_x(position.width())
+            .center_y(PART_BUTTON_SIZE),
+    )
+    .padding(0)
+    .on_press(msg(Action::Open(id)))
+    .style(move |theme, status| {
+        let mut style = tokens::note_card(theme, status);
+        style.border.radius = 6.into();
+        style.border.width = 1.;
+        style.border.color = if selected {
+            theme.palette().primary
+        } else {
+            tokens::MUTED
+        };
+        if selected {
+            style.background = Some(theme.palette().primary.into());
+            style.text_color = tokens::surface(theme);
+        }
+        style
+    })
+    .into()
 }
 
 fn link_hint<'a>(content: impl Into<Element<'a, Message>>, label: String) -> Element<'a, Message> {
@@ -1167,6 +1195,7 @@ fn season_strip_id(id: Uuid) -> iced::widget::Id {
 }
 
 fn season_strip(data: &Cinema, current: Uuid, parts: &[Uuid]) -> Element<'static, Message> {
+    let numbers = seasons::labels_for(data, parts);
     let chips = parts
         .iter()
         .enumerate()
@@ -1176,7 +1205,12 @@ fn season_strip(data: &Cinema, current: Uuid, parts: &[Uuid]) -> Element<'static
             } else {
                 data.titles[id].name_in_links().to_owned()
             };
-            chips.push(link_hint(part_button(i + 1, *id, current), label))
+            let label = if numbers[i].part.is_some() {
+                format!("{} · {label}", numbers[i].long())
+            } else {
+                label
+            };
+            chips.push(link_hint(part_button(numbers[i], *id, current), label))
         });
     let strip = iced::widget::scrollable(chips)
         .id(season_strip_id(current))
@@ -1185,9 +1219,15 @@ fn season_strip(data: &Cinema, current: Uuid, parts: &[Uuid]) -> Element<'static
         ))
         .width(Fill)
         .height(PART_BUTTON_SIZE);
-    let total = parts.len() as f32 * (PART_BUTTON_SIZE + PART_BUTTON_GAP) - PART_BUTTON_GAP;
+    let extent = |items: &[seasons::Label]| {
+        items
+            .iter()
+            .map(|n| n.width() + PART_BUTTON_GAP)
+            .sum::<f32>()
+    };
+    let total = extent(&numbers) - PART_BUTTON_GAP;
     let index = parts.iter().position(|id| *id == current).unwrap_or(0);
-    let center = index as f32 * (PART_BUTTON_SIZE + PART_BUTTON_GAP) + PART_BUTTON_SIZE / 2.;
+    let center = extent(&numbers[..index]) + numbers[index].width() / 2.;
     iced::widget::sensor(strip)
         .key((current, index, parts.len()))
         .on_show(move |size| {
@@ -1365,7 +1405,16 @@ fn tile_links(data: &Cinema, title: &Title) -> Vec<(String, String)> {
                 labels::SEZON
             };
             links.push((
-                format!("{label} {}/{}", index + 1, parts.len()),
+                if title.film {
+                    format!("{label} {}/{}", index + 1, parts.len())
+                } else {
+                    let numbers = seasons::labels_for(data, &parts);
+                    format!(
+                        "{label} {}/{}",
+                        numbers[index].chip(),
+                        numbers.iter().map(|label| label.number).max().unwrap()
+                    )
+                },
                 work.display_name(title).to_owned(),
             ));
         }
@@ -1410,6 +1459,69 @@ fn work_subtitle(film: bool, parts: usize, current: bool, unresolved: bool) -> S
         }
         (false, n, _, _) => format!("{n} {}", number_label(n)),
     }
+}
+
+fn link_heading<'a>(
+    index: usize,
+    selected: bool,
+    name: &'a str,
+    subtitle: impl Into<String>,
+    light: bool,
+    disclosure: Option<(bool, Action, &'static str)>,
+    badge: Option<String>,
+) -> Element<'a, Message> {
+    let number = container(text((index + 1).to_string()).size(12))
+        .center(24)
+        .style(move |theme| {
+            if selected {
+                tokens::cinema_category_chip(theme)
+            } else {
+                container::Style::default()
+            }
+        });
+    let caption = column![
+        text(name)
+            .size(14)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+        text(subtitle.into()).size(12).color(tokens::muted(light))
+    ]
+    .spacing(2)
+    .width(Fill);
+    let content: Element<'a, Message> = if let Some((expanded, action, hint)) = disclosure {
+        let arrow = if expanded {
+            Icon::ChevronDown
+        } else {
+            Icon::ChevronRight
+        };
+        let mut line = row![
+            container(arrow.view().width(15).height(15)).center(24),
+            caption
+        ]
+        .spacing(5)
+        .align_y(iced::Alignment::Center);
+        if let Some(label) = badge {
+            line = line.push(
+                container(text(label).size(12))
+                    .padding([3, 7])
+                    .style(tokens::cinema_category_chip),
+            );
+        }
+        link_hint(
+            button(line)
+                .width(Fill)
+                .padding(0)
+                .style(|theme, status| tokens::control(theme, status, false, false))
+                .on_press(msg(action)),
+            hint.into(),
+        )
+    } else {
+        caption.into()
+    };
+    row![number, content]
+        .width(Fill)
+        .spacing(6)
+        .align_y(iced::Alignment::Center)
+        .into()
 }
 
 fn chronology_icon(light: bool) -> iced::widget::Svg<'static> {
@@ -2490,6 +2602,40 @@ impl Shell {
                     });
                 }
             }
+            Action::ToggleRail => {
+                if c.draft.is_none()
+                    && c.current
+                        .is_some_and(|id| c.data.links().find(id).is_some())
+                {
+                    c.rail_hidden = !c.rail_hidden;
+                    c.rail_motion.target(
+                        u8::from(c.rail_hidden) as f32,
+                        0.23,
+                        self.reduce || self.system_reduce,
+                    );
+                    if !self.demo
+                        && let (Some(dir), LoadState::Ready(session)) =
+                            (&self.settings_dir, &self.loader.state)
+                        && let Err(error) =
+                            crate::storage::settings::SettingsStore::save_cinema_rail_hidden(
+                                dir,
+                                &session.path,
+                                c.rail_hidden,
+                            )
+                    {
+                        c.error = format!("Не удалось сохранить вид связей: {error}");
+                    }
+                }
+            }
+            Action::ToggleLinked(id) => {
+                if c.link_settings
+                    .as_ref()
+                    .is_some_and(|s| s.show_order && s.form.is_none())
+                    && !c.expanded_episodes.remove(&id)
+                {
+                    c.expanded_episodes.insert(id);
+                }
+            }
             Action::CrossoverView(show) => {
                 c.related_open = show;
                 c.related_motion.target(
@@ -2696,6 +2842,8 @@ impl Shell {
                     match key {
                         Field::Name => t.name = value,
                         Field::LinkName => t.link_name = value,
+                        Field::Season => c.season = value,
+                        Field::Part => c.part = value,
                         Field::Date(field) => c.dates[field.index()] = value,
                         Field::Seen => {
                             c.seen_edited = true;
@@ -2988,6 +3136,19 @@ impl Shell {
                 let created = !next.titles.contains_key(&t.id);
                 if created {
                     next.catalog.ids.push(t.id)
+                }
+                if !t.film {
+                    match seasons::parse(&c.season, &c.part) {
+                        Ok(Some(v)) => {
+                            next.season_numbers.insert(t.id, v);
+                        }
+                        Ok(None) => {
+                            next.season_numbers.remove(&t.id);
+                        }
+                        Err(err) => return self.cinema_form_error(err),
+                    }
+                } else {
+                    next.season_numbers.remove(&t.id);
                 }
                 next.titles.insert(t.id, t);
                 next.catalog.links = c.draft_links.clone();
@@ -3831,60 +3992,40 @@ impl Shell {
             let expands = parts.len() > 1;
             let expanded = settings.expanded.contains(&work.id);
             let first = c.title_for_links(parts[0]).unwrap();
-            let name = work.display_name(if parts.contains(&title.id) {
-                title
-            } else {
-                first
-            });
+            let selected = parts.contains(&title.id);
+            let name = work.display_name(if selected { title } else { first });
             let target = LinkTarget::Parts(work.id);
-            let expand: Element<'_, Message> = if expands {
-                link_hint(
-                    button(
-                        container(
-                            if expanded {
-                                Icon::ChevronDown
-                            } else {
-                                Icon::ChevronRight
-                            }
-                            .view()
-                            .width(15)
-                            .height(15),
-                        )
-                        .center(24),
-                    )
-                    .padding(0)
-                    .style(|theme, status| tokens::control(theme, status, false, false))
-                    .on_press(msg(Action::ExpandWork(work.id))),
-                    if expanded {
-                        labels::SVERNUT_GRUPPU.into()
-                    } else {
-                        labels::RASKRYT_GRUPPU.into()
-                    },
-                )
+            let numbers = if expands {
+                seasons::draft_labels(c, &parts)
             } else {
-                Space::new().width(24).into()
+                Vec::new()
             };
+            let subtitle = if expands && !first.film {
+                let count = seasons::season_count(&numbers);
+                format!("{count} {}", number_label(count))
+            } else {
+                work_subtitle(first.film, parts.len(), false, work.unresolved)
+            };
+            let heading = link_heading(
+                position,
+                selected,
+                name,
+                subtitle,
+                self.light_theme,
+                expands.then_some((
+                    expanded,
+                    Action::ExpandWork(work.id),
+                    if expanded {
+                        labels::SVERNUT_GRUPPU
+                    } else {
+                        labels::RASKRYT_GRUPPU
+                    },
+                )),
+                None,
+            );
             let mut block = column![
                 row![
-                    expand,
-                    container(text(format!("{}", position + 1)).size(12))
-                        .center(24)
-                        .style(tokens::card_frame),
-                    column![
-                        text(name)
-                            .size(14)
-                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-                        text(work_subtitle(
-                            first.film,
-                            parts.len(),
-                            false,
-                            work.unresolved
-                        ))
-                        .size(12)
-                        .color(tokens::muted(self.light_theme)),
-                    ]
-                    .spacing(2)
-                    .width(Fill),
+                    heading,
                     link_icon(
                         if first.film {
                             labels::DOBAVIT_CHAST
@@ -3893,7 +4034,7 @@ impl Shell {
                         },
                         Icon::New,
                         Some(Action::LinkFinder(Some(target))),
-                        32.
+                        30.
                     ),
                     link_icon(
                         if independent {
@@ -3903,13 +4044,13 @@ impl Shell {
                         },
                         Icon::Discard,
                         (editable && !independent).then_some(Action::UnlinkWork(work.id)),
-                        32.
+                        30.
                     ),
                 ]
-                .spacing(5)
+                .spacing(6)
                 .align_y(iced::Alignment::Center)
             ]
-            .spacing(7);
+            .spacing(8);
             if settings.target == Some(target) {
                 block = block.push(finder(target));
             }
@@ -3927,8 +4068,9 @@ impl Shell {
                     }
                     seasons = seasons.push(iced::widget::rule::horizontal(1)).push(
                         row![
-                            container(text(format!("{}", i + 1)).size(12))
-                                .center(24)
+                            container(text(numbers[i].chip()).size(12))
+                                .center_x(numbers[i].width())
+                                .center_y(24)
                                 .style(move |theme| if selected {
                                     tokens::cinema_category_chip(theme)
                                 } else {
@@ -3949,12 +4091,12 @@ impl Shell {
                                 26.
                             ),
                         ]
-                        .spacing(5)
+                        .spacing(6)
                         .align_y(iced::Alignment::Center),
                     );
                 }
                 block = block.push(container(seasons).padding(iced::Padding {
-                    left: 27.,
+                    left: 30.,
                     ..iced::Padding::ZERO
                 }));
             }
@@ -3977,7 +4119,7 @@ impl Shell {
         let (chronology, _) = c.draft_links.find(title.id).unwrap();
         let editable = settings.error.is_empty();
         let muted = tokens::muted(self.light_theme);
-        let rows = episodes::by_source(&c.draft_links);
+        let rows = episodes::by_source(c, &chronology.order);
         let count = chronology.order.len();
         let noun = match (count % 10, count % 100) {
             (_, 11..=14) => labels::WATCH_ORDER_CARDS_MANY,
@@ -4027,22 +4169,36 @@ impl Shell {
             } else {
                 labels::SERIAL
             };
-            let header = row![
-                container(text((index + 1).to_string()).size(12))
-                    .center(24)
-                    .style(move |theme| if selected {
-                        tokens::cinema_category_chip(theme)
+            let expanded = c.expanded_episodes.contains(&id);
+            let badge = rows.get(&id).map(|links| {
+                let count = links.count;
+                let noun = match (count % 10, count % 100) {
+                    (_, 11..=14) => "серий",
+                    (1, _) => "серия",
+                    (2..=4, _) => "серии",
+                    _ => "серий",
+                };
+                format!("{count} {noun}")
+            });
+            let heading = link_heading(
+                index,
+                selected,
+                member.name_in_links(),
+                subtitle,
+                self.light_theme,
+                badge.is_some().then_some((
+                    expanded,
+                    Action::ToggleLinked(id),
+                    if expanded {
+                        "Скрыть связанные серии"
                     } else {
-                        container::Style::default()
-                    }),
-                column![
-                    text(member.name_in_links())
-                        .size(14)
-                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-                    text(subtitle).size(12).color(muted),
-                ]
-                .spacing(2)
-                .width(Fill),
+                        "Показать связанные серии"
+                    },
+                )),
+                badge,
+            );
+            let header = row![
+                heading,
                 link_icon(
                     labels::VYSHE,
                     Icon::Up,
@@ -4061,14 +4217,11 @@ impl Shell {
             .spacing(6)
             .align_y(iced::Alignment::Center);
             let block = column![header]
-                .extend(rows.get(&id).and_then(|entries| {
-                    episodes::linked(
-                        c,
-                        entries,
-                        settings.pages.get(&id).copied().unwrap_or_default(),
-                        self.light_theme,
-                    )
-                }))
+                .extend(
+                    rows.get(&id)
+                        .filter(|_| expanded)
+                        .and_then(|entries| episodes::linked(c, entries, self.light_theme)),
+                )
                 .spacing(8);
             cards = cards.push(
                 container(block)
@@ -4469,6 +4622,12 @@ impl Shell {
             }
         };
         let series_reveal = c.format_motion.value();
+        let reveal = c.rail_motion.value();
+        let navigation = if editing || reveal == 0. {
+            None
+        } else {
+            seasons::navigation(&c.data, t.id, self.light_theme)
+        };
         let preferred_height = if editing {
             490. + 96. * series_reveal
         } else if c.data.links().episodes.iter().any(|e| e.season == t.id) {
@@ -4478,7 +4637,14 @@ impl Shell {
         } else {
             518.
         };
-        let height = (self.size.height - 96.).min(preferred_height);
+        let height = (self.size.height - 96.).min(
+            preferred_height
+                + if navigation.is_some() {
+                    48. * reveal
+                } else {
+                    0.
+                },
+        );
         let cover_top = 78.;
         let cover_actions_top = 12. - 4. * series_reveal;
         let footer_top_gap = 4.;
@@ -4512,6 +4678,22 @@ impl Shell {
             })
             .width(Fill),
         );
+        if has_rail && !editing {
+            head = head.push(episodes::labeled(
+                if c.rail_hidden {
+                    "Показать связи"
+                } else {
+                    "Скрыть связи"
+                },
+                if c.rail_hidden {
+                    Icon::PanelOpen
+                } else {
+                    Icon::PanelClose
+                },
+                Action::ToggleRail,
+                false,
+            ));
+        }
         if editing && header_save {
             head = head.push(btn(labels::SOKHRANIT, Action::Save, true));
         }
@@ -4808,7 +4990,11 @@ impl Shell {
                 }
             );
             let muted = tokens::muted(self.light_theme);
-            let width = if has_rail { 426. } else { 530. };
+            let width = if has_rail {
+                426. + 144. * c.rail_motion.value()
+            } else {
+                530.
+            };
             let title_height = paragraph_height(
                 &t.name,
                 width,
@@ -4924,11 +5110,26 @@ impl Shell {
                 )
                 .push(footer);
         } else {
+            if let Some(bar) = navigation {
+                // Include the column gap in the animated height.
+                let height = 48. * reveal - 6.;
+                if height > 0. {
+                    article = article.push(
+                        scrollable(bar)
+                            .direction(iced::widget::scrollable::Direction::Vertical(
+                                iced::widget::scrollable::Scrollbar::hidden(),
+                            ))
+                            .width(Fill)
+                            .height(height),
+                    );
+                }
+            }
             article = article
                 .push(iced::widget::rule::horizontal(1))
                 .push(rating_panel(t));
         }
-        let mut body = row![article.width(Fill)].spacing(10);
+        let mut body =
+            row![article.width(Fill)].spacing(if editing { 10. } else { 10. * (1. - reveal) });
         let muted = tokens::muted(self.light_theme);
         if editing {
             let name_input = |value: &str, right| {
@@ -5003,6 +5204,9 @@ impl Shell {
             ]
             .spacing(6)
             .width(134);
+            if !t.film {
+                rail = rail.push(seasons::fields(c));
+            }
             if let Some((chronology, work)) = c.draft_links.find(t.id) {
                 let positions: Vec<_> = chronology
                     .ordered_parts(work)
@@ -5012,11 +5216,12 @@ impl Shell {
                     && let Some(i) = positions.iter().position(|id| *id == t.id)
                 {
                     rail = rail.push(
-                        text(labels::format_label!(FORMAT_IZ_2 [],
-                            if t.film { labels::CHAST } else { labels::SEZON },
-                            i + 1,
-                            positions.len()
-                        ))
+                        text(if t.film {
+                            labels::format_label!(FORMAT_IZ_2 [],labels::CHAST,i+1,positions.len())
+                        } else {
+                            let number = seasons::draft_labels(c, &positions)[i];
+                            format!("{} · {}", number.long(), number.chip())
+                        })
                         .size(12)
                         .color(muted),
                     );
@@ -5033,8 +5238,10 @@ impl Shell {
                         .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                 );
             }
-            body = body.push(rail);
-        } else if let Some((chronology, runs, selected)) = chronology_runs(&c.data, t.id) {
+            body = body.push(scrollable(rail).width(148).height(Fill).spacing(4));
+        } else if (!c.rail_hidden || c.rail_motion.active())
+            && let Some((chronology, runs, selected)) = chronology_runs(&c.data, t.id)
+        {
             let rail_width = 134.;
             let order = || {
                 let mut rail = column![].spacing(8).width(rail_width);
@@ -5078,7 +5285,24 @@ impl Shell {
                     let to = next
                         .and_then(|next| parts.iter().position(|part| part == next))
                         .unwrap_or(parts.len());
-                    let subtitle = if from == 0 && to == parts.len() {
+                    let numbers = if !film && parts.len() > 1 {
+                        seasons::labels_for(&c.data, &parts)
+                    } else {
+                        Vec::new()
+                    };
+                    let subtitle = if !film
+                        && parts.len() > 1
+                        && numbers
+                            .iter()
+                            .enumerate()
+                            .any(|(i, n)| n.part.is_some() || n.number != i + 1)
+                    {
+                        if to == from + 1 {
+                            numbers[from].long()
+                        } else {
+                            format!("Сезоны {}–{}", numbers[from].chip(), numbers[to - 1].chip())
+                        }
+                    } else if from == 0 && to == parts.len() {
                         work_subtitle(film, parts.len(), active, work.unresolved)
                     } else if to == from + 1 {
                         let label = if film { labels::CHAST } else { labels::SEZON };
@@ -5117,8 +5341,8 @@ impl Shell {
                 .related(chronology.id)
                 .filter_map(|p| visible_project(&c.data, p))
                 .collect();
-            if projects.is_empty() {
-                body = body.push(order());
+            let rail: Element<'_, Message> = if projects.is_empty() {
+                order().into()
             } else {
                 let w = rail_width + scrollbar_gutter;
                 let related = || {
@@ -5187,12 +5411,24 @@ impl Shell {
                     }
                     style
                 });
+                column![container(viewport).height(Fill), switch]
+                    .spacing(8)
+                    .width(w)
+                    .height(Fill)
+                    .into()
+            };
+            if c.rail_motion.active() {
+                let visible = (rail_width + scrollbar_gutter) * (1. - c.rail_motion.value());
                 body = body.push(
-                    column![container(viewport).height(Fill), switch]
-                        .spacing(8)
-                        .width(w)
+                    scrollable(rail)
+                        .direction(iced::widget::scrollable::Direction::Horizontal(
+                            iced::widget::scrollable::Scrollbar::hidden(),
+                        ))
+                        .width(visible.max(1.))
                         .height(Fill),
                 );
+            } else {
+                body = body.push(rail);
             }
         }
         let panel = container(
@@ -5395,8 +5631,12 @@ pub(super) fn tile_label<'a>(title: &'a str, width: f32) -> Element<'a, Message>
 }
 
 fn shortened_title(title: &str, width: f32) -> Option<String> {
+    shorten_at(title, width, 22.)
+}
+
+fn shorten_at(title: &str, width: f32, size: f32) -> Option<String> {
     use unicode_segmentation::UnicodeSegmentation;
-    let fits = |value: &str| measured_width(value, 22.) <= width;
+    let fits = |value: &str| measured_width(value, size) <= width;
     if fits(title) {
         return None;
     }
@@ -5509,8 +5749,57 @@ mod tests {
     }
 
     #[test]
+    fn cinema_panel_animation_does_not_feed_resize_events_back_into_the_view() {
+        let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            crate::ui::fonts::FAMILY,
+            iced::Pixels(16.),
+        ));
+        let mut title = Title::new("Аниме".into());
+        title.film = false;
+        title.episodes = Some(130);
+        let mut state = State::default();
+        state.rail_motion.target(1., 0.23, false);
+        let mut tree = Tree::empty();
+        for _ in 0..=15 {
+            let moving = state.rail_motion.active();
+            state.tick(1. / 60.);
+            let size = Size::new(428. + 144. * state.rail_motion.value(), 100.);
+            let mut rail = episodes::strip(&state, &title, 130, None, false).0;
+            tree.diff(rail.as_widget());
+            let node =
+                rail.as_widget_mut()
+                    .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));
+            let mut messages = vec![];
+            rail.as_widget_mut().update(
+                &mut tree,
+                &iced::Event::Window(iced::window::Event::RedrawRequested(
+                    iced::time::Instant::now(),
+                )),
+                Layout::new(&node),
+                iced::mouse::Cursor::Unavailable,
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut iced::advanced::Shell::new(&mut messages),
+                &iced::Rectangle::with_size(size),
+            );
+            let offsets = messages
+                .iter()
+                .filter(|m| matches!(m, Message::Cinema(Action::EpisodeOffset(_))))
+                .count();
+            assert_eq!(offsets, usize::from(moving && !state.rail_motion.active()));
+        }
+        assert!(!state.rail_motion.active());
+    }
+
+    #[test]
     fn cinema_seasons_scroll_horizontally_to_the_last_clickable_part() {
-        let parts: Vec<_> = (1..=12).map(Uuid::from_u128).collect();
+        for count in [7, 12] {
+            check_season_scroll(count);
+        }
+    }
+
+    fn check_season_scroll(count: u128) {
+        let parts: Vec<_> = (1..=count).map(Uuid::from_u128).collect();
         let width = 134.;
         let mut data = Cinema::default();
         for id in &parts {
@@ -5539,7 +5828,7 @@ mod tests {
         assert_eq!(bounds.viewport.width, width);
         assert_eq!(
             bounds.content.width,
-            PART_BUTTON_SIZE * 12. + PART_BUTTON_GAP * 11.
+            PART_BUTTON_SIZE * parts.len() as f32 + PART_BUTTON_GAP * (parts.len() - 1) as f32
         );
         assert_eq!(bounds.offset.x, 0.);
 
@@ -5582,9 +5871,9 @@ mod tests {
             dispatch(&mut strip, &mut tree, event, last);
         }
         assert!(
-            messages
-                .iter()
-                .any(|m| matches!(m, Message::Cinema(Action::Open(id)) if *id == parts[11]))
+            messages.iter().any(
+                |m| matches!(m, Message::Cinema(Action::Open(id)) if Some(id) == parts.last())
+            )
         );
     }
 

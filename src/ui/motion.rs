@@ -22,7 +22,11 @@ impl Transition {
         self.from = self.value();
         self.to = to;
         self.elapsed = 0.;
-        self.duration = if reduce { 0. } else { duration };
+        self.duration = if reduce || self.from == to {
+            0.
+        } else {
+            duration
+        };
     }
     pub fn tick(&mut self, seconds: f32) {
         self.elapsed = (self.elapsed + seconds.max(0.)).min(self.duration);

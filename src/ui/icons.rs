@@ -49,6 +49,8 @@ pub enum Icon {
     Down,
     Next,
     Eye,
+    PanelOpen,
+    PanelClose,
     ChevronUp,
     ChevronDown,
     ChevronRight,
@@ -58,6 +60,12 @@ pub enum Icon {
 impl Icon {
     pub fn view(self) -> svg::Svg<'static> {
         let path = match self {
+            Self::PanelOpen => {
+                r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16m-5-11-3 3 3 3"/>"#
+            }
+            Self::PanelClose => {
+                r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16M8 9l3 3-3 3"/>"#
+            }
             Self::Info => r#"<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.3"/>"#,
             Self::FileText => r#"<path d="M14 2H5v20h14V7Zm0 0v5h5M8 12h8m-8 4h6"/>"#,
             Self::Shield => r#"<path d="M12 22s7-4 7-11V5l-7-3-7 3v6c0 7 7 11 7 11Z"/>"#,

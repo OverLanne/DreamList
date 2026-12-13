@@ -50,8 +50,39 @@ impl SettingsStore {
             _ => return Err("Настройки созданы более новой версией приложения".into()),
         }
         tx.execute_batch("CREATE TABLE IF NOT EXISTS selected_tabs(library_path TEXT PRIMARY KEY, notes_tab TEXT, cinema_category TEXT)")?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS cinema_view(library_path TEXT PRIMARY KEY, rail_hidden INTEGER NOT NULL CHECK(rail_hidden IN (0,1)))")?;
         tx.commit()?;
         Ok(Self { db })
+    }
+    pub fn cinema_rail_hidden(&self, library: &Path) -> Result<bool> {
+        let key = library
+            .to_str()
+            .ok_or("Путь библиотеки не является UTF-8")?;
+        Ok(self
+            .db
+            .query_row(
+                "SELECT rail_hidden FROM cinema_view WHERE library_path=?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+    pub fn save_cinema_rail_hidden(directory: &Path, library: &Path, hidden: bool) -> Result<()> {
+        // The schema was initialized when restoring the library. Do not repeat
+        // migrations or wait for a competing writer on the UI thread.
+        let path = checked_path(&fs::canonicalize(directory)?, "settings.sqlite")?;
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        db.busy_timeout(std::time::Duration::ZERO)?;
+        let key = library
+            .to_str()
+            .ok_or("Путь библиотеки не является UTF-8")?;
+        db.execute(
+            "INSERT INTO cinema_view(library_path, rail_hidden) VALUES (?1,?2)
+            ON CONFLICT(library_path) DO UPDATE SET rail_hidden=excluded.rail_hidden",
+            params![key, hidden],
+        )?;
+        Ok(())
     }
     pub fn selected_tabs(&self, library: &Path) -> Result<(Option<TabId>, Option<String>)> {
         let key = library
@@ -145,4 +176,24 @@ pub fn save_motion(directory: &Path, reduce_motion: bool) -> Result<bool> {
         [reduce_motion],
     )?;
     Ok(reduce_motion)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cinema_view_lock_does_not_block_or_overwrite_other_libraries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(dir.path()).unwrap();
+        let a = Path::new("a");
+        let b = Path::new("b");
+        SettingsStore::save_cinema_rail_hidden(dir.path(), a, true).unwrap();
+        store.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let start = std::time::Instant::now();
+        assert!(SettingsStore::save_cinema_rail_hidden(dir.path(), a, false).is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        store.db.execute_batch("ROLLBACK").unwrap();
+        assert!(store.cinema_rail_hidden(a).unwrap());
+        assert!(!store.cinema_rail_hidden(b).unwrap());
+    }
 }

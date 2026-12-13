@@ -32,6 +32,14 @@ pub const CRITERIA: [&str; 4] = [
     labels::RATING_PROTAGONIST,
     labels::RATING_NARRATIVE,
 ];
+pub(super) const SEASONS: &str = ".dreamlist/season-numbers.json";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SeasonNumber {
+    pub season: std::num::NonZeroU16,
+    pub part: Option<std::num::NonZeroU16>,
+}
+
 const CATALOG: &str = ".dreamlist/titles-catalog.json";
 pub const LINKS_BACKUP: &str = ".dreamlist/titles-catalog-v1.json";
 
@@ -331,6 +339,7 @@ impl Default for Catalog {
 #[derive(Default, Debug, Clone)]
 pub struct Cinema {
     pub catalog: Catalog,
+    pub season_numbers: BTreeMap<Uuid, SeasonNumber>,
     pub titles: BTreeMap<Uuid, Title>,
     hashes: HashMap<String, Option<String>>,
     cover_paths: HashMap<Uuid, std::path::PathBuf>,
@@ -663,6 +672,15 @@ impl Library {
             data.titles.insert(*id, serde_json::from_slice(&bytes)?);
             data.hashes.insert(rel, Some(transaction::hash(&bytes)));
         }
+        let numbers = checked_path(self.root(), SEASONS)?;
+        if numbers.try_exists()? {
+            let bytes = fs::read(numbers)?;
+            data.season_numbers = serde_json::from_slice(&bytes)?;
+            data.season_numbers
+                .retain(|id, _| data.titles.get(id).is_some_and(|t| !t.film));
+            data.hashes
+                .insert(SEASONS.into(), Some(transaction::hash(&bytes)));
+        }
         data.validate()?;
         if data.catalog.version == 1 {
             if data.catalog.legacy_groups.is_empty() {
@@ -838,6 +856,8 @@ impl Library {
         } else {
             None
         };
+        next.season_numbers
+            .retain(|id, _| next.titles.get(id).is_some_and(|t| !t.film));
         next.catalog.project_reviews.retain(|id, _| {
             next.titles.contains_key(id)
                 || next.catalog.links.chronologies.iter().any(|c| c.id == *id)
@@ -854,6 +874,12 @@ impl Library {
         };
         if Some(transaction::hash(&registry)) != old.hashes.get(review::PATH).cloned().flatten() {
             add(review::PATH.into(), registry);
+        }
+        if old.season_numbers != next.season_numbers {
+            add(
+                SEASONS.into(),
+                serde_json::to_vec_pretty(&next.season_numbers)?,
+            );
         }
         if old.catalog != next.catalog {
             add(CATALOG.into(), serde_json::to_vec_pretty(&next.catalog)?);

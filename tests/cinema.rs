@@ -804,3 +804,41 @@ fn sparse_episode_progress_matches_individual_marks() {
     assert!(t.watched_episode(129));
     assert!(!t.watched_episode(1));
 }
+
+#[test]
+fn manual_season_numbers_survive_reopen_without_changing_title_files() {
+    use dreamlist::storage::cinema::SeasonNumber;
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::create_for_ui(dir.path()).unwrap();
+    let old = lib.cinema().unwrap();
+    let mut t = Title::new("Аниме".into());
+    t.name = "Часть".into();
+    t.film = false;
+    let id = t.id;
+    let mut next = old.clone();
+    next.titles.insert(id, t);
+    next.catalog.ids.push(id);
+    let old = lib.save_cinema(&old, next, None).unwrap();
+    let file = dir
+        .path()
+        .join("titles")
+        .join(id.to_string())
+        .join("title.json");
+    let before = std::fs::read(&file).unwrap();
+    let mut next = old.clone();
+    let number = SeasonNumber {
+        season: 4u16.try_into().unwrap(),
+        part: Some(2u16.try_into().unwrap()),
+    };
+    next.season_numbers.insert(id, number);
+    lib.save_cinema(&old, next, None).unwrap();
+    drop(lib);
+    let lib = Library::open_for_ui(dir.path()).unwrap();
+    let old = lib.cinema().unwrap();
+    assert_eq!(old.season_numbers[&id], number);
+    assert_eq!(before, std::fs::read(file).unwrap());
+    let mut reset = old.clone();
+    reset.season_numbers.clear();
+    lib.save_cinema(&old, reset, None).unwrap();
+    assert!(lib.cinema().unwrap().season_numbers.is_empty());
+}

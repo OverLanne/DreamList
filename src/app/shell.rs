@@ -2060,17 +2060,21 @@ impl Shell {
         else {
             return;
         };
-        match crate::storage::settings::SettingsStore::open(dir)
-            .and_then(|s| s.selected_tabs(&session.path))
-        {
-            Ok((notes, category)) => {
+        match crate::storage::settings::SettingsStore::open(dir).and_then(|s| {
+            Ok((
+                s.selected_tabs(&session.path)?,
+                s.cinema_rail_hidden(&session.path)?,
+            ))
+        }) {
+            Ok(((notes, category), hidden)) => {
+                self.cinema.rail_hidden = hidden;
                 let selected = self.tabs.iter().position(|tab| Some(tab.id) == notes);
                 self.tab = selected.map_or(0, |i| i + 1);
                 self.nav.list.tab = selected.map(|i| self.tabs[i].id);
                 self.cinema.category =
                     category.filter(|name| self.cinema_categories().contains(name));
             }
-            Err(e) => self.settings_toast(format!("Не удалось прочитать выбранные вкладки: {e}")),
+            Err(e) => self.settings_toast(format!("Не удалось прочитать настройки вида: {e}")),
         }
     }
 
