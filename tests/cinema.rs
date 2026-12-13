@@ -720,3 +720,87 @@ fn announcement_index_and_agent_import_follow_active_project_members() {
         json!({"source":"https://example.org/film","checked_at":"2026-12-10","published_at":null})
     );
 }
+
+#[test]
+fn parallel_episodes_preserve_gaps_across_reopen_and_detach_with_work() {
+    use dreamlist::storage::cinema::EpisodeLink;
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::create_for_ui(dir.path()).unwrap();
+    let old = lib.cinema().unwrap();
+    let mut new = old.clone();
+    let mut season = Title::new("Аниме".into());
+    season.name = "Сезон".into();
+    season.film = false;
+    season.set_series_progress(10, Some(130));
+    let mut special = Title::new("Аниме".into());
+    special.name = "Спецвыпуск".into();
+    special.film = false;
+    special.set_series_progress(0, Some(3));
+    assert!(special.toggle_episode(2));
+    assert!(!special.toggle_episode(4));
+    let (a, b) = (season.id, special.id);
+    new.catalog.ids.extend([a, b]);
+    new.titles.extend([(a, season), (b, special)]);
+    assert!(new.catalog.links.add_work(a, "Сезон", b));
+    let link = EpisodeLink {
+        season: a,
+        anchor: 10,
+        source: b,
+        episode: 2,
+    };
+    new.catalog.links.episodes.push(link);
+    let mut invalid = new.clone();
+    invalid.catalog.links.episodes.push(link);
+    assert!(lib.save_cinema(&old, invalid, None).is_err());
+    lib.save_cinema(&old, new, None).unwrap();
+    drop(lib);
+    let lib = Library::open_for_ui(dir.path()).unwrap();
+    let mut data = lib.cinema().unwrap();
+    assert_eq!(data.links().episodes, [link]);
+    assert_eq!(data.titles[&a].seen, 10);
+    let t = data.titles.get_mut(&b).unwrap();
+    assert!(t.watched_episode(2));
+    assert_eq!(t.next_episode(), Some(1));
+    assert!(t.toggle_episode(1));
+    assert_eq!(t.next_episode(), Some(3));
+    assert!(t.toggle_episode(3));
+    assert_eq!(t.next_episode(), None);
+    assert!(t.toggle_episode(1));
+    assert_eq!(t.next_episode(), Some(1));
+    assert_eq!(t.seen, 2);
+    let work = data.links().find(b).unwrap().1.id;
+    assert!(data.catalog.links.unlink_work(a, work, "Спецвыпуск"));
+    assert!(data.links().episodes.is_empty());
+}
+
+#[test]
+fn sparse_episode_progress_matches_individual_marks() {
+    let mut t = Title::new("Аниме".into());
+    t.film = false;
+    t.episodes = Some(130);
+    let mut marks = [false; 130];
+    let mut seed = 17u32;
+    for _ in 0..2000 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let index = (seed % 130) as usize;
+        marks[index] = !marks[index];
+        assert!(t.toggle_episode(index as u32 + 1));
+        assert_eq!(t.seen, marks.iter().filter(|&&v| v).count() as u32);
+        assert_eq!(
+            t.next_episode(),
+            marks.iter().position(|v| !*v).map(|i| i as u32 + 1)
+        );
+        assert!(
+            marks
+                .iter()
+                .enumerate()
+                .all(|(i, &v)| t.watched_episode(i as u32 + 1) == v)
+        );
+    }
+    t.set_series_progress(0, Some(130));
+    assert!(t.toggle_episode(129));
+    t.set_series_progress(1, Some(12));
+    t.set_series_progress(1, Some(130));
+    assert!(t.watched_episode(129));
+    assert!(!t.watched_episode(1));
+}

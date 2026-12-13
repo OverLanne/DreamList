@@ -1,13 +1,15 @@
 use super::Title;
 use crate::domain::model::{name_key, normalized_name};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Links {
     pub chronologies: Vec<Chronology>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub episodes: Vec<EpisodeLink>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     crossovers: std::collections::BTreeSet<[Uuid; 2]>,
 }
@@ -29,6 +31,15 @@ pub struct Work {
     pub titles: Vec<Uuid>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unresolved: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EpisodeLink {
+    pub season: Uuid,
+    pub anchor: u32,
+    pub source: Uuid,
+    pub episode: u32,
 }
 
 impl Work {
@@ -76,6 +87,43 @@ impl Chronology {
 }
 
 impl Links {
+    fn episode_membership(&self) -> impl Fn(&EpisodeLink) -> bool + use<> {
+        let mut owner = HashMap::new();
+        if !self.episodes.is_empty() {
+            for c in &self.chronologies {
+                owner.extend(c.order.iter().map(|&id| (id, c.id)));
+            }
+        }
+        move |e| {
+            owner
+                .get(&e.season)
+                .is_some_and(|id| Some(id) == owner.get(&e.source))
+        }
+    }
+
+    pub(super) fn valid_episodes(&self, titles: &BTreeMap<Uuid, Title>) -> bool {
+        let same_chronology = self.episode_membership();
+        let mut unique = HashSet::new();
+        self.episodes.iter().all(|e| {
+            e.source != e.season
+                && e.anchor > 0
+                && e.episode > 0
+                && same_chronology(e)
+                && unique.insert((e.season, e.source, e.episode))
+                && titles
+                    .get(&e.season)
+                    .is_some_and(|t| !t.film && t.episodes.is_some_and(|n| e.anchor <= n))
+                && titles
+                    .get(&e.source)
+                    .is_some_and(|t| t.episodes.is_some_and(|n| e.episode <= n))
+        })
+    }
+
+    pub(super) fn prune_episodes(&mut self) {
+        let same_chronology = self.episode_membership();
+        self.episodes.retain(same_chronology);
+    }
+
     pub fn related(&self, owner: Uuid) -> impl Iterator<Item = &Chronology> {
         self.crossovers.iter().filter_map(move |pair| {
             let other = if pair[0] == owner {
@@ -261,6 +309,7 @@ impl Links {
         let index = self.ensure(anchor, anchor_name);
         self.chronologies[index].works.push(work);
         self.chronologies[index].order.extend(order);
+        self.prune_episodes();
         true
     }
 
@@ -308,6 +357,7 @@ impl Links {
         }
         work.titles.push(other);
         work.unresolved = false;
+        self.prune_episodes();
         true
     }
 
@@ -323,6 +373,7 @@ impl Links {
         };
         work.unresolved = false;
         self.standalone(name, work, order);
+        self.prune_episodes();
         true
     }
 
@@ -343,6 +394,7 @@ impl Links {
         };
         work.titles.retain(|id| *id != title);
         chronology.order.retain(|id| *id != title);
+        self.prune_episodes();
         true
     }
 

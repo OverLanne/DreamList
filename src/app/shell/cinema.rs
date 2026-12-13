@@ -1,3 +1,4 @@
+mod episodes;
 use super::*;
 use crate::domain::query::Direction;
 use crate::storage::cinema::{
@@ -69,8 +70,11 @@ pub enum Action {
     ChronologyName(String),
     LinkFinder(Option<LinkTarget>),
     AddLink(Uuid),
-    MoveWork(Uuid, bool),
-    MovePart(Uuid, bool),
+    Episodes(episodes::Edit),
+    ToggleEpisode(Uuid, u32),
+    ScrollEpisodes(f32),
+    RevealEpisodes(f32),
+    EpisodeOffset(f32),
     MoveInOrder(Uuid, bool),
     UnlinkWork(Uuid),
     UnlinkPart(Uuid),
@@ -134,6 +138,8 @@ struct CrossoverPicker {
 }
 
 struct LinkSettings {
+    form: Option<episodes::Form>,
+    pages: std::collections::HashMap<Uuid, usize>,
     original: Links,
     show_order: bool,
     crossovers: bool,
@@ -363,6 +369,7 @@ pub(super) struct State {
     sort: CinemaSort,
     sort_direction: Direction,
     filters_open: bool,
+    episode_offset: f32,
     list_offset: f32,
     list_header_height: f32,
     suggestion_seed: u128,
@@ -882,6 +889,9 @@ impl State {
         }
     }
     fn show(&mut self, id: Uuid) {
+        if self.current != Some(id) {
+            self.episode_offset = 0.;
+        }
         self.related_open = false;
         self.related_motion = Transition::default();
         self.current = Some(id);
@@ -1012,8 +1022,6 @@ impl State {
         }
         let target = settings.target;
         let changed = match action {
-            Action::MoveWork(work, up) => self.draft_links.move_work(id, work, up),
-            Action::MovePart(part, up) => self.draft_links.move_part(id, part, up),
             Action::MoveInOrder(title, up) if settings.show_order => {
                 self.draft_links.move_in_order(id, title, up)
             }
@@ -1082,6 +1090,7 @@ impl State {
         if changed {
             let settings = self.link_settings.as_mut().unwrap();
             settings.changed = true;
+            settings.form = None;
             settings.name = self.draft_links.find(id).unwrap().0.name.clone();
             if matches!(
                 action,
@@ -2089,7 +2098,10 @@ impl Shell {
             Action::Edit | Action::Downloaded(_) | Action::Status(_) | Action::Rate(..) => {
                 self.cinema.current
             }
-            Action::Favorite(id, _) | Action::RequestTrash(id) | Action::Trash(id, _) => Some(*id),
+            Action::ToggleEpisode(id, _)
+            | Action::Favorite(id, _)
+            | Action::RequestTrash(id)
+            | Action::Trash(id, _) => Some(*id),
             _ => None,
         };
         if let Some(id) = editing_title
@@ -2162,6 +2174,49 @@ impl Shell {
             Action::ListScrolled(offset, header) => {
                 c.list_offset = offset;
                 c.list_header_height = header;
+            }
+            Action::Episodes(edit) => c.edit_episodes(edit),
+            Action::EpisodeOffset(x) => c.episode_offset = x,
+            Action::ScrollEpisodes(x) => {
+                return iced::widget::operation::scroll_by(
+                    episodes::STRIP,
+                    iced::widget::scrollable::AbsoluteOffset { x, y: 0. },
+                );
+            }
+            Action::RevealEpisodes(x) => {
+                c.episode_offset = x;
+                return iced::widget::operation::scroll_to(
+                    episodes::STRIP,
+                    iced::widget::scrollable::AbsoluteOffset { x, y: 0. },
+                );
+            }
+            Action::ToggleEpisode(id, n) => {
+                if c.draft.is_none()
+                    && !c.data.catalog.trash.contains(&id)
+                    && c.current.is_some_and(|season| {
+                        season == id
+                            || c.data
+                                .links()
+                                .episodes
+                                .iter()
+                                .any(|e| e.season == season && e.source == id && e.episode == n)
+                    })
+                {
+                    let mut next = c.data.clone();
+                    if let Some(t) = next.titles.get_mut(&id) {
+                        if t.film && n == 1 {
+                            t.set_viewing_status(if t.status == WATCHED {
+                                PLANNED
+                            } else {
+                                WATCHED
+                            });
+                        } else if !t.toggle_episode(n) {
+                            return Task::none();
+                        }
+                        t.updated = chrono::Utc::now();
+                        return self.persist_cinema(next, None, labels::OTMETKA_OBNOVLENA);
+                    }
+                }
             }
             Action::RevealSeason(id, offset) => {
                 return iced::widget::operation::scroll_to(
@@ -2371,10 +2426,9 @@ impl Shell {
                 if c.calendar.take().is_some() {
                     return Task::none();
                 }
-                if c.link_settings
-                    .as_mut()
-                    .is_some_and(|settings| settings.picker.take().is_some())
-                {
+                if c.link_settings.as_mut().is_some_and(|settings| {
+                    settings.form.take().is_some() || settings.picker.take().is_some()
+                }) {
                     return Task::none();
                 }
                 if let Some(settings) = c.link_settings.take() {
@@ -2420,6 +2474,8 @@ impl Shell {
                     c.draft_links.prepare(title.id, &title.name);
                     let (chronology, work) = c.draft_links.find(title.id).unwrap();
                     c.link_settings = Some(LinkSettings {
+                        form: None,
+                        pages: Default::default(),
                         original,
                         show_order: false,
                         crossovers: false,
@@ -2496,6 +2552,7 @@ impl Shell {
                 if let Some(settings) = &mut c.link_settings {
                     settings.crossovers = false;
                     settings.show_order = show;
+                    settings.form = None;
                 }
             }
             Action::FinishLinks(apply) => {
@@ -2846,8 +2903,6 @@ impl Shell {
                 }
             }
             action @ (Action::AddLink(_)
-            | Action::MoveWork(_, _)
-            | Action::MovePart(_, _)
             | Action::MoveInOrder(_, _)
             | Action::UnlinkWork(_)
             | Action::UnlinkPart(_)) => c.change_links(action),
@@ -2916,6 +2971,14 @@ impl Shell {
                             total,
                         );
                     }
+                }
+                if c.draft_links.episodes.iter().any(|e| {
+                    (e.season == t.id && (t.film || t.episodes.is_none_or(|n| e.anchor > n)))
+                        || (e.source == t.id && t.episodes.is_none_or(|n| e.episode > n))
+                }) {
+                    return self.cinema_form_error(
+                        "Сначала уберите связи с недоступными сериями во вкладке «Порядок показа»",
+                    );
                 }
                 if let Err(e) = t.validate() {
                     return self.cinema_form_error(e.to_string());
@@ -3720,16 +3783,6 @@ impl Shell {
                 .style(tokens::card_frame)
         };
         let name = column![
-            row![
-                text(labels::NAZVANIE_KHRONOLOGII).size(12),
-                independent.then(
-                    || container(text(labels::NEZAVISIMAYA_KHRONOLOGIYA).size(11))
-                        .padding([3, 7])
-                        .style(tokens::chip_surface)
-                ),
-            ]
-            .spacing(8)
-            .align_y(iced::Alignment::Center),
             text_input(labels::VVEDITE_NAZVANIE, &settings.name)
                 .on_input(|value| msg(Action::ChronologyName(value)))
                 .size(14)
@@ -3740,6 +3793,18 @@ impl Shell {
         .width(iced::Length::FillPortion(3));
         let mut entries = column![
             row![
+                text(labels::NAZVANIE_KHRONOLOGII).size(12).width(Fill),
+                independent.then(
+                    || container(text(labels::NEZAVISIMAYA_KHRONOLOGIYA).size(11))
+                        .padding([3, 7])
+                        .style(tokens::chip_surface)
+                )
+            ]
+            .align_y(iced::Alignment::Center)
+        ]
+        .spacing(6);
+        entries = entries.push(
+            row![
                 name,
                 Space::new().width(Fill),
                 btn(
@@ -3749,9 +3814,8 @@ impl Shell {
                 ),
             ]
             .spacing(10)
-            .align_y(iced::Alignment::End)
-        ]
-        .spacing(8);
+            .align_y(iced::Alignment::End),
+        );
         if !settings.error.is_empty() {
             entries = entries.push(
                 text(&settings.error)
@@ -3762,7 +3826,6 @@ impl Shell {
         if settings.target == Some(LinkTarget::Chronology) {
             entries = entries.push(finder(LinkTarget::Chronology));
         }
-        let work_count = chronology.works.len();
         for (position, work) in chronology.ordered_works().enumerate() {
             let parts: Vec<_> = chronology.ordered_parts(work).collect();
             let expands = parts.len() > 1;
@@ -3833,20 +3896,6 @@ impl Shell {
                         32.
                     ),
                     link_icon(
-                        labels::PEREMESTIT_PROIZVEDENIE_VYSHE,
-                        Icon::Up,
-                        (editable && neighbor(position, work_count, true).is_some())
-                            .then_some(Action::MoveWork(work.id, true)),
-                        32.
-                    ),
-                    link_icon(
-                        labels::PEREMESTIT_PROIZVEDENIE_NIZHE,
-                        Icon::Down,
-                        (editable && neighbor(position, work_count, false).is_some())
-                            .then_some(Action::MoveWork(work.id, false)),
-                        32.
-                    ),
-                    link_icon(
                         if independent {
                             labels::UZHE_OTDEL_NAYA_KHRONOLOGIYA
                         } else {
@@ -3890,20 +3939,6 @@ impl Shell {
                                 .width(Fill)
                                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                             link_icon(
-                                labels::VYSHE,
-                                Icon::Up,
-                                (editable && neighbor(i, parts.len(), true).is_some())
-                                    .then_some(Action::MovePart(*id, true)),
-                                26.
-                            ),
-                            link_icon(
-                                labels::NIZHE,
-                                Icon::Down,
-                                (editable && neighbor(i, parts.len(), false).is_some())
-                                    .then_some(Action::MovePart(*id, false)),
-                                26.
-                            ),
-                            link_icon(
                                 if member.film {
                                     labels::OTVYAZAT_CHAST
                                 } else {
@@ -3942,6 +3977,7 @@ impl Shell {
         let (chronology, _) = c.draft_links.find(title.id).unwrap();
         let editable = settings.error.is_empty();
         let muted = tokens::muted(self.light_theme);
+        let rows = episodes::by_source(&c.draft_links);
         let count = chronology.order.len();
         let noun = match (count % 10, count % 100) {
             (_, 11..=14) => labels::WATCH_ORDER_CARDS_MANY,
@@ -3957,6 +3993,12 @@ impl Shell {
                     .width(Fill)
                     .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                 text(format!("{count} {noun}")).size(12).color(muted),
+                episodes::labeled(
+                    "Связать серии",
+                    Icon::Links,
+                    Action::Episodes(episodes::Edit::Open),
+                    true
+                ),
             ]
             .spacing(8)
             .align_y(iced::Alignment::Center)
@@ -3969,6 +4011,7 @@ impl Shell {
                     .color(iced::Color::from_rgb8(245, 150, 140)),
             );
         }
+        let mut cards = column![].spacing(8).width(Fill);
         for (index, &id) in chronology.order.iter().enumerate() {
             let member = c.title_for_links(id).unwrap();
             let (_, work) = c.draft_links.find(id).unwrap();
@@ -3984,48 +4027,57 @@ impl Shell {
             } else {
                 labels::SERIAL
             };
-            entries = entries.push(
-                container(
-                    row![
-                        container(text((index + 1).to_string()).size(12))
-                            .center(24)
-                            .style(move |theme| if selected {
-                                tokens::cinema_category_chip(theme)
-                            } else {
-                                container::Style::default()
-                            }),
-                        column![
-                            text(member.name_in_links())
-                                .size(14)
-                                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-                            text(subtitle).size(12).color(muted),
-                        ]
-                        .spacing(2)
-                        .width(Fill),
-                        link_icon(
-                            labels::VYSHE,
-                            Icon::Up,
-                            (editable && neighbor(index, count, true).is_some())
-                                .then_some(Action::MoveInOrder(id, true)),
-                            30.
-                        ),
-                        link_icon(
-                            labels::NIZHE,
-                            Icon::Down,
-                            (editable && neighbor(index, count, false).is_some())
-                                .then_some(Action::MoveInOrder(id, false)),
-                            30.
-                        ),
-                    ]
-                    .spacing(6)
-                    .align_y(iced::Alignment::Center),
-                )
-                .width(Fill)
-                .padding(8)
-                .style(tokens::card_frame),
+            let header = row![
+                container(text((index + 1).to_string()).size(12))
+                    .center(24)
+                    .style(move |theme| if selected {
+                        tokens::cinema_category_chip(theme)
+                    } else {
+                        container::Style::default()
+                    }),
+                column![
+                    text(member.name_in_links())
+                        .size(14)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                    text(subtitle).size(12).color(muted),
+                ]
+                .spacing(2)
+                .width(Fill),
+                link_icon(
+                    labels::VYSHE,
+                    Icon::Up,
+                    (editable && neighbor(index, count, true).is_some())
+                        .then_some(Action::MoveInOrder(id, true)),
+                    30.
+                ),
+                link_icon(
+                    labels::NIZHE,
+                    Icon::Down,
+                    (editable && neighbor(index, count, false).is_some())
+                        .then_some(Action::MoveInOrder(id, false)),
+                    30.
+                ),
+            ]
+            .spacing(6)
+            .align_y(iced::Alignment::Center);
+            let block = column![header]
+                .extend(rows.get(&id).and_then(|entries| {
+                    episodes::linked(
+                        c,
+                        entries,
+                        settings.pages.get(&id).copied().unwrap_or_default(),
+                        self.light_theme,
+                    )
+                }))
+                .spacing(8);
+            cards = cards.push(
+                container(block)
+                    .width(Fill)
+                    .padding(8)
+                    .style(tokens::card_frame),
             );
         }
-        entries
+        entries.push(cards)
     }
 
     fn crossover_icon(
@@ -4253,6 +4305,7 @@ impl Shell {
         let heading = stack![
             row![
                 text(labels::SVYAZI).size(17),
+                episodes::help(self.light_theme),
                 Space::new().width(Fill),
                 icon(labels::ZAKRYT, Icon::Close, Action::FinishLinks(false)),
             ]
@@ -4287,9 +4340,7 @@ impl Shell {
         )
         .padding([6, 10])
         .on_press_maybe(
-            settings
-                .error
-                .is_empty()
+            (settings.error.is_empty() && !(settings.show_order && settings.form.is_some()))
                 .then(|| msg(Action::FinishLinks(true))),
         )
         .style(|theme, status| tokens::control(theme, status, true, false));
@@ -4307,10 +4358,13 @@ impl Shell {
                     .max_height((self.size.height - 222.).max(160.)),
                     iced::widget::rule::horizontal(1),
                     row![
+                        (!settings.show_order && !settings.crossovers)
+                            .then(|| episodes::order_hint(self.light_theme)),
                         Space::new().width(Fill),
                         btn(labels::OTMENA, Action::FinishLinks(false), false),
                         done
                     ]
+                    .align_y(iced::Alignment::Center)
                     .spacing(8),
                 ]
                 .spacing(12),
@@ -4376,6 +4430,27 @@ impl Shell {
         }
         if let Some(settings) = &c.link_settings {
             let editor = self.cinema_link_editor(t, settings);
+            if let Some(form) = &settings.form {
+                let close = Action::Episodes(episodes::Edit::Close);
+                let panel = container(
+                    column![
+                        row![
+                            Icon::Links.view().width(18).height(18),
+                            text("Связать серии").size(17).width(Fill),
+                            icon(labels::ZAKRYT, Icon::Close, close.clone())
+                        ]
+                        .align_y(iced::Alignment::Center)
+                        .spacing(8),
+                        iced::widget::rule::horizontal(1),
+                        form.view(c)
+                    ]
+                    .spacing(14),
+                )
+                .width(650)
+                .padding(20)
+                .style(tokens::panel);
+                return stack![editor, self.backdrop_with(panel.into(), msg(close))].into();
+            }
             if let Some(query) = &settings.picker {
                 return stack![editor, self.crossover_picker(query)].into();
             }
@@ -4395,14 +4470,18 @@ impl Shell {
         };
         let series_reveal = c.format_motion.value();
         let preferred_height = if editing {
-            490. + 120. * series_reveal
+            490. + 96. * series_reveal
+        } else if c.data.links().episodes.iter().any(|e| e.season == t.id) {
+            568.
+        } else if !t.film && t.episodes.is_some() {
+            500.
         } else {
             518.
         };
         let height = (self.size.height - 96.).min(preferred_height);
         let cover_top = 78.;
         let cover_actions_top = 12. - 4. * series_reveal;
-        let footer_top_gap = 8.;
+        let footer_top_gap = 4.;
         let cover_height = (if editing {
             330. + 66. * series_reveal
         } else {
@@ -4467,7 +4546,9 @@ impl Shell {
             head.into()
         };
         let rating_label = text(labels::OSNOVNAYA_OTSENKA).size(12);
-        let mut lower_fields = column![].spacing(8);
+
+        const EDIT_PROGRESS_GAP: f32 = 14.;
+        let mut progress_footer = None;
         let mut fields = column![].spacing(if editing { 8 } else { 10 });
         if editing {
             fields = fields.push(
@@ -4493,7 +4574,19 @@ impl Shell {
                 )
                 .push(iced::widget::rule::horizontal(1));
         } else {
-            fields = fields.push(rating_label).push(stars(t, 0));
+            let mut rating =
+                row![stars(t, 0), Space::new().width(Fill)].align_y(iced::Alignment::Center);
+            if !read_only {
+                rating = rating.push(episodes::labeled(
+                    labels::SKACHANO,
+                    Icon::Archive,
+                    Action::Downloaded(!t.downloaded),
+                    t.downloaded,
+                ));
+            } else if t.downloaded {
+                rating = rating.push(downloaded_badge());
+            }
+            fields = fields.push(rating_label).push(rating);
         }
         if editing && c.detail_ratings {
             for (index, criterion) in CRITERIA.iter().enumerate() {
@@ -4538,20 +4631,6 @@ impl Shell {
                 .spacing(3)
                 .width(Fill)
             };
-            fields = fields
-                .push(field(labels::NAZVANIE, &t.name, Field::Name))
-                .push(
-                    column![
-                        text(labels::OPISANIE).size(12),
-                        text_editor(&c.description_editor)
-                            .id("cinema-description-editor")
-                            .height(76)
-                            .padding(7)
-                            .style(tokens::note_input)
-                            .on_action(|a| msg(Action::EditDescription(a)))
-                    ]
-                    .spacing(3),
-                );
             let custom: Vec<_> = c
                 .data
                 .catalog
@@ -4560,6 +4639,27 @@ impl Shell {
                 .filter(|name| custom_category(name))
                 .map(String::as_str)
                 .collect();
+            // Use spare height for the description, keeping dates and progress together.
+            let description_height = if t.film {
+                52.
+            } else {
+                let category_height = if custom.is_empty() { 0. } else { 40. };
+                (height - 469. - category_height - EDIT_PROGRESS_GAP).max(52.)
+            };
+            fields = fields
+                .push(field(labels::NAZVANIE, &t.name, Field::Name))
+                .push(
+                    column![
+                        text(labels::OPISANIE).size(12),
+                        text_editor(&c.description_editor)
+                            .id("cinema-description-editor")
+                            .height(description_height)
+                            .padding(7)
+                            .style(tokens::note_input)
+                            .on_action(|a| msg(Action::EditDescription(a)))
+                    ]
+                    .spacing(3),
+                );
             if !custom.is_empty() {
                 let mut chooser = row![
                     text(labels::KATEGORIYA).size(12),
@@ -4619,7 +4719,6 @@ impl Shell {
                     .spacing(8),
                 ]
             };
-            fields = fields.push(dates);
             if !t.film || series_reveal > 0. {
                 let counter = |value: &str, placeholder: &'static str, key: Field| {
                     text_input(placeholder, value)
@@ -4639,7 +4738,6 @@ impl Shell {
                         .on_input(move |v| msg(Action::Field(key, v)))
                 };
                 let mut series_fields = column![
-                    Space::new().height(8),
                     row![
                         text(labels::PROSMOTRENO_SERIY).size(12).width(Fill),
                         counter(&c.seen, "0", Field::Seen),
@@ -4649,79 +4747,33 @@ impl Shell {
                     .spacing(6)
                     .align_y(iced::Alignment::Center)
                 ]
-                .spacing(5);
+                .spacing(1);
                 if let Ok(total @ 1..) = c.total.parse::<u32>() {
                     let seen = c.seen.parse::<u32>().unwrap_or(0);
-                    let count = total.min(24);
-                    let mut bar = row![].spacing(2);
-                    for index in 1..=count {
-                        let episode =
-                            (u64::from(index) * u64::from(total)).div_ceil(u64::from(count)) as u32;
-                        bar = bar.push(
-                            button(Space::new().width(Fill).height(4))
-                                .width(Fill)
-                                .padding([3, 0])
-                                .on_press(msg(Action::Field(Field::Seen, episode.to_string())))
-                                .style(move |theme, status| {
-                                    let mut style = button::text(theme, status);
-                                    style.background = Some(
-                                        if episode <= seen {
-                                            theme.palette().primary
-                                        } else {
-                                            tokens::panel(theme).border.color
-                                        }
-                                        .into(),
-                                    );
-                                    style.border.radius = 3.into();
-                                    style
-                                }),
-                        );
-                    }
-                    series_fields = series_fields.push(bar);
+                    series_fields = series_fields
+                        .push(episodes::strip(c, t, total, Some(seen), self.light_theme).0);
                 }
                 // Keep the fields at their natural size while their viewport opens.
                 let reveal_height = if c.format_motion.active() {
-                    68. * series_reveal
+                    72. * series_reveal
                 } else {
                     f32::INFINITY
                 };
                 let hidden = iced::widget::scrollable::Scrollbar::hidden();
-                lower_fields = lower_fields.push(
-                    container(
-                        scrollable(series_fields)
-                            .direction(iced::widget::scrollable::Direction::Vertical(hidden))
-                            .height(iced::Length::Shrink),
-                    )
-                    .max_height(reveal_height),
+                progress_footer = Some(
+                    column![
+                        dates,
+                        container(
+                            scrollable(series_fields)
+                                .direction(iced::widget::scrollable::Direction::Vertical(hidden))
+                                .height(iced::Length::Shrink),
+                        )
+                        .max_height(reveal_height)
+                    ]
+                    .spacing(EDIT_PROGRESS_GAP),
                 );
-            }
-            if !t.film {
-                let mut options = row![].spacing(4);
-                for (label, value) in [
-                    ("Авто", labels::AVTOMATICHESKI),
-                    (labels::PRODOLZHAETSYA, labels::PRODOLZHAETSYA),
-                    (labels::ZAVERSHYON, labels::ZAVERSHYON),
-                    (labels::PREKRASHCHYON, labels::PREKRASHCHYON),
-                ] {
-                    let active = t.release == value
-                        || (t.release.is_empty() && value == labels::AVTOMATICHESKI);
-                    options = options.push(
-                        button(text(label).size(12))
-                            .padding([5, 8])
-                            .on_press(msg(Action::Field(Field::Release, value.into())))
-                            .style(move |theme, status| {
-                                let mut style = tokens::control(theme, status, active, false);
-                                style.border = tokens::card_frame(theme).border;
-                                if active {
-                                    style.border.color = theme.palette().primary;
-                                }
-                                style
-                            }),
-                    );
-                }
-                lower_fields = lower_fields.push(iced::widget::rule::horizontal(1)).push(
-                    column![text(labels::SOSTOYANIE_VYPUSKA).size(12), options.wrap()].spacing(4),
-                );
+            } else {
+                fields = fields.push(dates);
             }
         } else {
             let mut badges = row![category_badge(t.format_label())];
@@ -4771,7 +4823,28 @@ impl Shell {
                 1.55.into(),
                 iced::font::Weight::Normal,
             );
-            let fixed_height = if t.film { 247. } else { 279. };
+            let (strip, next) = if !t.film
+                && let Some(total) = t.episodes
+            {
+                let (strip, label) = episodes::strip(c, t, total, None, self.light_theme);
+                let room = width
+                    - measured_width(&dates, 15.).max(100.)
+                    - measured_width(&count, 15.).max(90.)
+                    - 45.;
+                (
+                    Some(strip),
+                    episodes::next_label(label, room, self.light_theme),
+                )
+            } else {
+                (None, Space::new().width(Fill).into())
+            };
+            let fixed_height = if t.film {
+                247.
+            } else if t.episodes.is_some() {
+                366.
+            } else {
+                279.
+            };
             let gap =
                 (cover_height + cover_top - 83. - fixed_height - title_height - description_height)
                     .max(0.);
@@ -4781,46 +4854,40 @@ impl Shell {
                     (!t.description.is_empty())
                         .then(|| selectable_text(&c.description_editor, ViewText::Description)),
                 )
-                .push(Space::new().height(gap))
-                .push(
-                    row![
-                        column![
-                            text(if t.film {
-                                labels::PREM_ERA
-                            } else {
-                                labels::VYKHOD_SEZONA
-                            })
-                            .size(13)
-                            .color(muted),
-                            text(dates).size(15)
-                        ]
-                        .spacing(3),
-                        column![
-                            text(labels::PROSMOTRENO).size(13).color(muted),
-                            text(count).size(15)
-                        ]
-                        .spacing(3),
-                        Space::new().width(Fill),
-                        if read_only {
-                            if t.downloaded {
-                                downloaded_badge()
-                            } else {
-                                Space::new().into()
-                            }
+                .push(Space::new().height(gap));
+            let mut progress_block = column![
+                row![
+                    column![
+                        text(if t.film {
+                            labels::PREM_ERA
                         } else {
-                            btn(
-                                labels::SKACHANO,
-                                Action::Downloaded(!t.downloaded),
-                                t.downloaded,
-                            )
-                        },
+                            labels::VYKHOD_SEZONA
+                        })
+                        .size(13)
+                        .color(muted),
+                        text(dates).size(15)
                     ]
-                    .spacing(14)
-                    .align_y(iced::Alignment::Center),
-                );
+                    .spacing(3),
+                    column![
+                        text(labels::PROSMOTRENO).size(13).color(muted),
+                        text(count).size(15)
+                    ]
+                    .spacing(3),
+                    next,
+                ]
+                .spacing(12)
+                .align_y(iced::Alignment::End)
+            ]
+            .spacing(if strip.is_some() {
+                episodes::STRIP_GAP
+            } else {
+                10.
+            })
+            .extend(strip);
+
             if !t.film {
                 let release = c.data.release_label(t, chrono::Local::now().date_naive());
-                fields = fields.push(
+                progress_block = progress_block.push(
                     row![
                         text(labels::VYPUSK_SERIALA).size(13).color(muted),
                         release_badge(release, self.light_theme),
@@ -4829,9 +4896,7 @@ impl Shell {
                     .align_y(iced::Alignment::Center),
                 );
             }
-            fields = fields
-                .push(iced::widget::rule::horizontal(1))
-                .push(rating_panel(t));
+            fields = fields.push(progress_block);
         }
         if !c.error.is_empty() {
             fields = fields.push(text(&c.error).color(iced::Color::from_rgb8(245, 150, 140)))
@@ -4841,11 +4906,8 @@ impl Shell {
             .width(Fill)
             .height(Fill)
             .spacing(if editing { 10 } else { 8 });
-        let mut article = column![fields_scroll].spacing(6);
+        let mut article = column![fields_scroll, progress_footer].spacing(6);
         if editing {
-            if !c.detail_ratings && (!t.film || series_reveal > 0.) {
-                article = article.push(lower_fields);
-            }
             let mut footer = row![].spacing(8).align_y(iced::Alignment::Center);
             if !header_save {
                 footer = footer
@@ -4861,6 +4923,10 @@ impl Shell {
                     }),
                 )
                 .push(footer);
+        } else {
+            article = article
+                .push(iced::widget::rule::horizontal(1))
+                .push(rating_panel(t));
         }
         let mut body = row![article.width(Fill)].spacing(10);
         let muted = tokens::muted(self.light_theme);
@@ -4901,7 +4967,34 @@ impl Shell {
                     .padding([6, 5])
                 ]
                 .spacing(5),
-                Space::new().height(9),
+                (!t.film).then(|| {
+                    let options = [
+                        labels::AVTOMATICHESKI,
+                        labels::PRODOLZHAETSYA,
+                        labels::ZAVERSHYON,
+                        labels::PREKRASHCHYON,
+                    ];
+                    let selected = options
+                        .iter()
+                        .copied()
+                        .find(|v| *v == t.release)
+                        .unwrap_or(options[0]);
+                    column![
+                        text(labels::SOSTOYANIE_VYPUSKA).size(12),
+                        pick_list(options, Some(selected), |v| msg(Action::Field(
+                            Field::Release,
+                            v.into()
+                        )))
+                        .style(tokens::dropdown)
+                        .menu_style(tokens::dropdown_menu)
+                        .width(Fill)
+                        .text_size(12)
+                        .padding([6, 5])
+                    ]
+                    .spacing(5)
+                    .padding(iced::Padding::ZERO.top(6))
+                }),
+                Space::new().height(6),
                 text(labels::SVYAZI).size(13),
                 text("Название в связях").size(12).color(muted),
                 link_name,
@@ -5354,6 +5447,63 @@ mod tests {
                 self.viewport = viewport;
                 self.content = content;
                 self.offset = offset;
+            }
+        }
+    }
+
+    #[test]
+    fn cinema_episode_rail_has_stable_width_and_settles_after_show() {
+        let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            crate::ui::fonts::FAMILY,
+            iced::Pixels(16.),
+        ));
+        let size = Size::new(428., 100.);
+        let viewport = iced::Rectangle::with_size(size);
+        let mut title = Title::new("Аниме".into());
+        title.film = false;
+        for (total, step) in [(15, 30.), (130, 34.), (10_000, 48.)] {
+            title.episodes = Some(total);
+            let width = total as f32 * step - 3.;
+            for offset in [0., width / 2., width - 380.] {
+                let state = State {
+                    episode_offset: offset,
+                    ..Default::default()
+                };
+                let mut rail = episodes::strip(&state, &title, total, Some(0), false).0;
+                let mut tree = Tree::new(rail.as_widget());
+                let node = rail.as_widget_mut().layout(
+                    &mut tree,
+                    &renderer,
+                    &Limits::new(Size::ZERO, size),
+                );
+                let layout = Layout::new(&node);
+                let mut geometry = ScrollGeometry {
+                    target: Some(Id::new(episodes::STRIP)),
+                    ..Default::default()
+                };
+                rail.as_widget_mut()
+                    .operate(&mut tree, layout, &renderer, &mut geometry);
+                assert_eq!(geometry.content.width, width);
+                for frame in 0..8 {
+                    let mut messages = vec![];
+                    let mut shell = iced::advanced::Shell::new(&mut messages);
+                    rail.as_widget_mut().update(
+                        &mut tree,
+                        &iced::Event::Window(iced::window::Event::RedrawRequested(
+                            iced::time::Instant::now(),
+                        )),
+                        layout,
+                        iced::mouse::Cursor::Unavailable,
+                        &renderer,
+                        &mut iced::advanced::clipboard::Null,
+                        &mut shell,
+                        &viewport,
+                    );
+                    if frame > 1 {
+                        assert_eq!(shell.redraw_request(), iced::window::RedrawRequest::Wait);
+                        assert!(messages.is_empty());
+                    }
+                }
             }
         }
     }

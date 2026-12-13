@@ -13,7 +13,7 @@ use std::{
 use uuid::Uuid;
 mod links;
 pub mod review;
-pub use links::{Chronology, Links, Work, neighbor};
+pub use links::{Chronology, EpisodeLink, Links, Work, neighbor};
 
 pub const STATUSES: [&str; 5] = [
     labels::STATUS_PLANNED,
@@ -71,6 +71,9 @@ pub struct Title {
     pub end: String,
     pub status: usize,
     pub seen: u32,
+    // Deviations from the legacy "first seen episodes" prefix, balanced around seen.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    episode_exceptions: std::collections::BTreeSet<u32>,
     pub episodes: Option<u32>,
     pub ratings: [u8; 5],
     #[serde(default)]
@@ -115,6 +118,7 @@ impl Title {
             end: String::new(),
             status: 0,
             seen: 0,
+            episode_exceptions: Default::default(),
             episodes: Some(1),
             ratings: [0; 5],
             series: String::new(),
@@ -159,8 +163,49 @@ impl Title {
     pub fn watched_films(&self) -> u32 {
         u32::from(self.status == WATCHED)
     }
+    pub fn next_episode(&self) -> Option<u32> {
+        self.episode_exceptions
+            .range(..=self.seen)
+            .next()
+            .copied()
+            .or_else(|| {
+                self.seen
+                    .checked_add(1)
+                    .filter(|&n| self.episodes.is_none_or(|total| n <= total))
+            })
+    }
+    pub fn watched_episode(&self, n: u32) -> bool {
+        n > 0 && ((n <= self.seen) ^ self.episode_exceptions.contains(&n))
+    }
+    pub fn toggle_episode(&mut self, n: u32) -> bool {
+        if self.film || n == 0 || self.episodes.is_none_or(|total| n > total) {
+            return false;
+        }
+        let removing = self.watched_episode(n);
+        let boundary = if removing { self.seen } else { self.seen + 1 };
+        // Both the clicked episode and the moving prefix boundary flip parity.
+        for index in [n, boundary] {
+            if !self.episode_exceptions.remove(&index) {
+                self.episode_exceptions.insert(index);
+            }
+        }
+        self.seen = if removing {
+            self.seen - 1
+        } else {
+            self.seen + 1
+        };
+        if self.episodes == Some(self.seen) {
+            self.status = WATCHED;
+        } else if self.status == WATCHED || self.status == PLANNED {
+            self.status = WATCHING;
+        }
+        true
+    }
     pub fn set_viewing_status(&mut self, status: usize) {
         self.status = status;
+        if self.film || status == WATCHED {
+            self.episode_exceptions.clear();
+        }
         if self.film {
             self.seen = self.watched_films();
             self.episodes = Some(1);
@@ -172,6 +217,9 @@ impl Title {
     }
 
     pub fn set_series_progress(&mut self, seen: u32, total: Option<u32>) {
+        if seen != self.seen {
+            self.episode_exceptions.clear();
+        }
         self.seen = seen;
         self.episodes = total;
         if let Some(total) = total {
@@ -200,6 +248,13 @@ impl Title {
         )
     }
     pub(crate) fn validate(&self) -> Result<()> {
+        if self
+            .episode_exceptions
+            .last()
+            .is_some_and(|&n| self.episodes.is_some_and(|total| n > total))
+        {
+            return Err("Сначала снимите отметки с серий за пределами нового количества".into());
+        }
         if self.name.trim().is_empty()
             || self.id.is_nil()
             || self
@@ -210,6 +265,10 @@ impl Title {
             || self.ratings[0] > 10
             || self.ratings[1..].iter().any(|v| *v > 5)
             || self.episodes.is_some_and(|n| n == 0 || n < self.seen)
+            || self.episode_exceptions.contains(&0)
+            || (self.film && !self.episode_exceptions.is_empty())
+            || self.episode_exceptions.range(..=self.seen).count() * 2
+                != self.episode_exceptions.len()
             || (self.film && self.episodes != Some(1))
         {
             return Err("Проверьте название, оценки и количество серий".into());
@@ -464,6 +523,9 @@ impl Cinema {
             }
         {
             return Err("Некорректный каталог кинотеки".into());
+        }
+        if !c.links.valid_episodes(&self.titles) {
+            return Err("Проверьте привязки серий в «Порядке показа»".into());
         }
         for id in ids {
             let t = self.titles.get(&id).ok_or("Тайтл отсутствует")?;
@@ -730,6 +792,7 @@ impl Library {
             .chronologies
             .retain(|chronology| !chronology.works.is_empty());
         next.catalog.links.prune_crossovers();
+        next.catalog.links.prune_episodes();
         self.save_cinema(&current, next, None)
     }
 

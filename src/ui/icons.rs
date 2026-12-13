@@ -3,6 +3,7 @@ use iced::widget::svg;
 
 #[derive(Clone, Copy)]
 pub enum Icon {
+    Info,
     Settings,
     Shield,
     Warning,
@@ -57,6 +58,7 @@ pub enum Icon {
 impl Icon {
     pub fn view(self) -> svg::Svg<'static> {
         let path = match self {
+            Self::Info => r#"<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.3"/>"#,
             Self::FileText => r#"<path d="M14 2H5v20h14V7Zm0 0v5h5M8 12h8m-8 4h6"/>"#,
             Self::Shield => r#"<path d="M12 22s7-4 7-11V5l-7-3-7 3v6c0 7 7 11 7 11Z"/>"#,
             Self::Warning => r#"<path d="M12 3 2 20h20L12 3Zm0 6v4m0 3h.01"/>"#,

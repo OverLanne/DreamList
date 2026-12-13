@@ -59,6 +59,7 @@ impl iced::advanced::widget::Operation for Bounds {
             "cinema-downloaded",
             "filter-options",
             "filter-tags",
+            "episode-help",
             "notes-sort",
             "catalog-editor",
             "catalog-tabs",
@@ -210,10 +211,13 @@ pub(super) fn render_with_scroll_offset(
     let mut messages = Vec::new();
     let mut clipboard = iced::advanced::clipboard::Null;
     let press = iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left));
-    let cursor = sort.map_or(iced::mouse::Cursor::Unavailable, |rect| {
-        iced::mouse::Cursor::Available(rect.center())
-    });
-    if sort.is_some() {
+    let help = (name == "ep-help").then(|| measured.0["episode-help"]);
+    let cursor = sort
+        .or(help)
+        .map_or(iced::mouse::Cursor::Unavailable, |rect| {
+            iced::mouse::Cursor::Available(rect.center())
+        });
+    if sort.is_some() || help.is_some() {
         element.as_widget_mut().update(
             &mut tree,
             &press,
@@ -234,7 +238,7 @@ pub(super) fn render_with_scroll_offset(
         cursor,
         &bounds,
     );
-    if let Some(sort) = sort {
+    if sort.is_some() || help.is_some() {
         let overlay = element
             .as_widget_mut()
             .overlay(
@@ -244,31 +248,33 @@ pub(super) fn render_with_scroll_offset(
                 &bounds,
                 iced::Vector::ZERO,
             )
-            .expect("sort menu opens");
+            .expect("overlay opens");
         let mut overlay = iced::advanced::overlay::Nested::new(overlay);
         let menu = overlay.layout(&renderer, shell.size);
         overlay.draw(&mut renderer, &theme, &style, Layout::new(&menu), cursor);
 
-        let option = iced::Point::new(sort.center_x(), sort.y + sort.height * 5.5);
-        for event in [
-            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: option }),
-            press,
-        ] {
-            overlay.update(
-                &event,
-                Layout::new(&menu),
-                iced::mouse::Cursor::Available(option),
-                &renderer,
-                &mut clipboard,
-                &mut iced::advanced::Shell::new(&mut messages),
+        if let Some(sort) = sort {
+            let option = iced::Point::new(sort.center_x(), sort.y + sort.height * 5.5);
+            for event in [
+                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: option }),
+                press,
+            ] {
+                overlay.update(
+                    &event,
+                    Layout::new(&menu),
+                    iced::mouse::Cursor::Available(option),
+                    &renderer,
+                    &mut clipboard,
+                    &mut iced::advanced::Shell::new(&mut messages),
+                );
+            }
+            assert!(
+                messages
+                    .iter()
+                    .any(|message| matches!(message, Message::Sort(SortBy::Title))),
+                "clicking «Название» should select it directly"
             );
         }
-        assert!(
-            messages
-                .iter()
-                .any(|message| matches!(message, Message::Sort(SortBy::Title))),
-            "clicking «Название» should select it directly"
-        );
     }
     let mut pixmap =
         tiny_skia::Pixmap::new(shell.size.width as u32, shell.size.height as u32).unwrap();
