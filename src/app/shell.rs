@@ -2239,7 +2239,7 @@ impl Shell {
         }
         if self.cinema_present() && self.nav.dialog.is_none() {
             match &message {
-                Message::Dismiss => return self.cinema_update(cinema::Action::Close),
+                Message::Dismiss => return self.update(Message::Cinema(cinema::Action::Close)),
                 Message::Save => return self.cinema_update(cinema::Action::Save),
                 Message::Navigate(intent) => {
                     if self.cinema_navigation(*intent) {

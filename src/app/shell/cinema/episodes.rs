@@ -627,11 +627,137 @@ fn segment(
     container(link_hint(button, hint)).width(width).into()
 }
 
+pub(super) fn counter(t: &Title) -> Element<'static, Message> {
+    let mut count = row![].align_y(iced::Alignment::Center).spacing(8);
+    if t.next_episode().is_none() {
+        count = count.push(Icon::Check.view().width(16).height(16).style(|theme, _| {
+            iced::widget::svg::Style {
+                color: Some(theme.palette().primary),
+            }
+        }));
+    }
+    let count = count.push(text(progress(t)).size(14)).push(
+        Icon::ChevronUp
+            .view()
+            .width(15)
+            .height(15)
+            .style(|_, _| iced::widget::svg::Style {
+                color: Some(iced::Color::WHITE),
+            }),
+    );
+    link_hint(
+        button(count)
+            .padding([10, 12])
+            .on_press(msg(Action::EpisodePanel(true)))
+            .style(|theme, status| {
+                let mut style = tokens::control(theme, status, false, false);
+                style.background = Some(iced::Color::from_rgba(0.03, 0.05, 0.07, 0.94).into());
+                style.text_color = iced::Color::WHITE;
+                style.border.radius = 8.into();
+                if status == button::Status::Hovered {
+                    style.border.color = theme.palette().primary;
+                }
+                style
+            }),
+        format!("Показать серии · просмотрено {}", progress(t)),
+    )
+}
+
+pub(super) fn panel(
+    c: &State,
+    t: &Title,
+    total: u32,
+    width: f32,
+    motion: f32,
+    light: bool,
+) -> Element<'static, Message> {
+    let inner = width - 36.;
+    let (episodes, next) = strip(c, t, total, None, light, inner);
+    let header = row![
+        text(labels::PROSMOTRENO)
+            .size(13)
+            .color(tokens::muted(light)),
+        text(format!("{} серий", progress(t))).size(15),
+        next_label(next, inner - 275., light),
+        link_icon(
+            "Скрыть серии",
+            Icon::Close,
+            Some(Action::EpisodePanel(false)),
+            28.
+        )
+    ]
+    .align_y(iced::Alignment::Center)
+    .spacing(9);
+    let content = column![header, episodes].spacing(6).width(inner);
+    // Keep a stable layout while revealing the sheet, including the sensor
+    // that scrolls the episode strip to the next unwatched item.
+    let hidden = Scrollbar::hidden();
+    let viewport = scrollable(content)
+        .direction(Direction::Both {
+            horizontal: hidden,
+            vertical: hidden,
+        })
+        .width(76. + (inner - 76.) * motion)
+        .height(iced::Length::Shrink);
+    opaque(
+        container(viewport)
+            .max_height(38. + 90. * motion)
+            .padding([10, 18])
+            .style(tokens::panel),
+    )
+}
+
 fn fits_strip(total: u32, editing: bool, extra_width: f32, available: f32) -> bool {
     if editing {
         total < 15
     } else {
         total as f32 * 20. + extra_width <= available
+    }
+}
+
+// Built only for the viewed season. Keep IDs instead of borrowing a previous
+// library snapshot across a save. Deleted sources still occupy their numbers.
+#[derive(Default)]
+pub(super) struct Extras {
+    groups: std::collections::BTreeMap<u32, Vec<Extra>>,
+    count: usize,
+    done: usize,
+    min_width: f32,
+}
+
+struct Extra {
+    source: Uuid,
+    episode: u32,
+    index: usize,
+    watched: bool,
+    width: f32,
+}
+
+impl Extras {
+    fn for_season(data: &Cinema, id: Uuid) -> Self {
+        let mut result = Self::default();
+        let mut indices = HashMap::new();
+        let trash: std::collections::HashSet<_> = data.catalog.trash.iter().copied().collect();
+        for e in data.links().episodes.iter().filter(|e| e.season == id) {
+            let index = indices.entry(e.anchor).or_insert(0usize);
+            *index += 1;
+            if trash.contains(&e.source) {
+                continue;
+            }
+            let watched = data.titles[&e.source].watched_episode(e.episode);
+            let width = 15. + 7. * (e.anchor.ilog10() + index.ilog10() + 2) as f32;
+            result.groups.entry(e.anchor).or_default().push(Extra {
+                source: e.source,
+                episode: e.episode,
+                index: *index,
+                watched,
+                width,
+            });
+            result.count += 1;
+            result.done += usize::from(watched);
+            result.min_width += width;
+        }
+        result
     }
 }
 
@@ -641,32 +767,20 @@ pub(super) fn strip(
     total: u32,
     edit: Option<u32>,
     light: bool,
+    available: f32,
 ) -> (Element<'static, Message>, String) {
     let muted = tokens::muted(light);
     let readonly = c.data.needs_link_upgrade();
-    let mut extras = std::collections::BTreeMap::<u32, Vec<_>>::new();
-    let mut count = 0;
-    let mut done = 0;
-    if edit.is_none() && !c.data.links().episodes.is_empty() {
-        let trash: std::collections::HashSet<_> = c.data.catalog.trash.iter().copied().collect();
-        let mut indices = std::collections::HashMap::new();
-        for e in c.data.links().episodes.iter().filter(|e| e.season == t.id) {
-            // Trashed sources keep their positions until permanently removed.
-            let index = indices.entry(e.anchor).or_insert(0usize);
-            *index += 1;
-            if trash.contains(&e.source) {
-                continue;
-            }
-            let source = &c.data.titles[&e.source];
-            let watched = source.watched_episode(e.episode);
-            extras
-                .entry(e.anchor)
-                .or_default()
-                .push((source, e.episode, *index, watched));
-            count += 1;
-            done += usize::from(watched);
-        }
-    }
+    let empty = Extras::default();
+    let timeline = if edit.is_some() || c.data.links().episodes.is_empty() {
+        &empty
+    } else {
+        c.episode_extras
+            .get_or_init(|| Extras::for_season(&c.data, t.id))
+    };
+    let extras = &timeline.groups;
+    let count = timeline.count;
+    let done = timeline.done;
     let step = if total <= 13 {
         23.
     } else if total < 100 {
@@ -674,19 +788,7 @@ pub(super) fn strip(
     } else {
         34. + 7. * total.ilog10().saturating_sub(2) as f32
     };
-    let available = if edit.is_some() {
-        410.
-    } else if c.data.links().find(t.id).is_some() {
-        410. + 100. * c.rail_motion.value()
-    } else {
-        510.
-    };
-    let extra_width = |a: u32, i: usize| 15. + 7. * (a.ilog10() + i.ilog10() + 2) as f32;
-    let min_extra = extras
-        .iter()
-        .map(|(a, v)| v.len() as f32 * extra_width(*a, v.last().unwrap().2))
-        .sum::<f32>();
-    let fit = fits_strip(total, edit.is_some(), min_extra, available);
+    let fit = fits_strip(total, edit.is_some(), timeline.min_width, available);
     let virtualize = !fit && total as usize + count > 72;
     let mut items = row![].align_y(iced::Alignment::Center).spacing(3);
     let mut x = 0.;
@@ -697,7 +799,8 @@ pub(super) fn strip(
     let mut group = None;
     let mut start = 1;
     // Emit spacers for off-screen series, including very large imported counts.
-    for (&anchor, group_items) in extras.iter().chain(std::iter::once((&total, &Vec::new()))) {
+    let end = Vec::new();
+    for (&anchor, group_items) in extras.iter().chain(std::iter::once((&total, &end))) {
         if start <= anchor as u64 {
             let length = anchor as u64 - start + 1;
             let skip = if !virtualize {
@@ -740,22 +843,18 @@ pub(super) fn strip(
             gap += tail;
             start = anchor as u64 + 1;
         }
-        for (j, &(source, n, index, watched)) in group_items.iter().enumerate() {
+        if !group_items.is_empty() && (group.is_none() || x <= c.episode_offset + available * 0.5) {
+            group = Some((anchor, group_items));
+        }
+        for &Extra {
+            source,
+            episode: n,
+            index,
+            watched,
+            width,
+        } in group_items
+        {
             let label = || format!("{anchor}.{index}");
-            let width = extra_width(anchor, index);
-            if j == 0 && (group.is_none() || x <= c.episode_offset + 195.) {
-                let name = if group_items.iter().all(|(other, ..)| other.id == source.id) {
-                    source.name_in_links()
-                } else {
-                    "Дополнения"
-                };
-                group = Some((
-                    anchor,
-                    index,
-                    group_items.last().unwrap().2,
-                    name.to_owned(),
-                ));
-            }
             if anchor < first && next.is_none() {
                 if watched {
                     offset += width;
@@ -764,7 +863,11 @@ pub(super) fn strip(
                 }
             }
             if !watched && next.is_none() {
-                next = Some((anchor, label(), source.name_in_links().to_owned()));
+                next = Some((
+                    anchor,
+                    label(),
+                    c.data.titles[&source].name_in_links().to_owned(),
+                ));
             }
             if !virtualize || (x + width >= c.episode_offset - 600. && x < c.episode_offset + 1150.)
             {
@@ -773,7 +876,7 @@ pub(super) fn strip(
                     gap = 0.;
                 }
                 items = items.push(segment(
-                    source,
+                    &c.data.titles[&source],
                     n,
                     label(),
                     if fit {
@@ -807,7 +910,10 @@ pub(super) fn strip(
         // Resizing the viewport also fires on_scroll. During the panel slide
         // the overscan covers the entire width change. Publish the final
         // offset once the viewport settles instead of rebuilding every frame.
-        let scroll = if !c.rail_motion.active() && (virtualize || extras.len() > 1) {
+        let scroll = if !c.rail_motion.active()
+            && !c.episode_motion.active()
+            && (virtualize || extras.len() > 1)
+        {
             scroll.on_scroll(|v| msg(Action::EpisodeOffset(v.absolute_offset().x)))
         } else {
             scroll
@@ -839,21 +945,34 @@ pub(super) fn strip(
         .into()
     };
     let mut body = column![rail].spacing(STRIP_GAP);
-    if let Some((a, start, end, name)) = group {
+    if let Some((a, group_items)) = group {
+        let start = group_items[0].index;
+        let end = group_items.last().unwrap().index;
+        let source = &c.data.titles[&group_items[0].source];
+        let name = if group_items.iter().all(|other| other.source == source.id) {
+            c.data.links().find(source.id).map_or_else(
+                || source.name_in_links(),
+                |(_, work)| work.display_name(source),
+            )
+        } else {
+            "Дополнения"
+        };
         let label = if start == end {
             format!("{a}.{start}")
         } else {
             format!("{a}.{start} – {a}.{end}")
         };
+        let suffix = format!(" · параллельно серии {a}");
+        let explanation = format!("{name}{suffix}");
+        let room = (available - measured_width(&label, 12.) - 145.).max(80.);
+        let short = shorten_at(name, room - measured_width(&suffix, 12.), 12.)
+            .map_or_else(|| explanation.clone(), |short| format!("{short}{suffix}"));
         body = body.push(
             row![
                 container(text(label).size(12))
                     .padding([3, 7])
                     .style(tokens::cinema_category_chip),
-                text(format!("{name} · параллельно серии {a}"))
-                    .size(12)
-                    .color(muted)
-                    .width(Fill),
+                link_hint(text(short).size(12).color(muted).width(Fill), explanation),
                 text(format!("Доп. {done}/{count}")).size(12)
             ]
             .spacing(7)
@@ -924,8 +1043,22 @@ mod tests {
         }
         state.data.titles.insert(source.id, source.clone());
         state.data.titles.insert(season.id, season.clone());
-        let next = strip(&state, &season, 130, None, false).1;
+        let next = strip(&state, &season, 130, None, false, 670.).1;
         assert!(next.contains("10.2"), "{next}");
+        let mut updated = state.data.clone();
+        assert!(
+            updated
+                .titles
+                .get_mut(&source.id)
+                .unwrap()
+                .toggle_episode(1)
+        );
+        state.replace_data(updated);
+        let next = strip(&state, &season, 130, None, false, 670.).1;
+        assert_eq!(next, "Далее  Серия 11");
+        assert_eq!(state.episode_extras.get().unwrap().done, 1);
+        state.show(source.id);
+        assert!(state.episode_extras.get().is_none());
         let mut form = Form {
             season: season.id,
             source: source.id,
@@ -975,10 +1108,12 @@ mod tests {
             action(Edit::Apply),
             Action::FinishLinks(true),
             Action::Save,
+            Action::EpisodePanel(true),
             Action::ToggleEpisode(b, 3),
         ] {
             let _ = shell.update(msg(act));
         }
+        assert!(shell.cinema.episode_panel);
         let data = &shell.cinema.data;
         assert_eq!(
             data.links()
@@ -1056,9 +1191,22 @@ mod tests {
         shell.nav.page = Page::Cinema;
         let ids = shell.cinema.data.catalog.ids.clone();
         let _ = shell.update(msg(Action::Open(ids[2])));
-        render(&shell, "episodes-long-view");
-        let _ = shell.update(msg(Action::Edit));
+        let _ = shell.update(msg(Action::EpisodePanel(true)));
+        shell.cinema.tick(1.);
         let x = 82. * 34.;
+        shell.cinema.episode_offset = x;
+        render_with_scroll_offset(
+            &shell,
+            "episodes-long-view",
+            Some((
+                iced::widget::Id::new(STRIP),
+                iced::advanced::widget::operation::scrollable::AbsoluteOffset {
+                    x: Some(x),
+                    y: None,
+                },
+            )),
+        );
+        let _ = shell.update(msg(Action::Edit));
         shell.cinema.episode_offset = x;
         render_with_scroll_offset(
             &shell,
@@ -1081,10 +1229,20 @@ mod tests {
         ] {
             let _ = shell.update(msg(a));
         }
+        render(&shell, "episodes-counter");
+        let _ = shell.update(msg(Action::EpisodePanel(true)));
+        shell.cinema.tick(1.);
         render(&shell, "episodes-view");
+        let _ = shell.update(msg(Action::EpisodePanel(false)));
+        shell.cinema.tick(1.);
         let _ = shell.update(msg(Action::ToggleRail));
         shell.cinema.tick(1.);
         render(&shell, "episodes-hidden");
+        let _ = shell.update(msg(Action::EpisodePanel(true)));
+        shell.cinema.tick(1.);
+        render(&shell, "episodes-wide");
+        let _ = shell.update(msg(Action::EpisodePanel(false)));
+        shell.cinema.tick(1.);
         let _ = shell.update(msg(Action::ToggleRail));
         shell.cinema.tick(1.);
         let _ = shell.update(msg(Action::Edit));

@@ -522,7 +522,10 @@ mod tests {
             }
         }
         library.optimize_media_storage().unwrap();
+        // A library may already be optimized and start with an empty preview cache.
+        library.clear_previews().unwrap();
         let cleared = library.storage_info().unwrap();
+        assert_eq!(cleared.preview_bytes, 0);
         let manifests: Vec<_> = library
             .indexed_card_ids()
             .unwrap()
@@ -530,6 +533,7 @@ mod tests {
             .map(|id| library.read_card(id).unwrap().card().manifest.clone())
             .collect();
         drop(library);
+        let has_media = manifests.iter().any(|card| !card.media.is_empty());
         for manifest in manifests {
             for item in &manifest.media {
                 assert!(
@@ -544,8 +548,11 @@ mod tests {
             }
         }
         let after = session.library.lock().unwrap().storage_info().unwrap();
-        assert!(after.library_bytes < before.library_bytes);
-        assert!(after.preview_bytes > 0 && after.preview_bytes < before.preview_bytes);
+        assert_eq!(after.preview_bytes > 0, has_media);
+        assert_eq!(
+            after.library_bytes,
+            cleared.library_bytes + after.preview_bytes
+        );
         println!("before {before:?}\ncleared {cleared:?}\nwith all previews {after:?}");
         shell.storage.info = Some(after);
         super::super::visual_tests::render(&shell, "storage-native-after");

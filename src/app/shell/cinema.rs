@@ -77,6 +77,7 @@ pub enum Action {
     AddLink(Uuid),
     Episodes(episodes::Edit),
     ToggleEpisode(Uuid, u32),
+    EpisodePanel(bool),
     ScrollEpisodes(f32),
     RevealEpisodes(f32),
     EpisodeOffset(f32),
@@ -375,6 +376,10 @@ pub(super) struct State {
     sort_direction: Direction,
     filters_open: bool,
     episode_offset: f32,
+    episode_panel: bool,
+    episode_extras: std::cell::OnceCell<episodes::Extras>,
+    view_height: std::cell::OnceCell<f32>,
+    episode_motion: Transition,
     list_offset: f32,
     list_header_height: f32,
     suggestion_seed: u128,
@@ -507,6 +512,8 @@ impl State {
 
     pub(super) fn replace_data(&mut self, data: Cinema) {
         self.data = data;
+        self.episode_extras.take();
+        self.view_height.take();
         self.ordered_ids.take();
         self.counts.take();
         self.tile_captions.get_mut().clear();
@@ -748,6 +755,7 @@ impl State {
 
     pub(super) fn animating(&self) -> bool {
         self.loading_cover()
+            || self.episode_motion.active()
             || self.rail_motion.active()
             || self.related_motion.active()
             || self.format_motion.active()
@@ -762,6 +770,7 @@ impl State {
             self.cover_spin = (self.cover_spin + seconds * std::f32::consts::TAU)
                 .rem_euclid(std::f32::consts::TAU);
         }
+        self.episode_motion.tick(seconds);
         self.rail_motion.tick(seconds);
         self.related_motion.tick(seconds);
         self.format_motion.tick(seconds);
@@ -900,9 +909,18 @@ impl State {
             },
         }
     }
+    fn reset_episode_panel(&mut self) {
+        self.episode_extras.take();
+        self.view_height.take();
+        self.episode_panel = false;
+        self.episode_motion = Transition::default();
+        self.episode_offset = 0.;
+    }
+
     fn show(&mut self, id: Uuid) {
+        self.view_height.take();
         if self.current != Some(id) {
-            self.episode_offset = 0.;
+            self.reset_episode_panel();
         }
         self.related_open = false;
         self.rail_motion
@@ -918,6 +936,7 @@ impl State {
     }
 
     fn edit(&mut self, t: Title) {
+        self.reset_episode_panel();
         self.rail_motion
             .target(u8::from(self.rail_hidden) as f32, 0., true);
         let custom = self.data.season_numbers.get(&t.id);
@@ -956,6 +975,7 @@ impl State {
         self.error.clear();
     }
     fn close(&mut self) {
+        self.reset_episode_panel();
         self.rail_motion
             .target(u8::from(self.rail_hidden) as f32, 0., true);
         self.related_motion = Transition::default();
@@ -1780,11 +1800,10 @@ fn announcement_mark(own: bool) -> Element<'static, Message> {
     .align_y(iced::Alignment::Center)
     .spacing(5);
     container(mark)
-        .center_x(Fill)
-        .center_y(COVER_ZOOM_SIZE + 2. * COVER_ZOOM_INSET)
+        .padding([5, 8])
         .style(move |_| container::Style {
-            background: Some(iced::Color::from_rgba(0.03, 0.05, 0.07, 0.56).into()),
-            border: iced::border::rounded(iced::border::bottom(tokens::RADIUS)),
+            background: Some(iced::Color::from_rgba(0.03, 0.05, 0.07, 0.88).into()),
+            border: iced::border::rounded(8),
             ..Default::default()
         })
         .into()
@@ -2222,10 +2241,15 @@ impl Shell {
             return Task::none();
         }
         let c = &mut self.cinema;
+        let a = match a {
+            Action::Close if c.episode_panel => Action::EpisodePanel(false),
+            other => other,
+        };
         if c.saving
             && !matches!(
                 a,
                 Action::Saved(_)
+                    | Action::EpisodePanel(false)
                     | Action::UpgradeCopyReady(_)
                     | Action::Picked(..)
                     | Action::CoverPrepared(..)
@@ -2288,6 +2312,29 @@ impl Shell {
                 c.list_header_height = header;
             }
             Action::Episodes(edit) => c.edit_episodes(edit),
+            Action::EpisodePanel(open) => {
+                if open
+                    && (c.draft.is_some()
+                        || !c
+                            .current
+                            .and_then(|id| c.data.titles.get(&id))
+                            .is_some_and(|t| !t.film && t.episodes.is_some_and(|n| n > 0)))
+                {
+                    return Task::none();
+                }
+                if c.episode_panel == open {
+                    return Task::none();
+                }
+                if open && !c.episode_motion.active() {
+                    c.episode_offset = 0.;
+                }
+                c.episode_panel = open;
+                c.episode_motion.target(
+                    if open { 1. } else { 0. },
+                    if open { 0.34 } else { 0.27 },
+                    self.reduce || self.system_reduce,
+                );
+            }
             Action::EpisodeOffset(x) => c.episode_offset = x,
             Action::ScrollEpisodes(x) => {
                 return iced::widget::operation::scroll_by(
@@ -4628,14 +4675,31 @@ impl Shell {
         } else {
             seasons::navigation(&c.data, t.id, self.light_theme)
         };
+        let has_rail = editing || c.data.links().find(t.id).is_some();
+        let total = t.episodes.filter(|&n| !editing && !t.film && n > 0);
         let preferred_height = if editing {
             490. + 96. * series_reveal
-        } else if c.data.links().episodes.iter().any(|e| e.season == t.id) {
-            568.
-        } else if !t.film && t.episodes.is_some() {
-            500.
-        } else {
+        } else if total.is_none() {
             518.
+        } else {
+            *c.view_height.get_or_init(|| {
+                let width = if has_rail { 426. } else { 530. };
+                let title = paragraph_height(
+                    &t.name,
+                    width,
+                    30.,
+                    Default::default(),
+                    iced::font::Weight::Bold,
+                );
+                let description = paragraph_height(
+                    &t.description,
+                    width,
+                    15.,
+                    1.55.into(),
+                    iced::font::Weight::Normal,
+                );
+                (360. + title + description).clamp(490., 580.)
+            })
         };
         let height = (self.size.height - 96.).min(
             preferred_height
@@ -4655,7 +4719,6 @@ impl Shell {
         })
         .min(height - 84.);
         let read_only = c.data.needs_link_upgrade();
-        let has_rail = editing || c.data.links().find(t.id).is_some();
         let scrollbar_gap = 8.;
         let scrollbar_gutter = if has_rail && !editing {
             scrollbar_gap + 6.
@@ -4933,7 +4996,7 @@ impl Shell {
                 if let Ok(total @ 1..) = c.total.parse::<u32>() {
                     let seen = c.seen.parse::<u32>().unwrap_or(0);
                     series_fields = series_fields
-                        .push(episodes::strip(c, t, total, Some(seen), self.light_theme).0);
+                        .push(episodes::strip(c, t, total, Some(seen), self.light_theme, 410.).0);
                 }
                 // Keep the fields at their natural size while their viewport opens.
                 let reveal_height = if c.format_motion.active() {
@@ -4990,99 +5053,44 @@ impl Shell {
                 }
             );
             let muted = tokens::muted(self.light_theme);
-            let width = if has_rail {
-                426. + 144. * c.rail_motion.value()
+            if !t.description.is_empty() {
+                fields = fields.push(Space::new().height(4)).push(selectable_text(
+                    &c.description_editor,
+                    ViewText::Description,
+                ));
+            }
+            let date_label = if t.film {
+                labels::PREM_ERA
             } else {
-                530.
+                labels::VYKHOD_SEZONA
             };
-            let title_height = paragraph_height(
-                &t.name,
-                width,
-                30.,
-                Default::default(),
-                iced::font::Weight::Bold,
-            );
-            let description_height = paragraph_height(
-                &t.description,
-                width,
-                15.,
-                1.55.into(),
-                iced::font::Weight::Normal,
-            );
-            let (strip, next) = if !t.film
-                && let Some(total) = t.episodes
-            {
-                let (strip, label) = episodes::strip(c, t, total, None, self.light_theme);
-                let room = width
-                    - measured_width(&dates, 15.).max(100.)
-                    - measured_width(&count, 15.).max(90.)
-                    - 45.;
-                (
-                    Some(strip),
-                    episodes::next_label(label, room, self.light_theme),
-                )
-            } else {
-                (None, Space::new().width(Fill).into())
-            };
-            let fixed_height = if t.film {
-                247.
-            } else if t.episodes.is_some() {
-                366.
-            } else {
-                279.
-            };
-            let gap =
-                (cover_height + cover_top - 83. - fixed_height - title_height - description_height)
-                    .max(0.);
-            fields = fields
-                .push(Space::new().height(4))
-                .extend(
-                    (!t.description.is_empty())
-                        .then(|| selectable_text(&c.description_editor, ViewText::Description)),
-                )
-                .push(Space::new().height(gap));
-            let mut progress_block = column![
-                row![
-                    column![
-                        text(if t.film {
-                            labels::PREM_ERA
-                        } else {
-                            labels::VYKHOD_SEZONA
-                        })
-                        .size(13)
-                        .color(muted),
-                        text(dates).size(15)
-                    ]
-                    .spacing(3),
+            let dates =
+                column![text(date_label).size(13).color(muted), text(dates).size(15)].spacing(4);
+            let mut facts = row![dates].spacing(30);
+            if t.film || (total.is_none() && !t.upcoming) {
+                facts = facts.push(
                     column![
                         text(labels::PROSMOTRENO).size(13).color(muted),
                         text(count).size(15)
                     ]
-                    .spacing(3),
-                    next,
-                ]
-                .spacing(12)
-                .align_y(iced::Alignment::End)
-            ]
-            .spacing(if strip.is_some() {
-                episodes::STRIP_GAP
-            } else {
-                10.
-            })
-            .extend(strip);
-
-            if !t.film {
-                let release = c.data.release_label(t, chrono::Local::now().date_naive());
-                progress_block = progress_block.push(
-                    row![
-                        text(labels::VYPUSK_SERIALA).size(13).color(muted),
-                        release_badge(release, self.light_theme),
-                    ]
-                    .spacing(8)
-                    .align_y(iced::Alignment::Center),
+                    .spacing(4),
                 );
             }
-            fields = fields.push(progress_block);
+            if !t.film {
+                let release = c.data.release_label(t, chrono::Local::now().date_naive());
+                let state = column![
+                    text(labels::VYPUSK_SERIALA).size(13).color(muted),
+                    release_badge(release, self.light_theme)
+                ]
+                .spacing(4);
+                if total.is_none() && !t.upcoming {
+                    fields = fields.push(facts).push(state);
+                } else {
+                    fields = fields.push(facts.push(state));
+                }
+            } else {
+                fields = fields.push(facts);
+            }
         }
         if !c.error.is_empty() {
             fields = fields.push(text(&c.error).color(iced::Color::from_rgb8(245, 150, 140)))
@@ -5482,7 +5490,10 @@ impl Shell {
                 .padding(12)
             ];
             let artwork = if let Some(own) = notice {
-                artwork.push(container(announcement_mark(own)).width(w).align_bottom(h))
+                artwork.push(
+                    container(announcement_mark(own))
+                        .padding(iced::Padding::ZERO.left(12.).top(72.)),
+                )
             } else {
                 artwork
             };
@@ -5584,7 +5595,32 @@ impl Shell {
         if editing {
             cover_offset = cover_offset.height(cover_top + h + cover_actions_top + 32.);
         }
-        let frame = stack![row![cover_offset, panel], cover_column];
+        let mut frame = stack![row![cover_offset, panel], cover_column];
+        if let Some(total) = total {
+            let motion = c.episode_motion.value();
+            let control = if c.episode_panel || c.episode_motion.active() {
+                // Consume clicks outside the sheet before they reach the cover or the fields.
+                frame = frame.push(opaque(
+                    mouse_area(Space::new().width(Fill).height(Fill))
+                        .on_press(msg(Action::EpisodePanel(false))),
+                ));
+                // Span the cover and the article, stopping before the chronology.
+                let article_width = if has_rail {
+                    428. + (144. + scrollbar_gutter) * reveal
+                } else {
+                    534.
+                };
+                let width = w + 16. + article_width - 5.;
+                episodes::panel(c, t, total, width, motion, self.light_theme)
+            } else {
+                episodes::counter(t)
+            };
+            frame = frame.push(
+                container(control)
+                    .align_bottom(cover_top + h)
+                    .padding(iced::Padding::ZERO.left(5.).bottom(5.)),
+            );
+        }
         let mut layers = stack![self.backdrop_with(frame.into(), close.clone())];
         if let Some((field, month)) = c.calendar {
             let calendar = self.date_calendar(
@@ -5692,6 +5728,169 @@ mod tests {
     }
 
     #[test]
+    fn cinema_episode_panel_reveals_once_and_stops_requesting_frames() {
+        let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            crate::ui::fonts::FAMILY,
+            iced::Pixels(16.),
+        ));
+        let mut title = Title::new("Аниме".into());
+        title.film = false;
+        title.set_series_progress(87, Some(130));
+        let mut state = State::default();
+        state.episode_motion.target(1., 0.34, false);
+        let mut tree = Tree::empty();
+        let size = Size::new(800., 420.);
+        let mut reveals = vec![];
+        let mut offsets = 0;
+        for frame in 0..40 {
+            state.tick(1. / 60.);
+            let mut view: Element<'_, Message> = container(episodes::panel(
+                &state,
+                &title,
+                130,
+                703.,
+                state.episode_motion.value(),
+                false,
+            ))
+            .align_bottom(420.)
+            .into();
+            tree.diff(view.as_widget());
+            let node =
+                view.as_widget_mut()
+                    .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));
+            let mut messages = vec![];
+            let mut ui = iced::advanced::Shell::new(&mut messages);
+            view.as_widget_mut().update(
+                &mut tree,
+                &iced::Event::Window(iced::window::Event::RedrawRequested(
+                    iced::time::Instant::now(),
+                )),
+                Layout::new(&node),
+                iced::mouse::Cursor::Unavailable,
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut ui,
+                &iced::Rectangle::with_size(size),
+            );
+            if frame > 24 {
+                assert_eq!(ui.redraw_request(), iced::window::RedrawRequest::Wait);
+                assert!(messages.is_empty());
+                assert!(!state.animating());
+            }
+            for message in messages {
+                match message {
+                    Message::Cinema(Action::RevealEpisodes(x)) => reveals.push(x),
+                    Message::Cinema(Action::EpisodeOffset(_)) => offsets += 1,
+                    _ => panic!("unexpected event: {message:?}"),
+                }
+            }
+        }
+        assert_eq!(reveals.len(), 1);
+        assert!((reveals[0] - (87. * 34. - 619. * 0.42)).abs() < 1.);
+        assert!(offsets <= 1, "{offsets} scroll events without user input");
+    }
+
+    #[test]
+    fn cinema_episode_panel_captures_cover_clicks_and_keeps_the_card_open() {
+        use iced::mouse::{Button, Cursor, Event};
+        let mut shell = Shell::with_demo(true);
+        shell.size = Size::new(1120., 760.);
+        shell.nav.page = Page::Cinema;
+        shell.reduce = false;
+        shell.system_reduce = false;
+        let mut t = Title::new("Аниме".into());
+        t.name = "Сезон".into();
+        t.film = false;
+        t.set_series_progress(0, Some(11));
+        let id = t.id;
+        shell.cinema.data.titles.insert(id, t);
+        shell.cinema.data.catalog.ids.push(id);
+        let _ = shell.update(msg(Action::Open(id)));
+        let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            crate::ui::fonts::FAMILY,
+            iced::Pixels(16.),
+        ));
+        let click = |shell: &Shell, x, y| {
+            let mut view = shell.cinema_overlay();
+            let mut tree = Tree::new(view.as_widget());
+            let node = view.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &Limits::new(Size::ZERO, shell.size),
+            );
+            let mut events = vec![];
+            for event in [
+                Event::ButtonPressed(Button::Left),
+                Event::ButtonReleased(Button::Left),
+            ] {
+                view.as_widget_mut().update(
+                    &mut tree,
+                    &iced::Event::Mouse(event),
+                    Layout::new(&node),
+                    Cursor::Available(iced::Point::new(x, y)),
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut iced::advanced::Shell::new(&mut events),
+                    &iced::Rectangle::with_size(shell.size),
+                );
+            }
+            assert_eq!(events.len(), 1, "{events:?}");
+            events.remove(0)
+        };
+        // The counter and the first episode overlap on the cover.
+        let hit = click(&shell, 195., 578.);
+        assert!(matches!(hit, Message::Cinema(Action::EpisodePanel(true))));
+        let _ = shell.update(hit);
+        shell.cinema.tick(0.08);
+        let mid = shell.cinema.episode_motion.value();
+        assert!(mid > 0. && mid < 1.);
+        shell.cinema.tick(1.);
+        let hit = click(&shell, 195., 578.);
+        assert!(matches!(hit, Message::Cinema(Action::ToggleEpisode(key, 1)) if key == id));
+        let _ = shell.update(hit);
+        assert!(shell.cinema.episode_panel);
+        assert_eq!(shell.cinema.data.titles[&id].seen, 1);
+        let outside = click(&shell, 195., 400.);
+        assert!(matches!(
+            outside,
+            Message::Cinema(Action::EpisodePanel(false))
+        ));
+        let _ = shell.update(outside);
+        shell.cinema.tick(0.06);
+        assert!(shell.cinema.episode_motion.active());
+        shell.cinema.tick(1.);
+        shell
+            .cinema
+            .data
+            .titles
+            .get_mut(&id)
+            .unwrap()
+            .set_series_progress(34, Some(130));
+        let _ = shell.update(msg(Action::EpisodePanel(true)));
+        shell.cinema.tick(1.);
+        for (x, direction) in [(177., -1.), (926., 1.)] {
+            let arrow = click(&shell, x, 568.);
+            assert!(
+                matches!(arrow, Message::Cinema(Action::ScrollEpisodes(dx)) if dx.signum() == direction),
+                "{arrow:?}"
+            );
+        }
+        shell.last = Some(Instant::now());
+        let _ = shell.update(Message::Dismiss);
+        assert!(shell.last.is_none());
+        shell.cinema.tick(1.);
+        shell.reduce = true;
+        let _ = shell.update(msg(Action::EpisodePanel(true)));
+        assert_eq!(shell.cinema.episode_motion.value(), 1.);
+        let _ = shell.update(Message::Dismiss);
+        assert_eq!(shell.cinema.episode_motion.value(), 0.);
+        assert_eq!(shell.cinema.current, Some(id));
+        let _ = shell.update(msg(Action::EpisodePanel(true)));
+        let _ = shell.update(msg(Action::Edit));
+        assert!(!shell.cinema.episode_panel);
+    }
+
+    #[test]
     fn cinema_episode_rail_has_stable_width_and_settles_after_show() {
         let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
             crate::ui::fonts::FAMILY,
@@ -5709,7 +5908,7 @@ mod tests {
                     episode_offset: offset,
                     ..Default::default()
                 };
-                let mut rail = episodes::strip(&state, &title, total, Some(0), false).0;
+                let mut rail = episodes::strip(&state, &title, total, Some(0), false, 410.).0;
                 let mut tree = Tree::new(rail.as_widget());
                 let node = rail.as_widget_mut().layout(
                     &mut tree,
@@ -5764,7 +5963,7 @@ mod tests {
             let moving = state.rail_motion.active();
             state.tick(1. / 60.);
             let size = Size::new(428. + 144. * state.rail_motion.value(), 100.);
-            let mut rail = episodes::strip(&state, &title, 130, None, false).0;
+            let mut rail = episodes::strip(&state, &title, 130, None, false, size.width).0;
             tree.diff(rail.as_widget());
             let node =
                 rail.as_widget_mut()
