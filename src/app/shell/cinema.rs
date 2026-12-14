@@ -117,6 +117,8 @@ pub enum Action {
     ReplayPulse,
     AddAlias,
     SelectLength(u32),
+    ScrollLengths(f32),
+    LengthOffset(u32),
     JumpLength(String),
     EditLength(u32),
     RemoveLength(u32),
@@ -482,6 +484,7 @@ pub(super) struct State {
     minutes: String,
     lengths: BTreeMap<u32, String>,
     length_selection: u32,
+    length_offset: u32,
     length_jump: String,
     editing_alias: Option<usize>,
     draft_links: Links,
@@ -614,8 +617,8 @@ impl State {
         self.blocked.take();
         self.undo = None;
         self.data = data;
-        if let Some(panel) = &mut self.panel {
-            panel.invalidate_stats();
+        for panel in self.panel.iter_mut().chain(&mut self.return_panel) {
+            panel.invalidate_views();
         }
         self.replay_marks.take();
         self.episode_extras.take();
@@ -1390,6 +1393,29 @@ fn filter_line(
 fn icon(label: &'static str, glyph: Icon, a: Action) -> Element<'static, Message> {
     framed_icon(label, glyph, Some(msg(a)), false)
 }
+fn toolbar_icon(
+    label: impl Into<String>,
+    glyph: Icon,
+    action: Action,
+    focused: bool,
+    size: u16,
+) -> Element<'static, Message> {
+    crate::ui::tooltip::hint(
+        button(
+            glyph
+                .view()
+                .width(size as f32 / 2.)
+                .height(size as f32 / 2.),
+        )
+        .padding(size / 4)
+        .style(move |theme, status| tokens::control(theme, status, false, focused))
+        .on_press(msg(action)),
+        label,
+        tooltip::Position::Bottom,
+    )
+    .into()
+}
+
 const PART_BUTTON_SIZE: f32 = 26.;
 const PART_BUTTON_GAP: f32 = 3.;
 
@@ -2596,16 +2622,16 @@ impl Shell {
             }
             Action::ReplayPulse => {
                 if motion_enabled && c.pulse_replay() {
-                    c.replay_hint.target(
+                    c.replay_hint.target_symmetric(
                         if c.replay_hint.value() < 0.5 { 1. } else { 0. },
-                        0.18,
+                        0.48,
                         false,
                     );
                 }
             }
             Action::HoverReplay(hover) => {
                 c.replay_hover = hover && c.episode_panel;
-                c.replay_hint.target(
+                c.replay_hint.target_symmetric(
                     if c.replay_hover { 1. } else { 0. },
                     0.14,
                     self.reduce || self.system_reduce,
@@ -2909,7 +2935,7 @@ impl Shell {
                     let panel = c.return_panel.take();
                     c.close();
                     if let Some(p) = panel {
-                        c.panel = Some(p.refresh(c));
+                        return p.restore(c);
                     }
                 }
             }
@@ -3190,6 +3216,7 @@ impl Shell {
                 c.select_length(c.length_selection.max(1).min(c.length_limit()));
                 c.extra_settings = true;
                 c.detail_ratings = false;
+                return c.reveal_length();
             }
             Action::EditDescription(action) => {
                 if let Some(t) = &mut c.draft {
@@ -3210,6 +3237,13 @@ impl Shell {
                     .perform(action);
                 }
             }
+            Action::ScrollLengths(x) => {
+                return iced::widget::operation::scroll_by(
+                    extras::STRIP,
+                    iced::widget::scrollable::AbsoluteOffset { x, y: 0. },
+                );
+            }
+            Action::LengthOffset(offset) => c.length_offset = offset,
             Action::SelectLength(n) => {
                 if c.extra_settings && (1..=c.length_limit()).contains(&n) {
                     c.select_length(n);
@@ -3217,12 +3251,13 @@ impl Shell {
             }
             Action::JumpLength(v) => {
                 if c.extra_settings {
-                    if let Ok(n) = v.trim().parse::<u32>()
+                    c.length_jump = v;
+                    if let Ok(n) = c.length_jump.trim().parse::<u32>()
                         && (1..=c.length_limit()).contains(&n)
                     {
                         c.length_selection = n;
+                        return c.reveal_length();
                     }
-                    c.length_jump = v;
                 }
             }
             Action::EditLength(n) => {
@@ -3624,7 +3659,8 @@ impl Shell {
                         }
                         c.extra_settings = true;
                         c.detail_ratings = false;
-                        return self.cinema_form_error(reason);
+                        let reveal = c.reveal_length();
+                        return Task::batch([reveal, self.cinema_form_error(reason)]);
                     }
                 };
                 let profile = next.journal.entry(t.id).or_default();
@@ -4042,22 +4078,28 @@ impl Shell {
         .spacing(tokens::SECTION_GAP)
         .align_y(iced::Alignment::Center);
         heading = heading.push(self.exchange_button(false));
-        heading = heading.push(icon(
+        const TOOL_SIZE: u16 = 40;
+        let mut tools = row![toolbar_icon(
             "Статистика просмотров",
             Icon::Clock,
             journal::Command::Stats.into(),
-        ));
+            false,
+            TOOL_SIZE,
+        )]
+        .spacing(4);
         if c.undo.is_some() {
-            heading = heading.push(journal::undo_button(c));
+            tools = tools.push(journal::undo_button(c, TOOL_SIZE));
         }
         if self.can_create() && c.load_error.is_empty() && !c.data.needs_link_upgrade() {
-            heading = heading.push(self.action(
+            tools = tools.push(toolbar_icon(
                 labels::DOBAVIT_TAYTL,
-                Focus::New,
-                msg(Action::New),
-                false,
+                Icon::New,
+                Action::New,
+                self.focus == Some(Focus::New),
+                TOOL_SIZE,
             ));
         }
+        heading = heading.push(tools);
         let pad = if compact {
             tokens::COMPACT_PADDING
         } else {
@@ -5282,7 +5324,7 @@ impl Shell {
         head = head.push(Space::new().width(Fill));
         if !editing && !read_only {
             if c.undo.as_ref().is_some_and(|u| u.owner == t.id) {
-                head = head.push(journal::undo_button(c));
+                head = head.push(journal::undo_button(c, 32));
             }
             let has_note = c
                 .data

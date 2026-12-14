@@ -1,6 +1,11 @@
 use super::*;
 use iced::Alignment::Center;
 use iced::widget::column;
+use iced::widget::scrollable::{AbsoluteOffset, Direction, Scrollbar};
+
+pub(super) const STRIP: &str = "extra-episode-lengths";
+const GAP: f32 = 4.;
+const FIT: u32 = 13;
 
 impl State {
     pub(super) fn select_length(&mut self, n: u32) {
@@ -16,41 +21,66 @@ impl State {
             .parse::<u32>()
             .is_ok_and(|n| n == self.length_selection && n > 0 && n <= self.length_limit())
     }
-    // Bound the work per frame even when the episode count is unknown.
-    fn length_window(&self) -> (u32, u32, bool) {
-        let total = self.length_limit();
-        if total <= 13 {
-            return (1, total, false);
+    fn strip_count(&self) -> u32 {
+        self.total
+            .trim()
+            .parse::<u32>()
+            .unwrap_or_else(|_| {
+                // Unknown season: include existing overrides and leave room to
+                // select later episodes without creating a u32::MAX-wide strip.
+                self.seen
+                    .trim()
+                    .parse::<u32>()
+                    .unwrap_or(0)
+                    .max(self.lengths.keys().next_back().copied().unwrap_or(0))
+                    .max(self.length_selection)
+                    .saturating_add(15)
+            })
+            .max(1)
+    }
+
+    fn length_stride(&self) -> f32 {
+        match self.strip_count() {
+            0..=999 => 36.,
+            1000..=99999 => 45.,
+            _ => 72.,
         }
-        let n = self.length_selection.clamp(1, total);
-        let width_for = if self.total.trim().is_empty() {
-            n.saturating_add(9)
-        } else {
-            total
-        };
-        let page = if width_for > 99999 {
-            5
-        } else if width_for > 999 {
-            7
-        } else {
-            10
-        };
-        let start = 1 + (n - 1) / page * page;
-        (start, start.saturating_add(page - 1).min(total), true)
+    }
+
+    pub(super) fn reveal_length(&mut self) -> Task<Message> {
+        self.length_offset = 0;
+        if self.strip_count() <= FIT || self.draft.as_ref().is_some_and(|t| t.film) {
+            return Task::none();
+        }
+        let stride = self.length_stride();
+        self.length_offset = self
+            .length_selection
+            .saturating_sub(1 + (140. / stride) as u32);
+        iced::widget::operation::scroll_to(
+            STRIP,
+            AbsoluteOffset {
+                x: self.length_offset as f32 * stride,
+                y: 0.,
+            },
+        )
+    }
+
+    fn length_window(&self) -> (u32, u32) {
+        let count = self.strip_count();
+        if count <= 64 {
+            return (1, count);
+        }
+        // Overscan on both sides, including the final viewport after a jump.
+        let first = self.length_offset.min(count - 1).saturating_sub(16) + 1;
+        (first, first.saturating_add(47).min(count))
     }
 }
 
 fn episode_strip(c: &State, light: bool) -> Element<'static, Message> {
-    let (start, end, paged) = c.length_window();
-    let mut strip = row![].spacing(4).align_y(Center);
-    if paged {
-        strip = strip.push(link_icon(
-            "Предыдущие серии",
-            Icon::Earlier,
-            (start > 1).then(|| Action::SelectLength(start - 1)),
-            26.,
-        ));
-    }
+    let count = c.strip_count();
+    let (start, end) = c.length_window();
+    let stride = c.length_stride();
+    let mut strip = row![].spacing(GAP).align_y(Center);
     for n in start..=end {
         let selected = n == c.length_selection;
         let custom = c.lengths.get(&n);
@@ -80,7 +110,11 @@ fn episode_strip(c: &State, light: bool) -> Element<'static, Message> {
             label.color(color)
         };
         let cell = button(column![mark, label].spacing(5).align_x(Center))
-            .width(Fill)
+            .width(if count <= FIT {
+                Fill
+            } else {
+                iced::Length::Fixed(stride - GAP)
+            })
             .padding([5, 1])
             .on_press(msg(Action::SelectLength(n)))
             .style(move |theme, status| {
@@ -100,15 +134,50 @@ fn episode_strip(c: &State, light: bool) -> Element<'static, Message> {
         };
         strip = strip.push(link_hint(cell, hint));
     }
-    if paged {
-        strip = strip.push(link_icon(
+    if count <= FIT {
+        return strip.into();
+    }
+    let rail = scrollable(
+        container(strip).padding(
+            iced::Padding::ZERO
+                .left((start - 1) as f32 * stride)
+                .right((count - end) as f32 * stride),
+        ),
+    )
+    .id(STRIP)
+    .direction(Direction::Horizontal(
+        Scrollbar::new().width(3).scroller_width(3),
+    ))
+    .width(Fill)
+    .height(40);
+    let rail = if count > 64 {
+        rail.on_scroll(move |v| {
+            msg(Action::LengthOffset(
+                (v.absolute_offset().x / stride) as u32,
+            ))
+        })
+    } else {
+        rail
+    };
+    let step = (290. / stride).floor() * stride;
+    row![
+        link_icon(
+            "Предыдущие серии",
+            Icon::Earlier,
+            Some(Action::ScrollLengths(-step)),
+            26.
+        ),
+        rail,
+        link_icon(
             "Следующие серии",
             Icon::Next,
-            (end < c.length_limit()).then(|| Action::SelectLength(end + 1)),
-            26.,
-        ));
-    }
-    strip.into()
+            Some(Action::ScrollLengths(step)),
+            26.
+        )
+    ]
+    .spacing(3)
+    .align_y(Center)
+    .into()
 }
 
 fn minutes(value: &str, episode: Option<u32>) -> Element<'_, Message> {
@@ -176,7 +245,7 @@ pub(super) fn view<'a>(c: &'a State, t: &Title, light: bool, fill: bool) -> Elem
     if !t.film {
         let n = c.length_selection;
         let mut edit = row![].align_y(Center).spacing(8);
-        if c.length_window().2 {
+        if c.strip_count() > FIT {
             let jump = text_input("№", &c.length_jump)
                 .width(101)
                 .size(13)
@@ -191,7 +260,7 @@ pub(super) fn view<'a>(c: &'a State, t: &Title, light: bool, fill: bool) -> Elem
             edit = edit.push(text(format!("Серия {n}")).size(14));
         }
         edit = edit.push(Space::new().width(Fill));
-        if c.length_window().2 && !c.valid_jump() && n <= c.length_limit() {
+        if c.strip_count() > FIT && !c.valid_jump() && n <= c.length_limit() {
             let prompt = if c.total.trim().is_empty() {
                 "Введите номер серии".to_string()
             } else {
@@ -319,7 +388,7 @@ pub(super) fn view<'a>(c: &'a State, t: &Title, light: bool, fill: bool) -> Elem
 mod tests {
     use super::*;
     #[test]
-    fn extras_paging_is_bounded_and_reaches_final_episode() {
+    fn extras_scroll_is_bounded_and_reaches_final_episode() {
         let mut c = State::default();
         for limit in [1, 11, 13, 14, 20, 999, 1000, 100_000, u32::MAX] {
             c.total = if limit == u32::MAX {
@@ -329,12 +398,30 @@ mod tests {
             };
             for n in [1, limit / 2 + 1, limit] {
                 c.select_length(n);
-                let (start, end, paged) = c.length_window();
+                let _ = c.reveal_length();
+                let (start, end) = c.length_window();
                 assert!((start..=end).contains(&n));
-                assert!(end <= limit && end - start < 13);
-                assert_eq!(paged, limit > 13);
+                assert!(end <= limit && end - start < 48);
+                assert_eq!(c.strip_count() > FIT, limit > 13);
             }
         }
+    }
+    #[test]
+    fn extras_scroll_keeps_selection_and_reveals_typed_episode() {
+        let mut shell = Shell::with_demo(false);
+        let c = &mut shell.cinema;
+        c.total = "130".into();
+        c.extra_settings = true;
+        c.select_length(1);
+        let _ = shell.update(msg(Action::LengthOffset(100)));
+        let c = &shell.cinema;
+        assert_eq!(c.length_selection, 1);
+        let (start, end) = c.length_window();
+        assert!(start > 1 && end == 130);
+        let _ = shell.update(msg(Action::JumpLength("50".into())));
+        let c = &shell.cinema;
+        assert_eq!(c.length_selection, 50);
+        assert!((c.length_offset..c.length_offset + 8).contains(&49));
     }
     #[test]
     fn extras_edit_reset_and_reopen() {

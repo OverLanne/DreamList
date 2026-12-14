@@ -77,6 +77,7 @@ pub enum Command {
     Yearly(bool),
     Shift(i32),
     Page(usize),
+    StatsScroll(f32),
 }
 impl From<Command> for Action {
     fn from(c: Command) -> Self {
@@ -106,6 +107,7 @@ struct StatsSnapshot {
 
 pub(super) struct Panel {
     stats: std::cell::OnceCell<StatsSnapshot>,
+    history_order: std::cell::OnceCell<Vec<usize>>,
     tab: Tab,
 
     note: text_editor::Content,
@@ -121,6 +123,7 @@ pub(super) struct Panel {
     period: NaiveDate,
     yearly: bool,
     page: usize,
+    stats_offset: f32,
     issues: Vec<(Uuid, IssueKind, String)>,
     filter: Option<IssueKind>,
     selected: usize,
@@ -178,8 +181,18 @@ pub(super) fn parse_lengths(
 }
 const STRIP_SIZE: u32 = 8;
 impl Panel {
-    pub(super) fn invalidate_stats(&mut self) {
+    pub(super) fn invalidate_views(&mut self) {
         self.stats.take();
+        self.history_order.take();
+    }
+
+    fn reset_feed(&mut self) -> Task<Message> {
+        self.stats.take();
+        self.stats_offset = 0.;
+        iced::widget::operation::snap_to(
+            iced::widget::Id::new(STATS_FEED),
+            iced::widget::scrollable::RelativeOffset::START,
+        )
     }
 
     fn stats(&self, data: &Cinema) -> &StatsSnapshot {
@@ -212,7 +225,7 @@ impl Panel {
                 }
             }
 
-            rows.sort_by_key(|(id, index)| {
+            rows.sort_by_cached_key(|(id, index)| {
                 std::cmp::Reverse(data.journal[id].history[*index].date)
             });
             StatsSnapshot {
@@ -226,8 +239,8 @@ impl Panel {
         })
     }
 
-    pub(super) fn refresh(mut self, c: &State) -> Self {
-        self.invalidate_stats();
+    pub(super) fn restore(mut self, c: &mut State) -> Task<Message> {
+        let mut task = Task::none();
         if self.tab == Tab::Audit {
             self.issues = c.data.check_titles(Local::now().date_naive());
             if !self.issues.iter().any(|(_, k, _)| Some(*k) == self.filter) {
@@ -235,10 +248,23 @@ impl Panel {
             }
             self.selected = self.selected.min(self.filtered().count().saturating_sub(1));
             self.page = self.selected / PAGE;
-        } else {
-            self.page = 0;
+        } else if self.tab == Tab::Stats && self.stats_offset > 0. {
+            // Opening a card unmounts the scrollable. Restore its physical offset
+            // along with the virtual window, even when returning mid-row.
+            let count = self.stats(&c.data).rows.len();
+            self.stats_offset = self
+                .stats_offset
+                .min(count.saturating_sub(1) as f32 * FEED_ROW);
+            task = iced::widget::operation::scroll_to(
+                STATS_FEED,
+                iced::widget::scrollable::AbsoluteOffset {
+                    x: 0.,
+                    y: self.stats_offset,
+                },
+            );
         }
-        self
+        c.panel = Some(self);
+        task
     }
     fn filtered(&self) -> impl Iterator<Item = &(Uuid, IssueKind, String)> {
         self.issues
@@ -259,6 +285,7 @@ impl Panel {
         Self {
             tab,
             stats: Default::default(),
+            history_order: Default::default(),
 
             note: text_editor::Content::with_text(profile.map_or("", |p| &p.note)),
             minutes: profile
@@ -276,6 +303,7 @@ impl Panel {
             period: today.with_day(1).unwrap(),
             yearly: false,
             page: 0,
+            stats_offset: 0.,
             filter: None,
             selected: 0,
             issues: if tab == Tab::Audit {
@@ -396,17 +424,15 @@ pub(super) struct Undo {
     title: Title,
     profile: Option<Profile>,
 }
-pub(super) fn undo_button(c: &State) -> Element<'static, Message> {
+pub(super) fn undo_button(c: &State, size: u16) -> Element<'static, Message> {
     let name = &c.undo.as_ref().unwrap().title.name;
-    crate::ui::tooltip::hint(
-        button(Icon::Undo.view().width(16).height(16))
-            .padding(8)
-            .style(|t, s| tokens::control(t, s, false, false))
-            .on_press(send(Command::Undo)),
+    toolbar_icon(
         format!("Отменить последнее изменение · {name}"),
-        iced::widget::tooltip::Position::Bottom,
+        Icon::Undo,
+        Command::Undo.into(),
+        false,
+        size,
     )
-    .into()
 }
 impl State {
     pub(super) fn prepare_change(&mut self, next: &mut Cinema, cover: bool) {
@@ -700,11 +726,11 @@ impl Shell {
                             p.offset = offset;
                         }
                     }
-                    Yearly(v) => {
+                    StatsScroll(y) if p.tab == Tab::Stats => p.stats_offset = y,
+                    Yearly(v) if p.yearly != v => {
                         p.period = p.period.min(Local::now().date_naive().with_day(1).unwrap());
-                        p.invalidate_stats();
                         p.yearly = v;
-                        p.page = 0;
+                        return p.reset_feed();
                     }
                     Shift(dir) => {
                         let step = Months::new(if p.yearly { 12 } else { 1 });
@@ -716,9 +742,8 @@ impl Shell {
                             let today = Local::now().date_naive();
                             if d.year() > 0 && (d <= today || p.yearly && d.year() == today.year())
                             {
-                                p.invalidate_stats();
                                 p.period = d;
-                                p.page = 0;
+                                return p.reset_feed();
                             }
                         }
                     }
@@ -732,6 +757,16 @@ impl Shell {
         }
         Task::none()
     }
+}
+
+const STATS_FEED: &str = "journal-stats-feed";
+const FEED_ROW: f32 = 80.;
+
+// Keep the full scroll extent while mounting only the visible rows and a buffer.
+// The feed is always shorter than the 548 px statistics panel.
+fn feed_window(count: usize, row: usize) -> crate::ui::virtual_rows::Rows {
+    let offset = row.min(count.saturating_sub(1)) as f32 * FEED_ROW;
+    crate::ui::virtual_rows::visible(count, 0., offset, 548. + FEED_ROW, FEED_ROW)
 }
 
 const PAGE: usize = 12;
@@ -1100,7 +1135,7 @@ impl Shell {
             && !p.dirty
             && c.undo.as_ref().is_some_and(|u| Some(u.owner) == c.current)
         {
-            header = header.push(undo_button(c));
+            header = header.push(undo_button(c, 32));
         }
         header = header.push(icon("Закрыть", Icon::Close, Close.into()));
         let mut body = column![].spacing(12);
@@ -1402,34 +1437,28 @@ impl Shell {
                 }
                 Tab::History => {
                     let title = t.unwrap();
-                    let mut rows: Vec<_> = history
-                        .iter()
-                        .enumerate()
-                        .map(|(i, v)| (i, Some(v.date), v.first, v.last, v.film, v.repeat))
-                        .collect();
-                    rows.sort_by_key(|(i, d, ..)| std::cmp::Reverse((*d, *i)));
-                    rows.extend(
-                        p.undated
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &(a, b))| (history.len() + i, None, a, b, title.film, false)),
-                    );
+                    // Keep original indices for edit/delete even when dates tie.
+                    let order = p.history_order.get_or_init(|| {
+                        let mut ids: Vec<_> = (0..history.len()).collect();
+                        ids.sort_unstable_by_key(|&i| std::cmp::Reverse((history[i].date, i)));
+                        ids
+                    });
+                    let len = order.len() + p.undated.len();
                     body = body.push(hint(
                         "Отметки просмотра сохраняются автоматически. Дату и время можно уточнить.",
                         light,
                     ));
-                    if rows.is_empty() {
+                    if len == 0 {
                         body = body.push(hint("Просмотров пока нет.", light));
                     }
-                    let page = rows.iter().skip(p.page * PAGE).take(PAGE);
-                    let len = page.len();
                     let mut entries = column![];
-                    for (index, &(i, date, a, b, film, repeat)) in page.enumerate() {
+                    for (index, i) in order.iter().copied().chain(history.len()..len).enumerate() {
                         let v = history.get(i);
                         let label: Element<'_, Message> = if let Some(v) = v {
                             detail(v, light)
                         } else {
-                            text(if film {
+                            let (a, b) = p.undated[i - history.len()];
+                            text(if title.film {
                                 "Фильм".into()
                             } else if a == b {
                                 format!("Серия {a}")
@@ -1443,7 +1472,7 @@ impl Shell {
                             Space::new().width(8),
                             column![
                                 hint(
-                                    date.map_or_else(|| "Без даты".into(), |d| day(d, true)),
+                                    v.map_or_else(|| "Без даты".into(), |v| day(v.date, true)),
                                     light
                                 ),
                                 label
@@ -1468,11 +1497,10 @@ impl Shell {
                         .align_y(iced::Alignment::Center);
                         entries = entries.push(iced::widget::stack![
                             container(content).padding([9, 0]),
-                            marker(repeat, light, index, len)
+                            marker(v.is_some_and(|v| v.repeat), light, index, len)
                         ]);
                     }
                     body = body.push(entries);
-                    footer = footer.push(page_nav(p.page, rows.len()));
                 }
                 Tab::Audit => {
                     body = body.push(audit(p, data, light));
@@ -1537,22 +1565,29 @@ impl Shell {
                     if rows.is_empty() {
                         feed = feed.push(hint("За этот период нет записей", light));
                     }
-                    let page = rows.iter().skip(p.page * PAGE).take(PAGE);
-                    let len = page.len();
+                    let len = rows.len();
                     const DAY_WIDTH: f32 = 59.;
                     const GAP: f32 = 12.;
-                    for (index, (id, visit)) in page.enumerate() {
+                    let window = feed_window(len, (p.stats_offset / FEED_ROW) as usize);
+                    feed = feed.push(Space::new().height(window.before));
+                    for (relative, (id, visit)) in rows[window.start..window.end].iter().enumerate()
+                    {
+                        let index = window.start + relative;
                         let v = &data.journal[id].history[*visit];
                         let date = container(hint(day(v.date, false), light))
                             .center_x(DAY_WIDTH)
                             .padding([7, 0])
                             .style(tokens::card_frame);
+                        let name = &data.titles[id].name;
+                        let title = crate::ui::tooltip::hint(
+                            container(text(name).size(15)).max_height(38).clip(true),
+                            name,
+                            tooltip::Position::Top,
+                        );
                         let line = row![
                             date,
                             Space::new().width(8),
-                            column![text(&data.titles[id].name).size(15), detail(v, light)]
-                                .spacing(5)
-                                .width(Fill),
+                            column![title, detail(v, light)].spacing(5).width(Fill),
                             hint(elapsed(v, &data.journal[id]), light)
                         ]
                         .spacing(GAP)
@@ -1561,7 +1596,7 @@ impl Shell {
                             .padding(iced::Padding::ZERO.left(DAY_WIDTH + GAP));
                         feed = feed.push(
                             button(iced::widget::stack![
-                                container(line).padding([11, 0]),
+                                container(line).center_y(FEED_ROW),
                                 track
                             ])
                             .width(Fill)
@@ -1585,16 +1620,17 @@ impl Shell {
                                 .padding(18)
                                 .style(tokens::card_frame),
                             scrollable(
-                                container(feed)
+                                container(feed.push(Space::new().height(window.after)))
                                     .width(Fill)
                                     .padding(iced::Padding::ZERO.right(12))
                             )
+                            .id(STATS_FEED)
+                            .on_scroll(|v| send(StatsScroll(v.absolute_offset().y)))
                             .height(Fill)
                             .width(Fill)
                         ]
                         .spacing(14),
                     );
-                    footer = footer.push(page_nav(p.page, rows.len()));
                 }
             }
         }
@@ -1617,7 +1653,10 @@ impl Shell {
                 } else {
                     Element::from(body.height(Fill))
                 },
-                footer
+                (!matches!(p.tab, Tab::History | Tab::Stats)
+                    || p.deleting.is_some()
+                    || !c.error.is_empty())
+                .then_some(footer)
             ]
             .spacing(12),
         )
@@ -1664,6 +1703,20 @@ impl Shell {
 mod tests {
     use super::*;
     #[test]
+    fn stats_scroll_preserves_extent_and_reaches_every_row() {
+        let count = 1185;
+        for row in 0..count {
+            let window = feed_window(count, row);
+            assert!((window.start..window.end).contains(&row));
+            assert!(window.end - window.start <= 10);
+            assert_eq!(
+                window.before + (window.end - window.start) as f32 * FEED_ROW + window.after,
+                count as f32 * FEED_ROW
+            );
+        }
+        assert_eq!(feed_window(0, 400).end, 0);
+    }
+    #[test]
     fn journal_replay_pauses_in_background_and_stats_refresh_on_changes() {
         let mut shell = Shell::with_demo(false);
         shell.demo = true;
@@ -1693,7 +1746,10 @@ mod tests {
         let _ = shell.update(send(Command::Stats));
         let episodes = |c: &State| c.panel.as_ref().unwrap().stats(&c.data).episodes;
         assert_eq!(episodes(&shell.cinema), 2);
+        let _ = shell.update(send(Command::StatsScroll(13.)));
+        assert_eq!(shell.cinema.panel.as_ref().unwrap().stats_offset, 13.);
         let _ = shell.update(send(Command::Shift(-1)));
+        assert_eq!(shell.cinema.panel.as_ref().unwrap().stats_offset, 0.);
         assert_eq!(episodes(&shell.cinema), 0);
         let _ = shell.update(send(Command::Shift(1)));
         assert_eq!(episodes(&shell.cinema), 2);
@@ -1704,6 +1760,50 @@ mod tests {
         next.journal.clear();
         shell.cinema.replace_data(next);
         assert_eq!(episodes(&shell.cinema), 0);
+    }
+
+    #[test]
+    fn journal_stats_restore_position_and_refresh_after_edits() {
+        let mut shell = Shell::with_demo(false);
+        shell.demo = true;
+        shell.nav.page = super::Page::Cinema;
+        let mut title = Title::new("Сериалы".into());
+        title.film = false;
+        title.set_series_progress(60, Some(60));
+        let id = title.id;
+        let mut data = shell.cinema.data.clone();
+        data.catalog.ids.push(id);
+        data.titles.insert(id, title);
+        let profile = data.journal.entry(id).or_default();
+        for n in 1..=60 {
+            profile.history.push(Visit {
+                first: n,
+                last: n,
+                date: Local::now().date_naive(),
+                film: false,
+                repeat: false,
+                minutes: None,
+                replay: None,
+                custom_time: false,
+            });
+        }
+        shell.cinema.replace_data(data);
+        let _ = shell.update(send(Command::Stats));
+        let y = 33. * FEED_ROW + 19.;
+        let _ = shell.update(send(Command::StatsScroll(y)));
+        for expected in [60, 0] {
+            let _ = shell.update(send(Command::Open(id)));
+            assert_eq!(shell.cinema.current, Some(id));
+            if expected == 0 {
+                let mut data = shell.cinema.data.clone();
+                data.journal.clear();
+                shell.cinema.replace_data(data);
+            }
+            let _ = shell.update(msg(Action::Close));
+            let p = shell.cinema.panel.as_ref().unwrap();
+            assert_eq!(p.stats_offset, if expected == 0 { 0. } else { y });
+            assert_eq!(p.stats(&shell.cinema.data).rows.len(), expected);
+        }
     }
 
     #[test]

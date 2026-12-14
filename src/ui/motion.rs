@@ -5,6 +5,7 @@ pub struct Transition {
     to: f32,
     elapsed: f32,
     duration: f32,
+    symmetric: bool,
 }
 impl Transition {
     pub fn value(&self) -> f32 {
@@ -13,13 +14,19 @@ impl Transition {
         } else {
             (self.elapsed / self.duration).clamp(0., 1.)
         };
-        self.from + (self.to - self.from) * ease(progress)
+        let weight = if self.symmetric {
+            progress * progress * (3. - 2. * progress)
+        } else {
+            ease(progress)
+        };
+        self.from + (self.to - self.from) * weight
     }
     pub fn target(&mut self, to: f32, duration: f32, reduce: bool) {
         if self.to == to && !reduce {
             return;
         }
         self.from = self.value();
+        self.symmetric = false;
         self.to = to;
         self.elapsed = 0.;
         self.duration = if reduce || self.from == to {
@@ -27,6 +34,11 @@ impl Transition {
         } else {
             duration
         };
+    }
+    // Equal fade-out and fade-in time for alternating captions.
+    pub fn target_symmetric(&mut self, to: f32, duration: f32, reduce: bool) {
+        self.target(to, duration, reduce);
+        self.symmetric = true;
     }
     pub fn tick(&mut self, seconds: f32) {
         self.elapsed = (self.elapsed + seconds.max(0.)).min(self.duration);
@@ -56,6 +68,16 @@ fn ease(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn symmetric_fade_has_equal_halves_and_respects_reduced_motion() {
+        let mut t = Transition::default();
+        t.target_symmetric(1., 0.48, false);
+        t.tick(0.24);
+        assert_eq!(t.value(), 0.5);
+        t.target_symmetric(0., 0.14, true);
+        assert_eq!(t.value(), 0.);
+        assert!(!t.active());
+    }
     #[test]
     fn reversal_starts_at_visible_value_and_finishes_on_time() {
         let mut t = Transition::default();

@@ -727,16 +727,23 @@ pub(super) fn panel(
         let alpha = if active { 1. } else { c.replay_hint.value() };
         // Fade each caption separately so their letters never overlap.
         let appear = (alpha * 2. - 1.).max(0.);
-        let ink = purple(light).scale_alpha(appear);
+        let hover = c.replay_hover;
+        let highlighted = hover || active;
+        let ink = if highlighted {
+            purple(light)
+        } else {
+            tokens::muted(light)
+        }
+        .scale_alpha(appear);
         let repeat = row![
-            Icon::Repeat
+            highlighted.then(|| Icon::Repeat
                 .view()
                 .width(15)
                 .height(15)
                 .opacity(appear)
                 .style(move |_, _| iced::widget::svg::Style {
                     color: Some(purple(light))
-                }),
+                })),
             text("Перепросмотр").size(13).color(ink)
         ]
         .spacing(4)
@@ -751,7 +758,6 @@ pub(super) fn panel(
             .center_y(28),
             container(repeat).center_x(132).center_y(28)
         ];
-        let hover = c.replay_hover;
         let toggle = button(content)
             .padding(0)
             .on_press(msg(Action::ToggleReplay))
