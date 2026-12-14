@@ -1015,6 +1015,38 @@ pub(super) fn next_label(value: String, available: f32, light: bool) -> Element<
 mod tests {
     use super::*;
     #[test]
+    fn unknown_total_appends_one_more_slot_after_each_mark() {
+        let mut t = Title::new("Series".into());
+        t.film = false;
+        t.set_series_progress(0, None);
+        assert_eq!(t.strip_total(0, None), None);
+        t.set_series_progress(10, None);
+        for n in 11..=13 {
+            assert_eq!(t.strip_total(t.seen, t.episodes), Some(n));
+            assert!(!t.watched_episode(n));
+            assert!(!t.toggle_episode(n + 1));
+            assert!(t.toggle_episode(n));
+            assert!(t.watched_episode(n));
+            assert_eq!(t.seen, n);
+            assert_eq!(t.episodes, None);
+            assert_eq!(progress(&t), format!("{n} / ?"));
+            assert_eq!(
+                strip(&State::default(), &t, n + 1, None, false, 500.).1,
+                format!("Далее  Серия {}", n + 1)
+            );
+        }
+        assert!(t.toggle_episode(13));
+        assert_eq!(t.strip_total(t.seen, None), Some(13));
+        assert_eq!(t.strip_total(u32::MAX, None), Some(u32::MAX));
+        t.set_series_progress(10, Some(12));
+        assert_eq!(t.strip_total(t.seen, t.episodes), Some(12));
+        assert!(t.toggle_episode(12));
+        t.set_series_progress(11, None);
+        assert_eq!(t.strip_total(t.seen, t.episodes), Some(13));
+        t.film = true;
+        assert_eq!(t.strip_total(1, Some(1)), None);
+    }
+    #[test]
     fn cinema_episode_strip_scrolls_from_fifteen_only_in_editor() {
         assert!(fits_strip(14, true, 0., 428.));
         assert!(!fits_strip(15, true, 0., 428.));
@@ -1238,6 +1270,11 @@ mod tests {
         let _ = shell.update(msg(Action::ToggleRail));
         shell.cinema.tick(1.);
         render(&shell, "episodes-hidden");
+        let _ = shell.update(msg(Action::HoverRail(true)));
+        shell.cinema.tick(1.);
+        render(&shell, "episodes-hover");
+        let _ = shell.update(msg(Action::HoverRail(false)));
+        shell.cinema.tick(1.);
         let _ = shell.update(msg(Action::EpisodePanel(true)));
         shell.cinema.tick(1.);
         render(&shell, "episodes-wide");

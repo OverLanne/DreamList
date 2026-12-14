@@ -146,11 +146,9 @@ pub(super) fn fields(c: &State) -> Element<'_, Message> {
     )
 }
 
-pub(super) fn navigation(
-    data: &Cinema,
-    id: Uuid,
-    light: bool,
-) -> Option<Element<'static, Message>> {
+pub(super) const NAV_HEIGHT: f32 = 68.;
+
+fn adjacent(data: &Cinema, id: Uuid) -> Option<[Option<Uuid>; 2]> {
     let (chronology, _) = data.links().find(id)?;
     let index = chronology.order.iter().position(|&item| item == id)?;
     let visible = |item: &&Uuid| !data.catalog.trash.contains(item);
@@ -160,75 +158,178 @@ pub(super) fn navigation(
         .find(visible)
         .copied();
     let next = chronology.order[index + 1..].iter().find(visible).copied();
-    if previous.is_none() && next.is_none() {
-        return None;
+    (previous.is_some() || next.is_some()).then_some([previous, next])
+}
+
+fn episode_count(t: &Title) -> String {
+    if t.film {
+        return "Фильм".into();
     }
-    let mut bar = row![
-        link_icon(
-            "Назад по хронологии",
-            Icon::Earlier,
-            previous.map(Action::Open),
-            32.
-        ),
-        Space::new().width(Fill)
-    ]
-    .align_y(iced::Alignment::Center);
-    if let Some(target) = next {
-        let t = &data.titles[&target];
-        let full = t.name_in_links();
-        let (_, work) = data.links().find(target)?;
-        let name = if work.titles.len() == 1 && !work.short.is_empty() && t.link_name.is_empty() {
-            work.short.as_str()
-        } else if t.link_name.is_empty() {
-            full.strip_prefix(&chronology.name)
-                .and_then(|s| s.strip_prefix(" — "))
-                .unwrap_or(full)
-        } else {
-            full
+    let Some(n) = t.episodes else {
+        return "Серий — ?".into();
+    };
+    let unit = match (n % 100, n % 10) {
+        (11..=14, _) => "серий",
+        (_, 1) => "серия",
+        (_, 2..=4) => "серии",
+        _ => "серий",
+    };
+    format!("{n} {unit}")
+}
+
+pub(super) struct Neighbors {
+    previous: Option<Neighbor>,
+    next: Option<Neighbor>,
+}
+struct Neighbor {
+    key: Uuid,
+    label: String,
+    name: String,
+    tip: String,
+}
+
+fn neighbor_info(data: &Cinema, key: Uuid, forward: bool) -> Option<Neighbor> {
+    let t = data.titles.get(&key)?;
+    let (chron, work) = data.links().find(key)?;
+    let parts: Vec<_> = chron
+        .ordered_parts(work)
+        .filter(|k| !data.catalog.trash.contains(k))
+        .collect();
+    let season = if !t.film && parts.len() > 1 {
+        let at = parts.iter().position(|k| *k == key)?;
+        Some(labels_for(data, &parts)[at])
+    } else {
+        None
+    };
+    let direction = if forward { "Далее" } else { "Назад" };
+    let count = episode_count(t);
+    let label = season.map_or_else(
+        || format!("{direction} · {count}"),
+        |l| format!("{direction} · С{} · {count}", l.chip()),
+    );
+    let full = t.name_in_links();
+    let name = if parts.len() == 1 {
+        work.display_name(t)
+    } else {
+        full.strip_prefix(&chron.name)
+            .and_then(|s| s.strip_prefix(" — "))
+            .unwrap_or(full)
+    };
+    let name = if name.starts_with("сезон ") {
+        name.split_once(" — ")
+            .map_or(name, |(_, subtitle)| subtitle)
+    } else {
+        name
+    };
+    let name = name.replace(['\r', '\n'], " ");
+    let name = shorten_at(&name, 175., 13.).unwrap_or(name);
+    Some(Neighbor {
+        key,
+        label,
+        name,
+        tip: format!("{} · {count}", t.name),
+    })
+}
+
+pub(super) fn navigation(shell: &Shell, id: Uuid) -> Option<Element<'static, Message>> {
+    let data = &shell.cinema.data;
+    // Measuring long Unicode titles and resolving season labels once per card
+    // keeps the work out of the rail, cover and progress animation frames.
+    let neighbors = shell
+        .cinema
+        .neighbors
+        .get_or_init(|| {
+            let [prev, next] = adjacent(data, id)?;
+            Some(Neighbors {
+                previous: prev.and_then(|k| neighbor_info(data, k, false)),
+                next: next.and_then(|k| neighbor_info(data, k, true)),
+            })
+        })
+        .as_ref()?;
+    let muted = tokens::muted(shell.light_theme);
+    let card = |target: &Option<Neighbor>, forward: bool| -> Element<'static, Message> {
+        let Some(Neighbor {
+            key,
+            label,
+            name,
+            tip,
+        }) = target
+        else {
+            return container(
+                text(if forward {
+                    "Конец хронологии"
+                } else {
+                    "Начало хронологии"
+                })
+                .size(13)
+                .color(muted),
+            )
+            .center(Fill)
+            .style(tokens::panel)
+            .into();
         };
-        let name = name.replace(['\r', '\n'], " ");
-        let name = shorten_at(&name, 295., 13.).unwrap_or(name);
-        let content = row![
-            column![
-                text("Следующее произведение")
-                    .size(11)
-                    .color(tokens::muted(light)),
-                text(name).size(13)
-            ],
-            Icon::Next.view().width(17).height(17)
+        let t = &data.titles[key];
+        let arrow = if forward { Icon::Next } else { Icon::Earlier }
+            .view()
+            .width(16)
+            .height(16);
+        let poster = shell.poster(t, 32., 48., 5.);
+        let info = column![
+            text(label.clone())
+                .size(12)
+                .color(muted)
+                .wrapping(text::Wrapping::None),
+            text(name.clone()).size(13).wrapping(text::Wrapping::None)
         ]
-        .spacing(14)
-        .align_y(iced::Alignment::Center);
-        bar = bar.push(link_hint(
-            button(content)
-                .padding([4, 10])
-                .on_press(msg(Action::Open(target)))
-                .style(|theme, status| {
+        .spacing(3)
+        .width(Fill);
+        let content = if forward {
+            row![poster, info, arrow]
+        } else {
+            row![arrow, poster, info]
+        };
+
+        container(link_hint(
+            button(content.spacing(8).align_y(iced::Alignment::Center))
+                .width(Fill)
+                .padding([7, 10])
+                .on_press(msg(Action::Open(*key)))
+                .style(move |theme, status| {
                     let mut style = tokens::control(theme, status, false, false);
-                    let accent = theme.palette().primary;
+                    let color = if forward {
+                        theme.palette().primary
+                    } else {
+                        theme.palette().text
+                    };
+                    style.text_color = theme.palette().text;
+                    let emphasis = if forward { 0.12 } else { 0.045 };
                     style.background = Some(
-                        accent
+                        color
                             .scale_alpha(if status == button::Status::Active {
-                                0.11
+                                emphasis
                             } else {
-                                0.21
+                                emphasis + 0.1
                             })
                             .into(),
                     );
-                    style.border.color = accent.scale_alpha(0.36);
+                    style.border.color = color.scale_alpha(if forward { 0.36 } else { 0.14 });
                     style.border.width = 1.;
                     style
                 }),
-            full.into(),
-        ));
-    } else {
-        bar = bar.push(
-            text("Конец хронологии")
-                .size(12)
-                .color(tokens::muted(light)),
-        );
-    }
-    Some(bar.into())
+            tip.clone(),
+        ))
+        .width(Fill)
+        .into()
+    };
+    Some(
+        row![
+            card(&neighbors.previous, false),
+            card(&neighbors.next, true)
+        ]
+        .spacing(10)
+        .height(NAV_HEIGHT - 6.)
+        .into(),
+    )
 }
 
 #[cfg(test)]
@@ -260,6 +361,16 @@ mod tests {
         }
         data.catalog.links.add_work(ids[0], "Сериал", ids[6]);
         (data, ids)
+    }
+    #[test]
+    fn adjacent_titles_skip_trash_and_do_not_wrap() {
+        let (mut data, ids) = sample();
+        assert_eq!(adjacent(&data, ids[0]), Some([None, Some(ids[1])]));
+        assert_eq!(adjacent(&data, ids[6]), Some([Some(ids[5]), None]));
+        data.catalog.trash.push(ids[1]);
+        assert_eq!(adjacent(&data, ids[2]), Some([Some(ids[0]), Some(ids[3])]));
+        data.catalog.trash = ids[1..].to_vec();
+        assert_eq!(adjacent(&data, ids[0]), None);
     }
     #[test]
     fn season_parts_automatic_and_manual() {

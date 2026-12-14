@@ -10,6 +10,11 @@
 
 ```sh
 cargo test --locked --lib cinema_episode_panel
+cargo test --locked --lib rail_hover
+cargo test --locked --test cinema unknown_total
+cargo test --locked --lib cinema_filters_overlap_year
+cargo test --locked --lib note_sections
+cargo test --locked --lib render_cinema_fixtures -- --ignored
 env -u DREAMLIST_EPISODE_PREVIEW cargo test --locked --lib render_episode_preview -- --ignored
 ```
 
@@ -17,7 +22,11 @@ env -u DREAMLIST_EPISODE_PREVIEW cargo test --locked --lib render_episode_previe
 
 - В `episodes-counter` счётчик находится внизу обложки. В `episodes-view` шкала перекрывает часть карточки, размеры окна и положение текста сохраняются. В строке «Далее» виден спецвыпуск 10.2, под шкалой — пояснение и счётчик 1/3.
 - В `episodes-long-view` видны стрелки прокрутки. В `episodes-hidden` скрыта правая панель связей, доступны переходы по хронологии. В `episodes-wide` раскрытая шкала закрывает кнопки переходов целиком.
+- Сравните `episodes-hidden` и `episodes-hover`. Значок остаётся на месте, надпись «Показать связи» раскрывается вправо. При уходе указателя надпись исчезает. Проверьте и обратное действие «Скрыть связи».
+- В `cinema-announcements` слева выбраны анонсы, справа видны год выпуска и два независимых переключателя. В заметках проверьте переключение разделов с сохранением выбранных тегов и условия «Без медиа».
 - В `episodes-edit` шкала остаётся в редакторе. В `episodes-folded` виден счётчик связей, в `episodes-list` — отдельные связи.
+
+В демонстрационном сериале задайте 10 просмотренных серий и оставьте общее число пустым. После нажатия на 11 счётчик должен показать `11 / ?`, а шкала — добавить серию 12.
 
 В приложении проверьте закрытие шкалы крестиком, щелчком за её пределами и клавишей Esc. Первый Esc должен оставить карточку открытой. При сокращении движения переход происходит сразу.
 

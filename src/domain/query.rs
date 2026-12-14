@@ -88,6 +88,7 @@ pub struct Filter {
     pub through: Option<NaiveDate>,
     pub photos: bool,
     pub videos: bool,
+    pub no_media: bool,
     pub without_tabs: bool,
     pub tab: Option<TabId>,
 }
@@ -111,7 +112,8 @@ impl Filter {
                     TagMatch::Any => self.tags.iter().any(|id| card.tags.contains(id)),
                     TagMatch::All => self.tags.iter().all(|id| card.tags.contains(id)),
                 })
-            && ((!self.photos && !self.videos)
+            && ((!self.photos && !self.videos && !self.no_media)
+                || (self.no_media && card.media.is_empty())
                 || card.media.iter().any(|m| {
                     (self.photos && m.kind == MediaKind::Photo)
                         || (self.videos && m.kind == MediaKind::Video)

@@ -113,6 +113,12 @@ impl Title {
         date_bound(&self.premiere, false)
     }
 
+    pub(crate) fn release_years(&self) -> Option<std::ops::RangeInclusive<i32>> {
+        let start = self.premiere_date();
+        let end = (!self.film).then(|| date_bound(&self.end, true)).flatten();
+        Some(start.or(end)?.year()..=end.or(start)?.year())
+    }
+
     pub fn new(category: String) -> Self {
         Self {
             id: Uuid::new_v4(),
@@ -171,6 +177,25 @@ impl Title {
     pub fn watched_films(&self) -> u32 {
         u32::from(self.status == WATCHED)
     }
+    /// Unknown totals keep one clickable slot after the last mark, without storing a total.
+    pub(crate) fn strip_total(&self, seen: u32, total: Option<u32>) -> Option<u32> {
+        if self.film {
+            return None;
+        }
+        total
+            .or_else(|| {
+                // Removing a known total can leave individually marked episodes above seen.
+                let last = self
+                    .episode_exceptions
+                    .last()
+                    .copied()
+                    .filter(|_| seen == self.seen)
+                    .unwrap_or(seen)
+                    .max(seen);
+                (last > 0).then(|| last.saturating_add(1))
+            })
+            .filter(|&n| n > 0)
+    }
     pub fn next_episode(&self) -> Option<u32> {
         self.episode_exceptions
             .range(..=self.seen)
@@ -186,7 +211,11 @@ impl Title {
         n > 0 && ((n <= self.seen) ^ self.episode_exceptions.contains(&n))
     }
     pub fn toggle_episode(&mut self, n: u32) -> bool {
-        if self.film || n == 0 || self.episodes.is_none_or(|total| n > total) {
+        if n == 0
+            || self
+                .strip_total(self.seen, self.episodes)
+                .is_none_or(|total| n > total)
+        {
             return false;
         }
         let removing = self.watched_episode(n);

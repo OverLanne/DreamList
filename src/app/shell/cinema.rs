@@ -70,6 +70,7 @@ pub enum Action {
     RemoveCrossover(Uuid),
     ExpandWork(Uuid),
     ToggleRail,
+    HoverRail(bool),
     ToggleLinked(Uuid),
     ShortName(String),
     ChronologyName(String),
@@ -118,6 +119,9 @@ pub enum Action {
     Category(Option<String>),
     Filter(Option<usize>),
     StatusExclusion(bool),
+    Section(FilterSection),
+    Announcement(usize, Option<bool>),
+    Year(Option<i32>),
     FilterDownloaded(bool),
     FilterFavorite(bool),
     Sort(CinemaSort),
@@ -305,19 +309,34 @@ fn rating_threshold(value: &str) -> Option<u16> {
         .filter(|score| *score <= 100)
 }
 
-const TITLE_ANNOUNCEMENT: usize = STATUSES.len();
-const PROJECT_ANNOUNCEMENT: usize = TITLE_ANNOUNCEMENT + 1;
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum FilterSection {
+    #[default]
+    Status,
+    Announcements,
+    Rating,
+    Sort,
+}
 
 const ANNOUNCEMENT_LABELS: [&str; 2] = ["Анонс тайтла", "Есть анонс в проекте"];
 
-fn filter_labels() -> impl Iterator<Item = &'static str> {
-    STATUSES.into_iter().chain(ANNOUNCEMENT_LABELS)
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+struct Year(Option<i32>);
+impl std::fmt::Display for Year {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            None => f.write_str("Любой год"),
+            Some(y) => write!(f, "{y}"),
+        }
+    }
 }
 
 #[derive(Default)]
 struct StatusFilter {
     only: Option<usize>,
-    excluded: [bool; PROJECT_ANNOUNCEMENT + 1],
+    excluded: [bool; STATUSES.len()],
+    announcements: [Option<bool>; 2],
+    year: Option<i32>,
     excluding: bool,
 }
 
@@ -331,26 +350,52 @@ impl StatusFilter {
     }
 
     fn matches(&self, title: &Title, project: bool) -> bool {
-        let selected = self.selected(title.status)
-            || (title.upcoming && self.selected(TITLE_ANNOUNCEMENT))
-            || (project && self.selected(PROJECT_ANNOUNCEMENT));
-        if self.excluding {
-            !selected
+        let status_ok = if self.excluding {
+            !self.selected(title.status)
         } else {
-            self.only.is_none() || selected
-        }
+            self.only.is_none_or(|s| s == title.status)
+        };
+        status_ok
+            && self.announcements[0].is_none_or(|v| title.upcoming == v)
+            && self.announcements[1].is_none_or(|v| project == v)
+            && self.year.is_none_or(|year| {
+                title
+                    .release_years()
+                    .is_some_and(|span| span.contains(&year))
+            })
+    }
+
+    fn announcements(&self) -> impl Iterator<Item = (usize, String)> + '_ {
+        self.announcements
+            .iter()
+            .zip(ANNOUNCEMENT_LABELS)
+            .enumerate()
+            .filter_map(|(i, (enabled, label))| {
+                enabled.map(|v| {
+                    (
+                        i,
+                        if v {
+                            label.into()
+                        } else {
+                            format!("Кроме: {label}")
+                        },
+                    )
+                })
+            })
     }
 
     fn select(&mut self, status: Option<usize>) {
         match (self.excluding, status) {
             (true, Some(i)) => self.excluded[i] = !self.excluded[i],
             (true, None) => self.excluded.fill(false),
-            (false, status) => self.only = status,
+            (false, status) => self.only = status.filter(|s| self.only != Some(*s)),
         }
     }
 
     fn has_selection(&self) -> bool {
-        (0..=PROJECT_ANNOUNCEMENT).any(|status| self.selected(status))
+        self.year.is_some()
+            || self.announcements.iter().any(Option::is_some)
+            || (0..STATUSES.len()).any(|status| self.selected(status))
     }
 }
 
@@ -375,10 +420,13 @@ pub(super) struct State {
     sort: CinemaSort,
     sort_direction: Direction,
     filters_open: bool,
+    section: FilterSection,
+    years: std::cell::OnceCell<Vec<Year>>,
     episode_offset: f32,
     episode_panel: bool,
     episode_extras: std::cell::OnceCell<episodes::Extras>,
     view_height: std::cell::OnceCell<f32>,
+    neighbors: std::cell::OnceCell<Option<seasons::Neighbors>>,
     episode_motion: Transition,
     list_offset: f32,
     list_header_height: f32,
@@ -396,6 +444,7 @@ pub(super) struct State {
     draft_links: Links,
     pub(super) rail_hidden: bool,
     rail_motion: Transition,
+    rail_label: Transition,
     expanded_episodes: std::collections::HashSet<Uuid>,
     season: String,
     part: String,
@@ -428,7 +477,8 @@ impl State {
     }
 
     pub(super) fn exchange_conditions(&self) -> Vec<String> {
-        let mut out: Vec<_> = filter_labels()
+        let mut out: Vec<_> = STATUSES
+            .into_iter()
             .enumerate()
             .filter(|(i, _)| self.filter.selected(*i))
             .map(|(_, name)| {
@@ -439,6 +489,10 @@ impl State {
                 }
             })
             .collect();
+        out.extend(self.filter.announcements().map(|(_, label)| label));
+        if let Some(y) = self.filter.year {
+            out.push(format!("Год выпуска {y}"))
+        }
         if self.favorites_only {
             out.push("Избранное".into())
         }
@@ -472,9 +526,8 @@ impl State {
             })
             .flat_map(|chronology| chronology.order.iter().copied())
             .collect();
-        let projects = self
-            .filter
-            .selected(PROJECT_ANNOUNCEMENT)
+        let projects = self.filter.announcements[1]
+            .is_some()
             .then(|| self.data.titles_in_announced_projects());
         self.data.active_titles().filter(move |t| {
             self.filter
@@ -514,8 +567,10 @@ impl State {
         self.data = data;
         self.episode_extras.take();
         self.view_height.take();
+        self.neighbors.take();
         self.ordered_ids.take();
         self.counts.take();
+        self.years.take();
         self.tile_captions.get_mut().clear();
         self.announcement_motion
             .retain(|id, _| self.data.titles.get(id).is_some_and(|t| t.upcoming));
@@ -570,12 +625,10 @@ impl State {
         .into()
     }
 
-    fn status_choices(&self, choices: &[&'static str], first: usize) -> Element<'static, Message> {
-        choices
-            .iter()
-            .copied()
+    fn status_choices(&self) -> Element<'static, Message> {
+        STATUSES
+            .into_iter()
             .enumerate()
-            .map(|(i, label)| (first + i, label))
             .fold(row![].spacing(8), |choices, (i, label)| {
                 choices.push(btn(label, Action::Filter(Some(i)), self.filter.selected(i)))
             })
@@ -601,17 +654,86 @@ impl State {
         .into()
     }
 
-    fn filter_panel(&self) -> Element<'static, Message> {
-        let options_width = iced::Length::FillPortion(2);
-        let statuses_width = iced::Length::FillPortion(3);
+    fn filter_panel(&self) -> Element<'_, Message> {
+        use FilterSection::*;
+        let years = self.years.get_or_init(|| {
+            let mut unique = std::collections::BTreeSet::new();
+            for t in self.data.active_titles() {
+                if let Some(range) = t.release_years() {
+                    unique.extend(range)
+                }
+            }
+            std::iter::once(Year(None))
+                .chain(unique.into_iter().rev().map(|y| Year(Some(y))))
+                .collect()
+        });
+        let year = pick_list(years.as_slice(), Some(Year(self.filter.year)), |v| {
+            msg(Action::Year(v.0))
+        })
+        .style(tokens::dropdown)
+        .menu_style(tokens::dropdown_menu)
+        .width(146)
+        .text_size(14);
+        let menu = filter_sections(
+            "cinema-filter-options",
+            self.section,
+            [
+                (
+                    Status,
+                    "Статусы",
+                    (0..STATUSES.len())
+                        .filter(|&s| self.filter.selected(s))
+                        .count(),
+                ),
+                (
+                    Announcements,
+                    "Анонсы",
+                    self.filter.announcements.iter().flatten().count(),
+                ),
+                (
+                    Rating,
+                    "Оценка и отметки",
+                    self.downloaded_only as usize
+                        + self.favorites_only as usize
+                        + usize::from(!self.rating_query.trim().is_empty()),
+                ),
+                (Sort, "Сортировка", 0),
+            ],
+            |section| msg(Action::Section(section)),
+            |_| false,
+        );
         let invalid_rating =
             !self.rating_query.trim().is_empty() && rating_threshold(&self.rating_query).is_none();
-        let options = container(
-            column![
-                filter_line(labels::SORTIROVKA, self.sort_controls()),
-                iced::widget::rule::horizontal(1),
+        let options = match self.section {
+            Status => column![
+                filter_line(labels::STATUSY, self.status_mode()),
+                self.status_choices()
+            ],
+            Announcements => {
+                let mut lines = column![];
+                for (i, name) in ANNOUNCEMENT_LABELS.into_iter().enumerate() {
+                    let mut choices = row![].spacing(2);
+                    for (label, value) in
+                        [("Все", None), ("Вкл.", Some(true)), ("Искл.", Some(false))]
+                    {
+                        choices = choices.push(btn(
+                            label,
+                            Action::Announcement(i, value),
+                            self.filter.announcements[i] == value,
+                        ));
+                    }
+                    lines = lines.push(filter_line(
+                        name,
+                        container(choices)
+                            .padding(2)
+                            .style(tokens::card_frame)
+                            .into(),
+                    ));
+                }
+                lines
+            }
+            Rating => column![
                 filter_line(labels::OTMETKI, self.flag_controls()),
-                iced::widget::rule::horizontal(1),
                 filter_line(
                     labels::CINEMA_RATING_FILTER,
                     row![
@@ -632,42 +754,27 @@ impl State {
                     .into()
                 ),
                 invalid_rating.then(|| text(labels::CINEMA_RATING_INVALID).size(12)),
-            ]
-            .spacing(10),
-        )
-        .padding(12)
-        .width(options_width);
-        let statuses = container(
-            column![
-                filter_line(labels::STATUSY, self.status_mode()),
-                self.status_choices(&STATUSES, 0),
-                iced::widget::rule::horizontal(1),
-                text("Анонсы").size(13),
-                self.status_choices(&ANNOUNCEMENT_LABELS, TITLE_ANNOUNCEMENT)
-            ]
-            .spacing(10),
-        )
-        .padding(12)
-        .width(statuses_width);
-        // The taller column sets the height of both frames, including when statuses wrap.
-        let frames = row![
-            container(Space::new())
-                .id("cinema-filter-options")
-                .width(options_width)
-                .height(Fill)
-                .style(tokens::panel),
-            container(Space::new())
+            ],
+            Sort => column![filter_line(labels::SORTIROVKA, self.sort_controls())],
+        };
+        let content = column![
+            row![text("Год выпуска").size(13), Space::new().width(Fill), year]
+                .align_y(iced::Alignment::Center),
+            iced::widget::rule::horizontal(1),
+            options.spacing(9)
+        ]
+        .spacing(9);
+        row![
+            menu,
+            container(content)
                 .id("cinema-filter-statuses")
-                .width(statuses_width)
-                .height(Fill)
+                .width(Fill)
+                .height(FILTER_HEIGHT)
+                .padding(12)
                 .style(tokens::panel),
         ]
-        .height(Fill)
-        .spacing(10);
-        stack![row![options, statuses].spacing(10)]
-            .push_under(frames)
-            .width(Fill)
-            .into()
+        .spacing(10)
+        .into()
     }
 
     fn change_catalog(&self, command: CatalogCommand) -> Result<CatalogUpdate, String> {
@@ -757,6 +864,7 @@ impl State {
         self.loading_cover()
             || self.episode_motion.active()
             || self.rail_motion.active()
+            || self.rail_label.active()
             || self.related_motion.active()
             || self.format_motion.active()
             || self.ticket_reveal.active()
@@ -772,6 +880,7 @@ impl State {
         }
         self.episode_motion.tick(seconds);
         self.rail_motion.tick(seconds);
+        self.rail_label.tick(seconds);
         self.related_motion.tick(seconds);
         self.format_motion.tick(seconds);
         self.ticket_reveal.tick(seconds);
@@ -912,14 +1021,17 @@ impl State {
     fn reset_episode_panel(&mut self) {
         self.episode_extras.take();
         self.view_height.take();
+        self.neighbors.take();
         self.episode_panel = false;
+        self.rail_label = Transition::default();
         self.episode_motion = Transition::default();
         self.episode_offset = 0.;
     }
 
     fn show(&mut self, id: Uuid) {
-        self.view_height.take();
-        if self.current != Some(id) {
+        if self.current != Some(id)
+            || self.data.titles[&id].seen == 0 && self.data.titles[&id].episodes.is_none()
+        {
             self.reset_episode_panel();
         }
         self.related_open = false;
@@ -2249,6 +2361,7 @@ impl Shell {
             && !matches!(
                 a,
                 Action::Saved(_)
+                    | Action::HoverRail(_)
                     | Action::EpisodePanel(false)
                     | Action::UpgradeCopyReady(_)
                     | Action::Picked(..)
@@ -2261,6 +2374,7 @@ impl Shell {
             && !matches!(
                 a,
                 Action::CancelTrash
+                    | Action::HoverRail(false)
                     | Action::Close
                     | Action::Trash(_, true)
                     | Action::Picked(..)
@@ -2277,6 +2391,8 @@ impl Shell {
                 | Action::Category(_)
                 | Action::Filter(_)
                 | Action::StatusExclusion(_)
+                | Action::Year(_)
+                | Action::Announcement(..)
                 | Action::FilterDownloaded(_)
                 | Action::FilterFavorite(_)
                 | Action::Sort(_)
@@ -2297,6 +2413,8 @@ impl Shell {
                 | Action::Category(_)
                 | Action::Filter(_)
                 | Action::StatusExclusion(_)
+                | Action::Year(_)
+                | Action::Announcement(..)
                 | Action::FilterDownloaded(_)
                 | Action::FilterFavorite(_)
                 | Action::Sort(_)
@@ -2315,10 +2433,9 @@ impl Shell {
             Action::EpisodePanel(open) => {
                 if open
                     && (c.draft.is_some()
-                        || !c
-                            .current
+                        || c.current
                             .and_then(|id| c.data.titles.get(&id))
-                            .is_some_and(|t| !t.film && t.episodes.is_some_and(|n| n > 0)))
+                            .is_none_or(|t| t.strip_total(t.seen, t.episodes).is_none()))
                 {
                     return Task::none();
                 }
@@ -2647,6 +2764,15 @@ impl Shell {
                         name: chronology.name.clone(),
                         error: String::new(),
                     });
+                }
+            }
+            Action::HoverRail(hover) => {
+                if c.current.is_some() && c.draft.is_none() {
+                    c.rail_label.target(
+                        u8::from(hover) as f32,
+                        if hover { 0.21 } else { 0.17 },
+                        self.reduce || self.system_reduce,
+                    );
                 }
             }
             Action::ToggleRail => {
@@ -3067,6 +3193,9 @@ impl Shell {
             Action::RatingQuery(value) => c.rating_query = value,
             Action::Category(cat) => c.category = cat,
             Action::Filter(status) => c.filter.select(status),
+            Action::Section(section) => c.section = section,
+            Action::Year(year) => c.filter.year = year,
+            Action::Announcement(i, v) => c.filter.announcements[i] = v,
             Action::StatusExclusion(excluding) => c.filter.excluding = excluding,
             Action::FilterFavorite(v) => c.favorites_only = v,
             Action::FilterDownloaded(v) => c.downloaded_only = v,
@@ -3267,6 +3396,42 @@ impl Shell {
         self.cinema_title()
             .map(|title| title.name.as_str())
             .filter(|name| !name.is_empty())
+    }
+
+    fn rail_toggle(&self) -> Element<'static, Message> {
+        let (label, icon) = if self.cinema.rail_hidden {
+            ("Показать связи", Icon::PanelOpen)
+        } else {
+            ("Скрыть связи", Icon::PanelClose)
+        };
+        let progress = self.cinema.rail_label.value();
+        // Keep the left edge fixed while the caption unfolds into the header spacer.
+        let caption = container(text(label).size(13).wrapping(text::Wrapping::None).style(
+            move |theme: &iced::Theme| text::Style {
+                color: Some(theme.palette().text.scale_alpha(progress)),
+            },
+        ))
+        .padding(iced::Padding::ZERO.left(6. * progress))
+        .width(112. * progress)
+        .clip(true);
+        let glyph = icon
+            .view()
+            .width(16)
+            .height(16)
+            .style(|t, _| iced::widget::svg::Style {
+                color: Some(t.palette().text),
+            });
+        let action = msg(Action::ToggleRail);
+        let control = mouse_area(
+            button(row![glyph, caption].align_y(iced::Alignment::Center))
+                .height(32)
+                .padding(8)
+                .on_press(action.clone())
+                .style(|t, s| tokens::control(t, s, false, false)),
+        )
+        .on_enter(msg(Action::HoverRail(true)))
+        .on_exit(msg(Action::HoverRail(false)));
+        self.accessible_control("cinema-rail-toggle".into(), label, true, action, control)
     }
 
     fn selected_cover(&self, title: &Title) -> Option<&Handle> {
@@ -3588,14 +3753,16 @@ impl Shell {
             c.sort != CinemaSort::Updated || matches!(c.sort_direction, Direction::Ascending);
         if c.filters_open {
             controls = controls.push(c.filter_panel());
-        } else if c.filter.has_selection()
+        }
+        if c.filter.has_selection()
             || c.favorites_only
             || c.downloaded_only
             || !c.rating_query.trim().is_empty()
-            || ordered
+            || (ordered && !c.filters_open)
         {
             let mut chips = row![].spacing(8);
-            for (i, label) in filter_labels()
+            for (i, label) in STATUSES
+                .into_iter()
                 .enumerate()
                 .filter(|(i, _)| c.filter.selected(*i))
             {
@@ -3608,6 +3775,16 @@ impl Shell {
                     (format!("{label}  ×"), Action::Filter(None))
                 };
                 chips = chips.push(btn(label, action, true));
+            }
+            for (i, name) in c.filter.announcements() {
+                chips = chips.push(btn(
+                    format!("{name}  ×"),
+                    Action::Announcement(i, None),
+                    true,
+                ));
+            }
+            if let Some(y) = c.filter.year {
+                chips = chips.push(btn(format!("{y}  ×"), Action::Year(None), true));
             }
             if c.favorites_only {
                 chips = chips.push(btn("Избранное  ×", Action::FilterFavorite(false), true));
@@ -3631,7 +3808,7 @@ impl Shell {
                     true,
                 ));
             }
-            if ordered {
+            if ordered && !c.filters_open {
                 let direction = if matches!(c.sort_direction, Direction::Ascending) {
                     "↑"
                 } else {
@@ -4673,10 +4850,10 @@ impl Shell {
         let navigation = if editing || reveal == 0. {
             None
         } else {
-            seasons::navigation(&c.data, t.id, self.light_theme)
+            seasons::navigation(self, t.id)
         };
         let has_rail = editing || c.data.links().find(t.id).is_some();
-        let total = t.episodes.filter(|&n| !editing && !t.film && n > 0);
+        let total = t.strip_total(t.seen, t.episodes).filter(|_| !editing);
         let preferred_height = if editing {
             490. + 96. * series_reveal
         } else if total.is_none() {
@@ -4704,7 +4881,7 @@ impl Shell {
         let height = (self.size.height - 96.).min(
             preferred_height
                 + if navigation.is_some() {
-                    48. * reveal
+                    36. * reveal
                 } else {
                     0.
                 },
@@ -4738,25 +4915,12 @@ impl Shell {
             .font(iced::Font {
                 weight: iced::font::Weight::Bold,
                 ..crate::ui::fonts::FAMILY
-            })
-            .width(Fill),
+            }),
         );
         if has_rail && !editing {
-            head = head.push(episodes::labeled(
-                if c.rail_hidden {
-                    "Показать связи"
-                } else {
-                    "Скрыть связи"
-                },
-                if c.rail_hidden {
-                    Icon::PanelOpen
-                } else {
-                    Icon::PanelClose
-                },
-                Action::ToggleRail,
-                false,
-            ));
+            head = head.push(self.rail_toggle());
         }
+        head = head.push(Space::new().width(Fill));
         if editing && header_save {
             head = head.push(btn(labels::SOKHRANIT, Action::Save, true));
         }
@@ -4993,8 +5157,13 @@ impl Shell {
                     .align_y(iced::Alignment::Center)
                 ]
                 .spacing(1);
-                if let Ok(total @ 1..) = c.total.parse::<u32>() {
-                    let seen = c.seen.parse::<u32>().unwrap_or(0);
+                let seen = c.seen.trim().parse::<u32>().unwrap_or(0);
+                let extent = if c.total.trim().is_empty() {
+                    t.strip_total(seen, None)
+                } else {
+                    c.total.trim().parse::<u32>().ok().filter(|&n| n > 0)
+                };
+                if let Some(total) = extent {
                     series_fields = series_fields
                         .push(episodes::strip(c, t, total, Some(seen), self.light_theme, 410.).0);
                 }
@@ -5120,7 +5289,7 @@ impl Shell {
         } else {
             if let Some(bar) = navigation {
                 // Include the column gap in the animated height.
-                let height = 48. * reveal - 6.;
+                let height = seasons::NAV_HEIGHT * reveal - 6.;
                 if height > 0. {
                     article = article.push(
                         scrollable(bar)
@@ -5850,6 +6019,28 @@ mod tests {
         let _ = shell.update(hit);
         assert!(shell.cinema.episode_panel);
         assert_eq!(shell.cinema.data.titles[&id].seen, 1);
+        // With an unknown total the same rightmost area always adds the next episode.
+        shell
+            .cinema
+            .data
+            .titles
+            .get_mut(&id)
+            .unwrap()
+            .set_series_progress(10, None);
+        for n in [11, 12] {
+            let hit = click(&shell, 889., 578.);
+            assert!(
+                matches!(hit,Message::Cinema(Action::ToggleEpisode(key,ep)) if key==id && ep==n),
+                "{hit:?}"
+            );
+            let _ = shell.update(hit);
+            let t = &shell.cinema.data.titles[&id];
+            assert_eq!(
+                (t.seen, t.episodes, t.next_episode()),
+                (n, None, Some(n + 1))
+            );
+            assert!(shell.cinema.episode_panel);
+        }
         let outside = click(&shell, 195., 400.);
         assert!(matches!(
             outside,
@@ -6163,6 +6354,28 @@ mod tests {
         assert_eq!(shell.cinema.data.catalog.links, baseline);
     }
 
+    #[test]
+    fn rail_label_reverses_without_jumping_and_respects_reduced_motion() {
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::Cinema;
+        shell.reduce = false;
+        shell.system_reduce = false;
+        let _ = shell.update(msg(Action::Open(Uuid::from_u128(100))));
+        let _ = shell.update(msg(Action::HoverRail(true)));
+        shell.cinema.tick(0.05);
+        let mid = shell.cinema.rail_label.value();
+        assert!(mid > 0. && mid < 1.);
+        let _ = shell.update(msg(Action::HoverRail(false)));
+        assert_eq!(mid, shell.cinema.rail_label.value());
+        shell.cinema.tick(0.25);
+        assert_eq!(shell.cinema.rail_label.value(), 0.);
+        assert!(!shell.cinema.rail_label.active());
+        shell.reduce = true;
+        let _ = shell.update(msg(Action::HoverRail(true)));
+        assert_eq!(shell.cinema.rail_label.value(), 1.);
+        shell.cinema.close();
+        assert_eq!(shell.cinema.rail_label.value(), 0.);
+    }
     #[test]
     fn crossover_animation_stops_after_reversal_and_close() {
         let mut c = State::default();
@@ -6757,17 +6970,51 @@ mod tests {
         shell.cinema.data.join(a, b);
         shell.cinema.data.titles.get_mut(&b).unwrap().upcoming = true;
         let ids = |s: &Shell| s.cinema.filtered_titles().map(|t| t.id).collect::<Vec<_>>();
-        let _ = shell.update(msg(Action::Filter(Some(PROJECT_ANNOUNCEMENT))));
+        let _ = shell.update(msg(Action::Announcement(1, Some(true))));
         assert!(ids(&shell).contains(&a) && ids(&shell).contains(&b));
         let _ = shell.update(msg(Action::StatusExclusion(true)));
-        let _ = shell.update(msg(Action::Filter(Some(PROJECT_ANNOUNCEMENT))));
+        let _ = shell.update(msg(Action::Announcement(1, Some(false))));
         assert!(!ids(&shell).contains(&a) && !ids(&shell).contains(&b));
-        let _ = shell.update(msg(Action::Filter(Some(PROJECT_ANNOUNCEMENT))));
-        let _ = shell.update(msg(Action::Filter(Some(TITLE_ANNOUNCEMENT))));
+        let _ = shell.update(msg(Action::Announcement(1, None)));
+        let _ = shell.update(msg(Action::Announcement(0, Some(false))));
         shell.cinema.data.titles.get_mut(&a).unwrap().upcoming = false;
         assert!(ids(&shell).contains(&a) && !ids(&shell).contains(&b));
         let _ = shell.update(msg(Action::ResetFilters));
         assert_eq!(ids(&shell).len(), 7);
+    }
+
+    #[test]
+    fn cinema_filters_overlap_year_and_independent_announcements() {
+        let mut shell = Shell::with_demo(true);
+        let a = Uuid::from_u128(100);
+        let b = Uuid::from_u128(101);
+        shell.cinema.data.join(a, b);
+        let t = shell.cinema.data.titles.get_mut(&a).unwrap();
+        t.film = false;
+        t.premiere = "2023-12-31".into();
+        t.end = "2025".into();
+        t.status = WATCHED;
+        t.upcoming = false;
+        shell.cinema.data.titles.get_mut(&b).unwrap().upcoming = true;
+        let has = |s: &Shell| s.cinema.filtered_titles().any(|t| t.id == a);
+        for action in [
+            Action::Filter(Some(WATCHED)),
+            Action::Announcement(1, Some(true)),
+            Action::Announcement(0, Some(false)),
+        ] {
+            let _ = shell.update(msg(action));
+        }
+        for y in 2022..=2026 {
+            let _ = shell.update(msg(Action::Year(Some(y))));
+            assert_eq!(has(&shell), (2023..=2025).contains(&y));
+        }
+        let _ = shell.update(msg(Action::Year(None)));
+        assert!(has(&shell));
+        let _ = shell.update(msg(Action::Announcement(0, Some(true))));
+        assert!(!has(&shell));
+        let _ = shell.update(msg(Action::ResetFilters));
+        assert!(has(&shell));
+        assert!(!shell.cinema.filter.has_selection());
     }
 
     #[test]

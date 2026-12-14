@@ -281,15 +281,16 @@ impl Shell {
         if !self.search_query.trim().is_empty() {
             out.push(format!("Поиск: {}", self.search_query.trim()))
         }
-        if f.photos || f.videos {
-            out.push(
-                match (f.photos, f.videos) {
-                    (true, true) => "Фото или видео",
-                    (true, false) => "Фото",
-                    _ => "Видео",
-                }
-                .into(),
-            )
+        let media: Vec<_> = [
+            (f.photos, "Фото"),
+            (f.videos, "Видео"),
+            (f.no_media, "Без медиа"),
+        ]
+        .into_iter()
+        .filter_map(|(on, label)| on.then_some(label))
+        .collect();
+        if !media.is_empty() {
+            out.push(media.join(" или "));
         }
         if f.without_tabs {
             out.push("Без коллекции".into())

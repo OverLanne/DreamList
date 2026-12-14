@@ -842,3 +842,31 @@ fn manual_season_numbers_survive_reopen_without_changing_title_files() {
     lib.save_cinema(&old, reset, None).unwrap();
     assert!(lib.cinema().unwrap().season_numbers.is_empty());
 }
+
+#[test]
+fn unknown_total_appends_and_persists_without_declaring_a_final_episode() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::create_for_ui(dir.path()).unwrap();
+    let old = lib.cinema().unwrap();
+    let mut next = old.clone();
+    let mut title = Title::new("Аниме".into());
+    title.name = "Сериал в эфире".into();
+    title.film = false;
+    title.set_series_progress(10, None);
+    assert!(title.toggle_episode(11));
+    assert!(!title.toggle_episode(13));
+    let id = title.id;
+    next.catalog.ids.push(id);
+    next.titles.insert(id, title);
+    lib.save_cinema(&old, next, None).unwrap();
+    drop(lib);
+    let mut data = Library::open_for_ui(dir.path()).unwrap().cinema().unwrap();
+    let t = data.titles.get_mut(&id).unwrap();
+    assert_eq!((t.seen, t.episodes, t.next_episode()), (11, None, Some(12)));
+    assert!(t.toggle_episode(4));
+    assert!(t.watched_episode(11));
+    assert!(t.toggle_episode(12));
+    assert_eq!(t.next_episode(), Some(4));
+    assert!(t.toggle_episode(4));
+    assert_eq!((t.seen, t.episodes, t.next_episode()), (12, None, Some(13)));
+}

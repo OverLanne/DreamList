@@ -77,6 +77,41 @@ fn recommendation_style(theme: &iced::Theme, status: button::Status) -> button::
     style
 }
 
+const FILTER_HEIGHT: f32 = 176.;
+
+fn filter_sections<T: Copy + PartialEq>(
+    id: &'static str,
+    current: T,
+    sections: [(T, &str, usize); 4],
+    action: impl Fn(T) -> Message,
+    focused: impl Fn(T) -> bool,
+) -> Element<'static, Message> {
+    let mut menu = column![].spacing(4);
+    for (section, name, count) in sections {
+        let active = current == section;
+        let focus = focused(section);
+        let label = if count > 0 {
+            format!("{name} · {count}")
+        } else {
+            name.to_owned()
+        };
+        menu = menu.push(
+            button(text(label).size(14))
+                .width(Fill)
+                .padding([8, 10])
+                .on_press(action(section))
+                .style(move |t, s| tokens::control(t, s, active, focus)),
+        );
+    }
+    container(menu)
+        .id(id)
+        .padding(8)
+        .width(194)
+        .height(FILTER_HEIGHT)
+        .style(tokens::card_frame)
+        .into()
+}
+
 fn search_filter_panel<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     container(content)
         .id("search-filter-panel")
@@ -134,6 +169,15 @@ pub enum CatalogItem {
     Cinema(usize),
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NotesSection {
+    Dates,
+    #[default]
+    Tags,
+    Media,
+    Sort,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Focus {
     Home,
@@ -150,6 +194,8 @@ enum Focus {
     FilterTagSearch,
     FilterPhoto,
     FilterVideo,
+    NoMedia,
+    NoteSection(NotesSection),
     FilterFrom,
     FilterThrough,
     FilterReset,
@@ -332,6 +378,8 @@ pub enum Message {
     FilterMode,
     FilterPhoto,
     FilterVideo,
+    NoMedia,
+    NoteSection(NotesSection),
     FilterWithoutTabs,
     FilterDate(bool, String),
     FilterReset,
@@ -440,6 +488,7 @@ pub struct Shell {
     catalog_scan_error: String,
     search_query: String,
     filters_open: bool,
+    notes_section: NotesSection,
     filter_tag_search: String,
     light_theme: bool,
     notes: Option<crate::storage::notes::Notes>,
@@ -576,6 +625,7 @@ impl Shell {
             search_index: super::search_index::SearchIndex::new(&cards),
             search_query: String::new(),
             filters_open: false,
+            notes_section: NotesSection::default(),
             filter_tag_search: String::new(),
             light_theme: false,
             notes: None,
@@ -1255,23 +1305,25 @@ impl Shell {
             );
             targets.extend([Focus::Search, Focus::Filters, Focus::FilterReset]);
             if self.filters_open {
-                targets.extend([
-                    Focus::Sort,
-                    Focus::Direction,
-                    Focus::Group,
-                    Focus::FilterTagSearch,
-                    Focus::FilterPhoto,
-                    Focus::FilterVideo,
-                    Focus::FilterFrom,
-                    Focus::FilterThrough,
-                ]);
-                if !self.filter_tag_search.is_empty() {
-                    targets.push(Focus::ClearTagSearch);
+                use NotesSection::*;
+                targets.extend([Dates, Tags, Media, Sort].map(Focus::NoteSection));
+                match self.notes_section {
+                    Dates => targets.extend([Focus::FilterFrom, Focus::FilterThrough]),
+                    Media => {
+                        targets.extend([Focus::FilterPhoto, Focus::FilterVideo, Focus::NoMedia])
+                    }
+                    Sort => targets.extend([Focus::Sort, Focus::Direction, Focus::Group]),
+                    Tags => {
+                        targets.push(Focus::FilterTagSearch);
+                        if !self.filter_tag_search.is_empty() {
+                            targets.push(Focus::ClearTagSearch);
+                        }
+                        targets.extend(
+                            self.matching_filter_tags()
+                                .map(|tag| Focus::FilterTag(tag.id)),
+                        );
+                    }
                 }
-                targets.extend(
-                    self.matching_filter_tags()
-                        .map(|tag| Focus::FilterTag(tag.id)),
-                );
             } else {
                 targets.extend(
                     self.tags
@@ -1449,6 +1501,8 @@ impl Shell {
                 .into_iter()
                 .find(|(key, _)| *key == letter)
                 .map_or(Message::Noop, |(_, offset)| Message::GroupJump(offset)),
+            Some(Focus::NoMedia) => Message::NoMedia,
+            Some(Focus::NoteSection(v)) => Message::NoteSection(v),
             Some(Focus::FilterPhoto) => Message::FilterPhoto,
             Some(Focus::FilterVideo) => Message::FilterVideo,
             Some(Focus::FilterReset) => Message::FilterReset,
@@ -4058,6 +4112,11 @@ impl Shell {
                     }
                 }
             }
+            Message::NoteSection(v) => {
+                self.notes_section = v;
+                self.focus = Some(Focus::NoteSection(v));
+                task = self.measure_positions(false);
+            }
             Message::Filters => {
                 self.filters_open = !self.filters_open;
                 task = self.measure_positions(false);
@@ -4099,10 +4158,14 @@ impl Shell {
                 self.nav.list.reset_scroll();
                 task = Self::scroll_list(0.);
             }
-            Message::FilterPhoto | Message::FilterVideo | Message::FilterWithoutTabs => {
+            Message::FilterPhoto
+            | Message::FilterVideo
+            | Message::NoMedia
+            | Message::FilterWithoutTabs => {
                 let filter = &mut self.nav.list.filter;
                 match message {
                     Message::FilterPhoto => filter.photos = !filter.photos,
+                    Message::NoMedia => filter.no_media = !filter.no_media,
                     Message::FilterVideo => filter.videos = !filter.videos,
                     _ => filter.without_tabs = !filter.without_tabs,
                 };
@@ -4153,6 +4216,7 @@ impl Shell {
                 self.nav.list.search.clear();
                 self.search_query.clear();
                 self.search_deadline = None;
+                self.filter_tag_search.clear();
                 self.filter_from.clear();
                 self.filter_through.clear();
                 self.filter_date_error.clear();
@@ -6384,6 +6448,9 @@ impl Shell {
         if filter.videos {
             conditions.push(labels::VIDEO.into());
         }
+        if filter.no_media {
+            conditions.push("Без медиа".into());
+        }
         if filter.without_tabs {
             conditions.push(labels::BEZ_VKLADOK.into());
         }
@@ -6470,6 +6537,12 @@ impl Shell {
                     Message::FilterVideo,
                     filter.videos
                 ),
+                self.action(
+                    "Без медиа",
+                    Focus::NoMedia,
+                    Message::NoMedia,
+                    filter.no_media
+                ),
             ]
             .spacing(6);
             let dates = row![
@@ -6487,7 +6560,7 @@ impl Shell {
                     .padding(8),
             ]
             .spacing(6);
-            let mut options = column![
+            let sorting = column![
                 row![
                     text(labels::SORTIROVKA).size(13),
                     iced::widget::Space::new().width(Fill),
@@ -6502,36 +6575,23 @@ impl Shell {
                 ]
                 .spacing(8)
                 .align_y(iced::Alignment::Center),
-                iced::widget::rule::horizontal(1),
-                row![
-                    text(labels::MEDIA).size(13),
-                    iced::widget::Space::new().width(Fill),
-                    types
-                ]
-                .spacing(8)
-                .align_y(iced::Alignment::Center),
-                row![
-                    text(labels::DATA_ZAPISI).size(13),
-                    iced::widget::Space::new().width(Fill),
-                    dates
-                ]
-                .spacing(8)
-                .align_y(iced::Alignment::Center),
             ]
-            .spacing(10)
-            .width(Fill);
+            .spacing(12);
+            let mut date_panel = column![text(labels::DATA_ZAPISI).size(14), dates].spacing(9);
             if !self.filter_date_error.is_empty() {
-                options = options.push(text(&self.filter_date_error).size(12));
+                date_panel = date_panel.push(text(&self.filter_date_error).size(12));
             }
             let mut tags = row![].spacing(6).width(Fill);
-            for tag in self.matching_filter_tags() {
-                tags = tags.push(self.tag_chip(
-                    &tag.name,
-                    Focus::FilterTag(tag.id),
-                    Message::FilterTag(tag.id),
-                    filter.tags.contains(&tag.id),
-                    true,
-                ));
+            if self.notes_section == NotesSection::Tags {
+                for tag in self.matching_filter_tags() {
+                    tags = tags.push(self.tag_chip(
+                        &tag.name,
+                        Focus::FilterTag(tag.id),
+                        Message::FilterTag(tag.id),
+                        filter.tags.contains(&tag.id),
+                        true,
+                    ));
+                }
             }
             let tag_picker = column![
                 stack![
@@ -6565,25 +6625,51 @@ impl Shell {
             ]
             .spacing(16)
             .width(Fill);
-            let options = container(options)
-                .id("filter-options")
-                .padding(12)
-                .width(Fill)
-                .style(tokens::panel);
-            let tag_picker = container(tag_picker)
-                .id("filter-tags")
-                .height(Fill)
-                .padding(12)
-                .width(Fill)
-                .style(tokens::panel);
-            // Only the options determine the height. The second layer receives
-            // those bounds, so extra tags scroll without enlarging either panel.
-            panel = panel.push(stack![
-                row![options, iced::widget::Space::new().width(Fill)].spacing(10),
-                row![iced::widget::Space::new().width(Fill), tag_picker]
-                    .spacing(10)
-                    .height(Fill),
-            ]);
+            use NotesSection::*;
+            let menu = filter_sections(
+                "filter-menu",
+                self.notes_section,
+                [
+                    (
+                        Dates,
+                        labels::DATA_ZAPISI,
+                        usize::from(filter.from.is_some()) + usize::from(filter.through.is_some()),
+                    ),
+                    (Tags, "Теги", filter.tags.len()),
+                    (
+                        Media,
+                        labels::MEDIA,
+                        filter.photos as usize + filter.videos as usize + filter.no_media as usize,
+                    ),
+                    (Sort, labels::SORTIROVKA, self.grouped as usize),
+                ],
+                Message::NoteSection,
+                |v| self.focus == Some(Focus::NoteSection(v)),
+            );
+            let content: Element<'_, Message> = match self.notes_section {
+                Dates => date_panel.into(),
+                Tags => tag_picker.into(),
+                Media => column![text(labels::MEDIA).size(14), types]
+                    .spacing(9)
+                    .into(),
+                Sort => sorting.into(),
+            };
+            panel = panel.push(
+                row![
+                    menu,
+                    container(content)
+                        .id(if self.notes_section == Tags {
+                            "filter-tags"
+                        } else {
+                            "filter-options"
+                        })
+                        .padding(12)
+                        .width(Fill)
+                        .height(FILTER_HEIGHT)
+                        .style(tokens::panel)
+                ]
+                .spacing(10),
+            );
         }
         search_filter_panel(panel)
     }
@@ -10342,6 +10428,27 @@ mod tests {
         assert_eq!(shell.nav.dialog, None);
         assert!(shell.error.is_empty());
         assert!(shell.media.items.is_empty());
+    }
+    #[test]
+    fn note_sections_preserve_conditions_until_reset() {
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::List;
+        let _ = shell.update(Message::Filters);
+        let _ = shell.update(Message::NoteSection(NotesSection::Media));
+        let _ = shell.update(Message::NoMedia);
+        let _ = shell.update(Message::NoteSection(NotesSection::Tags));
+        let _ = shell.update(Message::FilterTagSearch("test".into()));
+        assert!(shell.nav.list.filter.no_media);
+        assert!(
+            shell
+                .cards
+                .iter()
+                .all(|card| shell.nav.list.filter.matches(&card.manifest)
+                    == card.manifest.media.is_empty())
+        );
+        let _ = shell.update(Message::FilterReset);
+        assert!(!shell.nav.list.filter.no_media);
+        assert!(shell.filter_tag_search.is_empty());
     }
     #[test]
     fn delayed_search_applies_latest_query_and_filter_reset_clears_all_conditions() {

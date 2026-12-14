@@ -56,8 +56,10 @@ impl iced::advanced::widget::Operation for Bounds {
             "cinema-filter-options",
             "cinema-filter-statuses",
             "photo-content",
+            "cinema-rail-toggle",
             "cinema-downloaded",
             "filter-options",
+            "filter-menu",
             "filter-tags",
             "episode-help",
             "notes-sort",
@@ -404,13 +406,14 @@ fn render_notes_sort_menu() {
         .collect();
     let _ = shell.update(Message::Navigate(Intent::Page(Page::List)));
     let _ = shell.update(Message::Filters);
+    let _ = shell.update(Message::NoteSection(NotesSection::Sort));
     for (width, height) in [(900., 640.), (1280., 850.)] {
         resize(&mut shell, width, height);
         let layout = render(&shell, "notes-sort-menu");
         let options = layout.0["filter-options"];
         let sort = layout.0["notes-sort"];
         assert!(sort.x > options.x && sort.x + sort.width < options.x + options.width);
-        assert_eq!(options.height, layout.0["filter-tags"].height);
+        assert_eq!(options.height, layout.0["filter-menu"].height);
     }
 }
 
@@ -530,7 +533,7 @@ fn render_visual_fixtures() {
     shell.focus = None;
     shell.filters_open = true;
     let filters = render(&shell, "filters");
-    let options_height = filters.0["filter-options"].height;
+    let options_height = filters.0["filter-menu"].height;
     assert_eq!(options_height, filters.0["filter-tags"].height);
     let original_tag_count = shell.tags.len();
     shell.tags.extend((0..35).map(|index| {
@@ -792,6 +795,80 @@ fn render_collection_tabs() {
 }
 
 #[test]
+fn rail_hover_expands_right_and_stops_at_rest() {
+    use cinema::Action;
+    let mut shell = Shell::with_demo(true);
+    shell.nav.page = Page::Cinema;
+    shell.size = iced::Size::new(900., 640.);
+    shell.reduce = false;
+    shell.system_reduce = false;
+    let _ = shell.update(Message::Cinema(Action::Open(uuid::Uuid::from_u128(100))));
+    let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+        crate::ui::fonts::FAMILY,
+        iced::Pixels(16.),
+    ));
+    let mut tree = Tree::empty();
+    let mut frame = |shell: &Shell, point: Option<iced::Point>| {
+        let mut view = shell.view();
+        tree.diff(view.as_widget());
+        let node = view.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &Limits::new(iced::Size::ZERO, shell.size),
+        );
+        let mut bounds = Bounds::default();
+        view.as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut bounds);
+        let button = bounds.0["cinema-rail-toggle"];
+        let mut messages = vec![];
+        if let Some(position) = point {
+            view.as_widget_mut().update(
+                &mut tree,
+                &iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }),
+                Layout::new(&node),
+                iced::mouse::Cursor::Available(position),
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut iced::advanced::Shell::new(&mut messages),
+                &iced::Rectangle::with_size(shell.size),
+            );
+        }
+        let hover = messages
+            .into_iter()
+            .filter_map(|m| match m {
+                Message::Cinema(Action::HoverRail(v)) => Some(v),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        (button, hover)
+    };
+    for _ in 0..2 {
+        let compact = frame(&shell, None).0;
+        assert_eq!(compact.width, 32.);
+        let cursor = compact.center();
+        assert_eq!(frame(&shell, Some(cursor)).1, [true]);
+        let _ = shell.update(Message::Cinema(Action::HoverRail(true)));
+        for _ in 0..16 {
+            shell.cinema.tick(0.02);
+            let (rect, events) = frame(&shell, Some(cursor));
+            assert_eq!(rect.x, compact.x);
+            assert!(rect.contains(cursor) && events.is_empty());
+        }
+        let expanded = frame(&shell, Some(cursor)).0;
+        assert!(expanded.width > compact.width + 90.);
+        assert!(!shell.cinema.animating());
+        let outside = iced::Point::new(compact.x - 3., cursor.y);
+        assert_eq!(frame(&shell, Some(outside)).1, [false]);
+        let _ = shell.update(Message::Cinema(Action::HoverRail(false)));
+        shell.cinema.tick(0.3);
+        assert_eq!(frame(&shell, Some(outside)), (compact, vec![]));
+        assert!(!shell.cinema.animating());
+        let _ = shell.update(Message::Cinema(Action::ToggleRail));
+        shell.cinema.tick(0.3);
+    }
+}
+
+#[test]
 #[ignore = "render cinema layouts explicitly"]
 fn render_cinema_fixtures() {
     use cinema::Action;
@@ -800,6 +877,16 @@ fn render_cinema_fixtures() {
     let _ = shell.update(Message::Navigate(Intent::Page(Page::Cinema)));
     let _ = shell.update(Message::Cinema(Action::ToggleFilters));
     render(&shell, "cinema-list");
+    for a in [
+        Action::Section(cinema::FilterSection::Announcements),
+        Action::Year(Some(2025)),
+        Action::Announcement(1, Some(true)),
+        Action::Announcement(0, Some(false)),
+    ] {
+        let _ = shell.update(Message::Cinema(a));
+    }
+    render(&shell, "cinema-announcements");
+    let _ = shell.update(Message::Cinema(Action::ResetFilters));
     let _ = shell.update(Message::Cinema(Action::Open(uuid::Uuid::from_u128(100))));
     render(&shell, "cinema-view");
     let _ = shell.update(Message::Cinema(Action::Edit));
