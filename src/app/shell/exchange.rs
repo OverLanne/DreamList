@@ -1641,13 +1641,13 @@ impl State {
                     } else {
                         "Место сохранения файла вы выберете после нажатия «Сохранить…»."
                     });
-                    main = main.push(scrollable(checks).height(Fill));
+                    main = main.push(super::scrollable(checks).height(Fill));
                 }
             }
         }
         let mut body: Element<'_, Message> =
             if self.step == 1 && !self.importing && self.format == "TXT" {
-                scrollable(main).height(Fill).into()
+                super::scrollable(main).height(Fill).into()
             } else {
                 main.into()
             };
@@ -1814,7 +1814,7 @@ impl State {
                 heading,
                 iced::widget::rule::horizontal(1),
                 if self.inspect.is_some() {
-                    Element::from(scrollable(side).height(Fill))
+                    Element::from(super::scrollable(side).height(Fill))
                 } else {
                     Element::from(side)
                 },

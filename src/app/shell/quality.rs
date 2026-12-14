@@ -465,7 +465,7 @@ impl Shell {
                     tile,
                 ));
             }
-            let rail = scrollable(thumbs)
+            let rail = super::scrollable(thumbs)
                 .id(RAIL)
                 .width(Fill)
                 .direction(scrollable::Direction::Horizontal(scrollbar().spacing(6)));

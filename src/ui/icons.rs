@@ -30,6 +30,8 @@ pub enum Icon {
     Archive,
     FileText,
     Tag,
+    Languages,
+    Reset,
     Details,
     Links,
     Paragraph,
@@ -44,6 +46,9 @@ pub enum Icon {
     Numbered,
     Attach,
     Cover,
+    Undo,
+    Repeat,
+    Minus,
     Earlier,
     Up,
     Down,
@@ -60,6 +65,10 @@ pub enum Icon {
 impl Icon {
     pub fn view(self) -> svg::Svg<'static> {
         let path = match self {
+            Self::Repeat => {
+                r#"<path d="m16 2 4 4-4 4M20 6H8a5 5 0 0 0-5 5m5 11-4-4 4-4M4 18h12a5 5 0 0 0 5-5"/>"#
+            }
+            Self::Minus => r#"<path d="M5 12h14"/>"#,
             Self::PanelOpen => {
                 r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16m-5-11-3 3 3 3"/>"#
             }
@@ -103,6 +112,10 @@ impl Icon {
             Self::Archive => {
                 r#"<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v11h14V9m-9 4h4"/>"#
             }
+            Self::Languages => {
+                r#"<path d="M2 5h12M7 2v3m4.5 0C10.7 10 7 14 3 16m2-8c1 2.4 3 4.6 6 6m-1 8 5-11h2l5 11m-10-4h8"/>"#
+            }
+            Self::Reset => r#"<path d="M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5"/>"#,
             Self::Tag => r#"<path d="M3 3h8l10 10-8 8L3 11Z"/><circle cx="7.5" cy="7.5" r="1"/>"#,
             Self::Links => {
                 r#"<path d="M10 13a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-2 2 M14 11a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l2-2"/>"#
@@ -135,6 +148,7 @@ impl Icon {
             Self::ZoomOut => r#"<circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M6 10h8"/>"#,
             Self::Up => r#"<path d="M12 20V4m-6 6 6-6 6 6"/>"#,
             Self::Down => r#"<path d="M12 4v16m-6-6 6 6 6-6"/>"#,
+            Self::Undo => r#"<path d="M9 5 3 11l6 6M3 11h11a6 6 0 0 1 6 6v2"/>"#,
             Self::Earlier => r#"<path d="m14 5-7 7 7 7M7 12h14"/>"#,
             Self::Bullet => {
                 r#"<path d="M9 6h12M9 12h12M9 18h12"/><circle cx="3" cy="6" r="1"/><circle cx="3" cy="12" r="1"/><circle cx="3" cy="18" r="1"/>"#

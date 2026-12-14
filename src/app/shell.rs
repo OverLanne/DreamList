@@ -203,6 +203,7 @@ enum Focus {
     IndexRebuild,
     TrashOpen,
     StorageOpen,
+    CinemaAudit,
     StorageControl(storage_manager::Control),
     Quality(quality::Action),
     CinemaRestore(uuid::Uuid),
@@ -385,7 +386,7 @@ pub enum Message {
     FilterReset,
     Finder,
     FinderResult(Result<(), String>),
-    RefreshSystemMotion,
+    WindowFocus(bool),
     SystemMotion(bool),
     SettingsPersisted(Result<bool, String>),
     CatalogScanned(u64, u64, Result<Session, String>),
@@ -522,6 +523,7 @@ pub struct Shell {
     density: Transition,
     last: Option<Instant>,
     reduce: bool,
+    window_focused: bool,
     system_reduce: bool,
     editing: bool,
     description: Document,
@@ -675,6 +677,7 @@ impl Shell {
             density: Transition::default(),
             last: None,
             reduce: false,
+            window_focused: true,
             system_reduce,
             editing: false,
             description: Document::default(),
@@ -918,13 +921,20 @@ impl Shell {
         .min()
     }
 
+    fn motion_enabled(&self) -> bool {
+        self.window_focused && !self.reduce && !self.system_reduce
+    }
+
     pub fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
             Subscription::run(crate::platform::accessible::stream).map(Message::AxPress),
             Subscription::run(crate::platform::editor_events::stream).map(Message::NativeEvent),
             iced::event::listen_with(|event, status, _| {
                 if matches!(&event, iced::Event::Window(iced::window::Event::Focused)) {
-                    return Some(Message::RefreshSystemMotion);
+                    return Some(Message::WindowFocus(true));
+                }
+                if matches!(&event, iced::Event::Window(iced::window::Event::Unfocused)) {
+                    return Some(Message::WindowFocus(false));
                 }
                 if let iced::Event::Window(iced::window::Event::FileDropped(path)) = &event {
                     return Some(Message::MediaDropped(path.clone()));
@@ -962,6 +972,11 @@ impl Shell {
                 .is_some_and(exchange::State::needs_tick)
             {
                 Subscription::run(exchange::pulses)
+            } else {
+                Subscription::none()
+            },
+            if self.motion_enabled() && self.cinema.pulse_replay() {
+                Subscription::run(cinema::replay_pulses)
             } else {
                 Subscription::none()
             },
@@ -1202,6 +1217,7 @@ impl Shell {
                     Focus::ManageTabs,
                     Focus::TrashOpen,
                     Focus::StorageOpen,
+                    Focus::CinemaAudit,
                     Focus::IndexRebuild,
                     Focus::Finder,
                     Focus::Save,
@@ -1449,6 +1465,7 @@ impl Shell {
             Some(Focus::Finder) => Message::Finder,
             Some(Focus::IndexRebuild) => Message::IndexRebuild,
             Some(Focus::TrashOpen) => Message::TrashOpen,
+            Some(Focus::CinemaAudit) => Message::Cinema(cinema::journal::Command::Audit.into()),
             Some(Focus::StorageOpen) => Message::Storage(storage_manager::Action::Open),
             Some(Focus::StorageControl(control)) => Message::Storage(control.action()),
             Some(Focus::CinemaRestore(id)) => Message::Cinema(cinema::Action::Trash(id, false)),
@@ -3380,7 +3397,9 @@ impl Shell {
                     Err(error) => self.catalog_scan_error = error,
                 }
             }
-            Message::RefreshSystemMotion => {
+            Message::WindowFocus(false) => self.window_focused = false,
+            Message::WindowFocus(true) => {
+                self.window_focused = true;
                 task = Self::on_window(|_| {
                     Message::SystemMotion(crate::platform::macos::reduced_motion(
                         objc2::MainThreadMarker::new().expect("window thread"),
@@ -5328,6 +5347,7 @@ impl Shell {
             Focus::TrashRequest(_, _) => Some(Icon::Discard),
             Focus::TrashAll | Focus::TrashOpen | Focus::DeleteCard => Some(Icon::Discard),
             Focus::StorageOpen => Some(Icon::Archive),
+            Focus::CinemaAudit => Some(Icon::Shield),
             Focus::StorageControl(storage_manager::Control::Delete(_)) => Some(Icon::Discard),
             Focus::CatalogApply => Some(Icon::New),
 
@@ -7702,6 +7722,7 @@ impl Shell {
             Focus::ManageTabs => labels::KOLLEKTSII_OPREDELYAYUT_VKLADKU_V_KOTOROY,
             Focus::IndexRebuild => labels::INDEKS_USKORYAET_ZAGRUZKU_I_POISK,
             Focus::TrashOpen => labels::UDALYONNYE_KARTOCHKI_MOZHNO_VOSSTANOVIT_ILI,
+            Focus::CinemaAudit => "Проверка связей, дат выпуска и прогресса просмотра",
             Focus::StorageOpen => labels::RAZMER_BIBLIOTEKI_PREV_YU_I_ARKHIVY,
             _ => "",
         }
@@ -7874,6 +7895,12 @@ impl Shell {
                     labels::OTKRYT_KHRANILISHCHE,
                     Focus::StorageOpen,
                     Message::Storage(storage_manager::Action::Open),
+                ),
+                (
+                    "Кинотека",
+                    "Проверить кинотеку",
+                    Focus::CinemaAudit,
+                    Message::Cinema(cinema::journal::Command::Audit.into()),
                 ),
             ]
             .into_iter()

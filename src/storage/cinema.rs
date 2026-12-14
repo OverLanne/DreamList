@@ -11,7 +11,10 @@ use std::{
     fs,
 };
 use uuid::Uuid;
+mod journal;
 mod links;
+pub use journal::{IssueKind, Profile, Runtime, Visit};
+pub(super) const JOURNAL: &str = ".dreamlist/viewing.json";
 pub mod review;
 pub use links::{Chronology, EpisodeLink, Links, Work, neighbor};
 
@@ -174,6 +177,10 @@ impl Title {
             (ProjectStyle::Anime, false) => labels::ANIME_SERIES,
         }
     }
+    pub fn can_start_watching(&self) -> bool {
+        self.status == PLANNED && !self.upcoming
+    }
+
     pub fn watched_films(&self) -> u32 {
         u32::from(self.status == WATCHED)
     }
@@ -219,6 +226,9 @@ impl Title {
             return false;
         }
         let removing = self.watched_episode(n);
+        if !removing {
+            self.upcoming = false;
+        }
         let boundary = if removing { self.seen } else { self.seen + 1 };
         // Both the clicked episode and the moving prefix boundary flip parity.
         for index in [n, boundary] {
@@ -239,6 +249,9 @@ impl Title {
         true
     }
     pub fn set_viewing_status(&mut self, status: usize) {
+        if matches!(status, WATCHING | WATCHED) {
+            self.upcoming = false;
+        }
         self.status = status;
         if self.film || status == WATCHED {
             self.episode_exceptions.clear();
@@ -254,6 +267,12 @@ impl Title {
     }
 
     pub fn set_series_progress(&mut self, seen: u32, total: Option<u32>) {
+        if seen > self.seen && self.upcoming {
+            self.upcoming = false;
+            if self.status == PLANNED {
+                self.status = WATCHING;
+            }
+        }
         if seen != self.seen {
             self.episode_exceptions.clear();
         }
@@ -261,6 +280,7 @@ impl Title {
         self.episodes = total;
         if let Some(total) = total {
             if total > 0 && self.seen == total {
+                self.upcoming = false;
                 self.status = WATCHED;
             } else if self.status == WATCHED && self.seen < total {
                 self.status = WATCHING;
@@ -368,6 +388,7 @@ impl Default for Catalog {
 #[derive(Default, Debug, Clone)]
 pub struct Cinema {
     pub catalog: Catalog,
+    pub journal: BTreeMap<Uuid, Profile>,
     pub season_numbers: BTreeMap<Uuid, SeasonNumber>,
     pub titles: BTreeMap<Uuid, Title>,
     hashes: HashMap<String, Option<String>>,
@@ -391,6 +412,12 @@ impl Cinema {
         self.cover_paths.get(&id).map(|path| path.as_path())
     }
 
+    #[cfg(test)]
+    pub(crate) fn preview_covers(&mut self, root: &std::path::Path) {
+        for id in self.catalog.ids.clone() {
+            self.refresh_cover_path(root, id);
+        }
+    }
     fn refresh_cover_path(&mut self, root: &std::path::Path, id: Uuid) {
         let path = self
             .titles
@@ -541,6 +568,9 @@ impl Cinema {
         self.catalog.links.add_part(anchor, name, other);
     }
     pub(super) fn validate(&self) -> Result<()> {
+        for entry in self.journal.values() {
+            entry.validate()?;
+        }
         let c = &self.catalog;
         let ids: HashSet<_> = c.ids.iter().copied().collect();
         let mut members = HashSet::new();
@@ -700,6 +730,13 @@ impl Library {
             let bytes = fs::read(checked_path(self.root(), &rel)?)?;
             data.titles.insert(*id, serde_json::from_slice(&bytes)?);
             data.hashes.insert(rel, Some(transaction::hash(&bytes)));
+        }
+        let journal = checked_path(self.root(), JOURNAL)?;
+        if journal.try_exists()? {
+            let bytes = fs::read(journal)?;
+            data.journal = serde_json::from_slice(&bytes)?;
+            data.hashes
+                .insert(JOURNAL.into(), Some(transaction::hash(&bytes)));
         }
         let numbers = checked_path(self.root(), SEASONS)?;
         if numbers.try_exists()? {
@@ -885,6 +922,7 @@ impl Library {
         } else {
             None
         };
+        next.journal.retain(|id, _| next.titles.contains_key(id));
         next.season_numbers
             .retain(|id, _| next.titles.get(id).is_some_and(|t| !t.film));
         next.catalog.project_reviews.retain(|id, _| {
@@ -903,6 +941,9 @@ impl Library {
         };
         if Some(transaction::hash(&registry)) != old.hashes.get(review::PATH).cloned().flatten() {
             add(review::PATH.into(), registry);
+        }
+        if old.journal != next.journal {
+            add(JOURNAL.into(), serde_json::to_vec_pretty(&next.journal)?);
         }
         if old.season_numbers != next.season_numbers {
             add(

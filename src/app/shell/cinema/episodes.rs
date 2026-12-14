@@ -547,22 +547,49 @@ pub(super) fn help(light: bool) -> Element<'static, Message> {
 pub(super) const STRIP_GAP: f32 = 6.;
 pub(super) const STRIP: &str = "cinema-episodes";
 
+impl State {
+    pub(super) fn replay(&self, id: Uuid) -> Option<&std::collections::BTreeSet<u32>> {
+        let p = self.data.journal.get(&id)?;
+        let t = self.data.titles.get(&id)?;
+        if !p.replay_active || !t.replay_ready() {
+            return None;
+        }
+        Some(self.replay_marks.get_or_init(|| {
+            p.replay_marks()
+                .into_iter()
+                .filter(|n| *n <= t.seen)
+                .collect()
+        }))
+    }
+}
+pub(super) fn purple(light: bool) -> iced::Color {
+    if light {
+        iced::Color::from_rgb8(112, 54, 195)
+    } else {
+        iced::Color::from_rgb8(190, 151, 255)
+    }
+}
 fn segment(
     t: &Title,
     n: u32,
-    label: String,
+    extra_label: Option<String>,
     width: iced::Length,
-    extra: bool,
+    replay: Option<(bool, bool)>,
     edit: Option<u32>,
     readonly: bool,
 ) -> Element<'static, Message> {
+    let extra = extra_label.is_some();
+    let label = extra_label.unwrap_or_else(|| n.to_string());
+    let repeated = replay.filter(|(marked, _)| *marked);
     let watched = edit
         .filter(|&seen| seen != t.seen)
         .map_or_else(|| t.watched_episode(n), |seen| n <= seen);
     let mark = container(Space::new().height(4).width(Fill)).style(move |theme: &iced::Theme| {
         container::Style {
             background: Some(
-                if watched {
+                if let Some((_, light)) = repeated {
+                    purple(light)
+                } else if watched {
                     theme.palette().primary
                 } else {
                     tokens::panel(theme).border.color
@@ -589,13 +616,16 @@ fn segment(
     .on_press_maybe((!readonly).then(|| msg(action)))
     .style(move |theme, status| {
         let mut style = button::text(theme, status);
-        let accent = theme.palette().primary;
+        let accent = repeated.map_or(theme.palette().primary, |(_, light)| purple(light));
         style.text_color = if watched {
             accent
         } else {
             theme.palette().text.scale_alpha(0.68)
         };
-        if extra || matches!(status, button::Status::Hovered | button::Status::Pressed) {
+        if repeated.is_some()
+            || extra
+            || matches!(status, button::Status::Hovered | button::Status::Pressed)
+        {
             style.background = Some(
                 accent
                     .scale_alpha(
@@ -611,7 +641,18 @@ fn segment(
         }
         style
     });
-    let hint = if edit.is_some() {
+    let hint = if let Some((marked, _)) = replay {
+        format!(
+            "Серия {n} · {}",
+            if marked {
+                "Снять отметку пересмотра"
+            } else {
+                "Отметить повторный просмотр"
+            }
+        )
+    } else if extra && readonly {
+        format!("{} · серия {n} · дополнительный тайтл", t.name)
+    } else if edit.is_some() {
         format!("Просмотрено по серию {n}")
     } else {
         format!(
@@ -627,24 +668,27 @@ fn segment(
     container(link_hint(button, hint)).width(width).into()
 }
 
-pub(super) fn counter(t: &Title) -> Element<'static, Message> {
+pub(super) fn counter(t: &Title, replay: Option<usize>) -> Element<'static, Message> {
     let mut count = row![].align_y(iced::Alignment::Center).spacing(8);
-    if t.next_episode().is_none() {
+    if replay.is_none() && t.next_episode().is_none() {
         count = count.push(Icon::Check.view().width(16).height(16).style(|theme, _| {
             iced::widget::svg::Style {
                 color: Some(theme.palette().primary),
             }
         }));
     }
-    let count = count.push(text(progress(t)).size(14)).push(
-        Icon::ChevronUp
-            .view()
-            .width(15)
-            .height(15)
-            .style(|_, _| iced::widget::svg::Style {
-                color: Some(iced::Color::WHITE),
-            }),
+    let value = replay.map_or_else(
+        || text(progress(t)),
+        |n| text(format!("↻ {n} / {}", t.seen)).color(purple(false)),
     );
+    let count =
+        count
+            .push(value.size(14))
+            .push(Icon::ChevronUp.view().width(15).height(15).style(|_, _| {
+                iced::widget::svg::Style {
+                    color: Some(iced::Color::WHITE),
+                }
+            }));
     link_hint(
         button(count)
             .padding([10, 12])
@@ -659,7 +703,10 @@ pub(super) fn counter(t: &Title) -> Element<'static, Message> {
                 }
                 style
             }),
-        format!("Показать серии · просмотрено {}", progress(t)),
+        replay.map_or_else(
+            || format!("Показать серии · просмотрено {}", progress(t)),
+            |n| format!("Пересмотрено {n} из {}", t.seen),
+        ),
     )
 }
 
@@ -673,12 +720,66 @@ pub(super) fn panel(
 ) -> Element<'static, Message> {
     let inner = width - 36.;
     let (episodes, next) = strip(c, t, total, None, light, inner);
-    let header = row![
+    let marks = c.replay(t.id);
+    let active = marks.is_some();
+    let ready = t.replay_ready() && !c.data.needs_link_upgrade();
+    let label: Element<'static, Message> = if ready {
+        let alpha = if active { 1. } else { c.replay_hint.value() };
+        // Fade each caption separately so their letters never overlap.
+        let appear = (alpha * 2. - 1.).max(0.);
+        let ink = purple(light).scale_alpha(appear);
+        let repeat = row![
+            Icon::Repeat
+                .view()
+                .width(15)
+                .height(15)
+                .opacity(appear)
+                .style(move |_, _| iced::widget::svg::Style {
+                    color: Some(purple(light))
+                }),
+            text("Перепросмотр").size(13).color(ink)
+        ]
+        .spacing(4)
+        .align_y(iced::Alignment::Center);
+        let content = iced::widget::stack![
+            container(
+                text(labels::PROSMOTRENO)
+                    .size(13)
+                    .color(tokens::muted(light).scale_alpha((1. - 2. * alpha).max(0.)))
+            )
+            .center_x(132)
+            .center_y(28),
+            container(repeat).center_x(132).center_y(28)
+        ];
+        let hover = c.replay_hover;
+        let toggle = button(content)
+            .padding(0)
+            .on_press(msg(Action::ToggleReplay))
+            .style(move |theme, status| {
+                let mut v = tokens::control(theme, status, false, false);
+                v.background = (hover || active).then(|| {
+                    purple(light)
+                        .scale_alpha(if hover { 0.22 } else { 0.14 })
+                        .into()
+                });
+                v.border.color = purple(light).scale_alpha(if hover { 0.55 } else { 0. });
+                v
+            });
+        iced::widget::mouse_area(toggle)
+            .on_enter(msg(Action::HoverReplay(true)))
+            .on_exit(msg(Action::HoverReplay(false)))
+            .into()
+    } else {
         text(labels::PROSMOTRENO)
             .size(13)
-            .color(tokens::muted(light)),
-        text(format!("{} серий", progress(t))).size(15),
-        next_label(next, inner - 275., light),
+            .color(tokens::muted(light))
+            .into()
+    };
+    let count = marks.map_or_else(|| progress(t), |m| format!("{} / {total}", m.len()));
+    let header = row![
+        label,
+        text(format!("{count} серий")).size(15),
+        next_label(next, inner - 317., light),
         link_icon(
             "Скрыть серии",
             Icon::Close,
@@ -793,7 +894,13 @@ pub(super) fn strip(
     let mut items = row![].align_y(iced::Alignment::Center).spacing(3);
     let mut x = 0.;
     let mut gap = 0.;
-    let first = t.next_episode().unwrap_or(u32::MAX);
+    let replay = if edit.is_none() { c.replay(t.id) } else { None };
+    let pending = if let Some(marks) = replay {
+        (1..=total).find(|n| !marks.contains(n))
+    } else {
+        t.next_episode()
+    };
+    let first = pending.unwrap_or(u32::MAX);
     let mut offset = edit.unwrap_or(first).saturating_sub(1) as f32 * step;
     let mut next = None;
     let mut group = None;
@@ -826,13 +933,13 @@ pub(super) fn strip(
                 items = items.push(segment(
                     t,
                     n,
-                    n.to_string(),
+                    None,
                     if fit {
                         iced::Length::FillPortion(20)
                     } else {
                         (step - 3.).into()
                     },
-                    false,
+                    replay.map(|m| (m.contains(&n), light)),
                     edit,
                     readonly,
                 ));
@@ -856,13 +963,13 @@ pub(super) fn strip(
         {
             let label = || format!("{anchor}.{index}");
             if anchor < first && next.is_none() {
-                if watched {
+                if watched || replay.is_some() {
                     offset += width;
                 } else {
                     offset = x;
                 }
             }
-            if !watched && next.is_none() {
+            if replay.is_none() && !watched && next.is_none() {
                 next = Some((
                     anchor,
                     label(),
@@ -878,15 +985,15 @@ pub(super) fn strip(
                 items = items.push(segment(
                     &c.data.titles[&source],
                     n,
-                    label(),
+                    Some(label()),
                     if fit {
                         iced::Length::FillPortion((width - 2.).ceil() as u16)
                     } else {
                         (width - 3.).into()
                     },
-                    true,
                     None,
-                    readonly,
+                    None,
+                    readonly || replay.is_some(),
                 ));
             } else {
                 gap += width
@@ -920,7 +1027,7 @@ pub(super) fn strip(
         };
         let id = t.id;
         let strip = iced::widget::sensor(scroll)
-            .key((id, edit.is_some(), total))
+            .key((id, edit.is_some(), total, replay.is_some()))
             .on_show(move |size| {
                 msg(Action::RevealEpisodes(
                     (offset - size.width * 0.42).clamp(0., (x - 3. - size.width).max(0.)),
@@ -981,7 +1088,8 @@ pub(super) fn strip(
     }
     let label = match next {
         Some((a, l, name)) if a < first => format!("Далее  {l} · {name}"),
-        _ if t.next_episode().is_some() => format!("Далее  Серия {first}"),
+        _ if pending.is_some() => format!("Далее  Серия {first}"),
+        _ if replay.is_some() => "Всё пересмотрено".into(),
         _ => "Всё просмотрено".into(),
     };
     (body.into(), label)

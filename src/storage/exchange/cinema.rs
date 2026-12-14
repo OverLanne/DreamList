@@ -108,7 +108,9 @@ fn title(r: &Record) -> Result<Title> {
     if t.category.is_empty() {
         t.category = t.default_category().into()
     }
-    if !r.get("Статус").is_empty() {
+    // Accept exports made while the preview exposed the bookmark as a status.
+    let preview_announcement = r.get("Статус") == "Анонс";
+    if !preview_announcement && !r.get("Статус").is_empty() {
         t.status = STATUSES
             .iter()
             .position(|s| *s == r.get("Статус"))
@@ -141,7 +143,7 @@ fn title(r: &Record) -> Result<Title> {
         t.release = r.get("Состояние выпуска").into()
     }
     t.favorite = flag(r, "Избранное")?;
-    t.upcoming = flag(r, "Анонс тайтла")?;
+    t.upcoming = flag(r, "Анонс тайтла")? || preview_announcement;
     t.downloaded = flag(r, "Скачано")?;
     t.validate()?;
     Ok(t)
@@ -253,4 +255,26 @@ pub(super) fn merge_with(
     }
     next.validate()?;
     Ok(next)
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+    use crate::storage::cinema::PLANNED;
+
+    #[test]
+    fn announcement_bookmark_import_keeps_separate_status() {
+        let mut row = Record::default();
+        row.put("Название", "Премьера");
+        row.put("Формат", "Фильм");
+        row.put("Статус", "Анонс");
+        let t = title(&row).unwrap();
+        assert_eq!(t.status, PLANNED);
+        assert!(t.upcoming);
+        row.put("Статус", "Брошено");
+        row.put("Анонс тайтла", "да");
+        let t = title(&row).unwrap();
+        assert_eq!(STATUSES[t.status], "Брошено");
+        assert!(t.upcoming);
+    }
 }

@@ -1,0 +1,426 @@
+use super::*;
+use iced::Alignment::Center;
+use iced::widget::column;
+
+impl State {
+    pub(super) fn select_length(&mut self, n: u32) {
+        self.length_selection = n;
+        self.length_jump = n.to_string();
+    }
+    pub(super) fn length_limit(&self) -> u32 {
+        self.total.trim().parse::<u32>().unwrap_or(u32::MAX).max(1)
+    }
+    pub(super) fn valid_jump(&self) -> bool {
+        self.length_jump
+            .trim()
+            .parse::<u32>()
+            .is_ok_and(|n| n == self.length_selection && n > 0 && n <= self.length_limit())
+    }
+    // Bound the work per frame even when the episode count is unknown.
+    fn length_window(&self) -> (u32, u32, bool) {
+        let total = self.length_limit();
+        if total <= 13 {
+            return (1, total, false);
+        }
+        let n = self.length_selection.clamp(1, total);
+        let width_for = if self.total.trim().is_empty() {
+            n.saturating_add(9)
+        } else {
+            total
+        };
+        let page = if width_for > 99999 {
+            5
+        } else if width_for > 999 {
+            7
+        } else {
+            10
+        };
+        let start = 1 + (n - 1) / page * page;
+        (start, start.saturating_add(page - 1).min(total), true)
+    }
+}
+
+fn episode_strip(c: &State, light: bool) -> Element<'static, Message> {
+    let (start, end, paged) = c.length_window();
+    let mut strip = row![].spacing(4).align_y(Center);
+    if paged {
+        strip = strip.push(link_icon(
+            "Предыдущие серии",
+            Icon::Earlier,
+            (start > 1).then(|| Action::SelectLength(start - 1)),
+            26.,
+        ));
+    }
+    for n in start..=end {
+        let selected = n == c.length_selection;
+        let custom = c.lengths.get(&n);
+        let special = custom.is_some();
+        let color = if special {
+            tokens::accent(light)
+        } else {
+            tokens::muted(light)
+        };
+        let mark = container(Space::new())
+            .height(4)
+            .width(Fill)
+            .style(move |theme| {
+                container::Style::default()
+                    .background(if special {
+                        color
+                    } else {
+                        tokens::panel(theme).border.color
+                    })
+                    .border(iced::border::rounded(3))
+            });
+        let size = if n > 99999 { 10 } else { 12 };
+        let label = text(n.to_string()).size(size);
+        let label = if selected && custom.is_none() {
+            label
+        } else {
+            label.color(color)
+        };
+        let cell = button(column![mark, label].spacing(5).align_x(Center))
+            .width(Fill)
+            .padding([5, 1])
+            .on_press(msg(Action::SelectLength(n)))
+            .style(move |theme, status| {
+                let mut style = tokens::control(theme, status, selected, false);
+                if selected {
+                    style.border.color = tokens::panel(theme).border.color;
+                } else if status == button::Status::Active {
+                    style.background = None;
+                }
+                style
+            });
+        let time = custom.unwrap_or(&c.minutes).trim();
+        let hint = if time.is_empty() {
+            format!("Серия {n} · Длительность не указана")
+        } else {
+            format!("Серия {n} · {time} мин")
+        };
+        strip = strip.push(link_hint(cell, hint));
+    }
+    if paged {
+        strip = strip.push(link_icon(
+            "Следующие серии",
+            Icon::Next,
+            (end < c.length_limit()).then(|| Action::SelectLength(end + 1)),
+            26.,
+        ));
+    }
+    strip.into()
+}
+
+fn minutes(value: &str, episode: Option<u32>) -> Element<'_, Message> {
+    let field = episode.map_or(Field::Minutes, Field::EpisodeLength);
+    let mut input = text_input("—", value)
+        .style(tokens::input)
+        .size(14)
+        .padding([6, 9])
+        .width(75)
+        .on_input(move |v| msg(Action::Field(field, v)));
+    if episode.is_some() {
+        input = input.id("extra-duration");
+    }
+    row![input, text("мин").size(13)]
+        .spacing(6)
+        .align_y(Center)
+        .into()
+}
+
+fn alias_chip(i: usize, name: &str) -> Element<'static, Message> {
+    let short = shorten_at(name, 329., 13.);
+    let title = button(text(short.clone().unwrap_or_else(|| name.to_owned())).size(13))
+        .padding([6, 9])
+        .on_press(msg(Action::EditAlias(Some(i))))
+        .style(|theme, s| tokens::control(theme, s, true, false));
+    let title: Element<'static, Message> = if short.is_some() {
+        link_hint(title, name.to_owned())
+    } else {
+        title.into()
+    };
+    let remove = button(Icon::Close.view().width(13).height(13))
+        .padding(6)
+        .on_press(msg(Action::RemoveAlias(i)))
+        .style(|theme, s| tokens::control(theme, s, true, false));
+    container(row![title, link_hint(remove, "Удалить название".into())].align_y(Center))
+        .style(|theme| {
+            container::Style::default()
+                .background(
+                    tokens::control(theme, button::Status::Active, true, false)
+                        .background
+                        .unwrap_or_else(|| tokens::surface(theme).into()),
+                )
+                .border(iced::border::rounded(9))
+        })
+        .into()
+}
+
+pub(super) fn view<'a>(c: &'a State, t: &Title, light: bool, fill: bool) -> Element<'a, Message> {
+    let mut content = column![
+        row![
+            Icon::Clock.view().width(16).height(16),
+            text(if t.film {
+                "Длительность фильма"
+            } else {
+                "Одна серия"
+            })
+            .size(14),
+            Space::new().width(Fill),
+            minutes(&c.minutes, None)
+        ]
+        .spacing(8)
+        .align_y(Center)
+    ]
+    .spacing(9);
+    if !t.film {
+        let n = c.length_selection;
+        let mut edit = row![].align_y(Center).spacing(8);
+        if c.length_window().2 {
+            let jump = text_input("№", &c.length_jump)
+                .width(101)
+                .size(13)
+                .padding(6)
+                .style(tokens::input)
+                .on_input(|v| msg(Action::JumpLength(v)))
+                .on_submit(msg(Action::SelectLength(n)));
+            edit = edit
+                .push(text("Серия").size(13))
+                .push(link_hint(jump, "Перейти к серии по номеру".into()));
+        } else {
+            edit = edit.push(text(format!("Серия {n}")).size(14));
+        }
+        edit = edit.push(Space::new().width(Fill));
+        if c.length_window().2 && !c.valid_jump() && n <= c.length_limit() {
+            let prompt = if c.total.trim().is_empty() {
+                "Введите номер серии".to_string()
+            } else {
+                format!("Номер от 1 до {}", c.length_limit())
+            };
+            edit = edit.push(text(prompt).size(13).color(tokens::muted(light)));
+        } else if let Some(value) = c.lengths.get(&n) {
+            edit = edit.push(minutes(value, Some(n))).push(link_icon(
+                "Вернуть обычную длительность",
+                Icon::Reset,
+                Some(Action::RemoveLength(n)),
+                28.,
+            ));
+        } else {
+            if !c.minutes.trim().is_empty() {
+                edit = edit.push(
+                    text(format!("{} мин", c.minutes.trim()))
+                        .size(13)
+                        .color(tokens::muted(light)),
+                );
+            }
+            edit = edit.push(
+                button(
+                    row![
+                        Icon::Edit.view().width(14).height(14),
+                        text("Изменить").size(13)
+                    ]
+                    .spacing(6)
+                    .align_y(Center),
+                )
+                .padding([6, 9])
+                .on_press(msg(Action::EditLength(n)))
+                .style(|t, s| tokens::control(t, s, false, false)),
+            );
+        }
+        content = content.push(episode_strip(c, light)).push(edit);
+    }
+    let add = button(
+        row![
+            Icon::New.view().width(15).height(15),
+            text("Добавить").size(13)
+        ]
+        .align_y(Center)
+        .spacing(5),
+    )
+    .padding([6, 8])
+    .on_press(msg(Action::AddAlias))
+    .style(|t, s| {
+        let mut b = tokens::control(t, s, false, false);
+        b.text_color = t.palette().primary;
+        b
+    });
+    content = content.push(iced::widget::rule::horizontal(1)).push(
+        row![
+            Icon::Languages.view().width(16).height(16),
+            text("Другие названия").size(14),
+            Space::new().width(Fill),
+            add
+        ]
+        .spacing(7)
+        .align_y(Center),
+    );
+    if let Some(i) = c.editing_alias
+        && let Some(value) = c.aliases.get(i)
+    {
+        content = content.push(
+            row![
+                text_input("Название для поиска", value)
+                    .id("alias-edit")
+                    .size(14)
+                    .padding(7)
+                    .style(tokens::input)
+                    .on_input(move |v| msg(Action::Field(Field::Alias(i), v)))
+                    .on_submit(msg(Action::EditAlias(None))),
+                link_icon("Готово", Icon::Check, Some(Action::EditAlias(None)), 28.),
+                link_icon(
+                    "Удалить название",
+                    Icon::Close,
+                    Some(Action::RemoveAlias(i)),
+                    28.
+                )
+            ]
+            .spacing(5)
+            .align_y(Center),
+        );
+    }
+    let mut tags = row![].spacing(6).width(Fill);
+    let mut any = false;
+    for (i, alias) in c.aliases.iter().enumerate() {
+        let title = alias.trim();
+        if !title.is_empty() && c.editing_alias != Some(i) {
+            tags = tags.push(alias_chip(i, title));
+            any = true;
+        }
+    }
+    let list: Element<'a, Message> = if any {
+        tags.wrap().vertical_spacing(6).into()
+    } else if c.editing_alias.is_none() {
+        text("Добавьте варианты названия для поиска.")
+            .size(13)
+            .color(tokens::muted(light))
+            .into()
+    } else {
+        Space::new().into()
+    };
+    content
+        .push(
+            scrollable(
+                container(list)
+                    .width(Fill)
+                    .padding(iced::Padding::ZERO.right(10)),
+            )
+            .id("aliases")
+            .height(Fill),
+        )
+        .height(if fill {
+            Fill
+        } else {
+            iced::Length::Fixed(275.)
+        })
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn extras_paging_is_bounded_and_reaches_final_episode() {
+        let mut c = State::default();
+        for limit in [1, 11, 13, 14, 20, 999, 1000, 100_000, u32::MAX] {
+            c.total = if limit == u32::MAX {
+                String::new()
+            } else {
+                limit.to_string()
+            };
+            for n in [1, limit / 2 + 1, limit] {
+                c.select_length(n);
+                let (start, end, paged) = c.length_window();
+                assert!((start..=end).contains(&n));
+                assert!(end <= limit && end - start < 13);
+                assert_eq!(paged, limit > 13);
+            }
+        }
+    }
+    #[test]
+    fn extras_edit_reset_and_reopen() {
+        let mut shell = Shell::with_demo(false);
+        shell.demo = true;
+        shell.nav.page = super::Page::Cinema;
+        let mut t = Title::new("Сериалы".into());
+        t.name = "Истории".into();
+        t.film = false;
+        t.set_series_progress(3, Some(25));
+        let id = t.id;
+        shell.cinema.data.catalog.ids.push(id);
+        shell.cinema.data.titles.insert(id, t);
+        let act = |s: &mut Shell, a| {
+            let _ = s.update(msg(a));
+        };
+        for a in [
+            Action::Open(id),
+            Action::Edit,
+            Action::ExtraSettings,
+            Action::Field(Field::Minutes, "23,5".into()),
+            Action::SelectLength(1),
+            Action::EditLength(1),
+            Action::Field(Field::EpisodeLength(1), "81".into()),
+            Action::JumpLength("500".into()),
+            Action::EditLength(1),
+            Action::JumpLength("25".into()),
+            Action::EditLength(25),
+            Action::Field(Field::EpisodeLength(25), "50.5".into()),
+            Action::AddAlias,
+            Action::Field(Field::Alias(0), "Alternate, one".into()),
+            Action::EditAlias(None),
+            Action::AddAlias,
+            Action::Field(Field::Alias(1), "Second".into()),
+            Action::RemoveAlias(0),
+            Action::Save,
+        ] {
+            act(&mut shell, a);
+        }
+        assert!(shell.cinema.draft.is_none(), "{}", shell.cinema.error);
+        let p = &shell.cinema.data.journal[&id];
+        assert_eq!(p.timing(1, 25, p.minutes, false), (6720, 0));
+        assert!(p.history.is_empty());
+        assert_eq!(shell.cinema.data.titles[&id].seen, 3);
+        for a in [
+            Action::Edit,
+            Action::ExtraSettings,
+            Action::EditAlias(Some(0)),
+            Action::Field(Field::Alias(0), "Second, renamed".into()),
+            Action::RemoveLength(1),
+            Action::DetailRatings(false),
+            Action::Field(Field::Episodes, "20".into()),
+            Action::Save,
+        ] {
+            act(&mut shell, a);
+        }
+        assert!(shell.cinema.extra_settings && !shell.cinema.error.is_empty());
+        assert_eq!(shell.cinema.length_selection, 25);
+        act(&mut shell, Action::RemoveLength(25));
+        act(&mut shell, Action::Save);
+        assert!(shell.cinema.draft.is_none(), "{}", shell.cinema.error);
+        let p = &shell.cinema.data.journal[&id];
+        assert!(p.episode_minutes.is_empty());
+        assert_eq!(journal::alias_rows(&p.aliases), ["Second, renamed"]);
+        assert_eq!(shell.cinema.data.titles[&id].seen, 3);
+        act(&mut shell, Action::Edit);
+        act(&mut shell, Action::ExtraSettings);
+        act(&mut shell, Action::JumpLength("99".into()));
+        assert!(!shell.cinema.valid_jump());
+        act(&mut shell, Action::EditLength(1));
+        assert!(shell.cinema.lengths.is_empty());
+        act(&mut shell, Action::Field(Field::Episodes, String::new()));
+        act(&mut shell, Action::JumpLength("1234".into()));
+        assert!(shell.cinema.valid_jump());
+        act(&mut shell, Action::EditLength(1234));
+        act(
+            &mut shell,
+            Action::Field(Field::EpisodeLength(1234), "42,5".into()),
+        );
+        act(&mut shell, Action::Save);
+        assert!(shell.cinema.draft.is_none(), "{}", shell.cinema.error);
+        assert_eq!(
+            shell.cinema.data.journal[&id].episode_minutes[&1234].ticks(),
+            425
+        );
+        assert_eq!(shell.cinema.data.titles[&id].episodes, None);
+        assert_eq!(shell.cinema.data.titles[&id].seen, 3);
+    }
+}

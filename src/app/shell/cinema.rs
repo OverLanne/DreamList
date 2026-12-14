@@ -1,4 +1,12 @@
 mod episodes;
+mod extras;
+pub(super) fn replay_pulses() -> impl iced::futures::Stream<Item = Message> {
+    iced::futures::stream::unfold((), |()| async {
+        async_io::Timer::after(std::time::Duration::from_secs(1)).await;
+        Some((msg(Action::ReplayPulse), ()))
+    })
+}
+pub mod journal;
 mod seasons;
 use super::*;
 use crate::domain::query::Direction;
@@ -18,6 +26,9 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Field {
+    Alias(usize),
+    EpisodeLength(u32),
+    Minutes,
     Name,
     LinkName,
     Season,
@@ -47,6 +58,8 @@ impl ReleaseDate {
 }
 #[derive(Debug, Clone)]
 pub enum Action {
+    Journal(journal::Command),
+    Premiere(journal::Premiere),
     New,
     Open(Uuid),
     Hover(Uuid, bool),
@@ -98,6 +111,17 @@ pub enum Action {
     RemoveCover,
     SelectText(ViewText, text_editor::Action),
     DetailRatings(bool),
+    ExtraSettings,
+    ToggleReplay,
+    HoverReplay(bool),
+    ReplayPulse,
+    AddAlias,
+    SelectLength(u32),
+    JumpLength(String),
+    EditLength(u32),
+    RemoveLength(u32),
+    EditAlias(Option<usize>),
+    RemoveAlias(usize),
     EditDescription(text_editor::Action),
     Field(Field, String),
     Calendar(ReleaseDate),
@@ -333,6 +357,7 @@ impl std::fmt::Display for Year {
 
 #[derive(Default)]
 struct StatusFilter {
+    premiere: journal::Premiere,
     only: Option<usize>,
     excluded: [bool; STATUSES.len()],
     announcements: [Option<bool>; 2],
@@ -356,6 +381,7 @@ impl StatusFilter {
             self.only.is_none_or(|s| s == title.status)
         };
         status_ok
+            && self.premiere.matches(title)
             && self.announcements[0].is_none_or(|v| title.upcoming == v)
             && self.announcements[1].is_none_or(|v| project == v)
             && self.year.is_none_or(|year| {
@@ -393,7 +419,8 @@ impl StatusFilter {
     }
 
     fn has_selection(&self) -> bool {
-        self.year.is_some()
+        self.premiere != journal::Premiere::All
+            || self.year.is_some()
             || self.announcements.iter().any(Option::is_some)
             || (0..STATUSES.len()).any(|status| self.selected(status))
     }
@@ -401,6 +428,12 @@ impl StatusFilter {
 
 #[derive(Default)]
 pub(super) struct State {
+    panel: Option<journal::Panel>,
+    return_panel: Option<journal::Panel>,
+    undo: Option<journal::Undo>,
+    pending_undo: Option<journal::Undo>,
+    undoing: bool,
+    blocked: std::cell::OnceCell<std::collections::HashSet<Uuid>>,
     data: Cinema,
     ordered_ids: std::cell::OnceCell<Vec<Uuid>>,
     tile_captions: std::cell::RefCell<HashMap<Uuid, TileCaption>>,
@@ -424,10 +457,13 @@ pub(super) struct State {
     years: std::cell::OnceCell<Vec<Year>>,
     episode_offset: f32,
     episode_panel: bool,
+    replay_marks: std::cell::OnceCell<std::collections::BTreeSet<u32>>,
     episode_extras: std::cell::OnceCell<episodes::Extras>,
     view_height: std::cell::OnceCell<f32>,
     neighbors: std::cell::OnceCell<Option<seasons::Neighbors>>,
     episode_motion: Transition,
+    replay_hint: Transition,
+    replay_hover: bool,
     list_offset: f32,
     list_header_height: f32,
     suggestion_seed: u128,
@@ -441,6 +477,13 @@ pub(super) struct State {
     viewed_title: text_editor::Content,
     description_editor: text_editor::Content,
     detail_ratings: bool,
+    extra_settings: bool,
+    aliases: Vec<String>,
+    minutes: String,
+    lengths: BTreeMap<u32, String>,
+    length_selection: u32,
+    length_jump: String,
+    editing_alias: Option<usize>,
     draft_links: Links,
     pub(super) rail_hidden: bool,
     rail_motion: Transition,
@@ -489,6 +532,9 @@ impl State {
                 }
             })
             .collect();
+        if self.filter.premiere != journal::Premiere::All {
+            out.push(self.filter.premiere.to_string());
+        }
         out.extend(self.filter.announcements().map(|(_, label)| label));
         if let Some(y) = self.filter.year {
             out.push(format!("Год выпуска {y}"))
@@ -541,6 +587,7 @@ impl State {
                     }))
                 && (needle.is_empty()
                     || chronology_matches.contains(&t.id)
+                    || self.data.matches_alias(t.id, &needle)
                     || crate::domain::model::name_key(&t.name).contains(&needle))
         })
     }
@@ -564,7 +611,13 @@ impl State {
     }
 
     pub(super) fn replace_data(&mut self, data: Cinema) {
+        self.blocked.take();
+        self.undo = None;
         self.data = data;
+        if let Some(panel) = &mut self.panel {
+            panel.invalidate_stats();
+        }
+        self.replay_marks.take();
         self.episode_extras.take();
         self.view_height.take();
         self.neighbors.take();
@@ -656,24 +709,6 @@ impl State {
 
     fn filter_panel(&self) -> Element<'_, Message> {
         use FilterSection::*;
-        let years = self.years.get_or_init(|| {
-            let mut unique = std::collections::BTreeSet::new();
-            for t in self.data.active_titles() {
-                if let Some(range) = t.release_years() {
-                    unique.extend(range)
-                }
-            }
-            std::iter::once(Year(None))
-                .chain(unique.into_iter().rev().map(|y| Year(Some(y))))
-                .collect()
-        });
-        let year = pick_list(years.as_slice(), Some(Year(self.filter.year)), |v| {
-            msg(Action::Year(v.0))
-        })
-        .style(tokens::dropdown)
-        .menu_style(tokens::dropdown_menu)
-        .width(146)
-        .text_size(14);
         let menu = filter_sections(
             "cinema-filter-options",
             self.section,
@@ -688,7 +723,8 @@ impl State {
                 (
                     Announcements,
                     "Анонсы",
-                    self.filter.announcements.iter().flatten().count(),
+                    self.filter.announcements.iter().flatten().count()
+                        + usize::from(self.filter.premiere != journal::Premiere::All),
                 ),
                 (
                     Rating,
@@ -730,7 +766,17 @@ impl State {
                             .into(),
                     ));
                 }
-                lines
+                lines.push(filter_line(
+                    "Премьера анонса",
+                    pick_list(journal::Premiere::ALL, Some(self.filter.premiere), |v| {
+                        msg(Action::Premiere(v))
+                    })
+                    .style(tokens::dropdown)
+                    .menu_style(tokens::dropdown_menu)
+                    .text_size(13)
+                    .padding([8, 12])
+                    .into(),
+                ))
             }
             Rating => column![
                 filter_line(labels::OTMETKI, self.flag_controls()),
@@ -755,15 +801,35 @@ impl State {
                 ),
                 invalid_rating.then(|| text(labels::CINEMA_RATING_INVALID).size(12)),
             ],
-            Sort => column![filter_line(labels::SORTIROVKA, self.sort_controls())],
+            Sort => {
+                let years = self.years.get_or_init(|| {
+                    let mut unique = std::collections::BTreeSet::new();
+                    for t in self.data.active_titles() {
+                        if let Some(range) = t.release_years() {
+                            unique.extend(range)
+                        }
+                    }
+                    std::iter::once(Year(None))
+                        .chain(unique.into_iter().rev().map(|y| Year(Some(y))))
+                        .collect()
+                });
+                let year = pick_list(years.as_slice(), Some(Year(self.filter.year)), |v| {
+                    msg(Action::Year(v.0))
+                })
+                .style(tokens::dropdown)
+                .menu_style(tokens::dropdown_menu)
+                .width(146)
+                .text_size(14);
+
+                column![
+                    row![text("Год выпуска").size(13), Space::new().width(Fill), year]
+                        .align_y(iced::Alignment::Center),
+                    iced::widget::rule::horizontal(1),
+                    filter_line(labels::SORTIROVKA, self.sort_controls())
+                ]
+            }
         };
-        let content = column![
-            row![text("Год выпуска").size(13), Space::new().width(Fill), year]
-                .align_y(iced::Alignment::Center),
-            iced::widget::rule::horizontal(1),
-            options.spacing(9)
-        ]
-        .spacing(9);
+        let content = options.spacing(10);
         row![
             menu,
             container(content)
@@ -860,9 +926,20 @@ impl State {
         matches!(self.cover_request, Some(CoverRequest::Loading(_)))
     }
 
+    pub(super) fn pulse_replay(&self) -> bool {
+        self.episode_panel
+            && !self.replay_hover
+            && self.panel.is_none()
+            && self.current.is_some_and(|id| {
+                self.data.titles.get(&id).is_some_and(Title::replay_ready)
+                    && self.replay(id).is_none()
+            })
+            && !self.data.needs_link_upgrade()
+    }
     pub(super) fn animating(&self) -> bool {
         self.loading_cover()
             || self.episode_motion.active()
+            || self.replay_hint.active()
             || self.rail_motion.active()
             || self.rail_label.active()
             || self.related_motion.active()
@@ -879,6 +956,7 @@ impl State {
                 .rem_euclid(std::f32::consts::TAU);
         }
         self.episode_motion.tick(seconds);
+        self.replay_hint.tick(seconds);
         self.rail_motion.tick(seconds);
         self.rail_label.tick(seconds);
         self.related_motion.tick(seconds);
@@ -1019,12 +1097,15 @@ impl State {
         }
     }
     fn reset_episode_panel(&mut self) {
+        self.replay_marks.take();
         self.episode_extras.take();
         self.view_height.take();
         self.neighbors.take();
         self.episode_panel = false;
         self.rail_label = Transition::default();
         self.episode_motion = Transition::default();
+        self.replay_hover = false;
+        self.replay_hint = Transition::default();
         self.episode_offset = 0.;
     }
 
@@ -1058,6 +1139,20 @@ impl State {
             .map(|v| v.to_string())
             .unwrap_or_default();
         self.detail_ratings = false;
+        self.extra_settings = false;
+        self.select_length(1);
+        let profile = self.data.journal.get(&t.id);
+        self.aliases = journal::alias_rows(profile.map_or("", |p| &p.aliases));
+        self.editing_alias = None;
+        self.lengths = profile
+            .into_iter()
+            .flat_map(|p| p.episode_minutes.iter())
+            .map(|(ep, min)| (*ep, min.to_string()))
+            .collect();
+        self.minutes = profile
+            .and_then(|p| p.minutes)
+            .map(|n| n.to_string())
+            .unwrap_or_default();
         self.seen_edited = false;
         self.total_edited = false;
         self.current = Some(t.id);
@@ -1087,6 +1182,8 @@ impl State {
         self.error.clear();
     }
     fn close(&mut self) {
+        self.return_panel = None;
+        self.panel = None;
         self.reset_episode_panel();
         self.rail_motion
             .target(u8::from(self.rail_hidden) as f32, 0., true);
@@ -1099,6 +1196,10 @@ impl State {
 
     fn clear_editor(&mut self) {
         self.draft = None;
+        self.editing_alias = None;
+        self.extra_settings = false;
+        self.lengths.clear();
+        self.aliases.clear();
         self.draft_links = Links::default();
         self.format_motion = Transition::default();
         self.calendar = None;
@@ -1145,7 +1246,8 @@ impl State {
             .filter(|title| {
                 if title.id == anchor
                     || (!name_key(&title.name).contains(&needle)
-                        && !name_key(title.name_in_links()).contains(&needle))
+                        && !name_key(title.name_in_links()).contains(&needle)
+                        && !self.data.matches_alias(title.id, &needle))
                 {
                     return false;
                 }
@@ -1418,10 +1520,9 @@ fn crossover_matches(
             (name_key(name).contains(&key)
                 || p.order.iter().any(|id| {
                     !data.catalog.trash.contains(id)
-                        && data
-                            .titles
-                            .get(id)
-                            .is_some_and(|t| name_key(&t.name).contains(&key))
+                        && data.titles.get(id).is_some_and(|t| {
+                            name_key(&t.name).contains(&key) || data.matches_alias(t.id, &key)
+                        })
                 }))
             .then_some((name, id))
         });
@@ -1431,7 +1532,7 @@ fn crossover_matches(
         .filter(|t| {
             !members.contains(&t.id)
                 && !data.catalog.trash.contains(&t.id)
-                && name_key(&t.name).contains(&key)
+                && (name_key(&t.name).contains(&key) || data.matches_alias(t.id, &key))
         })
         .map(|t| (t.name.as_str(), t.id));
     groups
@@ -2200,10 +2301,14 @@ fn custom_category(name: &str) -> bool {
 }
 impl Shell {
     pub(super) fn cinema_present(&self) -> bool {
-        self.cinema.current.is_some()
+        self.cinema.current.is_some() || self.cinema.panel.is_some()
     }
     pub(super) fn cinema_navigation(&mut self, intent: Intent) -> bool {
         if self.cinema.saving || self.cinema.trash_confirmation.is_some() {
+            return true;
+        }
+        if self.cinema.panel.as_ref().is_some_and(|p| p.dirty) {
+            self.cinema.panel.as_mut().unwrap().confirm = true;
             return true;
         }
         if self.cinema.dirty {
@@ -2221,13 +2326,14 @@ impl Shell {
 
     fn persist_cinema(
         &mut self,
-        next: Cinema,
+        mut next: Cinema,
         cover: Option<Bytes>,
         notice: &'static str,
     ) -> Task<Message> {
         if self.cinema.saving || self.cinema.data.needs_link_upgrade() {
             return Task::none();
         }
+        self.cinema.prepare_change(&mut next, cover.is_some());
         if !matches!(self.loader.state, LoadState::Ready(_)) {
             if self.demo {
                 self.cinema.save_notice = Some(notice);
@@ -2337,10 +2443,25 @@ impl Shell {
     }
 
     pub(super) fn cinema_update(&mut self, a: Action) -> Task<Message> {
-        let editing_title = match &a {
-            Action::Edit | Action::Downloaded(_) | Action::Status(_) | Action::Rate(..) => {
-                self.cinema.current
+        if !self.cinema.saving {
+            if let Action::Journal(cmd) = &a {
+                return self.journal_action(cmd.clone());
             }
+            if self.cinema.panel.is_some() {
+                match a {
+                    Action::Close => return self.journal_action(journal::Command::Close),
+                    Action::Save => return self.journal_action(journal::Command::Save),
+                    Action::Saved(_) => {}
+                    _ => return Task::none(),
+                }
+            }
+        }
+        let editing_title = match &a {
+            Action::ToggleReplay
+            | Action::Edit
+            | Action::Downloaded(_)
+            | Action::Status(_)
+            | Action::Rate(..) => self.cinema.current,
             Action::ToggleEpisode(id, _)
             | Action::Favorite(id, _)
             | Action::RequestTrash(id)
@@ -2352,6 +2473,7 @@ impl Shell {
         {
             return Task::none();
         }
+        let motion_enabled = self.motion_enabled();
         let c = &mut self.cinema;
         let a = match a {
             Action::Close if c.episode_panel => Action::EpisodePanel(false),
@@ -2362,6 +2484,7 @@ impl Shell {
                 a,
                 Action::Saved(_)
                     | Action::HoverRail(_)
+                    | Action::HoverReplay(_)
                     | Action::EpisodePanel(false)
                     | Action::UpgradeCopyReady(_)
                     | Action::Picked(..)
@@ -2391,6 +2514,7 @@ impl Shell {
                 | Action::Category(_)
                 | Action::Filter(_)
                 | Action::StatusExclusion(_)
+                | Action::Premiere(_)
                 | Action::Year(_)
                 | Action::Announcement(..)
                 | Action::FilterDownloaded(_)
@@ -2413,6 +2537,7 @@ impl Shell {
                 | Action::Category(_)
                 | Action::Filter(_)
                 | Action::StatusExclusion(_)
+                | Action::Premiere(_)
                 | Action::Year(_)
                 | Action::Announcement(..)
                 | Action::FilterDownloaded(_)
@@ -2425,6 +2550,7 @@ impl Shell {
             c.clear_tile_hover();
         }
         match a {
+            Action::Journal(_) => return Task::none(),
             Action::ListScrolled(offset, header) => {
                 c.list_offset = offset;
                 c.list_header_height = header;
@@ -2446,6 +2572,8 @@ impl Shell {
                     c.episode_offset = 0.;
                 }
                 c.episode_panel = open;
+                c.replay_hover = false;
+                c.replay_hint = Transition::default();
                 c.episode_motion.target(
                     if open { 1. } else { 0. },
                     if open { 0.34 } else { 0.27 },
@@ -2466,7 +2594,60 @@ impl Shell {
                     iced::widget::scrollable::AbsoluteOffset { x, y: 0. },
                 );
             }
+            Action::ReplayPulse => {
+                if motion_enabled && c.pulse_replay() {
+                    c.replay_hint.target(
+                        if c.replay_hint.value() < 0.5 { 1. } else { 0. },
+                        0.18,
+                        false,
+                    );
+                }
+            }
+            Action::HoverReplay(hover) => {
+                c.replay_hover = hover && c.episode_panel;
+                c.replay_hint.target(
+                    if c.replay_hover { 1. } else { 0. },
+                    0.14,
+                    self.reduce || self.system_reduce,
+                );
+            }
+            Action::ToggleReplay => {
+                if c.draft.is_none()
+                    && c.episode_panel
+                    && let Some(id) = c.current
+                    && let Some(t) = c.data.titles.get(&id)
+                    && t.replay_ready()
+                {
+                    let mut next = c.data.clone();
+                    let p = next.journal.entry(id).or_default();
+                    if p.switch_replay(t) {
+                        let label = if p.replay_active {
+                            "Пересмотр включён"
+                        } else {
+                            "Пересмотр выключен"
+                        };
+                        c.episode_offset = 0.;
+                        return self.persist_cinema(next, None, label);
+                    }
+                }
+            }
             Action::ToggleEpisode(id, n) => {
+                if let Some(main) = c.current
+                    && c.replay(main).is_some()
+                {
+                    if main == id && c.draft.is_none() {
+                        let mut next = c.data.clone();
+                        if next
+                            .journal
+                            .entry(id)
+                            .or_default()
+                            .mark_replay(&c.data.titles[&id], n)
+                        {
+                            return self.persist_cinema(next, None, "Пересмотр обновлён");
+                        }
+                    }
+                    return Task::none();
+                }
                 if c.draft.is_none()
                     && !c.data.catalog.trash.contains(&id)
                     && c.current.is_some_and(|season| {
@@ -2510,6 +2691,8 @@ impl Shell {
                 }
             }
             Action::Saved(result) => {
+                let undo = c.pending_undo.take();
+                let undoing = std::mem::take(&mut c.undoing);
                 let notice = c.save_notice.take();
                 match (&result, notice) {
                     (Ok(_), Some(text)) => {
@@ -2539,6 +2722,11 @@ impl Shell {
                             (before != after).then_some((after, c.ticket_reveal, c.ticket_star))
                         });
                         c.replace_data(*next);
+                        if !undoing {
+                            c.undo = undo;
+                        }
+                        c.saved_panel();
+                        c.error.clear();
                         c.upgrade_prompt = false;
                         c.upgrade_error.clear();
                         if c.current
@@ -2718,7 +2906,11 @@ impl Shell {
                 } else if c.draft.is_some() {
                     c.leave_editor();
                 } else {
-                    c.close()
+                    let panel = c.return_panel.take();
+                    c.close();
+                    if let Some(p) = panel {
+                        c.panel = Some(p.refresh(c));
+                    }
                 }
             }
             Action::Discard => {
@@ -2990,7 +3182,15 @@ impl Shell {
                     c.dirty = true
                 }
             }
-            Action::DetailRatings(show) => c.detail_ratings = show,
+            Action::DetailRatings(show) => {
+                c.detail_ratings = show;
+                c.extra_settings = false;
+            }
+            Action::ExtraSettings => {
+                c.select_length(c.length_selection.max(1).min(c.length_limit()));
+                c.extra_settings = true;
+                c.detail_ratings = false;
+            }
             Action::EditDescription(action) => {
                 if let Some(t) = &mut c.draft {
                     let editing = action.is_edit();
@@ -3010,9 +3210,88 @@ impl Shell {
                     .perform(action);
                 }
             }
+            Action::SelectLength(n) => {
+                if c.extra_settings && (1..=c.length_limit()).contains(&n) {
+                    c.select_length(n);
+                }
+            }
+            Action::JumpLength(v) => {
+                if c.extra_settings {
+                    if let Ok(n) = v.trim().parse::<u32>()
+                        && (1..=c.length_limit()).contains(&n)
+                    {
+                        c.length_selection = n;
+                    }
+                    c.length_jump = v;
+                }
+            }
+            Action::EditLength(n) => {
+                if c.draft.as_ref().is_some_and(|t| !t.film)
+                    && c.extra_settings
+                    && c.valid_jump()
+                    && n == c.length_selection
+                {
+                    c.lengths.entry(n).or_insert_with(|| c.minutes.clone());
+                    c.dirty = true;
+                    return Task::batch([
+                        iced::widget::operation::focus("extra-duration"),
+                        iced::widget::operation::select_all("extra-duration"),
+                    ]);
+                }
+            }
+            Action::RemoveLength(n) => {
+                if c.draft.is_some() && c.lengths.remove(&n).is_some() {
+                    c.dirty = true;
+                    c.select_length(n.min(c.length_limit()));
+                    c.error.clear();
+                }
+            }
+            Action::AddAlias => {
+                if c.draft.is_some() {
+                    let i = c
+                        .aliases
+                        .iter()
+                        .position(|s| s.trim().is_empty())
+                        .unwrap_or_else(|| {
+                            c.aliases.push(String::new());
+                            c.aliases.len() - 1
+                        });
+                    c.editing_alias = Some(i);
+                    return iced::widget::operation::focus("alias-edit");
+                }
+            }
+            Action::EditAlias(i) => {
+                if c.draft.is_some() {
+                    c.editing_alias = i.filter(|i| *i < c.aliases.len());
+                    if c.editing_alias.is_some() {
+                        return iced::widget::operation::focus("alias-edit");
+                    }
+                    return iced::widget::operation::snap_to_end("aliases");
+                }
+            }
+            Action::RemoveAlias(i) => {
+                if c.draft.is_some() && i < c.aliases.len() {
+                    c.dirty |= !c.aliases.remove(i).trim().is_empty();
+                    c.editing_alias = c
+                        .editing_alias
+                        .filter(|&n| n != i)
+                        .map(|n| if n > i { n - 1 } else { n });
+                }
+            }
             Action::Field(key, value) => {
                 if let Some(t) = &mut c.draft {
                     match key {
+                        Field::Alias(i) => {
+                            if let Some(alias) = c.aliases.get_mut(i) {
+                                *alias = value
+                            }
+                        }
+                        Field::Minutes => c.minutes = value,
+                        Field::EpisodeLength(n) => {
+                            if let Some(length) = c.lengths.get_mut(&n) {
+                                *length = value;
+                            }
+                        }
                         Field::Name => t.name = value,
                         Field::LinkName => t.link_name = value,
                         Field::Season => c.season = value,
@@ -3194,8 +3473,19 @@ impl Shell {
             Action::Category(cat) => c.category = cat,
             Action::Filter(status) => c.filter.select(status),
             Action::Section(section) => c.section = section,
+            Action::Premiere(v) => {
+                c.filter.premiere = v;
+                if v != journal::Premiere::All && c.filter.announcements[0] == Some(false) {
+                    c.filter.announcements[0] = None;
+                }
+            }
             Action::Year(year) => c.filter.year = year,
-            Action::Announcement(i, v) => c.filter.announcements[i] = v,
+            Action::Announcement(i, v) => {
+                c.filter.announcements[i] = v;
+                if i == 0 && v == Some(false) {
+                    c.filter.premiere = journal::Premiere::All;
+                }
+            }
             Action::StatusExclusion(excluding) => c.filter.excluding = excluding,
             Action::FilterFavorite(v) => c.favorites_only = v,
             Action::FilterDownloaded(v) => c.downloaded_only = v,
@@ -3325,6 +3615,35 @@ impl Shell {
                     }
                 } else {
                     next.season_numbers.remove(&t.id);
+                }
+                let (minutes, lengths) = match journal::parse_lengths(&c.minutes, &c.lengths, &t) {
+                    Ok(v) => v,
+                    Err((episode, reason)) => {
+                        if let Some(n) = episode {
+                            c.select_length(n);
+                        }
+                        c.extra_settings = true;
+                        c.detail_ratings = false;
+                        return self.cinema_form_error(reason);
+                    }
+                };
+                let profile = next.journal.entry(t.id).or_default();
+                if c.aliases != journal::alias_rows(&profile.aliases) {
+                    profile.aliases = journal::encode_aliases(&c.aliases);
+                }
+                let previous = profile.minutes;
+                profile.minutes = minutes;
+                profile.episode_minutes = lengths;
+                for v in &mut profile.history {
+                    if !v.custom_time
+                        && (v.minutes.is_none() || v.minutes == previous && minutes.is_some())
+                        && v.film == t.film
+                    {
+                        v.minutes = minutes;
+                    }
+                }
+                if *profile == Default::default() {
+                    next.journal.remove(&t.id);
                 }
                 next.titles.insert(t.id, t);
                 next.catalog.links = c.draft_links.clone();
@@ -3504,6 +3823,12 @@ impl Shell {
 
     fn poster(&self, title: &Title, w: f32, h: f32, radius: f32) -> Element<'static, Message> {
         let handle = self.selected_cover(title).cloned().unwrap_or_else(|| {
+            #[cfg(test)]
+            if self.demo
+                && let Some(path) = self.cinema.data.cover_path(title.id)
+            {
+                return Handle::from_path(path.to_owned());
+            }
             self.stored_cover(title).map_or_else(
                 || Self::default_poster(title.id),
                 |(_, path)| Handle::from_path(path),
@@ -3537,7 +3862,16 @@ impl Shell {
             let titles: Vec<_> = c
                 .data
                 .active_titles()
-                .filter(|title| title.status == status)
+                .filter(|title| match status {
+                    PLANNED => {
+                        title.can_start_watching()
+                            && !c
+                                .blocked
+                                .get_or_init(|| c.data.blocked_starts())
+                                .contains(&title.id)
+                    }
+                    _ => title.status == status,
+                })
                 .collect();
             (!titles.is_empty()).then(|| (titles[(seed % titles.len() as u128) as usize], label))
         })
@@ -3580,20 +3914,23 @@ impl Shell {
 
     pub(super) fn cinema_summary(&self) -> Element<'_, Message> {
         let mut counts = [0; 3];
+        let mut upcoming = 0;
         let mut total = 0;
         for title in self.cinema.data.active_titles() {
             total += 1;
+            upcoming += usize::from(title.upcoming);
             if let Some(count) = counts.get_mut(title.status) {
                 *count += 1;
             }
         }
         let mut stats = row![text(labels::KINOTEKA).size(17)]
-            .spacing(12)
+            .spacing(6)
             .align_y(iced::Alignment::Center);
         let metrics = [
             (labels::VSEGO, total),
             (STATUSES[WATCHING], counts[WATCHING]),
             (STATUSES[PLANNED], counts[PLANNED]),
+            ("Анонсы", upcoming),
             (STATUSES[WATCHED], counts[WATCHED]),
         ];
         for (index, (label, count)) in metrics.into_iter().enumerate() {
@@ -3609,8 +3946,9 @@ impl Shell {
             if index == 0 {
                 value = value.color(tokens::accent(self.light_theme));
             }
-            stats = stats.push(
-                container(
+            stats = stats
+                .push(Space::new().width(Fill))
+                .push(
                     row![
                         value,
                         text(label).size(12).color(tokens::muted(self.light_theme))
@@ -3618,8 +3956,7 @@ impl Shell {
                     .align_y(iced::Alignment::Center)
                     .spacing(7),
                 )
-                .center_x(Fill),
-            );
+                .push(Space::new().width(Fill));
         }
         container(stats)
             .id("home-cinema-summary")
@@ -3705,6 +4042,14 @@ impl Shell {
         .spacing(tokens::SECTION_GAP)
         .align_y(iced::Alignment::Center);
         heading = heading.push(self.exchange_button(false));
+        heading = heading.push(icon(
+            "Статистика просмотров",
+            Icon::Clock,
+            journal::Command::Stats.into(),
+        ));
+        if c.undo.is_some() {
+            heading = heading.push(journal::undo_button(c));
+        }
         if self.can_create() && c.load_error.is_empty() && !c.data.needs_link_upgrade() {
             heading = heading.push(self.action(
                 labels::DOBAVIT_TAYTL,
@@ -3775,6 +4120,13 @@ impl Shell {
                     (format!("{label}  ×"), Action::Filter(None))
                 };
                 chips = chips.push(btn(label, action, true));
+            }
+            if c.filter.premiere != journal::Premiere::All {
+                chips = chips.push(btn(
+                    format!("{}  ×", c.filter.premiere),
+                    Action::Premiere(journal::Premiere::All),
+                    true,
+                ));
             }
             for (i, name) in c.filter.announcements() {
                 chips = chips.push(btn(
@@ -4755,6 +5107,13 @@ impl Shell {
     }
 
     pub(super) fn cinema_overlay(&self) -> Element<'_, Message> {
+        if let Some(p) = &self.cinema.panel {
+            return self.journal_panel(p);
+        }
+        self.title_overlay()
+    }
+
+    fn title_overlay(&self) -> Element<'_, Message> {
         let c = &self.cinema;
         let t = c
             .draft
@@ -4921,6 +5280,29 @@ impl Shell {
             head = head.push(self.rail_toggle());
         }
         head = head.push(Space::new().width(Fill));
+        if !editing && !read_only {
+            if c.undo.as_ref().is_some_and(|u| u.owner == t.id) {
+                head = head.push(journal::undo_button(c));
+            }
+            let has_note = c
+                .data
+                .journal
+                .get(&t.id)
+                .is_some_and(|p| !p.note.trim().is_empty());
+            head = head.push(link_hint(
+                button(container(Icon::Clock.view().width(17).height(17)).center(32))
+                    .padding(0)
+                    .style(|t, s| tokens::control(t, s, false, false))
+                    .on_press(msg(journal::Command::History.into())),
+                "История и повторный просмотр".into(),
+            ));
+            head = head.push(framed_icon(
+                "Личная заметка",
+                Icon::FileText,
+                Some(msg(journal::Command::Details.into())),
+                has_note,
+            ));
+        }
         if editing && header_save {
             head = head.push(btn(labels::SOKHRANIT, Action::Save, true));
         }
@@ -4972,12 +5354,17 @@ impl Shell {
             fields = fields
                 .push(
                     row![
-                        btn("Карточка", Action::DetailRatings(false), !c.detail_ratings),
+                        btn(
+                            "Карточка",
+                            Action::DetailRatings(false),
+                            !c.detail_ratings && !c.extra_settings
+                        ),
                         btn(
                             "Детальные оценки",
                             Action::DetailRatings(true),
                             c.detail_ratings
                         ),
+                        btn("Дополнительно", Action::ExtraSettings, c.extra_settings),
                     ]
                     .spacing(4),
                 )
@@ -4997,7 +5384,10 @@ impl Shell {
             }
             fields = fields.push(rating_label).push(rating);
         }
-        if editing && c.detail_ratings {
+        let fill_extras = editing && c.extra_settings && height >= 470. && c.error.is_empty();
+        if editing && c.extra_settings {
+            fields = fields.push(extras::view(c, t, self.light_theme, fill_extras));
+        } else if editing && c.detail_ratings {
             for (index, criterion) in CRITERIA.iter().enumerate() {
                 fields = fields.push(
                     row![text(*criterion).size(13).width(Fill), stars(t, index + 1)]
@@ -5264,11 +5654,18 @@ impl Shell {
         if !c.error.is_empty() {
             fields = fields.push(text(&c.error).color(iced::Color::from_rgb8(245, 150, 140)))
         }
-        let fields_scroll = scrollable(fields)
-            .id("cinema-card-fields")
-            .width(Fill)
-            .height(Fill)
-            .spacing(if editing { 10 } else { 8 });
+        // Bound the aliases viewport to the actual space left above the footer.
+        // Only compact layouts need an additional outer scroll area.
+        let fields_scroll: Element<'_, Message> = if fill_extras {
+            fields.height(Fill).into()
+        } else {
+            scrollable(fields)
+                .id("cinema-card-fields")
+                .width(Fill)
+                .height(Fill)
+                .spacing(if editing { 10 } else { 8 })
+                .into()
+        };
         let mut article = column![fields_scroll, progress_footer].spacing(6);
         if editing {
             let mut footer = row![].spacing(8).align_y(iced::Alignment::Center);
@@ -5782,7 +6179,7 @@ impl Shell {
                 let width = w + 16. + article_width - 5.;
                 episodes::panel(c, t, total, width, motion, self.light_theme)
             } else {
-                episodes::counter(t)
+                episodes::counter(t, c.replay(t.id).map(|m| m.len()))
             };
             frame = frame.push(
                 container(control)
@@ -6960,6 +7357,37 @@ mod tests {
         let _ = shell.update(msg(Action::ResetFilters));
         assert_eq!(shell.cinema.sort, CinemaSort::Title);
         assert_eq!(ids(&shell).len(), 7);
+    }
+
+    #[test]
+    fn announcement_bookmark_keeps_intent_and_only_blocks_its_own_start() {
+        let mut t = Title::new("Сериалы".into());
+        t.film = false;
+        t.episodes = Some(12);
+        t.upcoming = true;
+        let mut filter = StatusFilter::default();
+        for status in [3, 4, PLANNED] {
+            t.set_viewing_status(status);
+            filter.select(Some(status));
+            assert!(filter.matches(&t, true));
+            assert!(t.upcoming);
+            assert!(!t.can_start_watching());
+        }
+        t.upcoming = false;
+        assert!(filter.matches(&t, true));
+        assert!(t.can_start_watching());
+        t.upcoming = true;
+        assert!(t.toggle_episode(1));
+        assert!(!t.upcoming);
+        assert_eq!(t.status, WATCHING);
+        t.upcoming = true;
+        t.set_series_progress(2, Some(12));
+        assert!(!t.upcoming);
+        for status in [WATCHING, WATCHED] {
+            t.upcoming = true;
+            t.set_viewing_status(status);
+            assert!(!t.upcoming);
+        }
     }
 
     #[test]
