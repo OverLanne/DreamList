@@ -49,11 +49,29 @@ impl std::fmt::Display for Premiere {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatsRange {
+    Month,
+    Year,
+    All,
+}
+impl StatsRange {
+    fn includes(self, period: NaiveDate, date: NaiveDate) -> bool {
+        match self {
+            Self::Month => date.year() == period.year() && date.month() == period.month(),
+            Self::Year => date.year() == period.year(),
+            Self::All => true,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Command {
     Details,
     History,
     Correct(usize),
+    ToggleRun(usize),
+    CorrectPart(usize, u32, u32),
     Filter(Option<IssueKind>),
     Select(usize),
     Stats,
@@ -72,9 +90,9 @@ pub enum Command {
     Date(String),
     Episode(u32),
     AllEpisodes(bool),
-    EpisodePage(u32),
+    EpisodeOffset(u32),
 
-    Yearly(bool),
+    Range(StatsRange),
     Shift(i32),
     Page(usize),
     StatsScroll(f32),
@@ -96,18 +114,182 @@ enum Tab {
     Stats,
     Audit,
 }
+
+// Group only for display. An expanded child always points to the original visit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Part {
+    index: usize,
+    first: u32,
+    last: u32,
+}
+impl Part {
+    fn visit(self, profile: &Profile) -> Visit {
+        Visit {
+            first: self.first,
+            last: self.last,
+            ..profile.history[self.index].clone()
+        }
+    }
+}
+struct Run {
+    id: Uuid,
+    summary: Visit,
+    parts: Vec<Part>,
+    ticks: u64,
+    missing: u64,
+    open: bool,
+}
+impl Run {
+    fn time(&self) -> ListTime {
+        ListTime::new(self.ticks, self.missing, self.summary.count())
+    }
+    fn grouped(&self) -> bool {
+        self.parts.len() > 1
+    }
+    fn disclosure(&self, group: usize) -> Element<'static, Message> {
+        let (label, glyph) = if self.open {
+            ("Свернуть записи", Icon::ChevronUp)
+        } else {
+            ("Раскрыть записи", Icon::ChevronDown)
+        };
+        row_action(label, glyph, Command::ToggleRun(group))
+    }
+}
+struct VisitFeed {
+    runs: Vec<Run>,
+    rows: Vec<(usize, Option<Part>)>,
+    time_width: f32,
+}
+impl VisitFeed {
+    fn new(data: &Cinema, mut visits: Vec<(Uuid, usize, u64, u64)>, history: bool) -> Self {
+        visits.sort_unstable_by_key(|&(id, i, _, _)| {
+            let v = &data.journal[&id].history[i];
+            (
+                std::cmp::Reverse(v.date),
+                id,
+                v.film,
+                v.repeat,
+                v.replay,
+                v.first,
+                i,
+            )
+        });
+        let mut runs: Vec<Run> = Vec::new();
+        let mut times = std::collections::HashSet::new();
+        for (id, i, ticks, missing) in visits {
+            let v = &data.journal[&id].history[i];
+            times.insert(ListTime::new(ticks, missing, v.count()));
+            if !v.film
+                && let Some(run) = runs.last_mut()
+                && run.id == id
+                && !run.summary.film
+                && run.summary.date == v.date
+                && run.summary.repeat == v.repeat
+                && run.summary.replay == v.replay
+                && run.summary.last.checked_add(1) == Some(v.first)
+            {
+                run.summary.last = v.last;
+
+                run.ticks += ticks;
+                run.missing += missing;
+            } else {
+                runs.push(Run {
+                    id,
+                    summary: v.clone(),
+                    parts: Vec::new(),
+                    ticks,
+                    missing,
+                    open: false,
+                })
+            }
+            // Bound work even for imported ranges covering millions of episodes.
+            let run = runs.last_mut().unwrap();
+            let step = (v.last - v.first + 1).div_ceil(512);
+            for first in (v.first..=v.last).step_by(step as usize) {
+                let part = Part {
+                    index: i,
+                    first,
+                    last: first.saturating_add(step - 1).min(v.last),
+                };
+                if v.first != v.last {
+                    let profile = &data.journal[&id];
+                    times.insert(ListTime::for_visit(&part.visit(profile), profile));
+                }
+                run.parts.push(part);
+            }
+        }
+        if history {
+            times.insert(ListTime::Missing);
+            runs.sort_by_key(|r| {
+                std::cmp::Reverse((
+                    r.summary.date,
+                    r.parts.iter().map(|part| part.index).max().unwrap(),
+                ))
+            });
+        }
+        for run in &runs {
+            if run.grouped() {
+                times.insert(run.time());
+            }
+        }
+        let rows = (0..runs.len()).map(|i| (i, None)).collect();
+        Self {
+            runs,
+            rows,
+            time_width: list_time_width(times),
+        }
+    }
+    fn toggle(&mut self, group: usize) {
+        let Some(run) = self.runs.get_mut(group).filter(|r| r.grouped()) else {
+            return;
+        };
+        let Some(pos) = self.rows.iter().position(|&row| row == (group, None)) else {
+            return;
+        };
+        run.open = !run.open;
+        if run.open {
+            self.rows.splice(
+                pos + 1..pos + 1,
+                run.parts.iter().map(|&i| (group, Some(i))),
+            );
+        } else {
+            self.rows.drain(pos + 1..pos + 1 + run.parts.len());
+        }
+    }
+}
+fn row_action(label: &'static str, glyph: Icon, cmd: Command) -> Element<'static, Message> {
+    motion(
+        MotionFx::Hover,
+        crate::ui::tooltip::hint(
+            button(container(glyph.view().width(16).height(16)).center(32))
+                .padding(0)
+                .on_press(send(cmd))
+                .style(|theme, status| {
+                    let mut style = tokens::control(theme, status, false, false);
+                    if status == button::Status::Active {
+                        style.background = None;
+                    }
+                    style
+                }),
+            label,
+            tooltip::Position::Top,
+        ),
+    )
+}
 struct StatsSnapshot {
+    earlier: bool,
+    later: bool,
+    feed: VisitFeed,
     films: u64,
     episodes: u64,
     repeats: u64,
     time: u64,
     missing: u64,
-    rows: Vec<(Uuid, usize)>,
 }
 
 pub(super) struct Panel {
     stats: std::cell::OnceCell<StatsSnapshot>,
-    history_order: std::cell::OnceCell<Vec<usize>>,
+    history_feed: std::cell::OnceCell<VisitFeed>,
     tab: Tab,
 
     note: text_editor::Content,
@@ -121,7 +303,7 @@ pub(super) struct Panel {
     undated: Vec<(u32, u32)>,
     correction: Option<(usize, u32, u32, bool)>,
     period: NaiveDate,
-    yearly: bool,
+    range: StatsRange,
     page: usize,
     stats_offset: f32,
     issues: Vec<(Uuid, IssueKind, String)>,
@@ -179,11 +361,18 @@ pub(super) fn parse_lengths(
     }
     Ok((minutes, lengths))
 }
-const STRIP_SIZE: u32 = 8;
+const ENTRY_STRIP: &str = "journal-entry-series";
+fn episode_window(lo: u32, hi: u32, offset: u32) -> (u32, u32) {
+    if hi - lo < 64 {
+        return (lo, hi);
+    }
+    let first = lo + offset.min(hi - lo).saturating_sub(16);
+    (first, first.saturating_add(47).min(hi))
+}
 impl Panel {
     pub(super) fn invalidate_views(&mut self) {
         self.stats.take();
-        self.history_order.take();
+        self.history_feed.take();
     }
 
     fn reset_feed(&mut self) -> Task<Message> {
@@ -198,6 +387,8 @@ impl Panel {
     fn stats(&self, data: &Cinema) -> &StatsSnapshot {
         self.stats.get_or_init(|| {
             let mut rows = vec![];
+            let (mut earlier, mut later) = (false, false);
+            let today = Local::now().date_naive();
             let (mut films, mut episodes, mut repeats, mut time, mut missing) =
                 (0u64, 0u64, 0u64, 0u64, 0u64);
             for (id, profile) in &data.journal {
@@ -205,9 +396,9 @@ impl Panel {
                     continue;
                 }
                 for (index, v) in profile.history.iter().enumerate() {
-                    if v.date.year() != self.period.year()
-                        || !self.yearly && v.date.month() != self.period.month()
-                    {
+                    if !self.range.includes(self.period, v.date) {
+                        earlier |= v.date < self.period;
+                        later |= v.date > self.period && v.date <= today;
                         continue;
                     }
                     if v.film {
@@ -219,26 +410,40 @@ impl Panel {
                         repeats += v.count()
                     }
                     let (ticks, unknown) = v.timing(profile);
+
                     time += ticks;
                     missing += unknown;
-                    rows.push((*id, index));
+                    rows.push((*id, index, ticks, unknown));
                 }
             }
 
-            rows.sort_by_cached_key(|(id, index)| {
-                std::cmp::Reverse(data.journal[id].history[*index].date)
-            });
             StatsSnapshot {
+                earlier,
+                later,
+                feed: VisitFeed::new(data, rows, false),
                 films,
                 episodes,
                 repeats,
                 time,
                 missing,
-                rows,
             }
         })
     }
 
+    fn adjacent_period(&self, data: &Cinema, dir: i32) -> Option<NaiveDate> {
+        let step = Months::new(match self.range {
+            StatsRange::Year => 12,
+            StatsRange::Month => 1,
+            StatsRange::All => return None,
+        });
+        let stats = self.stats(data);
+        match dir {
+            -1 if stats.earlier => self.period.checked_sub_months(step),
+            1 if stats.later => self.period.checked_add_months(step),
+            _ => None,
+        }
+        .filter(|d| d.year() > 0)
+    }
     pub(super) fn restore(mut self, c: &mut State) -> Task<Message> {
         let mut task = Task::none();
         if self.tab == Tab::Audit {
@@ -251,7 +456,7 @@ impl Panel {
         } else if self.tab == Tab::Stats && self.stats_offset > 0. {
             // Opening a card unmounts the scrollable. Restore its physical offset
             // along with the virtual window, even when returning mid-row.
-            let count = self.stats(&c.data).rows.len();
+            let count = self.stats(&c.data).feed.rows.len();
             self.stats_offset = self
                 .stats_offset
                 .min(count.saturating_sub(1) as f32 * FEED_ROW);
@@ -285,7 +490,7 @@ impl Panel {
         Self {
             tab,
             stats: Default::default(),
-            history_order: Default::default(),
+            history_feed: Default::default(),
 
             note: text_editor::Content::with_text(profile.map_or("", |p| &p.note)),
             minutes: profile
@@ -301,7 +506,7 @@ impl Panel {
             correction: None,
             repeat: true,
             period: today.with_day(1).unwrap(),
-            yearly: false,
+            range: StatsRange::Month,
             page: 0,
             stats_offset: 0.,
             filter: None,
@@ -386,6 +591,36 @@ impl Panel {
         }
         Ok(entries)
     }
+    // A child may cover only part of one stored visit. Never overwrite its neighbours.
+    fn replace_span(
+        &self,
+        profile: &mut Profile,
+        index: usize,
+        entries: impl IntoIterator<Item = Visit>,
+    ) -> Result<(), &'static str> {
+        let original = &profile.history[index];
+        let (lo, hi) = match self.correction {
+            Some((i, lo, hi, _))
+                if i == index && lo <= hi && lo >= original.first && hi <= original.last =>
+            {
+                (lo, hi)
+            }
+            None => (original.first, original.last),
+            _ => return Err("Диапазон серий изменился"),
+        };
+        let left = (original.first < lo).then(|| Visit {
+            last: lo - 1,
+            ..original.clone()
+        });
+        let right = (original.last > hi).then(|| Visit {
+            first: hi + 1,
+            ..original.clone()
+        });
+        profile
+            .history
+            .splice(index..=index, left.into_iter().chain(entries).chain(right));
+        Ok(())
+    }
     fn save(&self, profile: &mut Profile) -> Result<(), &'static str> {
         match self.tab {
             Tab::Details => {
@@ -408,7 +643,7 @@ impl Panel {
                     v
                 });
                 if index < profile.history.len() {
-                    profile.history.splice(index..=index, entries);
+                    self.replace_span(profile, index, entries)?;
                 } else {
                     profile.history.extend(entries);
                 }
@@ -555,7 +790,9 @@ impl Shell {
                 if panel.deleting != Some(i) || i >= profile.history.len() {
                     return Task::none();
                 }
-                profile.history.remove(i);
+                if let Err(error) = panel.replace_span(profile, i, []) {
+                    return self.cinema_form_error(error);
+                }
             } else if let Err(e) = panel.save(profile) {
                 c.panel.as_mut().unwrap().confirm = false;
                 return self.cinema_form_error(e);
@@ -599,6 +836,18 @@ impl Shell {
                     c,
                 ));
             }
+            ToggleRun(group) => {
+                if let Some(p) = c.panel.as_mut() {
+                    let feed = match p.tab {
+                        Tab::History => p.history_feed.get_mut(),
+                        Tab::Stats => p.stats.get_mut().map(|stats| &mut stats.feed),
+                        _ => None,
+                    };
+                    if let Some(feed) = feed {
+                        feed.toggle(group);
+                    }
+                }
+            }
             Open(id) => {
                 if matches!(
                     c.panel.as_ref().map(|p| p.tab),
@@ -624,7 +873,9 @@ impl Shell {
                     c.error.clear();
                 }
             }
-            Correct(i) if c.panel.as_ref().is_some_and(|p| p.tab == Tab::History) => {
+            Correct(i) | CorrectPart(i, _, _)
+                if c.panel.as_ref().is_some_and(|p| p.tab == Tab::History) =>
+            {
                 let Some(t) = c.current.and_then(|id| c.data.titles.get(&id)) else {
                     return Task::none();
                 };
@@ -649,6 +900,14 @@ impl Shell {
                     (a, b, t.film)
                 } else {
                     return Task::none();
+                };
+                let (first, last) = if let CorrectPart(_, lo, hi) = cmd {
+                    if film || lo < first || hi > last || lo > hi || i >= history.len() {
+                        return Task::none();
+                    }
+                    (lo, hi)
+                } else {
+                    (first, last)
                 };
                 form.correction = Some((i, first, last, film));
                 if !film
@@ -719,7 +978,7 @@ impl Shell {
                         p.select_all = on;
                         p.excluded.clear();
                     }
-                    EpisodePage(offset) => {
+                    EpisodeOffset(offset) => {
                         if let Some((_, lo, hi, _)) = p.correction
                             && offset <= hi - lo
                         {
@@ -727,24 +986,15 @@ impl Shell {
                         }
                     }
                     StatsScroll(y) if p.tab == Tab::Stats => p.stats_offset = y,
-                    Yearly(v) if p.yearly != v => {
+                    Range(v) if p.tab == Tab::Stats && p.range != v => {
                         p.period = p.period.min(Local::now().date_naive().with_day(1).unwrap());
-                        p.yearly = v;
+                        p.range = v;
                         return p.reset_feed();
                     }
-                    Shift(dir) => {
-                        let step = Months::new(if p.yearly { 12 } else { 1 });
-                        if let Some(d) = if dir < 0 {
-                            p.period.checked_sub_months(step)
-                        } else {
-                            p.period.checked_add_months(step)
-                        } {
-                            let today = Local::now().date_naive();
-                            if d.year() > 0 && (d <= today || p.yearly && d.year() == today.year())
-                            {
-                                p.period = d;
-                                return p.reset_feed();
-                            }
+                    Shift(dir) if p.tab == Tab::Stats => {
+                        if let Some(period) = p.adjacent_period(&c.data, dir) {
+                            p.period = period;
+                            return p.reset_feed();
                         }
                     }
                     Page(v) => {
@@ -777,13 +1027,16 @@ fn hint(s: impl Into<String>, light: bool) -> Element<'static, Message> {
     text(s.into()).size(13).color(tokens::muted(light)).into()
 }
 fn duration(ticks: u64) -> String {
+    format_duration(ticks, "мин")
+}
+fn format_duration(ticks: u64, minute_unit: &str) -> String {
     let seconds = ticks * 6;
     let mut parts = Vec::new();
     if seconds >= 3600 {
         parts.push(format!("{} ч", seconds / 3600));
     }
     if !(seconds / 60).is_multiple_of(60) || seconds == 0 {
-        parts.push(format!("{} мин", seconds / 60 % 60));
+        parts.push(format!("{} {minute_unit}", seconds / 60 % 60));
     }
     if !seconds.is_multiple_of(60) {
         parts.push(format!("{} с", seconds % 60));
@@ -876,15 +1129,51 @@ fn day(d: NaiveDate, long: bool) -> String {
         format!("{:02} {month}", d.day())
     }
 }
-fn elapsed(v: &Visit, p: &Profile) -> String {
-    let (time, missing) = v.timing(p);
-    if missing == v.count() {
-        "—".into()
-    } else if missing > 0 {
-        format!("{} + ?", duration(time))
-    } else {
-        duration(time)
+#[derive(Clone, Copy, Hash, Eq, PartialEq)]
+enum ListTime {
+    Missing,
+    Known(u64, bool),
+}
+impl ListTime {
+    fn new(ticks: u64, missing: u64, count: u64) -> Self {
+        if missing == count {
+            Self::Missing
+        } else {
+            Self::Known(ticks, missing > 0)
+        }
     }
+    fn for_visit(v: &Visit, p: &Profile) -> Self {
+        let (time, missing) = v.timing(p);
+        Self::new(time, missing, v.count())
+    }
+    fn label(self) -> String {
+        match self {
+            Self::Missing => "—".into(),
+            Self::Known(ticks, partial) => {
+                let mut label = format_duration(ticks, "м");
+                if partial {
+                    label.push_str(" + ?")
+                }
+                label
+            }
+        }
+    }
+}
+fn list_time_width(values: std::collections::HashSet<ListTime>) -> f32 {
+    values
+        .into_iter()
+        .map(|value| measured_width(&value.label(), 13.))
+        .fold(0f32, f32::max)
+        .ceil()
+        + 5.
+}
+fn time_cell(time: ListTime, light: bool, width: f32) -> Element<'static, Message> {
+    text(time.label())
+        .size(13)
+        .wrapping(text::Wrapping::None)
+        .color(tokens::muted(light))
+        .width(width)
+        .into()
 }
 fn detail(v: &Visit, light: bool) -> Element<'static, Message> {
     row![
@@ -895,12 +1184,68 @@ fn detail(v: &Visit, light: bool) -> Element<'static, Message> {
     .spacing(6)
     .into()
 }
-fn marker(repeat: bool, light: bool, index: usize, len: usize) -> Element<'static, Message> {
-    let color = if repeat {
+fn tone(repeat: bool, light: bool) -> iced::Color {
+    if repeat {
         episodes::purple(light)
     } else {
         tokens::accent(light)
+    }
+}
+fn ribbon(
+    first: u32,
+    last: u32,
+    film: bool,
+    color: iced::Color,
+    time_width: f32,
+) -> Element<'static, Message> {
+    // Keep the title column stable and give unused time space to the episode strip.
+    let width = (216. - time_width).max(100.);
+
+    let count = last.saturating_sub(first).saturating_add(1);
+    let mut bars = row![].spacing(3).width(Fill);
+    let split = count <= 4 && last < 100 || count <= 3 && last < 1000 || count <= 2 && last < 10000;
+    let n = if film {
+        1
+    } else if split {
+        count
+    } else {
+        1
     };
+    for j in 0..n {
+        let label = if split {
+            (first + j).to_string()
+        } else {
+            format!("{first}–{last}")
+        };
+        let line = container(Space::new())
+            .height(4)
+            .width(Fill)
+            .style(move |_| {
+                iced::widget::container::Style::default()
+                    .background(color)
+                    .border(iced::border::rounded(2))
+            });
+        let number: Element<'static, Message> = if film {
+            Icon::Check
+                .view()
+                .width(15)
+                .height(15)
+                .style(move |_, _| iced::widget::svg::Style { color: Some(color) })
+                .into()
+        } else {
+            text(label).size(12).color(color).into()
+        };
+        bars = bars.push(
+            column![number, line]
+                .spacing(4)
+                .align_x(iced::Alignment::Center)
+                .width(Fill),
+        );
+    }
+    container(bars).width(width).into()
+}
+fn marker(repeat: bool, light: bool, index: usize, len: usize) -> Element<'static, Message> {
+    let color = tone(repeat, light);
     let line = |visible: bool| {
         container(Space::new())
             .width(2)
@@ -923,6 +1268,7 @@ fn marker(repeat: bool, light: bool, index: usize, len: usize) -> Element<'stati
         line(index + 1 < len)
     ]
     .height(Fill)
+    .width(28)
     .align_x(iced::Alignment::Center)
     .into()
 }
@@ -1127,17 +1473,65 @@ impl Shell {
             Tab::Stats => "Статистика просмотров",
             Tab::Audit => "Проверка кинотеки",
         };
-        let mut header = row![text(heading).size(21), Space::new().width(Fill)]
+        let header = if p.tab == Tab::Stats {
+            use StatsRange::{All, Month, Year};
+            let picker = row![
+                action("Месяц", Range(Month), p.range == Month),
+                action("Год", Range(Year), p.range == Year),
+                action("За всё время", Range(All), p.range == All)
+            ]
+            .spacing(4);
+            let period = (p.range != All).then(|| {
+                let label = if p.range == Year {
+                    p.period.year().to_string()
+                } else {
+                    format!("{} {}", MONTHS[p.period.month0() as usize], p.period.year())
+                };
+                let arrow = |label: &'static str, glyph: Icon, dir| -> Element<'static, Message> {
+                    if p.adjacent_period(data, dir).is_some() {
+                        icon(label, glyph, Shift(dir).into())
+                    } else {
+                        container(glyph.view().width(17).height(17).style(|theme, _| {
+                            iced::widget::svg::Style {
+                                color: Some(theme.palette().text.scale_alpha(0.32)),
+                            }
+                        }))
+                        .center(32)
+                        .into()
+                    }
+                };
+                row![
+                    arrow("Назад", Icon::Earlier, -1),
+                    container(text(label).size(15)).center_x(120),
+                    arrow("Вперёд", Icon::Next, 1)
+                ]
+                .spacing(4)
+                .align_y(iced::Alignment::Center)
+            });
+            let right = row![period, icon("Закрыть", Icon::Close, Close.into())]
+                .spacing(14)
+                .align_y(iced::Alignment::Center);
+            row![
+                container(text(heading).size(21)).width(Fill),
+                picker,
+                container(right).align_right(Fill)
+            ]
             .spacing(8)
-            .align_y(iced::Alignment::Center);
-        if p.tab == Tab::History
-            && p.deleting.is_none()
-            && !p.dirty
-            && c.undo.as_ref().is_some_and(|u| Some(u.owner) == c.current)
-        {
-            header = header.push(undo_button(c, 32));
-        }
-        header = header.push(icon("Закрыть", Icon::Close, Close.into()));
+            .align_y(iced::Alignment::Center)
+        } else {
+            let mut header = row![text(heading).size(21), Space::new().width(Fill)]
+                .spacing(8)
+                .align_y(iced::Alignment::Center);
+            if p.tab == Tab::History
+                && p.deleting.is_none()
+                && !p.dirty
+                && c.undo.as_ref().is_some_and(|u| Some(u.owner) == c.current)
+            {
+                header = header.push(undo_button(c, 32));
+            }
+            header = header.push(icon("Закрыть", Icon::Close, Close.into()));
+            header
+        };
         let mut body = column![].spacing(12);
         if let Some(t) = t
             && (p.tab == Tab::History || p.deleting.is_some() || p.confirm && p.tab == Tab::Entry)
@@ -1148,7 +1542,12 @@ impl Shell {
         if let Some(i) = p.deleting
             && let Some(v) = history.get(i)
         {
-            body=body.push(row![detail(v,light),hint(day(v.date,true),light)].spacing(10))
+            let mut selected = v.clone();
+            if let Some((_, first, last, _)) = p.correction {
+                selected.first = first;
+                selected.last = last;
+            }
+            body=body.push(row![detail(&selected,light),hint(day(v.date,true),light)].spacing(10))
                 .push(hint(if v.replay.is_some(){"Запись и отметка этого перепросмотра исчезнут. Первый просмотр сохранится."}else if v.repeat{"Этот повтор исчезнет из истории и статистики. Основной прогресс сохранится."}else{"Дата и время просмотра исчезнут из статистики. В истории останется отметка без даты."},light));
             footer = footer.push(
                 row![
@@ -1271,19 +1670,15 @@ impl Shell {
                                 false,
                             ));
                         }
-                        let start = lo + p.offset;
-                        let end = hi.min(start.saturating_add(STRIP_SIZE - 1));
+                        use iced::widget::scrollable::{Direction, Scrollbar};
+                        let stride = match hi {
+                            0..=999 => 46.,
+                            1000..=99999 => 60.,
+                            _ => 100.,
+                        };
+                        let fits = count as f32 * stride - 6. <= 490.;
+                        let (start, end) = episode_window(lo, hi, p.offset);
                         let mut strip = row![].spacing(6).align_y(iced::Alignment::Center);
-                        if count > STRIP_SIZE {
-                            strip = strip.push(framed_icon(
-                                "Предыдущие серии",
-                                Icon::Earlier,
-                                p.offset
-                                    .checked_sub(STRIP_SIZE)
-                                    .map(|off| send(EpisodePage(off))),
-                                false,
-                            ));
-                        }
                         for n in start..=end {
                             let on = p.select_all != p.excluded.contains(&n);
                             let color = if !on {
@@ -1307,8 +1702,12 @@ impl Shell {
                                     .align_x(iced::Alignment::Center)
                                     .spacing(5),
                             )
-                            .width(Fill)
-                            .padding(6)
+                            .width(if fits {
+                                Fill
+                            } else {
+                                iced::Length::Fixed(stride - 6.)
+                            })
+                            .padding([5, 2])
                             .on_press_maybe((count > 1).then(|| send(Episode(n))))
                             .style(move |t, s| {
                                 let mut b = tokens::control(t, s, false, false);
@@ -1352,14 +1751,31 @@ impl Shell {
                             );
                             strip = strip.push(link_hint(cell, format!("Серия {n} · {length}")));
                         }
-                        if count > STRIP_SIZE {
-                            strip = strip.push(framed_icon(
-                                "Следующие серии",
-                                Icon::Next,
-                                (end < hi).then(|| send(EpisodePage(p.offset + STRIP_SIZE))),
-                                false,
-                            ));
-                        }
+                        let strip: Element<'_, Message> = if fits {
+                            strip.into()
+                        } else {
+                            let rail = scrollable(
+                                container(strip).padding(
+                                    iced::Padding::ZERO
+                                        .left((start - lo) as f32 * stride)
+                                        .right((hi - end) as f32 * stride),
+                                ),
+                            )
+                            .id(ENTRY_STRIP)
+                            .direction(Direction::Horizontal(
+                                Scrollbar::new().width(3).scroller_width(3),
+                            ))
+                            .width(Fill)
+                            .height(42);
+                            if count > 64 {
+                                rail.on_scroll(move |v| {
+                                    send(EpisodeOffset((v.absolute_offset().x / stride) as u32))
+                                })
+                                .into()
+                            } else {
+                                rail.into()
+                            }
+                        };
                         body = body.push(heading).push(strip);
                     }
                     let mixed = !film
@@ -1422,7 +1838,11 @@ impl Shell {
                     footer = footer.push(
                         row![
                             (i < history.len()).then(|| icon(
-                                "Удалить всю запись",
+                                if !film && lo == hi {
+                                    "Удалить просмотр серии"
+                                } else {
+                                    "Удалить всю запись"
+                                },
                                 Icon::Discard,
                                 RequestRemove(i).into()
                             )),
@@ -1438,12 +1858,18 @@ impl Shell {
                 Tab::History => {
                     let title = t.unwrap();
                     // Keep original indices for edit/delete even when dates tie.
-                    let order = p.history_order.get_or_init(|| {
-                        let mut ids: Vec<_> = (0..history.len()).collect();
-                        ids.sort_unstable_by_key(|&i| std::cmp::Reverse((history[i].date, i)));
-                        ids
+                    let feed = p.history_feed.get_or_init(|| {
+                        let visits = history
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| {
+                                let (ticks, missing) = v.timing(&data.journal[&title.id]);
+                                (title.id, i, ticks, missing)
+                            })
+                            .collect();
+                        VisitFeed::new(data, visits, true)
                     });
-                    let len = order.len() + p.undated.len();
+                    let len = feed.rows.len() + p.undated.len();
                     body = body.push(hint(
                         "Отметки просмотра сохраняются автоматически. Дату и время можно уточнить.",
                         light,
@@ -1452,8 +1878,49 @@ impl Shell {
                         body = body.push(hint("Просмотров пока нет.", light));
                     }
                     let mut entries = column![];
-                    for (index, i) in order.iter().copied().chain(history.len()..len).enumerate() {
-                        let v = history.get(i);
+                    let mut colors = Vec::with_capacity(len);
+                    for index in 0..len {
+                        let part_visit;
+                        let (i, v, time, action, child) = if let Some(&(group, child)) =
+                            feed.rows.get(index)
+                        {
+                            let run = &feed.runs[group];
+                            let i = child.unwrap_or(run.parts[0]).index;
+                            if let Some(part) = child {
+                                let profile = &data.journal[&title.id];
+                                part_visit = part.visit(profile);
+                                let action = row_action(
+                                    "Изменить запись",
+                                    Icon::Edit,
+                                    CorrectPart(i, part.first, part.last),
+                                );
+                                (
+                                    i,
+                                    Some(&part_visit),
+                                    ListTime::for_visit(&part_visit, profile),
+                                    action,
+                                    true,
+                                )
+                            } else {
+                                let edit = || row_action("Изменить запись", Icon::Edit, Correct(i));
+                                let action = if run.parts.last().is_some_and(|part| part.index == i)
+                                {
+                                    edit()
+                                } else {
+                                    Space::new().width(32).into()
+                                };
+                                (i, Some(&run.summary), run.time(), action, false)
+                            }
+                        } else {
+                            let i = history.len() + (index - feed.rows.len());
+                            (
+                                i,
+                                None,
+                                ListTime::Missing,
+                                row_action("Изменить запись", Icon::Edit, Correct(i)),
+                                false,
+                            )
+                        };
                         let label: Element<'_, Message> = if let Some(v) = v {
                             detail(v, light)
                         } else {
@@ -1468,64 +1935,59 @@ impl Shell {
                             .size(14)
                             .into()
                         };
+                        let (first, last) =
+                            v.map_or_else(|| p.undated[i - history.len()], |v| (v.first, v.last));
+                        let color = tone(v.is_some_and(|v| v.repeat), light);
+                        colors.push(color);
+                        let disclosure = feed.rows.get(index).and_then(|&(group, part)| {
+                            let run = &feed.runs[group];
+                            (part.is_none() && run.grouped()).then(|| run.disclosure(group))
+                        });
                         let content = row![
-                            Space::new().width(8),
-                            column![
-                                hint(
-                                    v.map_or_else(|| "Без даты".into(), |v| day(v.date, true)),
-                                    light
-                                ),
+                            Space::new().width(if child { 64 } else { 24 }),
+                            disclosure,
+                            container(if child {
                                 label
-                            ]
-                            .spacing(4)
+                            } else {
+                                column![
+                                    hint(
+                                        v.map_or_else(|| "Без даты".into(), |v| day(v.date, true)),
+                                        light
+                                    ),
+                                    label
+                                ]
+                                .spacing(4)
+                                .into()
+                            })
                             .width(Fill),
-                            hint(
-                                v.map_or_else(
-                                    || "—".into(),
-                                    |v| elapsed(v, &data.journal[&title.id])
-                                ),
-                                light
-                            ),
-                            icon("Изменить запись", Icon::Edit, Correct(i).into()),
-                            v.filter(|v| v.replay.is_none()).map(|_| icon(
-                                "Удалить запись из истории",
-                                Icon::Discard,
-                                RequestRemove(i).into()
-                            ))
+                            ribbon(first, last, title.film, color, feed.time_width),
+                            time_cell(time, light, feed.time_width),
+                            action
                         ]
-                        .spacing(13)
+                        .spacing(8)
                         .align_y(iced::Alignment::Center);
                         entries = entries.push(iced::widget::stack![
                             container(content).padding([9, 0]),
                             marker(v.is_some_and(|v| v.repeat), light, index, len)
                         ]);
                     }
-                    body = body.push(entries);
+                    body = body.push(motion(
+                        MotionFx::Timeline {
+                            base: 0,
+                            skip: 0,
+                            x: 14.,
+                            colors,
+                        },
+                        entries,
+                    ));
                 }
                 Tab::Audit => {
                     body = body.push(audit(p, data, light));
                     footer = footer.push(page_nav(p.page, p.filtered().count()));
                 }
                 Tab::Stats => {
-                    let label = if p.yearly {
-                        p.period.year().to_string()
-                    } else {
-                        format!("{} {}", MONTHS[p.period.month0() as usize], p.period.year())
-                    };
-                    body = body.push(
-                        row![
-                            action("Месяц", Yearly(false), !p.yearly),
-                            action("Год", Yearly(true), p.yearly),
-                            Space::new().width(Fill),
-                            icon("Назад", Icon::Earlier, Shift(-1).into()),
-                            text(label),
-                            icon("Вперёд", Icon::Next, Shift(1).into())
-                        ]
-                        .spacing(8)
-                        .align_y(iced::Alignment::Center),
-                    );
                     let stats = p.stats(data);
-                    let rows = &stats.rows;
+                    let rows = &stats.feed.rows;
                     let metric = |title: &'static str, n: u64| {
                         row![
                             hint(title, light),
@@ -1534,15 +1996,17 @@ impl Shell {
                         ]
                         .align_y(iced::Alignment::Center)
                     };
+                    let total = duration(stats.time);
+                    let size = (28. * 196. / measured_width(&total, 28.).max(1.))
+                        .floor()
+                        .clamp(16., 28.);
                     let summary = column![
                         row![
                             Icon::Clock.view().width(17).height(17),
                             hint("Время просмотра", light)
                         ]
                         .spacing(8),
-                        text(duration(stats.time))
-                            .size(28)
-                            .color(tokens::accent(light)),
+                        text(total).size(size).color(tokens::accent(light)),
                         iced::widget::rule::horizontal(1),
                         metric("Серий", stats.episodes),
                         metric("Фильмов", stats.films),
@@ -1562,20 +2026,33 @@ impl Shell {
                     ]
                     .spacing(16);
                     let mut feed = column![];
+                    let mut colors = Vec::new();
                     if rows.is_empty() {
                         feed = feed.push(hint("За этот период нет записей", light));
                     }
                     let len = rows.len();
-                    const DAY_WIDTH: f32 = 59.;
-                    const GAP: f32 = 12.;
+                    let day_width = if p.range == StatsRange::All { 86. } else { 59. };
+                    const GAP: f32 = 8.;
                     let window = feed_window(len, (p.stats_offset / FEED_ROW) as usize);
                     feed = feed.push(Space::new().height(window.before));
-                    for (relative, (id, visit)) in rows[window.start..window.end].iter().enumerate()
+                    for (relative, &(group, child)) in
+                        rows[window.start..window.end].iter().enumerate()
                     {
                         let index = window.start + relative;
-                        let v = &data.journal[id].history[*visit];
-                        let date = container(hint(day(v.date, false), light))
-                            .center_x(DAY_WIDTH)
+                        let run = &stats.feed.runs[group];
+                        let id = &run.id;
+                        let part_visit;
+                        let (v, time) = if let Some(part) = child {
+                            part_visit = part.visit(&data.journal[id]);
+                            let v = &part_visit;
+                            (v, ListTime::for_visit(v, &data.journal[id]))
+                        } else {
+                            (&run.summary, run.time())
+                        };
+                        let color = tone(v.repeat, light);
+                        colors.push(color);
+                        let date = container(hint(day(v.date, p.range == StatsRange::All), light))
+                            .center_x(day_width)
                             .padding([7, 0])
                             .style(tokens::card_frame);
                         let name = &data.titles[id].name;
@@ -1586,14 +2063,25 @@ impl Shell {
                         );
                         let line = row![
                             date,
-                            Space::new().width(8),
-                            column![title, detail(v, light)].spacing(5).width(Fill),
-                            hint(elapsed(v, &data.journal[id]), light)
+                            Space::new().width(28),
+                            row![
+                                if child.is_some() {
+                                    Some(Element::from(Space::new().width(32)))
+                                } else {
+                                    run.grouped().then(|| run.disclosure(group))
+                                },
+                                column![title, detail(v, light)].spacing(5).width(Fill)
+                            ]
+                            .spacing(3)
+                            .width(Fill)
+                            .align_y(iced::Alignment::Center),
+                            ribbon(v.first, v.last, v.film, color, stats.feed.time_width),
+                            time_cell(time, light, stats.feed.time_width)
                         ]
                         .spacing(GAP)
                         .align_y(iced::Alignment::Center);
                         let track = container(marker(v.repeat, light, index, len))
-                            .padding(iced::Padding::ZERO.left(DAY_WIDTH + GAP));
+                            .padding(iced::Padding::ZERO.left(day_width + GAP));
                         feed = feed.push(
                             button(iced::widget::stack![
                                 container(line).center_y(FEED_ROW),
@@ -1620,9 +2108,20 @@ impl Shell {
                                 .padding(18)
                                 .style(tokens::card_frame),
                             scrollable(
-                                container(feed.push(Space::new().height(window.after)))
-                                    .width(Fill)
-                                    .padding(iced::Padding::ZERO.right(12))
+                                container(motion(
+                                    MotionFx::Slide(format!("{:?}-{}", p.range, p.period)),
+                                    motion(
+                                        MotionFx::Timeline {
+                                            base: window.start,
+                                            skip: 1,
+                                            x: 6. + day_width + GAP + 14.,
+                                            colors
+                                        },
+                                        feed.push(Space::new().height(window.after))
+                                    )
+                                ))
+                                .width(Fill)
+                                .padding(iced::Padding::ZERO.right(12))
                             )
                             .id(STATS_FEED)
                             .on_scroll(|v| send(StatsScroll(v.absolute_offset().y)))
@@ -1641,18 +2140,21 @@ impl Shell {
             column![
                 header,
                 iced::widget::rule::horizontal(1),
-                if matches!(p.tab, Tab::History | Tab::Entry) || p.confirm {
-                    Element::from(
-                        scrollable(
-                            container(body)
-                                .padding(iced::Padding::ZERO.right(12))
-                                .width(Fill),
+                motion(
+                    MotionFx::Slide(format!("{}", p.tab as u8)),
+                    if matches!(p.tab, Tab::History | Tab::Entry) || p.confirm {
+                        Element::from(
+                            scrollable(
+                                container(body)
+                                    .padding(iced::Padding::ZERO.right(12))
+                                    .width(Fill),
+                            )
+                            .height(Fill),
                         )
-                        .height(Fill),
-                    )
-                } else {
-                    Element::from(body.height(Fill))
-                },
+                    } else {
+                        Element::from(body.height(Fill))
+                    }
+                ),
                 (!matches!(p.tab, Tab::History | Tab::Stats)
                     || p.deleting.is_some()
                     || !c.error.is_empty())
@@ -1665,10 +2167,11 @@ impl Shell {
             535
         } else {
             match p.tab {
-                Tab::Audit | Tab::Stats => 810,
+                Tab::Audit => 810,
+                Tab::Stats => 860,
                 Tab::Details => 735,
                 Tab::Entry => 550,
-                Tab::History => 606,
+                Tab::History => 660,
             }
         })
         .height((self.size.height - 60.).min(if p.deleting.is_some() {
@@ -1703,6 +2206,137 @@ impl Shell {
 mod tests {
     use super::*;
     #[test]
+    fn single_visit_range_expands_and_child_changes_preserve_neighbours() {
+        let mut shell = Shell::with_demo(false);
+        shell.demo = true;
+        shell.nav.page = super::Page::Cinema;
+        let mut t = Title::new("Сериалы".into());
+        t.film = false;
+        t.set_series_progress(26, Some(26));
+        let id = t.id;
+        let mut data = shell.cinema.data.clone();
+        data.catalog.ids.push(id);
+        data.titles.insert(id, t);
+        let profile = data.journal.entry(id).or_default();
+        profile.history.push(Visit {
+            first: 1,
+            last: 26,
+            date: Local::now().date_naive(),
+            film: false,
+            repeat: false,
+            replay: None,
+            minutes: Some("24".parse().unwrap()),
+            custom_time: false,
+        });
+        profile.episode_minutes.insert(9, "80".parse().unwrap());
+        shell.cinema.replace_data(data);
+        let _ = shell.update(send(Command::Stats));
+        let stats = shell
+            .cinema
+            .panel
+            .as_ref()
+            .unwrap()
+            .stats(&shell.cinema.data);
+        assert_eq!(stats.feed.rows.len(), 1);
+        assert_eq!(stats.episodes, 26);
+        let _ = shell.update(send(Command::ToggleRun(0)));
+        let stats = shell
+            .cinema
+            .panel
+            .as_ref()
+            .unwrap()
+            .stats(&shell.cinema.data);
+        assert_eq!(stats.feed.rows.len(), 27);
+        let part = stats.feed.rows[9].1.unwrap();
+        assert_eq!(part.first, 9);
+        let _ = shell.update(send(Command::Open(id)));
+        let _ = shell.update(send(Command::History));
+        let _ = shell.update(send(Command::CorrectPart(
+            part.index, part.first, part.last,
+        )));
+        let panel = shell.cinema.panel.as_ref().unwrap();
+        assert_eq!(panel.correction, Some((0, 9, 9, false)));
+        assert_eq!(panel.minutes, "80");
+        let mut removed = shell.cinema.data.journal[&id].clone();
+        panel.replace_span(&mut removed, 0, []).unwrap();
+        assert_eq!(
+            removed
+                .history
+                .iter()
+                .map(|v| (v.first, v.last))
+                .collect::<Vec<_>>(),
+            [(1, 8), (10, 26)]
+        );
+        let _ = shell.update(send(Command::Minutes("23,5".into())));
+        let _ = shell.update(send(Command::Save));
+        let profile = &shell.cinema.data.journal[&id];
+        assert_eq!(
+            profile
+                .history
+                .iter()
+                .map(|v| (v.first, v.last, v.timing(profile).0))
+                .collect::<Vec<_>>(),
+            [(1, 8, 1920), (9, 9, 235), (10, 26, 4080)]
+        );
+        assert_eq!(shell.cinema.data.titles[&id].seen, 26);
+    }
+    #[test]
+    fn runs_split_at_gaps_dates_and_replays_and_keep_original_indices() {
+        let mut shell = Shell::with_demo(false);
+        let data = &mut shell.cinema.data;
+        let id = Uuid::new_v4();
+        let profile = data.journal.entry(id).or_default();
+        let today = Local::now().date_naive();
+        let replay = Uuid::new_v4();
+        let visit = |n, date, replay: Option<Uuid>| Visit {
+            date,
+            first: n,
+            last: n,
+            film: false,
+            repeat: replay.is_some(),
+            replay,
+            minutes: None,
+            custom_time: false,
+        };
+        profile.history = vec![
+            visit(2, today, None),
+            visit(1, today, None),
+            visit(4, today, None),
+            visit(5, today, Some(replay)),
+            visit(6, today, Some(Uuid::new_v4())),
+            visit(7, today.pred_opt().unwrap(), None),
+        ];
+        let visits = (0..profile.history.len())
+            .map(|i| (id, i, if i == 1 { 800 } else { 240 }, 0))
+            .collect();
+        let mut feed = VisitFeed::new(data, visits, false);
+        assert_eq!(feed.rows.len(), 5);
+        assert_eq!(
+            feed.runs[0]
+                .parts
+                .iter()
+                .map(|part| part.index)
+                .collect::<Vec<_>>(),
+            [1, 0]
+        );
+        assert_eq!(feed.runs[0].time().label(), "1 ч 44 м");
+        feed.toggle(0);
+        assert_eq!(feed.rows[1].1.unwrap().index, 1);
+        assert_eq!(feed.rows[2].1.unwrap().index, 0);
+        feed.toggle(0);
+        assert_eq!(feed.rows.len(), 5);
+        assert_eq!(data.journal[&id].history.len(), 6);
+    }
+    #[test]
+    fn editor_strip_includes_all_26_and_bounds_long_ranges() {
+        assert_eq!(episode_window(1, 26, 15), (1, 26));
+        assert_eq!(episode_window(9, 34, 0), (9, 34));
+        for offset in 0..=1000 {
+            let (a, b) = episode_window(10, 1009, offset);
+            assert!(b - a < 48 && a <= 10 + offset && b >= (10 + offset + 11).min(1009));
+        }
+    }
+    #[test]
     fn stats_scroll_preserves_extent_and_reaches_every_row() {
         let count = 1185;
         for row in 0..count {
@@ -1731,6 +2365,28 @@ mod tests {
         next.catalog.ids.push(id);
         next.titles.insert(id, t);
         shell.cinema.prepare_change(&mut next, false);
+        // An older film leaves empty months and a year between the two visits.
+        let mut film = Title::new("Фильмы".into());
+        film.film = true;
+        next.catalog.ids.push(film.id);
+        next.journal
+            .entry(film.id)
+            .or_default()
+            .history
+            .push(Visit {
+                first: 1,
+                last: 1,
+                film: true,
+                repeat: false,
+                replay: None,
+                minutes: None,
+                custom_time: false,
+                date: Local::now()
+                    .date_naive()
+                    .checked_sub_months(Months::new(24))
+                    .unwrap(),
+            });
+        next.titles.insert(film.id, film);
         shell.cinema.replace_data(next);
         let _ = shell.update(msg(Action::Open(id)));
         let _ = shell.update(msg(Action::EpisodePanel(true)));
@@ -1746,19 +2402,62 @@ mod tests {
         let _ = shell.update(send(Command::Stats));
         let episodes = |c: &State| c.panel.as_ref().unwrap().stats(&c.data).episodes;
         assert_eq!(episodes(&shell.cinema), 2);
+        let current = shell.cinema.panel.as_ref().unwrap().period;
+        let _ = shell.update(send(Command::Shift(1)));
+        assert_eq!(shell.cinema.panel.as_ref().unwrap().period, current);
+        let width = shell
+            .cinema
+            .panel
+            .as_ref()
+            .unwrap()
+            .stats(&shell.cinema.data)
+            .feed
+            .time_width;
+        assert!(width > 0. && width < 116.);
         let _ = shell.update(send(Command::StatsScroll(13.)));
+        assert_eq!(
+            shell
+                .cinema
+                .panel
+                .as_ref()
+                .unwrap()
+                .stats(&shell.cinema.data)
+                .feed
+                .time_width,
+            width
+        );
         assert_eq!(shell.cinema.panel.as_ref().unwrap().stats_offset, 13.);
         let _ = shell.update(send(Command::Shift(-1)));
         assert_eq!(shell.cinema.panel.as_ref().unwrap().stats_offset, 0.);
         assert_eq!(episodes(&shell.cinema), 0);
         let _ = shell.update(send(Command::Shift(1)));
         assert_eq!(episodes(&shell.cinema), 2);
-        let _ = shell.update(send(Command::Yearly(true)));
+        let _ = shell.update(send(Command::Range(StatsRange::Year)));
         assert!(shell.cinema.panel.as_ref().unwrap().stats.get().is_none());
         assert_eq!(episodes(&shell.cinema), 2);
+        let _ = shell.update(send(Command::Shift(-1)));
+        assert_eq!(episodes(&shell.cinema), 0);
+        let period = shell.cinema.panel.as_ref().unwrap().period;
+        let _ = shell.update(send(Command::Shift(-1)));
+        let earliest = shell.cinema.panel.as_ref().unwrap().period;
+        assert_eq!(earliest.year(), current.year() - 2);
+        let _ = shell.update(send(Command::Shift(-1)));
+        assert_eq!(shell.cinema.panel.as_ref().unwrap().period, earliest);
+        let _ = shell.update(send(Command::Shift(1)));
+        let _ = shell.update(send(Command::Range(StatsRange::All)));
+        assert_eq!(episodes(&shell.cinema), 2);
+        let _ = shell.update(send(Command::Shift(-1)));
+        let _ = shell.update(send(Command::Range(StatsRange::Month)));
+        assert_eq!(shell.cinema.panel.as_ref().unwrap().period, period);
+        assert_eq!(episodes(&shell.cinema), 0);
+        let _ = shell.update(send(Command::Range(StatsRange::All)));
         let mut next = shell.cinema.data.clone();
         next.journal.clear();
         shell.cinema.replace_data(next);
+        let _ = shell.update(send(Command::Range(StatsRange::Month)));
+        let p = shell.cinema.panel.as_ref().unwrap();
+        assert_eq!(p.adjacent_period(&shell.cinema.data, -1), None);
+        assert_eq!(p.adjacent_period(&shell.cinema.data, 1), None);
         assert_eq!(episodes(&shell.cinema), 0);
     }
 
@@ -1789,9 +2488,18 @@ mod tests {
         }
         shell.cinema.replace_data(data);
         let _ = shell.update(send(Command::Stats));
+        let snapshot = shell
+            .cinema
+            .panel
+            .as_ref()
+            .unwrap()
+            .stats(&shell.cinema.data);
+        assert_eq!(snapshot.feed.rows.len(), 1);
+        assert_eq!(snapshot.episodes, 60);
+        let _ = shell.update(send(Command::ToggleRun(0)));
         let y = 33. * FEED_ROW + 19.;
         let _ = shell.update(send(Command::StatsScroll(y)));
-        for expected in [60, 0] {
+        for expected in [61, 0] {
             let _ = shell.update(send(Command::Open(id)));
             assert_eq!(shell.cinema.current, Some(id));
             if expected == 0 {
@@ -1802,7 +2510,7 @@ mod tests {
             let _ = shell.update(msg(Action::Close));
             let p = shell.cinema.panel.as_ref().unwrap();
             assert_eq!(p.stats_offset, if expected == 0 { 0. } else { y });
-            assert_eq!(p.stats(&shell.cinema.data).rows.len(), expected);
+            assert_eq!(p.stats(&shell.cinema.data).feed.rows.len(), expected);
         }
     }
 
@@ -1913,6 +2621,10 @@ mod tests {
         assert_eq!(profile.timing(1, 11, minutes, false), (3160, 0));
         assert_eq!(profile.timing(1, 11, None, false), (810, 10));
         assert_eq!(duration(235), "23 мин 30 с");
+        assert_eq!(ListTime::new(235, 0, 1).label(), "23 м 30 с");
+        assert_eq!(ListTime::new(827, 0, 3).label(), "1 ч 22 м 42 с");
+        assert_eq!(ListTime::new(240, 1, 2).label(), "24 м + ?");
+        assert_eq!(ListTime::Missing.label(), "—");
         let before = t.clone();
         t.set_viewing_status(WATCHED);
         profile.progress(&before, &t);

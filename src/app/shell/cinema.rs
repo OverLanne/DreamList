@@ -357,7 +357,7 @@ impl std::fmt::Display for Year {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct StatusFilter {
     premiere: journal::Premiere,
     only: Option<usize>,
@@ -835,12 +835,15 @@ impl State {
         let content = options.spacing(10);
         row![
             menu,
-            container(content)
-                .id("cinema-filter-statuses")
-                .width(Fill)
-                .height(FILTER_HEIGHT)
-                .padding(12)
-                .style(tokens::panel),
+            container(motion(
+                MotionFx::Slide(format!("{:?}", self.section)),
+                content
+            ))
+            .id("cinema-filter-statuses")
+            .width(Fill)
+            .height(FILTER_HEIGHT)
+            .padding(12)
+            .style(tokens::panel),
         ]
         .spacing(10)
         .into()
@@ -939,8 +942,8 @@ impl State {
             })
             && !self.data.needs_link_upgrade()
     }
-    pub(super) fn animating(&self) -> bool {
-        self.loading_cover()
+    pub(super) fn animating(&self, motion_enabled: bool) -> bool {
+        (motion_enabled && self.loading_cover())
             || self.episode_motion.active()
             || self.replay_hint.active()
             || self.rail_motion.active()
@@ -1363,11 +1366,13 @@ impl State {
     }
 }
 fn btn(label: impl Into<String>, a: Action, active: bool) -> Element<'static, Message> {
-    button(text(label.into()).size(14))
-        .padding([6, 10])
-        .on_press(msg(a))
-        .style(move |t, s| tokens::control(t, s, active, false))
-        .into()
+    motion(
+        MotionFx::Hover,
+        button(text(label.into()).size(14))
+            .padding([6, 10])
+            .on_press(msg(a))
+            .style(move |t, s| tokens::control(t, s, active, false)),
+    )
 }
 
 fn framed_input(
@@ -1400,20 +1405,22 @@ fn toolbar_icon(
     focused: bool,
     size: u16,
 ) -> Element<'static, Message> {
-    crate::ui::tooltip::hint(
-        button(
-            glyph
-                .view()
-                .width(size as f32 / 2.)
-                .height(size as f32 / 2.),
-        )
-        .padding(size / 4)
-        .style(move |theme, status| tokens::control(theme, status, false, focused))
-        .on_press(msg(action)),
-        label,
-        tooltip::Position::Bottom,
+    motion(
+        MotionFx::Hover,
+        crate::ui::tooltip::hint(
+            button(
+                glyph
+                    .view()
+                    .width(size as f32 / 2.)
+                    .height(size as f32 / 2.),
+            )
+            .padding(size / 4)
+            .style(move |theme, status| tokens::control(theme, status, false, focused))
+            .on_press(msg(action)),
+            label,
+            tooltip::Position::Bottom,
+        ),
     )
-    .into()
 }
 
 const PART_BUTTON_SIZE: f32 = 26.;
@@ -4283,7 +4290,21 @@ impl Shell {
             if rows.end < row_count {
                 grid = grid.push(Space::new().height(rows.after - tokens::SECTION_GAP));
             }
-            page = page.push(grid);
+            page = page.push(motion(
+                MotionFx::Slide(format!(
+                    "{:?}",
+                    (
+                        &c.rating_operator,
+                        &c.category,
+                        &c.filter,
+                        c.downloaded_only,
+                        c.favorites_only,
+                        &c.sort,
+                        &c.sort_direction
+                    )
+                )),
+                grid,
+            ));
         }
         scrollable(container(page).width(Fill).padding(pad))
             .id("cinema-list")
@@ -5383,8 +5404,9 @@ impl Shell {
         const EDIT_PROGRESS_GAP: f32 = 14.;
         let mut progress_footer = None;
         let mut fields = column![].spacing(if editing { 8 } else { 10 });
+        let mut editor_header = None;
         if editing {
-            fields = fields.push(
+            let header = column![].spacing(8).push(
                 row![
                     column![rating_label, stars(t, 0)].spacing(5),
                     Space::new().width(Fill),
@@ -5393,24 +5415,26 @@ impl Shell {
                 .spacing(12)
                 .align_y(iced::Alignment::End),
             );
-            fields = fields
-                .push(
-                    row![
-                        btn(
-                            "Карточка",
-                            Action::DetailRatings(false),
-                            !c.detail_ratings && !c.extra_settings
-                        ),
-                        btn(
-                            "Детальные оценки",
-                            Action::DetailRatings(true),
-                            c.detail_ratings
-                        ),
-                        btn("Дополнительно", Action::ExtraSettings, c.extra_settings),
-                    ]
-                    .spacing(4),
-                )
-                .push(iced::widget::rule::horizontal(1));
+            editor_header = Some(
+                header
+                    .push(
+                        row![
+                            btn(
+                                "Карточка",
+                                Action::DetailRatings(false),
+                                !c.detail_ratings && !c.extra_settings
+                            ),
+                            btn(
+                                "Детальные оценки",
+                                Action::DetailRatings(true),
+                                c.detail_ratings
+                            ),
+                            btn("Дополнительно", Action::ExtraSettings, c.extra_settings),
+                        ]
+                        .spacing(4),
+                    )
+                    .push(iced::widget::rule::horizontal(1)),
+            );
         } else {
             let mut rating =
                 row![stars(t, 0), Space::new().width(Fill)].align_y(iced::Alignment::Center);
@@ -5708,7 +5732,21 @@ impl Shell {
                 .spacing(if editing { 10 } else { 8 })
                 .into()
         };
-        let mut article = column![fields_scroll, progress_footer].spacing(6);
+        // Keep rating, announcement and tabs outside both the slide and the scroll area.
+        let content = column![fields_scroll, progress_footer].spacing(6);
+        let mut article = if let Some(header) = editor_header {
+            let tab = if c.extra_settings {
+                "extras"
+            } else if c.detail_ratings {
+                "ratings"
+            } else {
+                "card"
+            };
+            let panel = motion(MotionFx::Slide(tab.into()), content);
+            column![column![header, panel].spacing(8)].spacing(6)
+        } else {
+            content
+        };
         if editing {
             let mut footer = row![].spacing(8).align_y(iced::Alignment::Center);
             if !header_save {
@@ -6071,7 +6109,11 @@ impl Shell {
                         .view()
                         .width(28)
                         .height(28)
-                        .rotation(if self.reduce { 0. } else { c.cover_spin })
+                        .rotation(if self.motion_enabled() {
+                            c.cover_spin
+                        } else {
+                            0.
+                        })
                         .style(|theme, _| iced::widget::svg::Style {
                             color: Some(theme.palette().primary),
                         }),
@@ -6383,7 +6425,7 @@ mod tests {
             if frame > 24 {
                 assert_eq!(ui.redraw_request(), iced::window::RedrawRequest::Wait);
                 assert!(messages.is_empty());
-                assert!(!state.animating());
+                assert!(!state.animating(true));
             }
             for message in messages {
                 match message {
@@ -6824,11 +6866,11 @@ mod tests {
             c.tick(0.02);
         }
         c.tick(0.3);
-        assert!(!c.animating());
+        assert!(!c.animating(true));
         assert_eq!(c.related_motion.value(), 0.);
         c.related_motion.target(1., 0.26, false);
         c.close();
-        assert!(!c.animating());
+        assert!(!c.animating(true));
     }
 
     #[test]
@@ -7729,7 +7771,8 @@ mod tests {
         let _ = shell.update(msg(Action::Field(Field::Name, "Новая обложка".into())));
         shell.cinema.cover_request = Some(CoverRequest::Loading(request));
 
-        assert!(shell.cinema.animating());
+        assert!(shell.cinema.animating(true));
+        assert!(!shell.cinema.animating(false));
         shell.cinema.tick(0.25);
         assert!(shell.cinema.cover_spin > 0.);
         let _ = shell.update(msg(Action::Save));

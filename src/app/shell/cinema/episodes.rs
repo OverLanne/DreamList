@@ -665,7 +665,12 @@ fn segment(
             }
         )
     };
-    container(link_hint(button, hint)).width(width).into()
+    container(motion(
+        MotionFx::Episode(watched, repeated.is_some()),
+        link_hint(button, hint),
+    ))
+    .width(width)
+    .into()
 }
 
 pub(super) fn counter(t: &Title, replay: Option<usize>) -> Element<'static, Message> {

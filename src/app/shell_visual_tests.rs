@@ -856,13 +856,13 @@ fn rail_hover_expands_right_and_stops_at_rest() {
         }
         let expanded = frame(&shell, Some(cursor)).0;
         assert!(expanded.width > compact.width + 90.);
-        assert!(!shell.cinema.animating());
+        assert!(!shell.cinema.animating(shell.motion_enabled()));
         let outside = iced::Point::new(compact.x - 3., cursor.y);
         assert_eq!(frame(&shell, Some(outside)).1, [false]);
         let _ = shell.update(Message::Cinema(Action::HoverRail(false)));
         shell.cinema.tick(0.3);
         assert_eq!(frame(&shell, Some(outside)), (compact, vec![]));
-        assert!(!shell.cinema.animating());
+        assert!(!shell.cinema.animating(shell.motion_enabled()));
         let _ = shell.update(Message::Cinema(Action::ToggleRail));
         shell.cinema.tick(0.3);
     }
@@ -1192,4 +1192,53 @@ fn render_media_quality_flow() {
     let thumbs = bounds["attachment-quality-rail-content"];
     assert!(thumbs.width > rail.width);
     assert_eq!(rail.height - thumbs.height, 12.0);
+}
+
+#[test]
+fn motion_redraw_requests_stop_after_settling() {
+    use iced::window::RedrawRequest::{At, NextFrame, Wait};
+    use std::time::Duration;
+    let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+        crate::ui::fonts::FAMILY,
+        iced::Pixels(16.),
+    ));
+    let bounds = iced::Rectangle::with_size(Size::new(100., 100.));
+    let now = Instant::now();
+    let at = |ms| now + Duration::from_millis(ms);
+    let mut tree = Tree::empty();
+    let mut frame = |effect, ms, reduce| {
+        let mut el: Element<'_, ()> = crate::ui::effects::scoped(reduce, || {
+            motion(effect, iced::widget::Space::new().width(100).height(100))
+        });
+        tree.diff(el.as_widget());
+        let node = el.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &Limits::new(Size::ZERO, bounds.size()),
+        );
+        let mut messages = vec![];
+        let mut shell = iced::advanced::Shell::new(&mut messages);
+        el.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Window(iced::window::Event::RedrawRequested(at(ms))),
+            Layout::new(&node),
+            iced::mouse::Cursor::Available(bounds.center()),
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut shell,
+            &bounds,
+        );
+        shell.redraw_request()
+    };
+    assert_eq!(frame(MotionFx::Panel, 0, false), NextFrame);
+    assert_eq!(frame(MotionFx::Panel, 350, false), Wait);
+    assert_eq!(frame(MotionFx::Slide("a".into()), 400, false), NextFrame);
+    assert_eq!(frame(MotionFx::Slide("a".into()), 700, false), Wait);
+    assert_eq!(frame(MotionFx::Slide("b".into()), 750, true), Wait);
+    assert_eq!(frame(MotionFx::Notice(at(5000)), 1000, false), NextFrame);
+    assert_eq!(frame(MotionFx::Notice(at(5000)), 1400, false), At(at(4800)));
+    assert_eq!(frame(MotionFx::Notice(at(5000)), 4800, false), NextFrame);
+    assert_eq!(frame(MotionFx::Notice(at(8800)), 4900, false), NextFrame);
+    assert_eq!(frame(MotionFx::Notice(at(8800)), 5300, false), At(at(8600)));
+    assert_eq!(frame(MotionFx::Notice(at(8800)), 8800, false), Wait);
 }

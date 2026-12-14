@@ -38,6 +38,7 @@ use std::{
     time::Instant,
 };
 
+use crate::ui::effects::{Effect as MotionFx, motion};
 fn framed_icon(
     label: &'static str,
     glyph: Icon,
@@ -45,7 +46,8 @@ fn framed_icon(
     focused: bool,
 ) -> Element<'static, Message> {
     use iced::widget::tooltip;
-    crate::ui::tooltip::hint(
+    let enabled = message.is_some();
+    let control = crate::ui::tooltip::hint(
         button(container(glyph.view().width(17).height(17)).center(32))
             .padding(0)
             .on_press_maybe(message)
@@ -58,8 +60,12 @@ fn framed_icon(
             }),
         label,
         tooltip::Position::Bottom,
-    )
-    .into()
+    );
+    if enabled {
+        motion(MotionFx::Hover, control)
+    } else {
+        control.into()
+    }
 }
 
 fn scrollbar() -> iced::widget::scrollable::Scrollbar {
@@ -894,7 +900,7 @@ impl Shell {
         )
     }
     fn animating(&self) -> bool {
-        self.cinema.animating()
+        self.cinema.animating(self.motion_enabled())
             || self
                 .exchange
                 .as_deref()
@@ -2424,7 +2430,7 @@ impl Shell {
                 }
                 task = self.cinema_update(action);
                 if !opens_media {
-                    if !was_animating && self.cinema.animating() {
+                    if !was_animating && self.cinema.animating(self.motion_enabled()) {
                         self.last = None;
                     }
                     return task;
@@ -5607,7 +5613,17 @@ impl Shell {
         } else {
             control.into()
         };
-        self.accessible_control(accessible_id, &accessible_label, enabled, action, control)
+        self.accessible_control(
+            accessible_id,
+            &accessible_label,
+            enabled,
+            action,
+            if enabled {
+                motion(MotionFx::Hover, control)
+            } else {
+                control
+            },
+        )
     }
     fn activity_toast(&mut self, message: impl Into<String>, failed: bool) {
         self.activity_notice = Some((
@@ -6677,16 +6693,19 @@ impl Shell {
             panel = panel.push(
                 row![
                     menu,
-                    container(content)
-                        .id(if self.notes_section == Tags {
-                            "filter-tags"
-                        } else {
-                            "filter-options"
-                        })
-                        .padding(12)
-                        .width(Fill)
-                        .height(FILTER_HEIGHT)
-                        .style(tokens::panel)
+                    container(motion(
+                        MotionFx::Slide(format!("{:?}", self.notes_section)),
+                        content
+                    ))
+                    .id(if self.notes_section == Tags {
+                        "filter-tags"
+                    } else {
+                        "filter-options"
+                    })
+                    .padding(12)
+                    .width(Fill)
+                    .height(FILTER_HEIGHT)
+                    .style(tokens::panel)
                 ]
                 .spacing(10),
             );
@@ -6876,6 +6895,9 @@ impl Shell {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
+        crate::ui::effects::scoped(!self.motion_enabled(), || self.build_view())
+    }
+    fn build_view(&self) -> Element<'_, Message> {
         self.accessible.borrow_mut().clear();
         let padding = if self.size.width < 1100. {
             tokens::COMPACT_PADDING
@@ -7238,7 +7260,19 @@ impl Shell {
                     }
                     top += count as f32 * stride;
                 }
-                content = content.push(container(grid).id("catalog-grid"));
+                content = content.push(
+                    container(motion(
+                        MotionFx::Slide(format!(
+                            "{:?}|{:?}|{:?}|{:?}",
+                            self.nav.list.tab,
+                            self.nav.list.filter,
+                            self.nav.list.sort,
+                            self.nav.list.direction
+                        )),
+                        grid,
+                    ))
+                    .id("catalog-grid"),
+                );
             }
             if home {
                 let width = (self.size.width - 2. * padding).min(Self::MIN_WINDOW_SIZE.width);
@@ -7328,6 +7362,7 @@ impl Shell {
             ]
             .into()
         };
+        let body = motion(MotionFx::Slide(format!("{:?}", self.nav.page)), body);
         let mut layers = stack![column![header, body]];
         if self.cinema_present() {
             layers = layers.push(self.cinema_overlay());
@@ -7546,9 +7581,10 @@ impl Shell {
         }
         if self.nav.overlay == Some(Overlay::Settings)
             && self.activity_notice.is_none()
-            && let Some((message, _)) = &self.settings_notice
+            && let Some((message, end)) = &self.settings_notice
         {
-            layers = layers.push(
+            layers = layers.push(motion(
+                MotionFx::Notice(*end),
                 container(
                     container(text(message).size(13))
                         .max_width(360)
@@ -7558,10 +7594,11 @@ impl Shell {
                 .padding(18)
                 .align_right(Fill)
                 .align_bottom(Fill),
-            );
+            ));
         }
-        if let Some((message, failed, _)) = &self.activity_notice {
-            layers = layers.push(
+        if let Some((message, failed, end)) = &self.activity_notice {
+            layers = layers.push(motion(
+                MotionFx::Notice(*end),
                 container(
                     container(
                         column![
@@ -7591,7 +7628,7 @@ impl Shell {
                 .padding(18)
                 .align_right(Fill)
                 .align_bottom(Fill),
-            );
+            ));
         }
         if let Some(toast) = self.quality_import_toast() {
             layers = layers.push(
@@ -7710,7 +7747,9 @@ impl Shell {
         .on_press(on_background);
         stack![
             opaque(shade),
-            container(opaque(panel)).center_x(Fill).center_y(Fill)
+            container(opaque(motion(MotionFx::Panel, panel)))
+                .center_x(Fill)
+                .center_y(Fill)
         ]
         .into()
     }

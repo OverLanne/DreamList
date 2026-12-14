@@ -14,4 +14,5 @@ pub mod poster;
 
 pub mod tooltip;
 
+pub mod effects;
 pub mod labels;
