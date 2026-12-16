@@ -5401,9 +5401,11 @@ impl Shell {
         };
         let rating_label = text(labels::OSNOVNAYA_OTSENKA).size(12);
 
+        const CARD_HEADER_GAP: f32 = 10.;
+        const CARD_CONTROLS_HEIGHT: f32 = 29.;
         const EDIT_PROGRESS_GAP: f32 = 14.;
         let mut progress_footer = None;
-        let mut fields = column![].spacing(if editing { 8 } else { 10 });
+        let mut fields = column![].spacing(if editing { 8. } else { CARD_HEADER_GAP });
         let mut editor_header = None;
         if editing {
             let header = column![].spacing(8).push(
@@ -5448,7 +5450,9 @@ impl Shell {
             } else if t.downloaded {
                 rating = rating.push(downloaded_badge());
             }
-            fields = fields.push(rating_label).push(rating);
+            fields = fields
+                .push(rating_label)
+                .push(container(rating).center_y(CARD_CONTROLS_HEIGHT));
         }
         let fill_extras = editing && c.extra_settings && height >= 470. && c.error.is_empty();
         if editing && c.extra_settings {
@@ -5901,18 +5905,18 @@ impl Shell {
                 let mut rail = column![].spacing(8).width(rail_width);
                 let parts = c.data.visible_parts(t.id);
                 if parts.len() > 1 {
-                    rail = rail
-                        .push(
-                            text(if t.film {
-                                labels::CHASTI_2
-                            } else {
-                                labels::SEZONY
-                            })
-                            .size(12)
-                            .color(muted),
-                        )
-                        .push(season_strip(&c.data, t.id, &parts))
-                        .push(iced::widget::rule::horizontal(1));
+                    let label = if t.film {
+                        labels::CHASTI_2
+                    } else {
+                        labels::SEZONY
+                    };
+                    let seasons = column![
+                        text(label).size(12).color(muted),
+                        container(season_strip(&c.data, t.id, &parts))
+                            .center_y(CARD_CONTROLS_HEIGHT),
+                    ]
+                    .spacing(CARD_HEADER_GAP);
+                    rail = rail.push(seasons).push(iced::widget::rule::horizontal(1));
                 }
                 rail = rail.push(text(labels::KHRONOLOGIYA).size(12).color(muted));
                 if !chronology.name.is_empty() {
