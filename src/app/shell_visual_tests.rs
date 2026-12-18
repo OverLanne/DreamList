@@ -2,7 +2,7 @@
 use super::*;
 use iced::advanced::{Layout, layout::Limits, widget::Tree};
 #[derive(Default)]
-pub(super) struct Bounds(std::collections::HashMap<&'static str, iced::Rectangle>);
+pub(super) struct Bounds(pub(super) std::collections::HashMap<&'static str, iced::Rectangle>);
 impl iced::advanced::widget::Operation for Bounds {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
         operate(self);
@@ -34,6 +34,8 @@ impl iced::advanced::widget::Operation for Bounds {
     }
     fn container(&mut self, id: Option<&iced::advanced::widget::Id>, bounds: iced::Rectangle) {
         for key in [
+            "compact-toast",
+            "compact-footer",
             "upgrade-panel",
             "upgrade-options",
             "upgrade-warning",
@@ -207,9 +209,12 @@ pub(super) fn render_with_scroll_offset(
                 &bounds,
             );
             assert_eq!(
-                messages
-                    .iter()
-                    .any(|message| matches!(message, Message::Navigate(Intent::Close))),
+                messages.iter().any(|message| match message {
+                    Message::Animate(action, false) =>
+                        matches!(**action, Message::Navigate(Intent::Close)),
+                    Message::Navigate(Intent::Close) => !shell.motion_enabled(),
+                    _ => false,
+                }),
                 closes
             );
         }
@@ -262,6 +267,10 @@ pub(super) fn render_with_scroll_offset(
             .expect("overlay opens");
         let mut overlay = iced::advanced::overlay::Nested::new(overlay);
         let menu = overlay.layout(&renderer, shell.size);
+        if sort.is_some() && shell.motion_enabled() {
+            // Render the expanded menu, not its first (fully clipped) frame.
+            std::thread::sleep(std::time::Duration::from_millis(206));
+        }
         overlay.draw(&mut renderer, &theme, &style, Layout::new(&menu), cursor);
 
         if let Some(sort) = sort {
@@ -279,10 +288,21 @@ pub(super) fn render_with_scroll_offset(
                     &mut iced::advanced::Shell::new(&mut messages),
                 );
             }
+            if shell.motion_enabled() {
+                assert!(messages.is_empty());
+                overlay.update(
+                    &iced::Event::Window(iced::window::Event::RedrawRequested(
+                        Instant::now() + std::time::Duration::from_millis(149),
+                    )),
+                    Layout::new(&menu),
+                    iced::mouse::Cursor::Available(option),
+                    &renderer,
+                    &mut clipboard,
+                    &mut iced::advanced::Shell::new(&mut messages),
+                );
+            }
             assert!(
-                messages
-                    .iter()
-                    .any(|message| matches!(message, Message::Sort(SortBy::Title))),
+                matches!(messages.as_slice(), [Message::Sort(SortBy::Title)]),
                 "clicking «Название» should select it directly"
             );
         }
@@ -1307,19 +1327,139 @@ fn motion_redraw_requests_stop_after_settling() {
     };
     assert_eq!(frame(MotionFx::Panel, 0, false), NextFrame);
     assert_eq!(frame(MotionFx::Panel, 350, false), Wait);
-    assert_eq!(frame(MotionFx::Slide("a".into()), 400, false), NextFrame);
+    assert_eq!(frame(MotionFx::Slide("a".into()), 400, false), Wait);
     assert_eq!(frame(MotionFx::Slide("a".into()), 700, false), Wait);
     assert_eq!(frame(MotionFx::Slide("b".into()), 750, true), Wait);
-    assert_eq!(frame(MotionFx::Notice(at(5000)), 1000, false), NextFrame);
-    assert_eq!(frame(MotionFx::Notice(at(5000)), 1400, false), At(at(4800)));
-    assert_eq!(frame(MotionFx::Notice(at(5000)), 4800, false), NextFrame);
-    assert_eq!(frame(MotionFx::Notice(at(8800)), 4900, false), NextFrame);
-    assert_eq!(frame(MotionFx::Notice(at(8800)), 5300, false), At(at(8600)));
-    assert_eq!(frame(MotionFx::Notice(at(8800)), 8800, false), Wait);
+    assert_eq!(
+        frame(MotionFx::Notice(at(5000), "a".into()), 1000, false),
+        NextFrame
+    );
+    assert_eq!(
+        frame(MotionFx::Notice(at(5000), "a".into()), 1400, false),
+        At(at(4831))
+    );
+    assert_eq!(
+        frame(MotionFx::Notice(at(5000), "a".into()), 4831, false),
+        NextFrame
+    );
+    assert_eq!(
+        frame(MotionFx::Notice(at(8800), "b".into()), 4900, false),
+        NextFrame
+    );
+    assert_eq!(
+        frame(MotionFx::Notice(at(8800), "b".into()), 5300, false),
+        At(at(8631))
+    );
+    assert_eq!(
+        frame(MotionFx::Notice(at(8800), "b".into()), 8800, false),
+        Wait
+    );
     let last = || MotionFx::WizardRow(Some(at(9000)), 4);
     assert_eq!(frame(last(), 9000, false), NextFrame);
     assert_eq!(frame(last(), 9200, true), Wait);
     assert_eq!(frame(last(), 9399, false), NextFrame);
     assert_eq!(frame(last(), 9400, false), Wait);
     assert_eq!(frame(last(), 9800, false), Wait);
+    let color = iced::Color::WHITE;
+    assert_eq!(frame(MotionFx::Waiting(color), 9900, false), At(at(10050)));
+    assert_eq!(frame(MotionFx::Waiting(color), 10050, false), NextFrame);
+    assert_eq!(frame(MotionFx::Waiting(color), 10055, true), Wait);
+    let fill = |p| MotionFx::Fill(p, color);
+    assert_eq!(frame(fill(0.5), 10100, false), NextFrame);
+    assert_eq!(frame(fill(0.5), 10349, false), NextFrame);
+    assert_eq!(frame(fill(0.5), 10350, false), Wait);
+    assert_eq!(frame(fill(0.7), 10400, false), NextFrame);
+    assert_eq!(frame(fill(0.9), 10480, false), NextFrame);
+    assert_eq!(frame(fill(0.9), 10730, false), Wait);
+    assert_eq!(frame(fill(1.), 10750, true), Wait);
+    let ring = || MotionFx::Ring(0.7, color, color);
+    assert_eq!(frame(ring(), 10800, false), NextFrame);
+    assert_eq!(frame(ring(), 11050, false), Wait);
+    let toast = || MotionFx::Toast("quality");
+    assert_eq!(frame(toast(), 11100, false), NextFrame);
+    assert_eq!(frame(toast(), 11335, false), Wait);
+    let tab = |i| MotionFx::Switch(i, format!("tab-{i}"));
+    // A newly mounted switch must not inherit the preceding toast's key.
+    assert_eq!(frame(tab(0), 11350, false), Wait);
+    assert_eq!(frame(tab(1), 11400, false), NextFrame);
+    assert_eq!(frame(tab(1), 11591, false), NextFrame);
+    assert_eq!(frame(tab(1), 11592, false), Wait);
+    assert_eq!(frame(tab(1), 11600, false), Wait);
+    assert_eq!(frame(tab(0), 11610, false), NextFrame);
+    assert_eq!(frame(tab(2), 11650, true), Wait);
+    let photo = || MotionFx::Photo("cover".to_owned());
+    assert_eq!(frame(photo(), 11700, false), NextFrame);
+    assert_eq!(frame(photo(), 12019, false), NextFrame);
+    assert_eq!(frame(photo(), 12020, false), Wait);
+    assert_eq!(frame(photo(), 12040, false), Wait);
+    let home = |loading| MotionFx::HomeValue {
+        loading,
+        order: 5,
+        wide: false,
+    };
+    assert_eq!(frame(home(true), 12100, false), NextFrame);
+    assert_eq!(frame(home(false), 12200, false), At(at(12315)));
+    assert_eq!(frame(home(false), 12400, false), NextFrame);
+    assert_eq!(frame(home(false), 12601, false), Wait);
+    assert_eq!(frame(home(false), 12800, false), Wait);
+    assert_eq!(frame(home(true), 12900, true), Wait);
+    assert_eq!(frame(home(false), 13000, true), Wait);
+    assert_eq!(frame(MotionFx::Waiting(color), 13100, false), At(at(13250)));
+    assert_eq!(frame(MotionFx::Check(true), 13101, false), Wait);
+    assert_eq!(frame(MotionFx::Item(2), 13200, false), At(at(13312)));
+    assert_eq!(frame(MotionFx::Item(2), 13312, false), NextFrame);
+    assert_eq!(frame(MotionFx::Item(2), 13582, false), Wait);
+    let mut out = Vec::<()>::new();
+    let mut sh = iced::advanced::Shell::new(&mut out);
+    let event = iced::Event::Window(iced::window::Event::RedrawRequested(now));
+    crate::ui::effects::pace(&event, &mut sh);
+    assert_eq!(sh.redraw_request(), Wait);
+    sh.request_redraw();
+    crate::ui::effects::pace(&event, &mut sh);
+    assert_eq!(
+        sh.redraw_request(),
+        At(now + Duration::from_nanos(8_333_333))
+    );
+}
+
+#[test]
+#[ignore = "verify home loading placeholders in the on-screen layout"]
+fn render_home_loading() {
+    let root = tempfile::tempdir().unwrap();
+    let settings = tempfile::tempdir().unwrap();
+    let session = Session::connect(settings.path(), root.path(), true, false).unwrap();
+    let mut shell = Shell::with_demo(false);
+    for (width, height) in [(900., 640.), (1280., 850.)] {
+        resize(&mut shell, width, height);
+        shell.loader.state = LoadState::Loading;
+        let waiting = render(&shell, "home-loading").0;
+        shell.loader.state = LoadState::Ready(session.clone());
+        let ready = render(&shell, "home-loaded").0;
+        for name in ["home-cinema-summary", "home-recommendations"] {
+            assert_eq!(waiting[name], ready[name], "{name}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "inspect the trailing corners during section entry"]
+fn render_card_cascade() {
+    let mut shell = Shell::with_demo(true);
+    resize(&mut shell, 900., 640.);
+    shell.reduce = false;
+    shell.system_reduce = false;
+    shell.window_focused = true;
+    shell.nav.overlay = Some(Overlay::NewCard);
+    shell.editing = true;
+    shell.card_section = 3;
+    shell.cascade_ms = 79.;
+    let entering = render(&shell, "card-properties-entering");
+    shell.cascade_ms = 400.;
+    let settled = render(&shell, "card-properties-settled");
+    for id in ["property-date", "property-category"] {
+        let rect = entering.0[id];
+        assert_eq!(rect, settled.0[id]);
+        let panel = entering.0["card-panel"];
+        assert!(rect.x + rect.width + crate::ui::effects::CASCADE_SHIFT <= panel.x + panel.width);
+    }
 }

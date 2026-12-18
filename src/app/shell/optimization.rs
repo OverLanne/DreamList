@@ -5,7 +5,7 @@ use crate::storage::{
     queued_optimization::{self, Item, Plan, Prepared},
 };
 use crate::ui::labels;
-use iced::widget::svg;
+
 use std::{
     collections::{HashSet, VecDeque},
     path::PathBuf,
@@ -152,45 +152,16 @@ pub(super) fn pulses() -> impl iced::futures::Stream<Item = Message> {
 
 pub(super) fn progress_ring(progress: f32, light: bool, paused: bool) -> Element<'static, Message> {
     const SIZE: f32 = 49.;
-    const CENTER: f32 = SIZE / 2.;
-    const RADIUS: f32 = 22.5;
-
     let progress = progress.clamp(0., 100.);
-    let color = |color: iced::Color| {
-        let [r, g, b, _] = color.into_rgba8();
-        format!("#{r:02x}{g:02x}{b:02x}")
-    };
-    let track = color(tokens::muted(light));
-    let accent = color(tokens::accent(light));
-    let arc = if progress > 0. {
-        let circumference = std::f32::consts::TAU * RADIUS;
-        let filled = circumference * (progress / 100.);
-        let empty = circumference - filled;
-        format!(
-            r#"<circle cx="{CENTER}" cy="{CENTER}" r="{RADIUS}" stroke="{accent}"
-                 stroke-dasharray="{filled:.4} {empty:.4}" transform="rotate(-90 {CENTER} {CENTER})"/>"#
-        )
-    } else {
-        String::new()
-    };
-    let graphic = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {SIZE} {SIZE}" fill="none" stroke-width="4">
-            <circle cx="{CENTER}" cy="{CENTER}" r="{RADIUS}" stroke="{track}" stroke-opacity="0.24"/>
-            {arc}
-        </svg>"#
-    );
-    stack![
-        svg(svg::Handle::from_memory(graphic.into_bytes()))
-            .width(SIZE)
-            .height(SIZE),
+    motion(
+        MotionFx::Ring(progress / 100., tokens::accent(light), tokens::muted(light)),
         container(if paused {
             Element::from(Icon::Pause.view().width(17).height(17))
         } else {
             Element::from(text(format!("{}%", progress as u32)).size(14))
         })
         .center(SIZE),
-    ]
-    .into()
+    )
 }
 
 impl Shell {

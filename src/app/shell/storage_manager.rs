@@ -32,6 +32,7 @@ impl Control {
 pub enum Action {
     Open,
     Wizard(compact::Event),
+    FinishWizardClose,
     Request(Control),
     Confirm,
     Cancel,
@@ -80,6 +81,13 @@ impl Shell {
                 self.storage_operation(None)
             }
             _ if self.nav.dialog != Some(Dialog::Storage) => Task::none(),
+            Action::FinishWizardClose => self.finish_wizard_close(),
+            Action::Wizard(compact::Event::Click(c)) | Action::Request(Control::Wizard(c))
+                if c == compact::Click::Close
+                    || c == compact::Click::Details && self.inspecting() =>
+            {
+                self.request_wizard_close()
+            }
             Action::Wizard(e) => self.update_wizard(e),
             Action::Request(Control::Wizard(c)) => self.update_wizard(compact::Event::Click(c)),
             _ if self.storage.wizard.is_some() => Task::none(),
@@ -192,7 +200,7 @@ impl Shell {
 
     pub(super) fn dismiss_storage(&mut self) -> Task<Message> {
         if self.storage.wizard.is_some() {
-            return self.update_wizard(compact::Event::Click(compact::Click::Close));
+            return self.request_wizard_close();
         }
         if self.nav.saving {
             return Task::none();
@@ -238,10 +246,15 @@ impl Shell {
         targets
     }
 
+    // The storage window keeps its widget tree, scroll position and depth
+    // while the wizard enters or exits on a separate layer.
+    pub(super) fn storage_wizard_layer(&self) -> Option<Element<'static, Message>> {
+        let w = self.storage.wizard.as_ref()?;
+        self.accessible.borrow_mut().clear();
+        Some(self.wizard_view(w))
+    }
+
     pub(super) fn storage_dialog(&self) -> Element<'_, Message> {
-        if let Some(w) = &self.storage.wizard {
-            return self.wizard_view(w);
-        }
         let control = |label, target, primary| {
             self.action(
                 label,
@@ -299,7 +312,7 @@ impl Shell {
             .align_y(iced::Alignment::Center),
         ]
         .spacing(14);
-        if self.nav.saving {
+        if self.nav.saving && !self.storage.copying() {
             let status = match self.storage.running {
                 Some(Control::Optimize) => labels::SZHIMAEM_VLOZHENIYA_I_OBLOZHKI_ETO,
                 Some(Control::Zip(_)) => labels::SOZDAYOM_I_PROVERYAEM_ZIP_ARKHIV,

@@ -4,7 +4,7 @@ use iced::{
     Color, Length, Rectangle,
     advanced::{Clipboard, Layout, Renderer as _, Widget, layout, mouse, renderer, widget::Tree},
 };
-use std::{f32::consts::TAU, time::Duration};
+use std::f32::consts::TAU;
 
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
@@ -53,9 +53,9 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Activity {
     ) {
         if self.animate
             && l.bounds().intersects(v)
-            && let iced::Event::Window(iced::window::Event::RedrawRequested(now)) = event
+            && let iced::Event::Window(iced::window::Event::RedrawRequested(_)) = event
         {
-            sh.request_redraw_at(*now + Duration::from_millis(24));
+            sh.request_redraw();
         }
     }
     fn draw(

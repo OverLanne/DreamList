@@ -67,6 +67,10 @@ fn render_compact_wizard() {
         ..Default::default()
     });
     render(&shell, "compact-original");
+    let _ = shell.update_wizard(Event::Choice(0, limit::CUSTOM));
+    let _ = shell.update_wizard(Event::CustomLimit("92,50".into()));
+    render(&shell, "compact-custom");
+    let _ = shell.update_wizard(Event::Choice(0, 0));
     let w = shell.storage.wizard.as_mut().unwrap();
     w.busy = Some(PREVIEW);
     w.displayed = Some((0, 0, 0));
@@ -102,10 +106,20 @@ fn render_compact_wizard() {
     let w = shell.storage.wizard.as_mut().unwrap();
     w.step = 1;
     w.plan = Some(Arc::new(Plan::prepare(&inv, w.profiles, &cancel).unwrap()));
-    render(&shell, "compact-check");
+    let hint = w.hint().unwrap();
+    shell.settings_toast(hint.to_owned());
+    let with_hint = render(&shell, "compact-check");
+    let toast = with_hint.0["compact-toast"];
+    let footer = with_hint.0["compact-footer"];
+    assert!(toast.height <= 36. && toast.y >= footer.y);
+    assert!(toast.y + toast.height <= footer.y + footer.height);
+    shell.settings_notice = None;
+    let after = render(&shell, "compact-check-dismissed");
+    assert_eq!(after.0["compact-footer"], footer);
+    assert!(!after.0.contains_key("compact-toast"));
     let _ = shell.update_wizard(Event::Click(Click::Details));
     render(&shell, "compact-exceptions");
-    let _ = shell.dismiss_storage();
+    let _ = shell.update_wizard(Event::Click(Click::Details));
     shell.storage.wizard.as_mut().unwrap().step = 2;
     render(&shell, "compact-copy");
     shell.light_theme = true;
@@ -298,10 +312,7 @@ fn wizard_reveal_starts_on_arrival_only() {
 
 #[test]
 fn wizard_toasts_and_popups_do_not_start_a_check() {
-    let mut shell = Shell::with_demo(true);
-    shell.nav.overlay = Some(Overlay::Settings);
-    shell.nav.dialog = Some(Dialog::Storage);
-    shell.storage.wizard = Some(Wizard::default());
+    let mut shell = open_test_wizard();
     let inv = Arc::new(Inventory::default());
     let _ = shell.update_wizard(Event::Loaded(Ok(inv.clone())));
     assert!(shell.settings_notice.is_some());
@@ -314,7 +325,11 @@ fn wizard_toasts_and_popups_do_not_start_a_check() {
     let _ = shell.update_wizard(Event::Click(Click::Step(2)));
     assert_eq!(shell.storage.wizard.as_ref().unwrap().step, 1);
     let _ = shell.dismiss_storage();
-    assert!(shell.storage.wizard.as_ref().unwrap().details.is_none());
+    assert!(shell.inspecting());
+    let end = shell.pending_motion.as_ref().unwrap().end;
+    let _ = shell.update(Message::Tick(end));
+    assert!(!shell.inspecting());
+    assert!(shell.storage.copying());
     let _ = shell.update_wizard(Event::Click(Click::Step(2)));
     assert!(shell.settings_notice.is_some());
 }
@@ -441,4 +456,113 @@ fn render_inspector() {
         inspector::Inspector::sample(&inv, &plan, locked, &cancel).unwrap(),
     )));
     render(&shell, "compact-inspector-locked");
+}
+
+#[test]
+fn custom_budget_keeps_quality_and_blocks_invalid_or_over_budget_copy() {
+    let mut shell = Shell::with_demo(true);
+    let mut inventory = Inventory::default();
+    inventory.sizes[2] = 92_510_000;
+    let inv = Arc::new(inventory);
+    let plan = Arc::new(Plan::prepare(&inv, [2, 2], &AtomicBool::new(false)).unwrap());
+    shell.storage.wizard = Some(Wizard {
+        inv: Some(inv),
+        plan: Some(plan.clone()),
+        profiles: [2, 2],
+        limit: 3,
+        ..Default::default()
+    });
+    let _ = shell.update_wizard(Event::Choice(0, limit::CUSTOM));
+    for input in ["", "0", "oops", "-9", "98.002"] {
+        let _ = shell.update_wizard(Event::CustomLimit(input.into()));
+        let _ = shell.update_wizard(Event::Click(Click::Step(1)));
+        let w = shell.storage.wizard.as_ref().unwrap();
+        assert_eq!(w.step, 0);
+        assert!(!w.allowed(1));
+    }
+    let _ = shell.update_wizard(Event::CustomLimit("92,5".into()));
+    let w = shell.storage.wizard.as_ref().unwrap();
+    assert_eq!(w.profiles, [2, 2]);
+    assert!(Arc::ptr_eq(w.plan.as_ref().unwrap(), &plan));
+    assert!(w.over() && w.busy.is_none());
+    let _ = shell.update_wizard(Event::Click(Click::Step(1)));
+    let _ = shell.update_wizard(Event::Click(Click::Step(2)));
+    assert_eq!(shell.storage.wizard.as_ref().unwrap().step, 1);
+    let _ = shell.update_wizard(Event::Click(Click::Step(0)));
+    let _ = shell.update_wizard(Event::CustomLimit("92.51".into()));
+    let _ = shell.update_wizard(Event::Click(Click::Step(1)));
+    let _ = shell.update_wizard(Event::Click(Click::Step(2)));
+    assert_eq!(shell.storage.wizard.as_ref().unwrap().step, 2);
+    let _ = shell.update_wizard(Event::Click(Click::Step(0)));
+    let _ = shell.update_wizard(Event::Click(Click::Reset));
+    let w = shell.storage.wizard.as_ref().unwrap();
+    assert_eq!(w.limit_bytes(), Some(0));
+    assert_eq!(w.profiles, [0, 0]);
+}
+
+fn open_test_wizard() -> Shell {
+    let mut shell = Shell::with_demo(true);
+    shell.nav.overlay = Some(Overlay::Settings);
+    shell.nav.dialog = Some(Dialog::Storage);
+    shell.reduce = false;
+    shell.system_reduce = false;
+    shell.storage.wizard = Some(Wizard::default());
+    shell
+}
+
+#[test]
+fn wizard_exits_on_its_own_layer_before_restoring_storage_focus() {
+    for close in [
+        Message::Dismiss,
+        msg(Event::Click(Click::Close)),
+        Message::Storage(Control::Wizard(Click::Close).action()),
+    ] {
+        let mut shell = open_test_wizard();
+        let layers = |s: &Shell| {
+            crate::ui::effects::scoped(false, || {
+                let _view = s.build_view();
+                crate::ui::effects::layers()
+            })
+        };
+        assert_eq!(layers(&shell), 3);
+        let _ = shell.update(close);
+        let end = shell.pending_motion.as_ref().unwrap().end;
+        let _ = shell.update(Message::Dismiss);
+        assert_eq!(shell.pending_motion.as_ref().unwrap().end, end);
+        assert_eq!(layers(&shell), 3);
+        let _ = shell.update(Message::Tick(end));
+        assert!(!shell.storage.copying());
+        assert_eq!(layers(&shell), 2);
+        assert_eq!(shell.nav.dialog, Some(Dialog::Storage));
+        assert_eq!(shell.focus, Some(Focus::StorageControl(Control::Copy)));
+    }
+    let mut shell = open_test_wizard();
+    shell.reduce = true;
+    let _ = shell.update(Message::Dismiss);
+    assert!(!shell.storage.copying());
+    assert!(shell.pending_motion.is_none());
+}
+
+#[test]
+fn wizard_cancellation_waits_for_worker_before_exit() {
+    let mut shell = open_test_wizard();
+    shell.nav.saving = true;
+    shell.storage.wizard.as_mut().unwrap().busy = Some(OPENING);
+    let _ = shell.update(Message::Dismiss);
+    assert!(
+        shell
+            .storage
+            .wizard
+            .as_ref()
+            .unwrap()
+            .cancel
+            .load(Ordering::Relaxed)
+    );
+    assert!(shell.pending_motion.is_none());
+    let _ = shell.update(msg(Event::Loaded(Err("Отменено".into()))));
+    assert!(shell.storage.copying());
+    let end = shell.pending_motion.as_ref().unwrap().end;
+    let _ = shell.update(Message::Tick(end));
+    assert!(!shell.storage.copying());
+    assert!(!shell.nav.saving);
 }

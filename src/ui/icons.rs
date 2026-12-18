@@ -3,6 +3,8 @@ use iced::widget::svg;
 
 #[derive(Clone, Copy)]
 pub enum Icon {
+    Home,
+    Star,
     Info,
     Settings,
     Shield,
@@ -69,7 +71,26 @@ pub enum Icon {
 }
 impl Icon {
     pub fn view<'a>(self) -> svg::Svg<'a> {
+        // SVG handles hash their source. Share the immutable vector data across
+        // every button and frame, leaving tint and dimensions to each widget.
+        static ICONS: [std::sync::OnceLock<svg::Handle>; Icon::ZoomOut as usize + 1] =
+            [const { std::sync::OnceLock::new() }; Icon::ZoomOut as usize + 1];
+        let handle = ICONS[self as usize].get_or_init(|| self.handle());
+        svg(handle.clone())
+            .width(20)
+            .height(20)
+            .style(|theme: &iced::Theme, _| svg::Style {
+                color: Some(theme.palette().text),
+            })
+    }
+    fn handle(self) -> svg::Handle {
         let path = match self {
+            Self::Home => {
+                r#"<path d="m3 10 9-8 9 8v10a2 2 0 0 1-2 2h-5v-8h-4v8H5a2 2 0 0 1-2-2Z"/>"#
+            }
+            Self::Star => {
+                r#"<path d="m12 2 3 6.5 7 .9-5.1 5 1.2 7-6.1-3.3-6.1 3.3 1.2-7-5.1-5 7-.9Z"/>"#
+            }
             Self::Repeat => {
                 r#"<path d="m16 2 4 4-4 4M20 6H8a5 5 0 0 0-5 5m5 11-4-4 4-4M4 18h12a5 5 0 0 0 5-5"/>"#
             }
@@ -180,11 +201,6 @@ impl Icon {
         let data = format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#dedce6" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">{path}</svg>"##
         );
-        svg(svg::Handle::from_memory(data.into_bytes()))
-            .width(20)
-            .height(20)
-            .style(|theme: &iced::Theme, _| svg::Style {
-                color: Some(theme.palette().text),
-            })
+        svg::Handle::from_memory(data.into_bytes())
     }
 }

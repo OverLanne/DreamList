@@ -173,9 +173,16 @@ impl State {
             0.
         };
         let percent = (fraction * 100.).min(99.).floor();
+        let known = p.total_bytes > 0 || p.total > 0;
         if job.collapsed {
-            let ring =
-                super::super::optimization::progress_ring(percent, shell.light_theme, p.paused);
+            let ring = if known || p.paused {
+                super::super::optimization::progress_ring(percent, shell.light_theme, p.paused)
+            } else {
+                motion(
+                    MotionFx::Waiting(tokens::accent(shell.light_theme)),
+                    iced::widget::Space::new().width(49).height(49),
+                )
+            };
             let open = button(ring)
                 .padding(2)
                 .style(|t, _| button::Style {
@@ -193,7 +200,12 @@ impl State {
                         msg(Action::Collapse),
                         open,
                     ),
-                    text(format!("{} · {percent}%", job.name)).size(12),
+                    text(if known {
+                        format!("{} · {percent}%", job.name)
+                    } else {
+                        job.name.to_string()
+                    })
+                    .size(12),
                     tooltip::Position::Left,
                 )
                 .into(),
@@ -217,7 +229,7 @@ impl State {
         } else {
             String::new()
         };
-        let known = p.total_bytes > 0 || p.total > 0;
+
         let enabled = !p.committing && !p.cancelled;
         let controls = row![
             shell.exchange_icon(

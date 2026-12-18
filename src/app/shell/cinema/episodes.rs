@@ -205,12 +205,15 @@ impl Form {
         }
         let picker = |list: Vec<Choice>, id, change: fn(Uuid) -> Edit| {
             let current = list.iter().find(|x| x.0 == id).cloned();
-            pick_list(list, current, move |x| msg(action(change(x.0))))
-                .width(Fill)
-                .text_size(13)
-                .padding(7)
-                .style(tokens::dropdown)
-                .menu_style(tokens::dropdown_menu)
+            motion(
+                MotionFx::Menu,
+                pick_list(list, current, move |x| msg(action(change(x.0))))
+                    .width(Fill)
+                    .text_size(13)
+                    .padding(7)
+                    .style(tokens::dropdown)
+                    .menu_style(tokens::dropdown_menu),
+            )
         };
         let links = self.links(c);
         let first = c

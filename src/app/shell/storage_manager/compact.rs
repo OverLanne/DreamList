@@ -9,6 +9,7 @@ use std::{
 };
 mod activity;
 mod inspector;
+mod limit;
 mod view;
 const OPENING: &str = "Проверяем состав библиотеки…";
 const CHECK: &str = "Проверяем качество и размер файлов…";
@@ -53,6 +54,7 @@ pub enum Event {
     Inspect(inspector::Update),
     Cut(u8),
     Name(String),
+    CustomLimit(String),
     Folder(Option<PathBuf>),
     Loaded(Result<Arc<Inventory>, String>),
     Preview(Result<Arc<Sample>, String>),
@@ -113,6 +115,7 @@ pub(super) struct Wizard {
     thumbs: [Option<Handle>; 2],
     profiles: [usize; 2],
     limit: usize,
+    custom_limit: String,
     keep: HashSet<usize>,
     cut: u8,
     zoom: bool,
@@ -132,6 +135,14 @@ pub(super) struct Wizard {
     cancel: Arc<AtomicBool>,
     done: Option<(PathBuf, u64)>,
 }
+impl Shell {
+    pub(in crate::app::shell) fn inspecting(&self) -> bool {
+        self.storage
+            .wizard
+            .as_ref()
+            .is_some_and(|w| w.details.is_some())
+    }
+}
 impl Wizard {
     fn hint(&self) -> Option<&'static str> {
         if self.inv.is_none()
@@ -143,11 +154,11 @@ impl Wizard {
             return None;
         }
         match self.step {
-            0 if self.profiles == [0, 0] => Some(
-                "Сохраняются текущие размеры и качество всех файлов. Для сравнения выберите лимит или измените профиль.",
-            ),
+            0 if self.profiles == [0, 0] && self.limit == 0 => {
+                Some("Исходное качество. Для сравнения выберите лимит или измените профиль.")
+            }
             1 if self.profiles != [0, 0] => Some(
-                "Сжатие с потерями. Проверьте тонкие линии и мелкие надписи. Исходная библиотека останется на месте.",
+                "Сжатие с потерями. Проверьте мелкий текст и линии. Оригиналы останутся в библиотеке.",
             ),
             1 => Some("Копия без сжатия. Размер изображений и их качество сохранятся."),
             2 if self.dest.is_some() => {
@@ -174,25 +185,36 @@ impl Wizard {
         if let Some(plan) = &self.plan {
             return plan.sizes(inv, &self.keep);
         }
+        self.estimate(inv, self.profiles)
+    }
+    fn estimate(&self, inv: &Inventory, profiles: [usize; 2]) -> [u64; 3] {
         let mut sizes = inv.sizes;
+        if profiles == [0, 0] {
+            return sizes;
+        }
+        let rates = [[0, 48, 46, 38][profiles[0]], [0, 70, 50, 44][profiles[1]]];
         for (id, a) in inv.assets.iter().enumerate() {
-            if !self.keep.contains(&id) {
-                let percent = [[0, 48, 46, 38], [0, 70, 50, 44]][a.group][self.profiles[a.group]];
+            let percent = rates[a.group];
+            if percent != 0 && !self.keep.contains(&id) {
                 sizes[a.group] -= store::disk(a.bytes) * percent / 100;
             }
         }
         sizes
     }
     fn over(&self) -> bool {
-        self.limit != 0
+        let Some(limit) = self.limit_bytes() else {
+            return false;
+        };
+        limit != 0
             && self.plan.is_some()
             && self
                 .inv
                 .as_ref()
-                .is_some_and(|i| self.sizes(i).iter().sum::<u64>() > LIMITS[self.limit])
+                .is_some_and(|i| self.sizes(i).iter().sum::<u64>() > limit)
     }
     fn can_create(&self) -> bool {
         self.step == 2
+            && self.limit_bytes().is_some()
             && self.plan.is_some()
             && !self.over()
             && self.dest.is_some()
@@ -243,8 +265,12 @@ impl Wizard {
     }
     fn allowed(&self, i: usize) -> bool {
         i == 0
-            || i == 1 && (self.step != 0 || !self.over())
-            || i == 2 && self.step >= 1 && self.plan.is_some() && !self.over()
+            || i == 1 && self.limit_bytes().is_some()
+            || i == 2
+                && self.limit_bytes().is_some()
+                && self.step >= 1
+                && self.plan.is_some()
+                && !self.over()
     }
     fn location(&mut self) -> Task<Message> {
         self.version = Uuid::new_v4();
@@ -304,6 +330,34 @@ impl Shell {
             |r| msg(Event::Loaded(r)),
         )
     }
+    pub(super) fn request_wizard_close(&mut self) -> Task<Message> {
+        if self.storage.wizard.is_none() {
+            return Task::none();
+        }
+        if self.nav.saving {
+            // Signal cancellation now. Keep the window until the worker confirms.
+            return self.update_wizard(Event::Click(Click::Close));
+        }
+        if self.motion_enabled() {
+            self.settings_notice = None;
+            return self.update(Message::Animate(
+                Box::new(Message::Storage(Action::FinishWizardClose)),
+                true,
+            ));
+        }
+        self.finish_wizard_close()
+    }
+
+    pub(super) fn finish_wizard_close(&mut self) -> Task<Message> {
+        if let Some(w) = &mut self.storage.wizard
+            && !self.nav.saving
+            && w.cancel.load(Ordering::Relaxed)
+        {
+            w.busy = None;
+        }
+        self.update_wizard(Event::Click(Click::Close))
+    }
+
     pub(super) fn update_wizard(&mut self, e: Event) -> Task<Message> {
         let previous = self.storage.wizard.as_ref().map(|w| w.step);
         let was_waiting = self
@@ -320,7 +374,7 @@ impl Shell {
             w.reveal = Some(Instant::now());
         }
         if let Some(w) = &self.storage.wizard
-            && (previous != Some(w.step) || w.busy == Some(CHECK))
+            && (previous != Some(w.step) || !was_waiting && w.busy == Some(CHECK))
         {
             task = Task::batch([
                 task,
@@ -420,13 +474,11 @@ impl Shell {
             Event::Loaded(_) | Event::Preview(_) | Event::Prepared(_) | Event::Created(_)
         ) {
             self.nav.saving = false;
+            if w.cancel.load(Ordering::Relaxed) && !matches!(e, Event::Created(Ok(_))) {
+                return self.request_wizard_close();
+            }
             w.busy = None;
             w.started = None;
-            if w.cancel.load(Ordering::Relaxed) && !matches!(e, Event::Created(Ok(_))) {
-                self.storage.wizard = None;
-                self.focus = Some(Focus::StorageControl(Control::Copy));
-                return Task::none();
-            }
         } else if w.busy.is_some() || w.done.is_some() {
             return Task::none();
         }
@@ -489,6 +541,16 @@ impl Shell {
                 w.cut = c;
                 return Task::none();
             }
+            Event::Click(Click::Example) if w.limit_bytes().is_none() => return Task::none(),
+            Event::CustomLimit(value) if w.step == 0 && w.limit == limit::CUSTOM => {
+                w.custom_limit = value;
+                return Task::none();
+            }
+            Event::Choice(0, limit::CUSTOM) if w.step == 0 => {
+                w.limit = limit::CUSTOM;
+                self.focus = None;
+                return iced::widget::operation::focus("compact-limit");
+            }
             Event::Choice(field, index)
                 if w.step == 0
                     && ((field == 0 && index < LIMITS.len())
@@ -545,7 +607,9 @@ impl Shell {
                         let dest = w.dest.clone().unwrap().0;
                         let plan = w.plan.clone().unwrap();
                         let keep = w.keep.clone();
-                        let limit = LIMITS[w.limit];
+                        let Some(limit) = w.limit_bytes() else {
+                            return Task::none();
+                        };
                         self.nav.saving = true;
                         w.started = Some(Instant::now());
                         w.busy = Some("Создаём копию и проверяем файлы и связи…");
@@ -599,12 +663,18 @@ impl Shell {
                     Click::Example | Click::Reset => {
                         if c == Click::Reset {
                             w.limit = 0;
+                            w.custom_limit.clear();
                             w.keep.clear()
                         } else if w.limit == 0 {
                             w.limit = 3
                         }
-                        w.profiles = PRESETS[w.limit];
-                        w.plan = None;
+                        let Some(profiles) = w.suggested_profiles(&inv) else {
+                            return Task::none();
+                        };
+                        if profiles != w.profiles {
+                            w.plan = None;
+                        }
+                        w.profiles = profiles;
                     }
                     Click::Keep(id)
                         if id < inv.assets.len() && w.plan.as_ref().is_none_or(|p| p.has(id)) =>

@@ -96,13 +96,57 @@ impl Shell {
             .into()
     }
 
+    // Keep form controls fixed while validation changes. Long messages
+    // can still wrap and grow in narrow windows.
+    pub(super) fn validation_slot(&self, message: &str) -> Element<'static, Message> {
+        if message.is_empty() {
+            return iced::widget::Space::new().width(Fill).height(32).into();
+        }
+        let color = accent(self.light_theme, Tone::Danger);
+        motion(
+            MotionFx::Warning,
+            container(
+                row![
+                    Icon::Warning
+                        .view()
+                        .width(16)
+                        .height(16)
+                        .style(move |_, _| iced::widget::svg::Style { color: Some(color) }),
+                    text(message.to_owned()).color(color).size(13).width(Fill),
+                    iced::widget::Space::new().height(18)
+                ]
+                .spacing(7)
+                .align_y(iced::Alignment::Center),
+            )
+            .padding([7, 10])
+            .width(Fill)
+            .style(move |_| container::Style {
+                background: Some(color.scale_alpha(0.10).into()),
+                border: iced::border::rounded(10),
+                ..Default::default()
+            }),
+        )
+    }
     pub(super) fn confirm_warning<'a>(
         &self,
         value: impl Into<String>,
         tone: Tone,
     ) -> Element<'a, Message> {
         let color = accent(self.light_theme, tone);
-        container(text(value.into()).size(14).color(color))
+        motion(
+            MotionFx::Warning,
+            container(
+                row![
+                    Icon::Warning
+                        .view()
+                        .width(16)
+                        .height(16)
+                        .style(move |_, _| iced::widget::svg::Style { color: Some(color) }),
+                    text(value.into()).size(14).color(color).width(Fill)
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+            )
             .padding([10, 12])
             .width(Fill)
             .style(move |_| container::Style {
@@ -113,8 +157,8 @@ impl Shell {
                     radius: 8.into(),
                 },
                 ..Default::default()
-            })
-            .into()
+            }),
+        )
     }
 
     pub(super) fn confirm_action<'a>(

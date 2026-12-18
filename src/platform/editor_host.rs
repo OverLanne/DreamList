@@ -12,6 +12,7 @@ pub fn sync(
     rect: iced::Rectangle,
     editable: bool,
     focus_and_theme: (bool, bool),
+    animate_mount: bool,
 ) -> Result<(), String> {
     let (focus, light) = focus_and_theme;
     let main = MainThreadMarker::new().expect("window thread");
@@ -40,6 +41,9 @@ pub fn sync(
             view.set_light_theme(light);
             view.set_generation(generation);
             view.attach(parent);
+            if animate_mount {
+                view.transition(None);
+            }
             *host = Some((generation, view));
         }
         let (_, view) = host.as_ref().expect("mounted");
@@ -85,10 +89,18 @@ pub fn set_opacity(generation: u64, opacity: f32) {
         }
     });
 }
+pub fn dismiss(generation: u64, ms: u64) {
+    HOST.with(|host| {
+        if let Some((id, view)) = &*host.borrow()
+            && *id == generation
+        {
+            view.transition(Some(ms));
+        }
+    });
+}
 pub fn hide() {
     HOST.with(|host| {
         if let Some((_, view)) = &*host.borrow() {
-            view.blur();
             view.set_hidden(true);
         }
     });

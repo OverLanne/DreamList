@@ -146,17 +146,33 @@ impl Shell {
         content = content.push(
             self.cascade(
                 4,
-                container(
-                    container(document)
-                        .id("description")
-                        .width(Fill)
-                        .height(Fill),
-                )
-                .id("description-frame")
-                .height(Fill)
-                .width(Fill)
-                .padding(4)
-                .style(tokens::panel),
+                motion(
+                    MotionFx::Hover,
+                    container(
+                        container(document)
+                            .id("description")
+                            .width(Fill)
+                            .height(Fill),
+                    )
+                    .id("description-frame")
+                    .height(Fill)
+                    .width(Fill)
+                    .padding(4)
+                    .style(move |theme| {
+                        let mut style = tokens::panel(theme);
+                        if self.editing {
+                            let field =
+                                tokens::input(theme, iced::widget::text_input::Status::Active);
+                            style.background = Some(field.background);
+                            style.border = field.border;
+                            if self.focus == Some(Focus::Description) {
+                                style.border.color = theme.palette().primary;
+                                style.border.width = 2.;
+                            }
+                        }
+                        style
+                    }),
+                ),
             ),
         );
         let mut strip = row![].align_y(iced::Alignment::Center).spacing(8);
@@ -211,7 +227,7 @@ impl Shell {
         }
         if !self.import_status.is_empty() {
             content = content.push(
-                container(text(&self.import_status).size(12))
+                container(self.media_import_indicator())
                     .max_height(38)
                     .clip(true),
             );
@@ -279,7 +295,8 @@ impl Shell {
                 ),
                 self.cascade(3, self.tag_row())
             ]
-            .spacing(18),
+            .spacing(18)
+            .padding(iced::Padding::default().right(crate::ui::effects::CASCADE_SHIFT)),
         )
         .into()
     }
@@ -290,7 +307,8 @@ impl Shell {
                     self.cascade(0, text(labels::TEGI).size(22)),
                     self.cascade(1, self.edit_tag_panel())
                 ]
-                .spacing(16),
+                .spacing(16)
+                .padding(iced::Padding::default().right(crate::ui::effects::CASCADE_SHIFT)),
             )
             .into();
         }
@@ -338,7 +356,8 @@ impl Shell {
                         .style(tokens::note_card)
                 )
             ]
-            .spacing(16),
+            .spacing(16)
+            .padding(iced::Padding::default().right(crate::ui::effects::CASCADE_SHIFT)),
         )
         .into()
     }
@@ -438,6 +457,7 @@ impl Shell {
                 },
                 radius: 10.,
             };
+            let cover = motion(MotionFx::Photo(format!("{:?}", handle.id())), cover);
             let action = if self.editing {
                 Message::CardSection(2)
             } else {
@@ -579,7 +599,16 @@ impl Shell {
                         ..Default::default()
                     }),
                 iced::widget::rule::vertical(1),
-                container(content).padding(18).width(Fill).height(Fill)
+                // Keep the settled content width, but allow the scrolling
+                // sections to paint through the right inset during entry.
+                container(content)
+                    .padding(iced::Padding::new(18.).right(if matches!(section, 3 | 4) {
+                        18. - crate::ui::effects::CASCADE_SHIFT
+                    } else {
+                        18.
+                    }))
+                    .width(Fill)
+                    .height(Fill)
             ]
             .height(Fill),
             iced::widget::rule::horizontal(1),
@@ -593,16 +622,6 @@ impl Shell {
 
         if self.note_editor.is_some() {
             self.accessible.borrow_mut().clear();
-            let shade = mouse_area(
-                container(iced::widget::Space::new())
-                    .width(Fill)
-                    .height(Fill)
-                    .style(|_| container::Style {
-                        background: Some(iced::Color::from_rgba(0., 0., 0., 0.66).into()),
-                        ..Default::default()
-                    }),
-            )
-            .on_press(Message::NoteCommit);
             let editor = container(
                 column![
                     text(labels::ZAMETKA).size(20),
@@ -624,13 +643,11 @@ impl Shell {
             .width((self.size.width - 32.).clamp(320., 540.))
             .padding(20)
             .style(tokens::panel);
-            layers = layers.push(stack![
-                opaque(shade),
-                container(opaque(editor)).center_x(Fill).center_y(Fill)
-            ]);
+            layers = layers.push(self.backdrop_with(editor.into(), Message::NoteCommit));
         }
-        if self.note_notice.is_some() {
-            layers = layers.push(
+        if let Some(end) = self.note_notice {
+            layers = layers.push(motion(
+                MotionFx::Notice(end, labels::ZAMETKA_SOKHRANENA.to_string()),
                 container(
                     container(text(labels::ZAMETKA_SOKHRANENA))
                         .padding(12)
@@ -639,7 +656,7 @@ impl Shell {
                 .width(Fill)
                 .align_right(Fill)
                 .padding(20),
-            );
+            ));
         }
         layers.into()
     }
@@ -814,8 +831,11 @@ impl Shell {
             let matches: Vec<_> = candidates.by_ref().take(100).collect();
             let count = matches.len() + candidates.count();
             let width = tile_width(count);
-            for card in matches {
-                choices = choices.push(self.link_tile(card.manifest.id, true, width));
+            for (i, card) in matches.into_iter().enumerate() {
+                choices = choices.push(motion(
+                    MotionFx::Item(i),
+                    self.link_tile(card.manifest.id, true, width),
+                ));
             }
             body = body
                 .push(self.cascade(4, text("ДОБАВИТЬ СВЯЗЬ").size(12).color(muted)))
@@ -904,7 +924,11 @@ impl Shell {
         ]
         .spacing(2);
         let mut switch = row![
-            container(layouts).padding(3).style(tokens::card_frame),
+            container(motion(
+                MotionFx::Rail(usize::from(!self.attachment_grid)),
+                layouts
+            ))
+            .padding(3),
             Space::new().width(Fill)
         ]
         .align_y(iced::Alignment::Center);
@@ -922,13 +946,13 @@ impl Shell {
         ]
         .spacing(10);
         if !self.import_status.is_empty() {
-            body = body.push(text(&self.import_status).size(12));
+            body = body.push(self.media_import_indicator());
         }
         let mut tiles = row![].spacing(18);
         let mut list = iced::widget::column![].spacing(8);
         // Two columns, with 7 px padding around the grid and room for the scrollbar.
         let tile_width = ((self.pane_width() - 14. - 18. - 14.) / 2.).floor();
-        for item in &self.media.items {
+        for (i, item) in self.media.items.iter().enumerate() {
             let id = item.id;
             let active = Some(id) == selected;
             let marked = cover == Some(id);
@@ -1010,12 +1034,15 @@ impl Shell {
                         style.border.radius = 14.into();
                         style
                     });
-                tiles = tiles.push(self.accessible_control(
-                    format!("attachment:{id}"),
-                    &accessible_name,
-                    enabled,
-                    action,
-                    tile,
+                tiles = tiles.push(motion(
+                    MotionFx::Item(i),
+                    self.accessible_control(
+                        format!("attachment:{id}"),
+                        &accessible_name,
+                        enabled,
+                        action,
+                        tile,
+                    ),
                 ));
             } else {
                 let mut title = row![
@@ -1102,7 +1129,8 @@ impl Shell {
                     .padding(0)
                     .style(tokens::note_card)
                     .on_press_maybe(enabled.then_some(Message::MediaOpen(id)));
-                list = list.push(
+                list = list.push(motion(
+                    MotionFx::Item(i),
                     container(
                         row![preview, select, open]
                             .spacing(10)
@@ -1124,7 +1152,7 @@ impl Shell {
                         }
                         style
                     }),
-                );
+                ));
             }
         }
         let entries: Element<'_, Message> = if self.media.items.is_empty() {

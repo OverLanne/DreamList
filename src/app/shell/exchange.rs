@@ -1050,21 +1050,26 @@ impl State {
                     } else {
                         vec!["Все", "С медиа", "Без медиа"]
                     };
-                    let group =
+                    let group = motion(
+                        MotionFx::Menu,
                         pick_list(groups, Some(self.group.clone()), |v| msg(Action::Group(v)))
                             .style(tokens::dropdown)
                             .menu_style(tokens::dropdown_menu)
                             .padding([8, 10])
                             .text_size(14)
-                            .width(Fill);
-                    let filter = pick_list(filters, Some(self.filter.as_str()), |v| {
-                        msg(Action::Filter(v.into()))
-                    })
-                    .style(tokens::dropdown)
-                    .menu_style(tokens::dropdown_menu)
-                    .padding([8, 10])
-                    .text_size(14)
-                    .width(Fill);
+                            .width(Fill),
+                    );
+                    let filter = motion(
+                        MotionFx::Menu,
+                        pick_list(filters, Some(self.filter.as_str()), |v| {
+                            msg(Action::Filter(v.into()))
+                        })
+                        .style(tokens::dropdown)
+                        .menu_style(tokens::dropdown_menu)
+                        .padding([8, 10])
+                        .text_size(14)
+                        .width(Fill),
+                    );
                     let group_label = text(if self.section == Section::Cinema {
                         "Группа"
                     } else {
@@ -1087,12 +1092,12 @@ impl State {
                     let group: Element<'a, Message> = if self.limit_current {
                         locked(&self.screen_group)
                     } else {
-                        group.into()
+                        group
                     };
                     let filter: Element<'a, Message> = if self.limit_current {
                         locked(&self.screen_filter)
                     } else {
-                        filter.into()
+                        filter
                     };
                     let fields = column![
                         row![group_label.width(84), group].align_y(iced::Alignment::Center),

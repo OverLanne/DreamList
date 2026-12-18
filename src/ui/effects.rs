@@ -7,10 +7,65 @@ use iced::{
     },
 };
 use std::{cell::Cell, time::Instant};
+thread_local! {
+    static PRESSED: Cell<Option<Instant>> = const {Cell::new(None)};
+    static FAILED: Cell<Option<Instant>> = const {Cell::new(None)};
+}
+pub fn take_press() -> Option<Instant> {
+    PRESSED.take()
+}
+#[cfg(test)]
+pub(crate) fn rejected_press() -> Option<Instant> {
+    FAILED.get()
+}
+pub fn reject_press(at: Instant) {
+    FAILED.set(Some(at))
+}
+type DepthCount = std::rc::Rc<Cell<usize>>;
+thread_local! {static DEPTH:std::cell::RefCell<DepthCount>=Default::default();}
+// Each rebuilt view owns its layer count. An older tree never sees a later
+// frame's modal stack, even when a dialog adds another layer after its parent.
+pub fn layers() -> usize {
+    DEPTH.with_borrow(|count| count.get())
+}
+pub fn shade(closing: Option<Instant>, opacity: f32) -> Effect {
+    DEPTH.with_borrow(|count| Shade(count.clone(), count.get(), closing, opacity))
+}
+thread_local! {static TAB:Cell<Option<(bool,usize,Instant)>>=const{Cell::new(None)};}
+pub fn with_tab<T>(target: Option<(bool, usize, Instant)>, build: impl FnOnce() -> T) -> T {
+    let prev = TAB.replace(target);
+    let result = build();
+    TAB.set(prev);
+    result
+}
+pub fn selected(vertical: bool, index: usize) -> usize {
+    TAB.get().filter(|p| p.0 == vertical).map_or(index, |p| p.1)
+}
+pub fn switch<'a, M: 'a>(
+    vertical: bool,
+    index: usize,
+    key: String,
+    child: impl Into<Element<'a, M>>,
+) -> Element<'a, M> {
+    let target = TAB
+        .get()
+        .filter(|p| p.0 == vertical)
+        .map(|(_, i, t)| (i, t));
+    motion(Outgoing(index, target), motion(Switch(index, key), child))
+}
+pub fn depth(closing: Option<Instant>) -> Effect {
+    DEPTH.with_borrow(|count| {
+        let level = count.get();
+        count.set(level + 1);
+        Depth(count.clone(), level, closing)
+    })
+}
 thread_local! {static REDUCED:Cell<bool>=const{Cell::new(false)};}
 pub fn scoped<T>(reduce: bool, build: impl FnOnce() -> T) -> T {
     let prev = REDUCED.replace(reduce);
+    let previous = DEPTH.replace(Default::default());
     let view = build();
+    DEPTH.replace(previous);
     REDUCED.set(prev);
     view
 }
@@ -22,9 +77,48 @@ pub enum ReviewStyle {
     Assemble,
 }
 
+pub(crate) const PAGE_EXIT_MS: u64 = 68;
+pub(crate) const FRAME_INTERVAL: std::time::Duration =
+    std::time::Duration::from_nanos(1_000_000_000 / 120);
+
+// A macOS window can briefly run without vertical sync (notably while
+// becoming visible). Limit animation requests relative to frame START so
+// paint time is not added to the interval. Input and idle deadlines pass through.
+pub(crate) fn pace<M>(event: &Event, sh: &mut Shell<'_, M>) {
+    use iced::window::{Event::RedrawRequested, RedrawRequest};
+    if let Event::Window(RedrawRequested(now)) = event
+        && sh.redraw_request() == RedrawRequest::NextFrame
+    {
+        Shell::replace_redraw_request(sh, RedrawRequest::At(*now + FRAME_INTERVAL));
+    }
+}
 pub enum Effect {
+    FramePacer,
+    HomeValue {
+        loading: bool,
+        order: usize,
+        wide: bool,
+    },
     Panel,
-    Notice(Instant),
+    Shade(DepthCount, usize, Option<Instant>, f32),
+    Outgoing(usize, Option<(usize, Instant)>),
+    Depth(DepthCount, usize, Option<Instant>),
+    Page(usize, Option<(usize, Instant)>),
+    Press(bool, std::rc::Rc<Cell<Option<f32>>>),
+    Check(bool),
+    Menu,
+    Rail(usize),
+    RailVertical(usize),
+    Switch(usize, String),
+    Invalid(bool),
+    Warning,
+    Photo(String),
+    Item(usize),
+    Fill(f32, Color),
+    Ring(f32, Color, Color),
+    Toast(&'static str),
+    Waiting(Color),
+    Notice(Instant, String),
     Slide(String),
     WizardRow(Option<Instant>, usize),
     WizardLine(bool, Color),
@@ -55,6 +149,7 @@ struct Motion<'a, M> {
 }
 #[derive(Default)]
 struct State {
+    kind: Option<std::mem::Discriminant<Effect>>,
     key: Option<String>,
     notice_end: Option<Instant>,
     at: Option<Instant>,
@@ -67,8 +162,79 @@ struct State {
     index: Option<usize>,
     origin: f32,
     tip_at: Option<Instant>,
+    pressed: Option<Instant>,
+    failed: bool,
+    width: f32,
+    initial_width: f32,
+    phase: f32,
+    closing: Option<MenuClose>,
 }
 impl State {
+    // Keep position independent of opacity: a reversal may begin anywhere
+    // between the entry (+22) and exit (-14) keyframes.
+    fn page_frame(
+        &mut self,
+        index: usize,
+        pending: Option<(usize, Instant)>,
+        now: Instant,
+        reduce: bool,
+        child_handles_entry: bool,
+    ) {
+        let previous = self.index.replace(index);
+        if reduce || previous.is_none() {
+            self.phase = 0.;
+            self.target(1., now, true);
+            if reduce {
+                return;
+            }
+        }
+        let duration = if let Some((target, start)) = pending {
+            let destination = if target < index { 14. } else { -14. };
+            if self.to != 0. || self.origin != destination {
+                self.start = self.phase;
+                self.origin = destination;
+                self.from = self.value;
+                self.at = Some(start);
+                self.to = 0.;
+            }
+            PAGE_EXIT_MS as f32
+        } else {
+            let changed = previous.is_some_and(|old| old != index);
+            if changed && child_handles_entry {
+                self.phase = 0.;
+                self.target(1., now, true);
+                return;
+            }
+            if changed {
+                self.phase = if previous.is_some_and(|old| old > index) {
+                    -22.
+                } else {
+                    22.
+                };
+                self.target(0., now, true)
+            }
+            if self.to != 1. {
+                self.start = self.phase;
+                self.origin = 0.;
+                self.target(1., now, false);
+            }
+            192.
+        };
+        if let Some(at) = self.at {
+            let t = now.saturating_duration_since(at).as_secs_f32() * 1000. / duration;
+            let p = if pending.is_some() {
+                1. - (1. - t).max(0.).powi(3)
+            } else {
+                ease_motion(t, 0.18, 0.72, 0.21)
+            };
+            self.phase = self.start + (self.origin - self.start) * p;
+            self.value = self.from + (self.to - self.from) * p;
+            if t >= 1. {
+                self.at = None
+            }
+        }
+    }
+
     fn target(&mut self, v: f32, now: Instant, snap: bool) {
         if snap {
             self.value = v;
@@ -154,12 +320,20 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         tree::Tag::of::<State>()
     }
     fn state(&self) -> tree::State {
-        tree::State::new(State::default())
+        tree::State::new(State {
+            kind: Some(std::mem::discriminant(&self.effect)),
+            ..State::default()
+        })
     }
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.content)]
     }
     fn diff(&self, t: &mut Tree) {
+        // Iced reuses slots by widget type. A timer or queued menu click
+        // belongs to its original effect, even if the child remains the same.
+        if t.state.downcast_ref::<State>().kind != Some(std::mem::discriminant(&self.effect)) {
+            t.state = self.state();
+        }
         t.diff_children(std::slice::from_ref(&self.content))
     }
     fn size(&self) -> Size<Length> {
@@ -189,11 +363,95 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         sh: &mut Shell<'_, M>,
         v: &Rectangle,
     ) {
+        let s = t.state.downcast_mut::<State>();
+        if matches!(self.effect, HomeValue { loading: true, .. })
+            && !matches!(e, Event::Window(iced::window::Event::RedrawRequested(_)))
+        {
+            return;
+        }
+        // iced sends outside clicks to the field, selections to its overlay.
+        // Keep each event with its original owner until the reveal collapses.
+        if matches!(self.effect, Menu)
+            && s.closing
+                .as_ref()
+                .is_some_and(|close| !close.inside && (self.reduce || close.ready(e)))
+            && let Some(close) = s.closing.take()
+        {
+            self.content.as_widget_mut().update(
+                &mut t.children[0],
+                &close.event,
+                l,
+                close.cursor,
+                r,
+                cb,
+                sh,
+                v,
+            );
+            sh.invalidate_layout();
+            sh.request_redraw();
+            return;
+        }
+        let was_captured = sh.is_event_captured();
+        let previous_press = PRESSED.get();
         self.content
             .as_widget_mut()
             .update(&mut t.children[0], e, l, c, r, cb, sh, v);
+        if matches!(self.effect, FramePacer) {
+            pace(e, sh);
+            return;
+        }
         let b = l.bounds();
-        let s = t.state.downcast_mut::<State>();
+        if let Press(enabled, ref hover) = self.effect {
+            if !enabled || self.reduce {
+                hover.set(None);
+                s.at = None;
+                s.pressed = None;
+                s.tip_at = None;
+                s.value = 0.;
+                s.to = 0.;
+                return;
+            }
+            // Hover is independent of the click spring. A reversal starts
+            // at the currently visible fill and only the fill is interpolated.
+            if let Event::Window(iced::window::Event::RedrawRequested(now)) = e {
+                let target = if c.is_over(b) && c.is_over(*v) {
+                    1.
+                } else {
+                    0.
+                };
+                if target != s.to {
+                    s.from = s.value;
+                    s.to = target;
+                    s.tip_at = Some(*now);
+                }
+                if let Some(at) = s.tip_at {
+                    let t = (now.saturating_duration_since(at).as_secs_f32() / 0.1).min(1.);
+                    s.value = s.to + (s.from - s.to) * (1. - t).powi(3);
+                    if t < 1. {
+                        sh.request_redraw()
+                    } else {
+                        s.tip_at = None
+                    }
+                }
+                hover.set(s.tip_at.map(|_| s.value));
+            }
+            if matches!(
+                e,
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                    | Event::Touch(iced::touch::Event::FingerLifted { .. })
+            ) && !was_captured
+                && previous_press == PRESSED.get()
+                && sh.is_event_captured()
+                && c.is_over(b)
+            {
+                let now = Instant::now();
+                s.pressed = Some(now);
+                PRESSED.set(Some(now));
+                s.failed = false;
+                s.at = Some(now);
+                sh.request_redraw()
+            }
+        }
         if matches!(e, Event::Mouse(iced::mouse::Event::CursorMoved { .. }))
             && matches!(self.effect, Timeline { .. })
             && c.is_over(b)
@@ -210,7 +468,213 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         };
         let now = *now;
         let ms = match &self.effect {
-            Cascade(..) | SectionMarker(..) => return,
+            Cascade(..) | SectionMarker(..) | Menu => return,
+            HomeValue { loading, order, .. } => {
+                let visible = b.intersects(v) && !self.reduce;
+                if *loading {
+                    let at = *s.at.get_or_insert(now);
+                    s.index = Some(0);
+                    s.phase = if visible {
+                        now.saturating_duration_since(at).as_secs_f32()
+                    } else {
+                        0.
+                    };
+                    if visible {
+                        sh.request_redraw()
+                    }
+                    return;
+                }
+                if s.index.replace(1) == Some(0) && visible {
+                    s.target(0., now, true);
+                    s.target(
+                        1.,
+                        now + std::time::Duration::from_millis(*order as u64 * 23),
+                        false,
+                    );
+                } else if !visible || s.at.is_none() {
+                    s.target(1., now, true)
+                }
+                if let Some(at) = s.at
+                    && at > now
+                {
+                    sh.request_redraw_at(at);
+                    return;
+                }
+                285.
+            }
+            Press(..) | Check(_) | Waiting(_) | Item(_) => {
+                if let Check(on) = self.effect
+                    && s.index
+                        .replace(on as usize)
+                        .is_some_and(|old| old != on as usize)
+                {
+                    s.at = Some(now)
+                }
+                if matches!(self.effect, Press(..))
+                    && s.pressed.is_some()
+                    && FAILED.get() == s.pressed
+                    && !s.failed
+                {
+                    s.failed = true;
+                    s.at = Some(now)
+                }
+                if let Item(i) = self.effect {
+                    match s.index.replace(i) {
+                        None if i < 3 => {
+                            s.at = Some(now + std::time::Duration::from_millis(i as u64 * 56))
+                        }
+                        // A virtual slot recycled for another row isn't an entrance.
+                        Some(old) if old != i => s.at = None,
+                        _ => {}
+                    }
+                }
+                if self.reduce || !b.intersects(v) {
+                    s.at = None;
+                    s.phase = 0.;
+                    return;
+                }
+                if matches!(self.effect, Waiting(_)) {
+                    if s.key.as_deref() != Some("waiting") {
+                        s.key = Some("waiting".to_owned());
+                        s.at = None
+                    }
+                    let show = *s
+                        .at
+                        .get_or_insert(now + std::time::Duration::from_millis(150));
+                    if now < show {
+                        s.phase = -1.;
+                        sh.request_redraw_at(show);
+                    } else {
+                        s.phase = now.saturating_duration_since(show).as_secs_f32();
+                        sh.request_redraw();
+                    }
+                    return;
+                }
+                if let Some(at) = s.at {
+                    let ms = match self.effect {
+                        Check(_) => 220.,
+                        Item(_) => 270.,
+                        _ if s.failed => 180.,
+                        _ => 245.,
+                    };
+                    s.phase =
+                        (now.saturating_duration_since(at).as_secs_f32() * 1000. / ms).min(1.);
+                    if at > now {
+                        sh.request_redraw_at(at)
+                    } else if s.phase < 1. {
+                        sh.request_redraw()
+                    } else {
+                        s.at = None
+                    }
+                }
+                return;
+            }
+            Rail(i) | RailVertical(i) => {
+                let Some(tab) = l.children().nth(*i) else {
+                    return;
+                };
+                let rect = tab.bounds();
+                let snap = self.reduce || s.index.is_none();
+                let x = if matches!(self.effect, RailVertical(_)) {
+                    rect.y - b.y
+                } else {
+                    rect.x - b.x
+                };
+                if snap || s.index != Some(*i) || s.to != x || s.width != rect.width {
+                    s.initial_width = if snap {
+                        rect.width
+                    } else {
+                        s.width + (s.initial_width - s.width) * s.phase
+                    };
+                    s.width = rect.width;
+                    s.target(x, now, snap);
+                    s.index = Some(*i);
+                }
+                if let Some(at) = s.at {
+                    let elapsed = now.saturating_duration_since(at).as_secs_f32() / 0.26;
+                    s.phase = 1. - ease_motion(elapsed, 0.2, 0.78, 0.25);
+                    s.value = s.to + (s.from - s.to) * s.phase;
+                    if elapsed < 1. {
+                        sh.request_redraw()
+                    } else {
+                        s.at = None
+                    }
+                }
+                return;
+            }
+            Depth(count, level, close) | Shade(count, level, close, _) => {
+                let above = count.get().saturating_sub(level + 1);
+                let leaving = close.is_some() && above == 0;
+                let shade = matches!(self.effect, Shade(..));
+                let initial = if shade { 0. } else { 0.91 };
+                if s.index.replace(*level).is_none() {
+                    s.target(initial, now, true)
+                }
+                let target = if leaving {
+                    0.
+                } else if !shade && above > usize::from(close.is_some()) {
+                    0.96
+                } else {
+                    1.
+                };
+                s.target(target, now, self.reduce);
+                if let Some(start) = close
+                    && s.at.is_some()
+                    && above < 2
+                {
+                    s.at = Some(*start)
+                }
+                match (*level > 0, close.is_some()) {
+                    (_, true) if above == 1 => 194.,
+                    (true, true) => 194.,
+                    (true, false) => 270.,
+                    (false, true) => 223.,
+                    (false, false) if above > 0 => 270.,
+                    (false, false) => 310.,
+                }
+            }
+            Page(index, pending) | Outgoing(index, pending) => {
+                s.page_frame(
+                    *index,
+                    *pending,
+                    now,
+                    self.reduce,
+                    matches!(self.effect, Outgoing(..)),
+                );
+                if s.at.is_some() {
+                    sh.request_redraw()
+                }
+                return;
+            }
+            Invalid(on) => {
+                s.target(if *on { 1. } else { 0. }, now, self.reduce);
+                150.
+            }
+            Fill(p, _) | Ring(p, _, _) => {
+                let p = p.clamp(0., 1.);
+                if self.reduce || !b.intersects(v) {
+                    s.target(p, now, true);
+                    return;
+                }
+                // Retarget from the visible fraction, including rapid import updates.
+                if let Some(at) = s.at {
+                    let u = (now.saturating_duration_since(at).as_secs_f32() / 0.25).min(1.);
+                    s.value = s.from + (s.to - s.from) * u;
+                    s.phase = u;
+                    if u >= 1. {
+                        s.at = None
+                    }
+                }
+                if s.to != p {
+                    s.phase = 0.;
+                    s.target(p, now, false)
+                }
+                if s.at.is_some() {
+                    sh.request_redraw()
+                }
+                return;
+            }
+
             WizardRow(start, row) => {
                 // Use one frame timestamp for every group, even when drawing
                 // the large image between rows takes a few milliseconds.
@@ -266,8 +730,12 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             _ => {
                 let key = match &self.effect {
                     Panel => "panel",
-                    Notice(_) => "notice",
-                    Slide(k) => k.as_str(),
+
+                    Warning => "warning",
+                    Photo(k) => k.as_str(),
+                    Notice(_, key) => key.as_str(),
+                    Toast(key) => key,
+                    Slide(k) | Switch(_, k) => k.as_str(),
                     Review(style) => match style {
                         ReviewStyle::Cascade => "cascade",
                         ReviewStyle::Scan => "scan",
@@ -282,40 +750,91 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                     _ => unreachable!(),
                 };
                 let end = match self.effect {
-                    Notice(end) => Some(end),
+                    Notice(end, _) => Some(end),
                     _ => None,
                 };
-                if s.key.as_deref() != Some(key) || s.notice_end != end {
+                if end.is_some() && s.key.as_deref() == Some(key) && s.notice_end != end {
                     s.notice_end = end;
-                    let skip = s.key.is_none() && matches!(self.effect, Slide(_) | Episode(..));
+                    s.target(1., now, self.reduce);
+                } else if s.key.as_deref() != Some(key) || s.notice_end != end {
+                    s.notice_end = end;
+                    let skip = s.key.is_none()
+                        && matches!(self.effect, Slide(_) | Switch(..) | Episode(..));
+                    if let Switch(i, _) = self.effect {
+                        s.origin = if s.index.replace(i).is_some_and(|old| old > i) {
+                            -1.
+                        } else {
+                            1.
+                        };
+                    }
                     s.key = Some(key.to_owned());
                     s.target(0., now, true);
                     s.target(1., now, self.reduce || skip);
                 } else if self.reduce {
                     s.target(1., now, true)
                 }
-                if let Notice(end) = self.effect
+                if let Notice(end, _) = self.effect
                     && !self.reduce
                 {
-                    let leave = end - std::time::Duration::from_millis(200);
+                    let leave = end - std::time::Duration::from_millis(169);
                     if now < leave {
                         sh.request_redraw_at(leave)
                     } else if now < end {
-                        s.target(0., now, false)
+                        s.target(0., now, false);
+                        if s.at.is_some() {
+                            s.at = Some(leave);
+                        }
                     } else {
                         s.target(0., now, true)
                     }
                 }
                 match self.effect {
-                    Notice(..) if s.to == 0. => 200.,
-                    Slide(_) => 290.,
+                    Notice(..) if s.to == 0. => 169.,
+                    Notice(..) | Toast(_) => 235.,
+                    Warning => 210.,
+                    Photo(_) => 320.,
+                    Panel => 310.,
+
+                    Slide(_) => 260.,
+                    Switch(..) => 192.,
                     Review(_) => 420.,
                     Episode(..) => 330.,
-                    _ => 340.,
+                    _ => unreachable!(),
                 }
             }
         };
-        s.tick(now, ms);
+        if let Some(at) = s.at
+            && s.to == 0.
+            && matches!(self.effect, Depth(..) | Shade(..) | Notice(..))
+        {
+            let t = now.saturating_duration_since(at).as_secs_f32() * 1000. / ms;
+            // Leave room for the native text to fade before the frame moves.
+            let t = if matches!(self.effect, Depth(..)) {
+                t * t.sqrt()
+            } else {
+                t
+            };
+            s.value = s.from * exit_visibility(t);
+            if t >= 1. {
+                s.at = None;
+            }
+        } else if let Some(at) = s.at
+            && matches!(self.effect, Switch(..) | Photo(_))
+        {
+            let elapsed = now.saturating_duration_since(at).as_secs_f32() * 1000. / ms;
+            let x = if matches!(self.effect, Switch(..)) {
+                0.18
+            } else {
+                0.2
+            };
+            let k = ease_motion(elapsed, x, 0.72, if x == 0.2 { 0.22 } else { 0.21 });
+            s.value = s.from + (s.to - s.from) * k;
+            if elapsed >= 1. {
+                s.at = None
+            }
+        } else {
+            s.tick(now, ms);
+        }
         if s.at.is_some() {
             sh.request_redraw()
         }
@@ -344,16 +863,26 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             .content
             .as_widget_mut()
             .overlay(&mut t.children[0], l, r, v, tr);
-        if self.reduce || !matches!(self.effect, Hover | Episode(..)) {
+        let s = t.state.downcast_mut::<State>();
+        if !matches!(self.effect, Menu | Hover | Episode(..)) {
             return child;
         }
-        let s = t.state.downcast_mut::<State>();
+        if self.reduce && s.closing.is_none() {
+            s.tip_at = None;
+            return child;
+        }
         let Some(child) = child else {
             s.tip_at = None;
+            s.closing = None;
             return None;
         };
         let start = *s.tip_at.get_or_insert_with(Instant::now);
-        Some(overlay::Element::new(Box::new(Pop { child, start })))
+        Some(overlay::Element::new(Box::new(Pop {
+            child,
+            start,
+            anchor: matches!(self.effect, Menu).then_some(l.bounds().center_y() + tr.y),
+            closing: &mut s.closing,
+        })))
     }
     fn draw(
         &self,
@@ -372,6 +901,353 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 .as_widget()
                 .draw(&t.children[0], r, theme, style, l, c, v)
         };
+        let primary = theme.palette().primary;
+        let dark = theme.palette().background.r < 0.5;
+        let quad = |r: &mut Renderer,
+                    bounds: Rectangle,
+                    radius: f32,
+                    color: Color,
+                    shadow: iced::Shadow| {
+            r.fill_quad(
+                renderer::Quad {
+                    bounds,
+                    border: iced::border::rounded(radius),
+                    shadow,
+                    ..Default::default()
+                },
+                color,
+            )
+        };
+        match self.effect {
+            HomeValue {
+                loading,
+                order,
+                wide,
+            } => {
+                if loading {
+                    let wave = (s.phase * 4.5 - order as f32 * 0.4).cos();
+                    let alpha = if self.reduce {
+                        0.10
+                    } else {
+                        0.095 + 0.04 * wave
+                    };
+                    let color = theme.palette().text.scale_alpha(alpha);
+                    let bar = |x, y, width, height| Rectangle {
+                        x: b.x + x,
+                        y: b.y + y,
+                        width,
+                        height,
+                    };
+                    if wide {
+                        let gap = 12.;
+                        let first = (b.width - gap) * 5. / 9.;
+                        let small = ((b.width - first) * 0.5 - gap).max(0.);
+                        for (x, w) in [
+                            (0., first),
+                            (first + gap, small),
+                            (first + small + 2. * gap, small),
+                        ] {
+                            if w < 32. {
+                                continue;
+                            }
+                            quad(
+                                r,
+                                bar(x, 0., w, b.height),
+                                12.,
+                                crate::ui::theme::surface(theme),
+                                Default::default(),
+                            );
+                            quad(
+                                r,
+                                bar(x + 12., 12., w - 24., b.height * 0.60),
+                                8.,
+                                color,
+                                Default::default(),
+                            );
+                            quad(
+                                r,
+                                bar(x + 12., b.height * 0.73, w * 0.59, 13.),
+                                6.,
+                                color,
+                                Default::default(),
+                            );
+                            quad(
+                                r,
+                                bar(x + 12., b.height * 0.84, w * 0.37, 9.),
+                                4.,
+                                color,
+                                Default::default(),
+                            );
+                        }
+                    } else if order < 3 {
+                        quad(
+                            r,
+                            bar(0., 6., b.width * 0.47, 21.),
+                            7.,
+                            color,
+                            Default::default(),
+                        );
+                        quad(
+                            r,
+                            bar(0., b.height - 13., b.width * 0.72, 10.),
+                            4.,
+                            color,
+                            Default::default(),
+                        );
+                    } else {
+                        quad(
+                            r,
+                            bar(b.width * 0.16, (b.height - 14.) * 0.5, b.width * 0.68, 14.),
+                            6.,
+                            color,
+                            Default::default(),
+                        );
+                    }
+                } else if self.reduce || s.at.is_none() {
+                    draw(r)
+                } else if s.value > 0. {
+                    let q = 1. - s.value;
+                    r.with_translation(Vector::new(0., 8. * q), |r| {
+                        draw(r);
+                        quad(
+                            r,
+                            b,
+                            8.,
+                            if wide {
+                                theme.palette().background
+                            } else {
+                                crate::ui::theme::surface(theme)
+                            }
+                            .scale_alpha(q),
+                            Default::default(),
+                        );
+                    });
+                }
+                return;
+            }
+            Rail(i) | RailVertical(i) => {
+                quad(
+                    r,
+                    b.expand(4.),
+                    14.,
+                    if dark {
+                        Color::BLACK.scale_alpha(0.32)
+                    } else {
+                        Color::BLACK.scale_alpha(0.06)
+                    },
+                    Default::default(),
+                );
+                if let Some(tab) = l.children().nth(i) {
+                    let mut rect = tab.bounds();
+                    if !self.reduce && s.at.is_some() {
+                        if matches!(self.effect, RailVertical(_)) {
+                            rect.y = b.y + s.value
+                        } else {
+                            rect.x = b.x + s.value
+                        }
+                        rect.width = s.width + (s.initial_width - s.width) * s.phase;
+                    }
+                    let pill = if dark {
+                        Color::from_rgb8(43, 44, 51)
+                    } else {
+                        Color::WHITE
+                    };
+                    quad(
+                        r,
+                        rect,
+                        11.,
+                        pill,
+                        iced::Shadow {
+                            color: Color::BLACK.scale_alpha(0.25),
+                            offset: Vector::new(0., 2.),
+                            blur_radius: 6.,
+                        },
+                    );
+                    quad(
+                        r,
+                        Rectangle {
+                            x: rect.center_x() - 14.,
+                            y: rect.y + rect.height - 4.,
+                            width: 28.,
+                            height: 3.,
+                        },
+                        1.5,
+                        primary,
+                        iced::Shadow {
+                            color: primary.scale_alpha(0.50),
+                            offset: Vector::new(0., -2.),
+                            blur_radius: 9.,
+                        },
+                    );
+                }
+                draw(r);
+                return;
+            }
+            Invalid(on) => {
+                draw(r);
+                let alpha = if s.at.is_none() {
+                    if on { 1. } else { 0. }
+                } else {
+                    s.value
+                };
+                if alpha > 0. {
+                    r.fill_quad(
+                        renderer::Quad {
+                            bounds: b,
+                            border: iced::border::rounded(12)
+                                .width(if input_focused(&t.children[0]) {
+                                    2.
+                                } else {
+                                    1.
+                                })
+                                .color(theme.palette().danger.scale_alpha(alpha)),
+                            ..Default::default()
+                        },
+                        Color::TRANSPARENT,
+                    )
+                }
+                return;
+            }
+            Shade(_, _, _, opacity) => {
+                let alpha = if s.index.is_none() || self.reduce {
+                    1.
+                } else {
+                    s.value
+                };
+                quad(
+                    r,
+                    b,
+                    0.,
+                    Color::BLACK.scale_alpha(opacity * alpha),
+                    Default::default(),
+                );
+                draw(r);
+                return;
+            }
+            Depth(ref count, level, _) => {
+                let k = if s.index.is_none() || self.reduce {
+                    if count.get() > level + 1 { 0.96 } else { 1. }
+                } else {
+                    s.value
+                };
+                if k <= 0.001 {
+                    return;
+                } else if k == 1. {
+                    draw(r)
+                } else {
+                    let dy = if count.get() > level + 1 {
+                        0.
+                    } else {
+                        100. * (1. - k).min(0.09)
+                    };
+                    // Soften fine detail as the panel recedes. Avoid rasterizing
+                    // tiny glyphs and thumbnails during the last frames.
+                    r.with_translation(Vector::new(0., dy), |r| {
+                        zoom(r, b, k, |r| {
+                            let veil = ((0.94 - k) / 0.64).clamp(0., 1.);
+                            if veil < 1. {
+                                draw(r);
+                            }
+                            if veil > 0. {
+                                quad(
+                                    r,
+                                    b,
+                                    crate::ui::theme::RADIUS,
+                                    crate::ui::theme::surface(theme).scale_alpha(veil),
+                                    Default::default(),
+                                );
+                            }
+                        })
+                    })
+                }
+                return;
+            }
+            Page(_, pending) | Outgoing(_, pending) if s.at.is_some() || pending.is_some() => {
+                if self.reduce || s.index.is_none() {
+                    draw(r);
+                    return;
+                }
+                if let Some(clip) = b.intersection(v) {
+                    let dx = s.phase;
+                    r.with_layer(clip, |r| r.with_translation(Vector::new(dx, 0.), draw));
+                    quad(
+                        r,
+                        clip,
+                        0.,
+                        theme.palette().background.scale_alpha(1. - s.value),
+                        Default::default(),
+                    );
+                }
+                return;
+            }
+            Fill(p, color) | Ring(p, color, _) => {
+                let f = if s.at.is_some() {
+                    s.value
+                } else {
+                    p.clamp(0., 1.)
+                };
+                let brightness = if s.at.is_some() {
+                    1. + 1.4 * s.phase.min(1. - s.phase)
+                } else {
+                    1.
+                };
+                let bright = Color::from_rgba(
+                    (color.r * brightness).min(1.),
+                    (color.g * brightness).min(1.),
+                    (color.b * brightness).min(1.),
+                    color.a,
+                );
+                if let Ring(_, _, track) = self.effect {
+                    draw_ring(r, b, track.scale_alpha(0.24), 100);
+                    draw_ring(r, b, bright, (100. * f).round() as usize);
+                    draw(r);
+                } else {
+                    quad(r, b, 2., color.scale_alpha(0.16), Default::default());
+                    if f > 0. {
+                        quad(
+                            r,
+                            Rectangle {
+                                width: b.width * f,
+                                ..b
+                            },
+                            2.,
+                            bright,
+                            Default::default(),
+                        )
+                    }
+                }
+                return;
+            }
+            Waiting(color) => {
+                if !self.reduce && s.phase < 0. {
+                    return;
+                }
+                for i in -1..=1 {
+                    let t = if self.reduce {
+                        0.
+                    } else {
+                        (s.phase - (i + 1) as f32 * 0.072).max(0.).rem_euclid(1.25) / 1.25
+                    };
+                    let rotation = t * t * (3. - 2. * t);
+                    let k = (rotation * std::f32::consts::PI).cos().abs();
+                    let width = 10. * k;
+                    quad(
+                        r,
+                        Rectangle {
+                            x: b.center_x() + 19. * i as f32 - width / 2.,
+                            y: b.center_y() - 12.,
+                            width,
+                            height: 24.,
+                        },
+                        5.,
+                        color.scale_alpha(1. - 1.3 * rotation.min(1. - rotation)),
+                        Default::default(),
+                    );
+                }
+                return;
+            }
+            _ => {}
+        }
         if let WizardRow(start, row) = self.effect {
             let Some(start) = start.filter(|_| !self.reduce) else {
                 draw(r);
@@ -462,17 +1338,22 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 return;
             }
             let q = 1. - progress;
-            if let Some(clip) = b.intersection(v) {
-                r.with_layer(clip, |r| r.with_translation(Vector::new(12. * q, 0.), draw));
-                if q > 0.001 {
-                    r.fill_quad(
-                        renderer::Quad {
-                            bounds: clip,
-                            ..Default::default()
-                        },
-                        crate::ui::theme::surface(theme).scale_alpha(q),
-                    );
-                }
+            // Move the veil with the content. A layer clipped to the final
+            // bounds would slice off the moving trailing corners.
+            let delta = Vector::new(CASCADE_SHIFT * q, 0.);
+            if (b + delta).intersects(v) {
+                r.with_translation(delta, |r| {
+                    draw(r);
+                    if q > 0.001 {
+                        quad(
+                            r,
+                            b,
+                            0.,
+                            crate::ui::theme::surface(theme).scale_alpha(q),
+                            Default::default(),
+                        );
+                    }
+                });
             }
             return;
         }
@@ -529,10 +1410,91 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         }
         let q = 1. - s.value;
         match self.effect {
-            Panel | Notice(..) => r.with_translation(Vector::new(0., 12. * q), draw),
-            Slide(_) => {
+            Photo(_) => {
                 if let Some(clip) = b.intersection(v) {
-                    r.with_layer(clip, |r| r.with_translation(Vector::new(18. * q, 0.), draw))
+                    r.with_layer(clip, |r| {
+                        // Match the projected size of the reference's perspective(700px) translateZ(-65px).
+                        zoom(r, b, 700. / (700. + 65. * q), |r| {
+                            draw(r);
+                            quad(
+                                r,
+                                b,
+                                9.,
+                                crate::ui::theme::surface(theme).scale_alpha(q),
+                                Default::default(),
+                            );
+                        })
+                    })
+                }
+            }
+            Panel => {
+                r.with_translation(Vector::new(0., 9. * q), |r| zoom(r, b, 1. - 0.09 * q, draw))
+            }
+            Notice(..) if s.to == 0. => {
+                let left = l.children().next().unwrap_or(l).bounds().x;
+                r.with_translation(Vector::new((b.x + b.width - left + 2.) * q, 0.), draw)
+            }
+            Notice(..) | Toast(_) => r.with_translation(Vector::new(9. * q, 0.), draw),
+            Warning => {
+                if s.value > 0. {
+                    r.with_layer(
+                        Rectangle {
+                            height: b.height * (0.2 + 0.8 * s.value),
+                            ..b
+                        },
+                        |r| r.with_translation(Vector::new(0., -4. * (1. - s.value)), draw),
+                    )
+                }
+            }
+            Press(..) if s.failed => {
+                r.with_translation(Vector::new(rejection_offset(s.phase), 0.), draw)
+            }
+            Press(..) => zoom(r, b, spring(s.phase), draw),
+            Check(_) => zoom(r, b, check_scale(s.phase), draw),
+            Item(i) => {
+                if let Some(clip) = v.intersection(&b.expand(21.)) {
+                    let progress = ease_motion(s.phase, 0.2, 0.72, 0.22);
+                    if progress > 0. {
+                        // Respect the scroll viewport even at the outside edges of a grid.
+                        let travel = if i.is_multiple_of(2) {
+                            (v.x + v.width - b.x - b.width).clamp(0., 21.)
+                        } else {
+                            -(b.x - v.x).clamp(0., 21.)
+                        };
+                        r.with_layer(clip, |r| {
+                            r.with_translation(Vector::new(travel * (1. - progress), 0.), |r| {
+                                draw(r);
+                                quad(
+                                    r,
+                                    b,
+                                    9.,
+                                    theme.palette().background.scale_alpha(1. - progress),
+                                    Default::default(),
+                                );
+                            })
+                        })
+                    }
+                }
+            }
+            Slide(_) | Switch(..) => {
+                if let Some(clip) = b.intersection(v) {
+                    let direction = if matches!(self.effect, Switch(..)) {
+                        s.origin
+                    } else {
+                        1.
+                    };
+                    r.with_layer(clip, |r| {
+                        r.with_translation(Vector::new(direction * 22. * q, 0.), draw)
+                    });
+                    if matches!(self.effect, Switch(..)) {
+                        quad(
+                            r,
+                            clip,
+                            0.,
+                            theme.palette().background.scale_alpha(q),
+                            Default::default(),
+                        );
+                    }
                 }
             }
             Review(style) => {
@@ -578,6 +1540,24 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
     }
 }
 
+// Invert x(t) for cubic-bezier(x1, y1, x2, 1) as used in the motion mockups.
+fn ease_motion(x: f32, x1: f32, y1: f32, x2: f32) -> f32 {
+    if x <= 0. || x >= 1. {
+        return x.clamp(0., 1.);
+    }
+    let bezier = |t: f32, a: f32, b: f32| 3. * (1. - t) * t * ((1. - t) * a + t * b) + t * t * t;
+    let (mut lo, mut hi) = (0., 1.);
+    for _ in 0..14 {
+        let t = (lo + hi) * 0.5;
+        if bezier(t, x1, x2) < x {
+            lo = t
+        } else {
+            hi = t
+        }
+    }
+    bezier((lo + hi) * 0.5, y1, 1.)
+}
+
 // Five groups start 24 ms apart. Each moves for 304 ms (400 ms overall).
 fn wizard_progress(elapsed: std::time::Duration, row: usize) -> f32 {
     let x = (elapsed.as_secs_f64() * 1000. - 24. * row as f64) / 304.;
@@ -613,9 +1593,27 @@ fn zoom(r: &mut Renderer, b: Rectangle, k: f32, draw: impl FnOnce(&mut Renderer)
     )
 }
 // The tooltip itself opens after the native widget's delay. Animate only its visible lifetime.
+fn menu_open(elapsed: f32) -> f32 {
+    1. - (1. - elapsed / 0.205).max(0.).powi(3)
+}
+struct MenuClose {
+    fraction: f32,
+    at: Instant,
+    event: Event,
+    cursor: mouse::Cursor,
+    inside: bool,
+}
+impl MenuClose {
+    fn ready(&self, event: &Event) -> bool {
+        matches!(event,Event::Window(iced::window::Event::RedrawRequested(now)) if now.saturating_duration_since(self.at).as_millis()>=148)
+            || matches!(event, Event::Window(iced::window::Event::Unfocused))
+    }
+}
 struct Pop<'a, M> {
     child: overlay::Element<'a, M, Theme, Renderer>,
     start: Instant,
+    anchor: Option<f32>,
+    closing: &'a mut Option<MenuClose>,
 }
 impl<M> overlay::Overlay<M, Theme, Renderer> for Pop<'_, M> {
     fn layout(&mut self, r: &Renderer, b: Size) -> layout::Node {
@@ -630,6 +1628,33 @@ impl<M> overlay::Overlay<M, Theme, Renderer> for Pop<'_, M> {
         c: mouse::Cursor,
     ) {
         let b = l.children().next().unwrap_or(l).bounds();
+        if let Some(anchor) = self.anchor {
+            let fraction = if let Some(close) = self.closing.as_ref() {
+                close.fraction * exit_visibility(close.at.elapsed().as_secs_f32() / 0.148)
+            } else {
+                menu_open(self.start.elapsed().as_secs_f32())
+            };
+            if fraction >= 1. {
+                self.child.as_overlay().draw(r, t, s, l, c);
+                return;
+            }
+            let height = b.height * fraction;
+            if height > 0. {
+                r.with_layer(
+                    Rectangle {
+                        height,
+                        y: if b.center_y() < anchor {
+                            b.y + b.height - height
+                        } else {
+                            b.y
+                        },
+                        ..b
+                    },
+                    |r| self.child.as_overlay().draw(r, t, s, l, c),
+                );
+            }
+            return;
+        }
         let q = (1. - self.start.elapsed().as_secs_f32() / 0.19).max(0.);
         zoom(r, b, 1. - 0.06 * q.powi(3), |r| {
             self.child.as_overlay().draw(r, t, s, l, c)
@@ -644,9 +1669,68 @@ impl<M> overlay::Overlay<M, Theme, Renderer> for Pop<'_, M> {
         cb: &mut dyn Clipboard,
         sh: &mut Shell<'_, M>,
     ) {
+        if self.anchor.is_some() {
+            if let Some(close) = self.closing.as_ref() {
+                if close.ready(e) {
+                    if close.inside
+                        && let Some(close) = self.closing.take()
+                    {
+                        self.child.as_overlay_mut().update(
+                            &close.event,
+                            l,
+                            close.cursor,
+                            r,
+                            cb,
+                            sh,
+                        );
+                        sh.invalidate_layout();
+                        sh.request_redraw();
+                        pace(e, sh);
+                    }
+                } else {
+                    sh.request_redraw();
+                    pace(e, sh);
+                    if matches!(e, Event::Mouse(_) | Event::Touch(_)) {
+                        sh.capture_event()
+                    }
+                }
+                return;
+            }
+            if matches!(
+                e,
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                    | Event::Touch(iced::touch::Event::FingerPressed { .. })
+            ) {
+                let inside = c.is_over(l.bounds());
+                // Give a scrollable menu's scrollbar its normal drag sequence.
+                if inside
+                    && c.position()
+                        .is_some_and(|p| p.x >= l.bounds().x + l.bounds().width - 12.)
+                {
+                    self.child.as_overlay_mut().update(e, l, c, r, cb, sh);
+                    return;
+                }
+                *self.closing = Some(MenuClose {
+                    fraction: menu_open(self.start.elapsed().as_secs_f32()),
+                    at: Instant::now(),
+                    event: e.clone(),
+                    cursor: c,
+                    inside,
+                });
+                sh.request_redraw();
+                pace(e, sh);
+                sh.capture_event();
+                return;
+            }
+            if self.start.elapsed().as_millis() < 205 {
+                sh.request_redraw();
+                pace(e, sh);
+            }
+        }
         self.child.as_overlay_mut().update(e, l, c, r, cb, sh);
         if self.start.elapsed().as_millis() < 190 {
-            sh.request_redraw()
+            sh.request_redraw();
+            pace(e, sh);
         }
     }
     fn operate(&mut self, l: Layout<'_>, r: &Renderer, o: &mut dyn Operation) {
@@ -673,6 +1757,13 @@ impl<M> overlay::Overlay<M, Theme, Renderer> for Pop<'_, M> {
 }
 pub fn marker_position(from: f32, to: u8, ms: f32) -> f32 {
     from + (to as f32 - from) * cascade_ease(ms / 400.)
+}
+
+pub(crate) const CASCADE_SHIFT: f32 = 12.;
+
+fn exit_visibility(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    (1. - t).powi(2) * (1. + 2. * t)
 }
 
 pub fn cascade_progress(ms: f32, index: usize) -> f32 {
@@ -703,9 +1794,259 @@ fn cascade_ease(x: f32) -> f32 {
     2.25 * u * u * t + 3. * u * t * t + t * t * t
 }
 
+fn spring(p: f32) -> f32 {
+    let (start, end, a, b) = if p < 0.28 {
+        (0., 0.28, 1., 0.92)
+    } else if p < 0.72 {
+        (0.28, 0.72, 0.92, 1.05)
+    } else {
+        (0.72, 1., 1.05, 1.)
+    };
+    let t = (p - start) / (end - start);
+    a + (b - a) * t * t * (3. - 2. * t)
+}
+
+// A bounded set of reusable SVG arcs avoids parsing a fresh SVG on every frame.
+fn draw_ring(r: &mut Renderer, b: Rectangle, color: Color, percent: usize) {
+    use iced::advanced::svg::{Handle, Renderer as _, Svg};
+    use std::sync::OnceLock;
+    static ARCS: [OnceLock<Handle>; 101] = [const { OnceLock::new() }; 101];
+    if percent == 0 {
+        return;
+    }
+    let handle=ARCS[percent.min(100)].get_or_init(||{
+        let length=std::f32::consts::TAU*22.5;
+        let dash=length*percent as f32/100.;
+        Handle::from_memory(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 49 49"><circle cx="24.5" cy="24.5" r="22.5" fill="none" stroke="white" stroke-width="4" stroke-dasharray="{dash} {length}" transform="rotate(-90 24.5 24.5)"/></svg>"#).into_bytes())
+    });
+    r.draw_svg(Svg::new(handle.clone()).color(color), b, b)
+}
+
+fn input_focused(child: &Tree) -> bool {
+    type Input =
+        iced::widget::text_input::State<<Renderer as iced::advanced::text::Renderer>::Paragraph>;
+    child.tag == tree::Tag::of::<Input>() && child.state.downcast_ref::<Input>().is_focused()
+}
+fn rejection_offset(p: f32) -> f32 {
+    let t = p.clamp(0., 1.) * 3.;
+    if t < 1. {
+        7. * t
+    } else if t < 2. {
+        7. - 10. * (t - 1.)
+    } else {
+        3. * (t - 3.)
+    }
+}
+
+fn check_scale(t: f32) -> f32 {
+    if t < 0.72 {
+        0.9 + 0.126 * t / 0.72
+    } else {
+        1. + 0.026 * (1. - t) / 0.28
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn closing_panel_finishes_before_removal_and_stops_requesting_frames() {
+        use iced::window::RedrawRequest::{NextFrame, Wait};
+        let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            crate::ui::fonts::FAMILY,
+            iced::Pixels(16.),
+        ));
+        let bounds = Rectangle::with_size(Size::new(300., 200.));
+        let start = Instant::now();
+        for nested in [false, true] {
+            let mut tree = Tree::empty();
+            let mut frame = |ms, closing| {
+                let mut panel: Element<'_, ()> = scoped(false, || {
+                    if nested {
+                        let _ = depth(None);
+                    }
+                    motion(
+                        depth(closing),
+                        iced::widget::Space::new().width(300).height(200),
+                    )
+                });
+                tree.diff(panel.as_widget());
+                let node = panel.as_widget_mut().layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, bounds.size()),
+                );
+                let mut messages = Vec::new();
+                let mut shell = Shell::new(&mut messages);
+                panel.as_widget_mut().update(
+                    &mut tree,
+                    &Event::Window(iced::window::Event::RedrawRequested(
+                        start + std::time::Duration::from_millis(ms),
+                    )),
+                    Layout::new(&node),
+                    mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut shell,
+                    &bounds,
+                );
+                (
+                    tree.state.downcast_ref::<State>().value,
+                    shell.redraw_request(),
+                )
+            };
+            frame(0, None);
+            assert_eq!(frame(400, None), (1., Wait));
+            let close = Some(start + std::time::Duration::from_millis(400));
+            let end = if nested { 594 } else { 623 };
+            assert_eq!(frame(400, close), (1., NextFrame));
+            let middle = frame((400 + end) / 2, close).0;
+            assert!((0.5..0.9).contains(&middle));
+            assert!(frame(end - 16, close).0 < 0.05);
+            assert_eq!(frame(end, close), (0., Wait));
+        }
+    }
+
+    #[test]
+    fn exits_reach_zero_and_interrupted_menus_never_expand() {
+        let partial = menu_open(0.045);
+        assert!(partial > 0. && partial < 1.);
+        assert_eq!(exit_visibility(0.), 1.);
+        let mut previous = partial;
+        for frame in 0..=120 {
+            let visible = partial * exit_visibility(frame as f32 / 120.);
+            assert!(visible <= previous && visible >= 0.);
+            previous = visible;
+        }
+        assert_eq!(previous, 0.);
+        assert_eq!(exit_visibility(1.1), 0.);
+    }
+
+    #[test]
+    fn page_is_invisible_when_navigation_replaces_it() {
+        let mut state = State::default();
+        let now = Instant::now();
+        let end = now + std::time::Duration::from_millis(PAGE_EXIT_MS);
+        state.page_frame(1, None, now, false, false);
+        state.page_frame(1, Some((2, now)), end, false, false);
+        assert_eq!((state.value, state.at), (0., None));
+        state.page_frame(2, None, end, false, false);
+        assert_eq!(state.value, 0.);
+    }
+
+    #[test]
+    fn page_reversal_preserves_offset_and_alpha() {
+        let mut s = State::default();
+        let start = Instant::now();
+        let turn = start + std::time::Duration::from_millis(41);
+        s.page_frame(1, None, start, false, false);
+        s.page_frame(1, Some((2, start)), turn, false, false);
+        let visible = (s.phase, s.value);
+        assert!(visible.0 < 0. && visible.1 > 0.);
+        s.page_frame(1, None, turn, false, false);
+        assert_eq!(visible, (s.phase, s.value));
+        s.page_frame(
+            1,
+            None,
+            turn + std::time::Duration::from_millis(193),
+            false,
+            false,
+        );
+        assert_eq!((s.phase, s.value, s.at), (0., 1., None));
+    }
+    #[test]
+    fn menu_selection_replays_once_after_collapse() {
+        use iced::advanced::clipboard::Null;
+        let renderer = Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            crate::ui::fonts::FAMILY,
+            iced::Pixels(16.),
+        ));
+        let bounds = Rectangle::with_size(Size::new(240., 180.));
+        let mut element: Element<'_, u8> = motion(
+            Menu,
+            iced::widget::pick_list([1u8, 2], Some(1), |n| n).width(120),
+        );
+        let mut tree = Tree::new(&element);
+        let widget = element.as_widget_mut();
+        let node = widget.layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, bounds.size()),
+        );
+        let field = Layout::new(&node);
+        let mut messages = vec![];
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        widget.update(
+            &mut tree,
+            &press,
+            field,
+            mouse::Cursor::Available(field.bounds().center()),
+            &renderer,
+            &mut Null,
+            &mut Shell::new(&mut messages),
+            &bounds,
+        );
+        let overlay_event = |tree: &mut Tree,
+                             widget: &mut dyn Widget<u8, Theme, Renderer>,
+                             e: &Event,
+                             messages: &mut Vec<u8>| {
+            let mut overlay = widget
+                .overlay(tree, field, &renderer, &bounds, Vector::ZERO)
+                .unwrap();
+            let layer = overlay.as_overlay_mut();
+            let menu = layer.layout(&renderer, bounds.size());
+            let layout = Layout::new(&menu);
+            let point = layout.bounds().center() + Vector::new(0., layout.bounds().height * 0.25);
+            layer.update(
+                e,
+                layout,
+                mouse::Cursor::Available(point),
+                &renderer,
+                &mut Null,
+                &mut Shell::new(messages),
+            );
+        };
+        overlay_event(
+            &mut tree,
+            widget,
+            &Event::Mouse(mouse::Event::CursorMoved {
+                position: iced::Point::ORIGIN,
+            }),
+            &mut messages,
+        );
+        overlay_event(&mut tree, widget, &press, &mut messages);
+        assert!(messages.is_empty());
+        tree.state
+            .downcast_mut::<State>()
+            .closing
+            .as_mut()
+            .unwrap()
+            .at -= std::time::Duration::from_millis(150);
+        overlay_event(
+            &mut tree,
+            widget,
+            &Event::Window(iced::window::Event::RedrawRequested(Instant::now())),
+            &mut messages,
+        );
+        assert_eq!(messages, [2]);
+        assert!(
+            widget
+                .overlay(&mut tree, field, &renderer, &bounds, Vector::ZERO)
+                .is_none()
+        );
+    }
+    #[test]
+    fn response_keyframes_settle_at_rest() {
+        for (t, k) in [(0., 1.), (0.28, 0.92), (0.72, 1.05), (1., 1.)] {
+            assert!((spring(t) - k).abs() < 1e-5)
+        }
+        for (t, k) in [(0., 0.9), (0.72, 1.026), (1., 1.)] {
+            assert!((check_scale(t) - k).abs() < 1e-5)
+        }
+        for (t, x) in [(0., 0.), (1. / 3., 7.), (2. / 3., -3.), (1., 0.)] {
+            assert!((rejection_offset(t) - x).abs() < 1e-5)
+        }
+    }
     #[test]
     fn wizard_rows_alternate_and_finish_at_400ms() {
         for row in 0..5 {

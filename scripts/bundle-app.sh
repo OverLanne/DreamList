@@ -19,8 +19,9 @@ case "${1:-}" in
     ;;
   --library-test)
     app_name=DreamListLibraryTest; app_id=local.dreamlist.librarytest; app_executable=library_shell
-    cargo build --locked --example library_shell
-    app_binary=target/debug/examples/library_shell
+    # Match production rendering and text shaping when evaluating animation timing.
+    cargo build --release --locked --example library_shell
+    app_binary=target/release/examples/library_shell
     ;;
   --release)
     app_name=DreamList; app_id=local.dreamlist.dev; app_executable=dreamlist

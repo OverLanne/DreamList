@@ -15,7 +15,7 @@ fn main() -> iced::Result {
     .font(fonts::ITALIC)
     .font(fonts::BOLD_ITALIC)
     .default_font(fonts::FAMILY)
-    .title("DreamList")
+    .title("DreamList · Тестовая сборка")
     .theme(Shell::theme)
     .subscription(Shell::subscription)
     .window(iced::window::Settings {

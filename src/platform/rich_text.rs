@@ -156,6 +156,7 @@ pub struct RichTextView {
     editor: Retained<AnyObject>,
     _main: MainThreadMarker,
     editable: bool,
+    frame: Cell<NSRect>,
     observer: Retained<DreamListTextObserver>,
 }
 impl RichTextView {
@@ -186,7 +187,7 @@ impl RichTextView {
             let _: () = msg_send![&*editor, setAllowsUndo: true];
             let _: () = msg_send![&*editor, setEditable: editable];
             let _: () = msg_send![&*editor, setSelectable: true];
-            let _: () = msg_send![&*editor, setTextContainerInset: NSSize::new(28., 8.)];
+            let _: () = msg_send![&*editor, setTextContainerInset: NSSize::new(8., 9.)];
             let _: () = msg_send![&*editor, setVerticallyResizable: true];
             let _: () = msg_send![&*editor, setHorizontallyResizable: false];
             let _: () = msg_send![&*editor, setAutoresizingMask: 2usize];
@@ -218,6 +219,7 @@ impl RichTextView {
                 editor,
                 _main: main,
                 editable,
+                frame: Cell::new(frame),
                 observer,
             };
             view.load(document)?;
@@ -231,6 +233,10 @@ impl RichTextView {
             let foreground: *mut AnyObject = msg_send![class!(NSColor), colorWithCalibratedWhite: if light {0.10f64} else {0.95f64}, alpha: 1.0f64];
             let _: () = msg_send![&*self.scroll, setBackgroundColor: background];
             let _: () = msg_send![&*self.editor, setBackgroundColor: background];
+            // The rounded panel underneath is painted by iced. Opaque AppKit
+            // backgrounds would cover it with a second square-edged rectangle.
+            let _: () = msg_send![&*self.scroll, setDrawsBackground: false];
+            let _: () = msg_send![&*self.editor, setDrawsBackground: false];
             let _: () = msg_send![&*self.editor, setTextColor: foreground];
             let _: () = msg_send![&*self.editor, setInsertionPointColor: foreground];
         }
@@ -258,14 +264,61 @@ impl RichTextView {
         }
     }
     pub fn set_frame(&self, frame: NSRect) {
+        if self.frame.replace(frame) == frame {
+            return;
+        }
         // SAFETY: retained view, main thread.
         unsafe {
             let _: () = msg_send![&*self.scroll, setFrame: frame];
         }
     }
+    // Animate presentation only. When closing is interrupted, Core Animation
+    // automatically restores the live view, even if no more iced events arrive.
+    pub fn transition(&self, closing_ms: Option<u64>) {
+        // SAFETY: layer-backed AppKit scroll view on the main thread. The
+        // keyframe arrays are copied synchronously by Core Animation.
+        unsafe {
+            let layer: *mut AnyObject = msg_send![&*self.scroll, layer];
+            if layer.is_null() {
+                return;
+            }
+            let key = NSString::from_str("dreamlist.text");
+            let property = NSString::from_str("opacity");
+            let anim: *mut AnyObject =
+                msg_send![class!(CAKeyframeAnimation), animationWithKeyPath: &*property];
+            let duration = closing_ms.map_or(0.24, |ms| ms as f64 / 1000. + 0.06);
+            let (values, times) = if closing_ms.is_some() {
+                let current: *mut AnyObject = msg_send![layer, presentationLayer];
+                let alpha: f32 = if current.is_null() {
+                    msg_send![layer, opacity]
+                } else {
+                    msg_send![current, opacity]
+                };
+                ([f64::from(alpha), 0., 0.], [0., 0.06 / duration, 1.])
+            } else {
+                ([0., 0., 1.], [0., 0.23, 1.])
+            };
+            let array = |items: [f64; 3]| -> *mut AnyObject {
+                let numbers: [*mut AnyObject; 3] =
+                    items.map(|v| msg_send![class!(NSNumber), numberWithDouble: v]);
+                msg_send![class!(NSArray), arrayWithObjects: numbers.as_ptr(), count: numbers.len()]
+            };
+            let _: () = msg_send![anim, setValues: array(values)];
+            let _: () = msg_send![anim, setKeyTimes: array(times)];
+            let _: () = msg_send![anim, setDuration: duration];
+            let _: () = msg_send![layer, addAnimation: anim, forKey: &*key];
+        }
+    }
     pub fn set_opacity(&self, opacity: f32) {
         // SAFETY: the scroll view is retained by this main-thread-only owner.
         unsafe {
+            // Follow the same horizontal reveal as the iced description panel.
+            let mut origin = self.frame.get().origin;
+            origin.x += f64::from(crate::ui::effects::CASCADE_SHIFT * (1. - opacity));
+            let current: NSRect = msg_send![&*self.scroll, frame];
+            if current.origin != origin {
+                let _: () = msg_send![&*self.scroll, setFrameOrigin: origin];
+            }
             let _: () = msg_send![&*self.scroll,setAlphaValue:f64::from(opacity)];
         }
     }
@@ -275,6 +328,12 @@ impl RichTextView {
         }
         // SAFETY: retained view on the main thread; iced remains the first responder.
         unsafe {
+            if hidden {
+                let layer: *mut AnyObject = msg_send![&*self.scroll, layer];
+                if !layer.is_null() {
+                    let _: () = msg_send![layer, removeAnimationForKey: &*NSString::from_str("dreamlist.text")];
+                }
+            }
             let _: () = msg_send![&*self.scroll, setHidden: hidden];
         }
     }
@@ -1045,7 +1104,7 @@ unsafe fn draw_list_markers(editor: &AnyObject) {
         let visible: NSRect = msg_send![editor, visibleRect];
         let origin: NSPoint = msg_send![editor, textContainerOrigin];
         let x = origin.x + 8.;
-        let first: usize = msg_send![editor, characterIndexForInsertionAtPoint: NSPoint::new(x, visible.origin.y + origin.y + 2.)];
+        let first: usize = msg_send![editor, characterIndexForInsertionAtPoint: NSPoint::new(x, visible.origin.y + 1.)];
         let last: usize = msg_send![editor, characterIndexForInsertionAtPoint: NSPoint::new(x, visible.origin.y + visible.size.height - 2.)];
         let key = NSString::from_str("NSParagraphStyle");
         let attributes: *mut AnyObject = msg_send![class!(NSMutableDictionary), new];
@@ -1055,7 +1114,11 @@ unsafe fn draw_list_markers(editor: &AnyObject) {
         let _: () =
             msg_send![attributes, setObject: color, forKey: &*NSString::from_str("NSColor")];
         let _: () = msg_send![attributes, setObject: font, forKey: &*NSString::from_str("NSFont")];
-        let mut index = 0usize;
+        // Start at the first visible paragraph. AppKit supplies its list
+        // number so scrolling does not walk the whole document on every draw.
+        let start: NSRange =
+            msg_send![value, paragraphRangeForRange: NSRange::new(first.min(length), 0)];
+        let mut index = start.location;
         let mut previous = std::ptr::null_mut::<AnyObject>();
         let mut number = 0isize;
         while index <= length {
@@ -1087,7 +1150,15 @@ unsafe fn draw_list_markers(editor: &AnyObject) {
             };
             if count > 0 {
                 let list: *mut AnyObject = msg_send![lists, objectAtIndex: 0usize];
-                number = if list == previous { number + 1 } else { 1 };
+                number = if list == previous {
+                    number + 1
+                } else if index == start.location && index > 0 && index < length {
+                    let ordinal: isize =
+                        msg_send![storage, itemNumberInTextList: list, atIndex: index];
+                    ordinal.max(1)
+                } else {
+                    1
+                };
                 previous = list;
                 if range.location + range.length >= first && range.location <= last {
                     let rect: NSRect = msg_send![editor, firstRectForCharacterRange: NSRange::new(index, usize::from(index < length)), actualRange: std::ptr::null_mut::<NSRange>()];

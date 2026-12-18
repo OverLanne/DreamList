@@ -18,12 +18,15 @@ fn group(i: usize) -> &'static str {
 }
 fn preview(sample: Arc<Sample>, cut: u8) -> El<'static> {
     let split = sample.after.is_some();
-    let mut stage = stack![Element::new(Compare {
-        sample,
-        zoom: false,
-        split: split.then_some(cut),
-        height: 235.
-    })];
+    let mut stage = stack![motion(
+        MotionFx::Photo(format!("{:?}", sample.before.handle.id())),
+        Element::new(Compare {
+            sample,
+            zoom: false,
+            split: split.then_some(cut),
+            height: 235.
+        })
+    )];
     let stamp = |label: &'static str| {
         container(text(label).color(WHITE).size(11))
             .padding([4, 7])
@@ -96,7 +99,8 @@ impl Shell {
         if visible.start > 0 {
             list = list.push(Space::new().height(visible.start as f32 * ROW))
         }
-        for &id in &p.ids[visible.clone()] {
+        for index in visible.clone() {
+            let id = p.ids[index];
             let a = p.inv.asset(id).unwrap();
             let active = Some(id) == p.current;
             let locked = p.reason(id).is_some();
@@ -167,7 +171,7 @@ impl Shell {
                         ..Default::default()
                     }
                 });
-            list = list.push(container(line).height(ROW));
+            list = list.push(container(motion(MotionFx::Item(index), line)).height(ROW));
         }
         if visible.end < p.ids.len() {
             list = list.push(Space::new().height((p.ids.len() - visible.end) as f32 * ROW))
@@ -268,25 +272,28 @@ impl Shell {
                 let diff = p.plan.extra(&p.inv, id);
                 let focused = self.keyboard_focus && self.focus == Some(focus(Keep(id)));
                 let content = row![
-                    checkbox(kept)
-                        .size(17)
-                        .style(
-                            move |theme: &iced::Theme, _| iced::widget::checkbox::Style {
-                                background: if kept {
-                                    accent
-                                } else {
-                                    theme.palette().background
+                    motion(
+                        MotionFx::Check(kept),
+                        checkbox(kept)
+                            .size(17)
+                            .style(
+                                move |theme: &iced::Theme, _| iced::widget::checkbox::Style {
+                                    background: if kept {
+                                        accent
+                                    } else {
+                                        theme.palette().background
+                                    }
+                                    .into(),
+                                    icon_color: if light { WHITE } else { Color::BLACK },
+                                    border: iced::border::rounded(4).width(1.).color(if kept {
+                                        accent
+                                    } else {
+                                        muted
+                                    }),
+                                    text_color: None
                                 }
-                                .into(),
-                                icon_color: if light { WHITE } else { Color::BLACK },
-                                border: iced::border::rounded(4).width(1.).color(if kept {
-                                    accent
-                                } else {
-                                    muted
-                                }),
-                                text_color: None
-                            }
-                        ),
+                            )
+                    ),
                     text("Сохранить оригинал").size(13).width(Fill),
                     crate::ui::tooltip::hint(
                         fine(format!("+ {}", kb(diff))),
@@ -372,7 +379,7 @@ impl Shell {
                 fine(if limit == 0 {
                     "без лимита".into()
                 } else {
-                    format!("из {} МБ", limit / 1_000_000)
+                    format!("из {}", limit::label(limit))
                 })
             ]
             .align_y(Center)

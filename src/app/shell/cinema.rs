@@ -469,6 +469,8 @@ pub(super) struct State {
     list_offset: f32,
     list_header_height: f32,
     suggestion_seed: u128,
+    home_counts: std::cell::OnceCell<[usize; 5]>,
+    home_choices: std::cell::OnceCell<[Option<Uuid>; 2]>,
     #[cfg(test)]
     pub(super) header_save_preview: bool,
     format_motion: Transition,
@@ -518,6 +520,22 @@ pub(super) struct State {
     pub(super) saving: bool,
 }
 impl State {
+    pub(super) fn switching(&self, a: &Action) -> Option<(bool, usize, usize)> {
+        let index = |name: &Option<String>| {
+            self.data
+                .catalog
+                .categories
+                .iter()
+                .position(|n| Some(n) == name.as_ref())
+                .map_or(0, |i| i + 1)
+        };
+        match a {
+            Action::Category(name) => Some((false, index(&self.category), index(name))),
+            Action::Section(v) => Some((true, self.section as usize, *v as usize)),
+            _ => None,
+        }
+    }
+
     pub(super) fn optimization_snapshot(&self) -> Cinema {
         self.data.clone()
     }
@@ -614,6 +632,8 @@ impl State {
     }
 
     pub(super) fn replace_data(&mut self, data: Cinema) {
+        self.home_counts.take();
+        self.home_choices.take();
         self.blocked.take();
         self.undo = None;
         self.data = data;
@@ -634,13 +654,16 @@ impl State {
     fn sort_controls(&self) -> Element<'static, Message> {
         let ascending = matches!(self.sort_direction, Direction::Ascending);
         row![
-            pick_list(CinemaSort::ALL, Some(self.sort), |sort| msg(Action::Sort(
-                sort
-            )))
-            .style(tokens::dropdown)
-            .menu_style(tokens::dropdown_menu)
-            .text_size(13)
-            .padding([6, 10]),
+            motion(
+                MotionFx::Menu,
+                pick_list(CinemaSort::ALL, Some(self.sort), |sort| msg(Action::Sort(
+                    sort
+                )))
+                .style(tokens::dropdown)
+                .menu_style(tokens::dropdown_menu)
+                .text_size(13)
+                .padding([6, 10])
+            ),
             icon(
                 if ascending {
                     labels::PO_VOZRASTANIYU
@@ -710,7 +733,7 @@ impl State {
         .into()
     }
 
-    fn filter_panel(&self) -> Element<'_, Message> {
+    fn filter_panel(&self, shell: &Shell) -> Element<'_, Message> {
         use FilterSection::*;
         let menu = filter_sections(
             "cinema-filter-options",
@@ -771,14 +794,16 @@ impl State {
                 }
                 lines.push(filter_line(
                     "Премьера анонса",
-                    pick_list(journal::Premiere::ALL, Some(self.filter.premiere), |v| {
-                        msg(Action::Premiere(v))
-                    })
-                    .style(tokens::dropdown)
-                    .menu_style(tokens::dropdown_menu)
-                    .text_size(13)
-                    .padding([8, 12])
-                    .into(),
+                    motion(
+                        MotionFx::Menu,
+                        pick_list(journal::Premiere::ALL, Some(self.filter.premiere), |v| {
+                            msg(Action::Premiere(v))
+                        })
+                        .style(tokens::dropdown)
+                        .menu_style(tokens::dropdown_menu)
+                        .text_size(13)
+                        .padding([8, 12]),
+                    ),
                 ))
             }
             Rating => column![
@@ -786,23 +811,33 @@ impl State {
                 filter_line(
                     labels::CINEMA_RATING_FILTER,
                     row![
-                        pick_list(
-                            RatingOperator::ALL,
-                            Some(self.rating_operator),
-                            |value| msg(Action::RatingOperator(value))
-                        )
-                        .style(tokens::dropdown)
-                        .menu_style(tokens::dropdown_menu),
-                        text_input(labels::CINEMA_RATING_PLACEHOLDER, &self.rating_query)
-                            .on_input(|value| msg(Action::RatingQuery(value)))
-                            .style(tokens::input)
-                            .width(100),
+                        motion(
+                            MotionFx::Menu,
+                            pick_list(
+                                RatingOperator::ALL,
+                                Some(self.rating_operator),
+                                |value| msg(Action::RatingOperator(value))
+                            )
+                            .style(tokens::dropdown)
+                            .menu_style(tokens::dropdown_menu)
+                        ),
+                        motion(
+                            MotionFx::Invalid(invalid_rating),
+                            text_input(labels::CINEMA_RATING_PLACEHOLDER, &self.rating_query)
+                                .on_input(|value| msg(Action::RatingQuery(value)))
+                                .style(tokens::input)
+                                .width(100)
+                        ),
                     ]
                     .spacing(8)
                     .align_y(iced::Alignment::Center)
                     .into()
                 ),
-                invalid_rating.then(|| text(labels::CINEMA_RATING_INVALID).size(12)),
+                shell.validation_slot(if invalid_rating {
+                    labels::CINEMA_RATING_INVALID
+                } else {
+                    ""
+                }),
             ],
             Sort => {
                 let years = self.years.get_or_init(|| {
@@ -816,13 +851,16 @@ impl State {
                         .chain(unique.into_iter().rev().map(|y| Year(Some(y))))
                         .collect()
                 });
-                let year = pick_list(years.as_slice(), Some(Year(self.filter.year)), |v| {
-                    msg(Action::Year(v.0))
-                })
-                .style(tokens::dropdown)
-                .menu_style(tokens::dropdown_menu)
-                .width(146)
-                .text_size(14);
+                let year = motion(
+                    MotionFx::Menu,
+                    pick_list(years.as_slice(), Some(Year(self.filter.year)), |v| {
+                        msg(Action::Year(v.0))
+                    })
+                    .style(tokens::dropdown)
+                    .menu_style(tokens::dropdown_menu)
+                    .width(146)
+                    .text_size(14),
+                );
 
                 column![
                     row![text("Год выпуска").size(13), Space::new().width(Fill), year]
@@ -835,8 +873,10 @@ impl State {
         let content = options.spacing(10);
         row![
             menu,
-            container(motion(
-                MotionFx::Slide(format!("{:?}", self.section)),
+            container(crate::ui::effects::switch(
+                true,
+                self.section as usize,
+                format!("{:?}", self.section),
                 content
             ))
             .id("cinema-filter-statuses")
@@ -1364,6 +1404,13 @@ impl State {
             }
         }
     }
+}
+fn tab_button(label: &'static str, a: Action, active: bool) -> Element<'static, Message> {
+    button(text(label).size(14))
+        .padding([6, 10])
+        .on_press(msg(a))
+        .style(move |t, s| rail_style(t, s, active, false))
+        .into()
 }
 fn btn(label: impl Into<String>, a: Action, active: bool) -> Element<'static, Message> {
     motion(
@@ -2195,25 +2242,28 @@ fn downloaded_badge() -> Element<'static, Message> {
 fn status_picker(i: usize) -> Element<'static, Message> {
     const INSET: f32 = 10.;
     let (fg, bg) = status_colors(i);
-    let picker = pick_list(STATUSES, Some(STATUSES[i]), |label| {
-        STATUSES
-            .iter()
-            .position(|status| *status == label)
-            .map_or(Message::Noop, |n| msg(Action::Status(n)))
-    })
-    .text_size(13)
-    .menu_style(tokens::dropdown_menu)
-    .padding(iced::Padding {
-        left: INSET + STATUS_ICON_SIZE + STATUS_ICON_GAP,
-        ..[4, 10].into()
-    })
-    .style(move |theme, status| pick_list::Style {
-        text_color: fg,
-        handle_color: fg,
-        background: bg.into(),
-        border: iced::Border::default().rounded(16),
-        ..pick_list::default(theme, status)
-    });
+    let picker = motion(
+        MotionFx::Menu,
+        pick_list(STATUSES, Some(STATUSES[i]), |label| {
+            STATUSES
+                .iter()
+                .position(|status| *status == label)
+                .map_or(Message::Noop, |n| msg(Action::Status(n)))
+        })
+        .text_size(13)
+        .menu_style(tokens::dropdown_menu)
+        .padding(iced::Padding {
+            left: INSET + STATUS_ICON_SIZE + STATUS_ICON_GAP,
+            ..[4, 10].into()
+        })
+        .style(move |theme, status| pick_list::Style {
+            text_color: fg,
+            handle_color: fg,
+            background: bg.into(),
+            border: iced::Border::default().rounded(16),
+            ..pick_list::default(theme, status)
+        }),
+    );
     stack![
         picker,
         container(status_icon(i, fg))
@@ -3887,37 +3937,40 @@ impl Shell {
     }
 
     pub(super) fn refresh_cinema_suggestions(&mut self) {
+        self.cinema.home_choices.take();
         self.cinema.suggestion_seed = Uuid::new_v4().as_u128();
     }
 
     pub(super) fn cinema_suggestions(&self) -> impl Iterator<Item = (&Title, &'static str)> {
         let c = &self.cinema;
-        [
-            (WATCHING, labels::DOSMOTRET, c.suggestion_seed),
-            (
-                PLANNED,
-                labels::NACHAT_PROSMOTR,
-                c.suggestion_seed.rotate_left(64),
-            ),
-        ]
-        .into_iter()
-        .filter_map(|(status, label, seed)| {
-            let titles: Vec<_> = c
-                .data
-                .active_titles()
-                .filter(|title| match status {
-                    PLANNED => {
-                        title.can_start_watching()
-                            && !c
-                                .blocked
-                                .get_or_init(|| c.data.blocked_starts())
-                                .contains(&title.id)
-                    }
-                    _ => title.status == status,
-                })
-                .collect();
-            (!titles.is_empty()).then(|| (titles[(seed % titles.len() as u128) as usize], label))
-        })
+        let choices = c.home_choices.get_or_init(|| {
+            let mut watching = Vec::new();
+            let mut planned = Vec::new();
+            for title in c.data.active_titles() {
+                if title.status == WATCHING {
+                    watching.push(title.id)
+                }
+                if title.can_start_watching()
+                    && !c
+                        .blocked
+                        .get_or_init(|| c.data.blocked_starts())
+                        .contains(&title.id)
+                {
+                    planned.push(title.id);
+                }
+            }
+            let pick = |ids: Vec<Uuid>, seed: u128| {
+                (!ids.is_empty()).then(|| ids[(seed % ids.len() as u128) as usize])
+            };
+            [
+                pick(watching, c.suggestion_seed),
+                pick(planned, c.suggestion_seed.rotate_left(64)),
+            ]
+        });
+        choices
+            .iter()
+            .zip([labels::DOSMOTRET, labels::NACHAT_PROSMOTR])
+            .filter_map(|(id, label)| Some((c.data.titles.get(id.as_ref()?)?, label)))
     }
 
     pub(super) fn cinema_suggestion<'a>(
@@ -3956,25 +4009,35 @@ impl Shell {
     }
 
     pub(super) fn cinema_summary(&self) -> Element<'_, Message> {
-        let mut counts = [0; 3];
-        let mut upcoming = 0;
-        let mut total = 0;
-        for title in self.cinema.data.active_titles() {
-            total += 1;
-            upcoming += usize::from(title.upcoming);
-            if let Some(count) = counts.get_mut(title.status) {
-                *count += 1;
-            }
-        }
+        let [total, watching, planned, upcoming, watched] =
+            *self.cinema.home_counts.get_or_init(|| {
+                let mut counts = [0usize; 3];
+                let mut upcoming = 0;
+                let mut total = 0;
+                for title in self.cinema.data.active_titles() {
+                    total += 1;
+                    upcoming += usize::from(title.upcoming);
+                    if let Some(count) = counts.get_mut(title.status) {
+                        *count += 1;
+                    }
+                }
+                [
+                    total,
+                    counts[WATCHING],
+                    counts[PLANNED],
+                    upcoming,
+                    counts[WATCHED],
+                ]
+            });
         let mut stats = row![text(labels::KINOTEKA).size(17)]
             .spacing(6)
             .align_y(iced::Alignment::Center);
         let metrics = [
             (labels::VSEGO, total),
-            (STATUSES[WATCHING], counts[WATCHING]),
-            (STATUSES[PLANNED], counts[PLANNED]),
+            (STATUSES[WATCHING], watching),
+            (STATUSES[PLANNED], planned),
             ("Анонсы", upcoming),
-            (STATUSES[WATCHED], counts[WATCHED]),
+            (STATUSES[WATCHED], watched),
         ];
         for (index, (label, count)) in metrics.into_iter().enumerate() {
             if index > 0 {
@@ -3993,7 +4056,7 @@ impl Shell {
                 .push(Space::new().width(Fill))
                 .push(
                     row![
-                        value,
+                        self.home_value(index + 3, false, container(value).center_x(45)),
                         text(label).size(12).color(tokens::muted(self.light_theme))
                     ]
                     .align_y(iced::Alignment::Center)
@@ -4074,9 +4137,19 @@ impl Shell {
                 c.category.as_ref() == Some(name),
             ));
         }
-        let categories = scrollable(cats)
-            .direction(iced::widget::scrollable::Direction::Horizontal(scrollbar()))
-            .width(Fill);
+        let collection_index = c
+            .data
+            .catalog
+            .categories
+            .iter()
+            .position(|n| Some(n) == c.category.as_ref())
+            .map_or(0, |i| i + 1);
+        let categories = scrollable(motion(
+            MotionFx::Rail(crate::ui::effects::selected(false, collection_index)),
+            cats,
+        ))
+        .direction(iced::widget::scrollable::Direction::Horizontal(scrollbar()))
+        .width(Fill);
         let compact = self.size.width < 1100.;
         let mut heading = row![
             text(labels::KINOTEKA).size(if compact { 24. } else { tokens::TITLE_SIZE }),
@@ -4146,7 +4219,7 @@ impl Shell {
         let ordered =
             c.sort != CinemaSort::Updated || matches!(c.sort_direction, Direction::Ascending);
         if c.filters_open {
-            controls = controls.push(c.filter_panel());
+            controls = controls.push(c.filter_panel(self));
         }
         if c.filter.has_selection()
             || c.favorites_only
@@ -4281,17 +4354,21 @@ impl Shell {
                 for id in &titles[start..(start + columns).min(titles.len())] {
                     r = r.push(self.cinema_tile(&c.data.titles[id]));
                 }
-                grid = grid.push(container(r).height(if row_index + 1 == row_count {
-                    self.cinema_tile_height()
-                } else {
-                    stride
-                }));
+                grid = grid.push(container(motion(MotionFx::Item(row_index), r)).height(
+                    if row_index + 1 == row_count {
+                        self.cinema_tile_height()
+                    } else {
+                        stride
+                    },
+                ));
             }
             if rows.end < row_count {
                 grid = grid.push(Space::new().height(rows.after - tokens::SECTION_GAP));
             }
-            page = page.push(motion(
-                MotionFx::Slide(format!(
+            page = page.push(crate::ui::effects::switch(
+                false,
+                collection_index,
+                format!(
                     "{:?}",
                     (
                         &c.rating_operator,
@@ -4302,7 +4379,7 @@ impl Shell {
                         &c.sort,
                         &c.sort_direction
                     )
-                )),
+                ),
                 grid,
             ));
         }
@@ -5385,13 +5462,14 @@ impl Shell {
         let header: Element<'_, Message> = if editing {
             stack![
                 head,
-                container(
+                container(motion(
+                    MotionFx::Rail(usize::from(!t.film)),
                     row![
-                        btn(labels::FIL_M, Action::Film(true), t.film),
-                        btn(labels::SERIAL, Action::Film(false), !t.film)
+                        tab_button(labels::FIL_M, Action::Film(true), t.film),
+                        tab_button(labels::SERIAL, Action::Film(false), !t.film)
                     ]
                     .spacing(4)
-                )
+                ))
                 .center_x(Fill)
                 .center_y(32)
             ]
@@ -5407,6 +5485,11 @@ impl Shell {
         let mut progress_footer = None;
         let mut fields = column![].spacing(if editing { 8. } else { CARD_HEADER_GAP });
         let mut editor_header = None;
+        let editor_tab = if c.extra_settings {
+            2
+        } else {
+            usize::from(c.detail_ratings)
+        };
         if editing {
             let header = column![].spacing(8).push(
                 row![
@@ -5419,22 +5502,19 @@ impl Shell {
             );
             editor_header = Some(
                 header
-                    .push(
+                    .push(motion(
+                        MotionFx::Rail(editor_tab),
                         row![
-                            btn(
-                                "Карточка",
-                                Action::DetailRatings(false),
-                                !c.detail_ratings && !c.extra_settings
-                            ),
-                            btn(
+                            tab_button("Карточка", Action::DetailRatings(false), editor_tab == 0),
+                            tab_button(
                                 "Детальные оценки",
                                 Action::DetailRatings(true),
-                                c.detail_ratings
+                                editor_tab == 1
                             ),
-                            btn("Дополнительно", Action::ExtraSettings, c.extra_settings),
+                            tab_button("Дополнительно", Action::ExtraSettings, editor_tab == 2),
                         ]
                         .spacing(4),
-                    )
+                    ))
                     .push(iced::widget::rule::horizontal(1)),
             );
         } else {
@@ -5532,20 +5612,23 @@ impl Shell {
             if !custom.is_empty() {
                 let mut chooser = row![
                     text(labels::KATEGORIYA).size(12),
-                    pick_list(
-                        custom,
-                        custom_category(&t.category).then_some(t.category.as_str()),
-                        |name| { msg(Action::Field(Field::Category, name.into())) }
+                    motion(
+                        MotionFx::Menu,
+                        pick_list(
+                            custom,
+                            custom_category(&t.category).then_some(t.category.as_str()),
+                            |name| { msg(Action::Field(Field::Category, name.into())) }
+                        )
+                        .placeholder(if t.category.is_empty() {
+                            labels::BEZ_KATEGORII
+                        } else {
+                            &t.category
+                        })
+                        .style(tokens::dropdown)
+                        .menu_style(tokens::dropdown_menu)
+                        .text_size(13)
+                        .padding([6, 10])
                     )
-                    .placeholder(if t.category.is_empty() {
-                        labels::BEZ_KATEGORII
-                    } else {
-                        &t.category
-                    })
-                    .style(tokens::dropdown)
-                    .menu_style(tokens::dropdown_menu)
-                    .text_size(13)
-                    .padding([6, 10])
                 ]
                 .spacing(8)
                 .align_y(iced::Alignment::Center);
@@ -5722,7 +5805,7 @@ impl Shell {
             }
         }
         if !c.error.is_empty() {
-            fields = fields.push(text(&c.error).color(iced::Color::from_rgb8(245, 150, 140)))
+            fields = fields.push(self.validation_slot(&c.error))
         }
         // Bound the aliases viewport to the actual space left above the footer.
         // Only compact layouts need an additional outer scroll area.
@@ -5746,7 +5829,7 @@ impl Shell {
             } else {
                 "card"
             };
-            let panel = motion(MotionFx::Slide(tab.into()), content);
+            let panel = motion(MotionFx::Switch(editor_tab, tab.into()), content);
             column![column![header, panel].spacing(8)].spacing(6)
         } else {
             content
@@ -5816,14 +5899,17 @@ impl Shell {
             let mut rail = column![
                 column![
                     text(labels::STIL).size(13),
-                    pick_list(ProjectStyle::ALL, Some(t.project_style()), |style| msg(
-                        Action::Style(style)
-                    ),)
-                    .style(tokens::dropdown)
-                    .menu_style(tokens::dropdown_menu)
-                    .width(Fill)
-                    .text_size(12)
-                    .padding([6, 5])
+                    motion(
+                        MotionFx::Menu,
+                        pick_list(ProjectStyle::ALL, Some(t.project_style()), |style| msg(
+                            Action::Style(style)
+                        ),)
+                        .style(tokens::dropdown)
+                        .menu_style(tokens::dropdown_menu)
+                        .width(Fill)
+                        .text_size(12)
+                        .padding([6, 5])
+                    )
                 ]
                 .spacing(5),
                 (!t.film).then(|| {
@@ -5840,15 +5926,18 @@ impl Shell {
                         .unwrap_or(options[0]);
                     column![
                         text(labels::SOSTOYANIE_VYPUSKA).size(12),
-                        pick_list(options, Some(selected), |v| msg(Action::Field(
-                            Field::Release,
-                            v.into()
-                        )))
-                        .style(tokens::dropdown)
-                        .menu_style(tokens::dropdown_menu)
-                        .width(Fill)
-                        .text_size(12)
-                        .padding([6, 5])
+                        motion(
+                            MotionFx::Menu,
+                            pick_list(options, Some(selected), |v| msg(Action::Field(
+                                Field::Release,
+                                v.into()
+                            )))
+                            .style(tokens::dropdown)
+                            .menu_style(tokens::dropdown_menu)
+                            .width(Fill)
+                            .text_size(12)
+                            .padding([6, 5])
+                        )
                     ]
                     .spacing(5)
                     .padding(iced::Padding::ZERO.top(6))
@@ -6132,7 +6221,14 @@ impl Shell {
             .into()
         } else {
             let artwork = stack![
-                self.poster(t, w, h, tokens::RADIUS),
+                motion(
+                    MotionFx::Photo(format!(
+                        "{}-{:?}",
+                        t.id,
+                        self.selected_cover(t).map(|image| image.id())
+                    )),
+                    self.poster(t, w, h, tokens::RADIUS)
+                ),
                 container(container(score(t, 1.)).padding([4, 8]).style(|_| {
                     container::Style {
                         border: iced::Border::default().rounded(8),
@@ -6316,8 +6412,22 @@ fn paragraph_height(
 }
 
 // Measure with the same renderer and font as the actual tile; split only at grapheme boundaries.
-pub(super) fn tile_label<'a>(title: &'a str, width: f32) -> Element<'a, Message> {
-    title_label(title, shortened_title(title, width))
+#[derive(Default)]
+pub(super) struct NoteCaption {
+    text: String,
+    width: f32,
+    shortened: Option<String>,
+}
+impl NoteCaption {
+    // Hover, focus and density ticks do not change the title's glyph advances.
+    pub(super) fn label<'a>(&mut self, title: &'a str, width: f32) -> Element<'a, Message> {
+        if self.width != width || self.text != title {
+            self.text = title.to_owned();
+            self.width = width;
+            self.shortened = shortened_title(title, width);
+        }
+        title_label(title, self.shortened.clone())
+    }
 }
 
 fn shortened_title(title: &str, width: f32) -> Option<String> {
@@ -7059,9 +7169,14 @@ mod tests {
                 Mouse::ButtonReleased(Button::Left),
                 last,
             );
-            assert!(
-                matches!(messages.as_slice(), [Message::Cinema(Action::Open(id))] if *id == ids[21])
-            );
+            let [action] = messages.as_slice() else {
+                panic!("Expected exactly one click, got {messages:?}");
+            };
+            let action = match action {
+                Message::PressResponse(_, message) => message.as_ref(),
+                direct => direct,
+            };
+            assert!(matches!(action, Message::Cinema(Action::Open(id)) if *id == ids[21]));
         }
     }
 
@@ -7357,6 +7472,29 @@ mod tests {
         assert_eq!(shell.cinema.sorted_ids(), &[first]);
         let _ = shell.update(msg(Action::ResetFilters));
         assert!(shell.cinema.sorted_ids().len() > 2);
+    }
+
+    #[test]
+    fn home_metrics_follow_replaced_catalog_and_reuse_selection() {
+        let mut shell = Shell::with_demo(true);
+        drop(shell.cinema_summary());
+        let first: Vec<_> = shell.cinema_suggestions().map(|(t, _)| t.id).collect();
+        assert!(!first.is_empty());
+        assert_eq!(
+            first,
+            shell
+                .cinema_suggestions()
+                .map(|(t, _)| t.id)
+                .collect::<Vec<_>>()
+        );
+        shell.refresh_cinema_suggestions();
+        assert!(shell.cinema.home_choices.get().is_none());
+        assert!(shell.cinema.home_counts.get().is_some());
+        shell.cinema.replace_data(Cinema::default());
+        assert!(shell.cinema.home_counts.get().is_none());
+        assert!(shell.cinema_suggestions().next().is_none());
+        drop(shell.cinema_summary());
+        assert_eq!(shell.cinema.home_counts.get(), Some(&[0; 5]));
     }
 
     #[test]

@@ -18,6 +18,7 @@ use super::{
     session::{LibraryOpen, Session},
 };
 use crate::storage::{catalog::CatalogEntry, trash::Action as TrashAction};
+use crate::ui::control::button;
 use crate::{
     domain::{
         ids::{CardId, MediaId, TabId, TagId},
@@ -29,9 +30,7 @@ use crate::{
 };
 use iced::{
     Element, Fill, Size, Subscription, Task,
-    widget::{
-        button, column, container, mouse_area, opaque, pick_list, row, stack, text, text_input,
-    },
+    widget::{column, container, mouse_area, opaque, pick_list, row, stack, text, text_input},
 };
 use std::{
     cell::RefCell,
@@ -87,6 +86,25 @@ fn recommendation_style(theme: &iced::Theme, status: button::Status) -> button::
 
 const FILTER_HEIGHT: f32 = 176.;
 
+// Keep the shared sliding indicator visible behind each inactive tab.
+fn rail_style(
+    theme: &iced::Theme,
+    status: button::Status,
+    selected: bool,
+    focus: bool,
+) -> button::Style {
+    let mut style = tokens::control(theme, status, false, focus);
+    if !focus {
+        style.border.width = 0.
+    }
+    style.background = (!selected && matches!(status, button::Status::Hovered))
+        .then(|| theme.palette().text.scale_alpha(0.05).into());
+    if selected {
+        style.text_color = theme.palette().text
+    }
+    style
+}
+
 fn filter_sections<T: Copy + PartialEq>(
     id: &'static str,
     current: T,
@@ -94,6 +112,10 @@ fn filter_sections<T: Copy + PartialEq>(
     action: impl Fn(T) -> Message,
     focused: impl Fn(T) -> bool,
 ) -> Element<'static, Message> {
+    let active_index = sections
+        .iter()
+        .position(|(value, ..)| *value == current)
+        .unwrap_or(0);
     let mut menu = column![].spacing(4);
     for (section, name, count) in sections {
         let active = current == section;
@@ -108,16 +130,19 @@ fn filter_sections<T: Copy + PartialEq>(
                 .width(Fill)
                 .padding([8, 10])
                 .on_press(action(section))
-                .style(move |t, s| tokens::control(t, s, active, focus)),
+                .style(move |t, s| rail_style(t, s, active, focus)),
         );
     }
-    container(menu)
-        .id(id)
-        .padding(8)
-        .width(194)
-        .height(FILTER_HEIGHT)
-        .style(tokens::card_frame)
-        .into()
+    container(motion(
+        MotionFx::RailVertical(crate::ui::effects::selected(true, active_index)),
+        menu,
+    ))
+    .id(id)
+    .padding(8)
+    .width(194)
+    .height(FILTER_HEIGHT)
+    .style(tokens::card_frame)
+    .into()
 }
 
 fn search_filter_panel<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
@@ -287,6 +312,8 @@ enum Focus {
 }
 #[derive(Debug, Clone)]
 pub enum Message {
+    PressResponse(Instant, Box<Message>),
+    Animate(Box<Message>, bool),
     Exchange(exchange::Action),
     Cinema(cinema::Action),
     Storage(storage_manager::Action),
@@ -458,6 +485,19 @@ struct AccessibleControl {
     action: Message,
 }
 
+struct PendingMotion {
+    message: Box<Message>,
+    start: Instant,
+    end: Instant,
+    page: Option<Page>,
+    tab: Option<(bool, usize)>,
+    context: (Page, Option<Overlay>, Option<Dialog>),
+}
+impl PendingMotion {
+    fn closing(&self) -> bool {
+        self.page.is_none() && self.tab.is_none()
+    }
+}
 pub struct Shell {
     demo_directory: Option<tempfile::TempDir>,
     exchange: Option<Box<exchange::State>>,
@@ -512,6 +552,7 @@ pub struct Shell {
     filter_through: String,
     filter_date_error: String,
     search_deadline: Option<Instant>,
+    note_captions: RefCell<HashMap<CardId, cinema::NoteCaption>>,
     cover_generation: u64,
     cover_previews: Option<iced::task::Handle>,
     covers: HashMap<CardId, iced::widget::image::Handle>,
@@ -526,6 +567,7 @@ pub struct Shell {
     density: Transition,
     last: Option<Instant>,
     reduce: bool,
+    pending_motion: Option<PendingMotion>,
     window_focused: bool,
     system_reduce: bool,
     editing: bool,
@@ -565,6 +607,7 @@ pub struct Shell {
     import_generation: u64,
     import_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     import_status: String,
+    import_fraction: Option<f32>,
     after_import: Option<Intent>,
     dropped_paths: Vec<std::path::PathBuf>,
     drop_deadline: Option<Instant>,
@@ -667,6 +710,7 @@ impl Shell {
             trash_dates: HashMap::new(),
             tile_delete: HashMap::new(),
             letter_motion: HashMap::new(),
+            note_captions: RefCell::default(),
             cover_generation: 0,
             cover_previews: None,
             covers: HashMap::new(),
@@ -681,6 +725,7 @@ impl Shell {
             density: Transition::default(),
             last: None,
             reduce: false,
+            pending_motion: None,
             window_focused: true,
             system_reduce,
             editing: false,
@@ -720,6 +765,7 @@ impl Shell {
             import_generation: 0,
             import_cancel: None,
             import_status: String::new(),
+            import_fraction: None,
             after_import: None,
             dropped_paths: vec![],
             drop_deadline: None,
@@ -915,6 +961,7 @@ impl Shell {
     }
     fn next_deadline(&self) -> Option<Instant> {
         [
+            self.pending_motion.as_ref().map(|p| p.end),
             self.native_snapshot_at,
             self.note_notice,
             self.settings_notice.as_ref().map(|(_, end)| *end),
@@ -988,7 +1035,16 @@ impl Shell {
                 Subscription::none()
             },
             if self.window_focused && self.animating() {
-                iced::window::frames().map(Message::Tick)
+                // Only one pending tick. A frame subscription feeds each redraw
+                // straight back into update/view even when vsync is unavailable.
+                Subscription::run_with(self.last, |&previous| {
+                    iced::futures::stream::once(async move {
+                        if let Some(at) = previous {
+                            async_io::Timer::at(at + crate::ui::effects::FRAME_INTERVAL).await;
+                        }
+                        Message::Tick(Instant::now())
+                    })
+                })
             } else if let Some(deadline) = self.next_deadline() {
                 Subscription::run_with(deadline, |&at| {
                     iced::futures::stream::once(async move {
@@ -1707,6 +1763,7 @@ impl Shell {
         self.note_content = iced::widget::text_editor::Content::with_text(&self.note);
     }
     fn load_covers(&mut self) -> Task<Message> {
+        self.note_captions.get_mut().clear();
         self.cover_generation += 1;
         let generation = self.cover_generation;
         self.covers.clear();
@@ -2251,6 +2308,152 @@ impl Shell {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        // Carry the initiating button through asynchronous results. Another
+        // interaction while a task is pending must never receive its rejection.
+        if let Message::PressResponse(origin, action) = message {
+            let before = [
+                self.error.clone(),
+                self.catalog_error.clone(),
+                self.trash_error.clone(),
+                self.cinema.load_error.clone(),
+            ];
+            let notice = self.activity_notice.as_ref().map(|v| v.2);
+            let dialog = self.nav.dialog;
+            let task = self.update(*action);
+            let errors = [
+                &self.error,
+                &self.catalog_error,
+                &self.trash_error,
+                &self.cinema.load_error,
+            ];
+            if (dialog != self.nav.dialog && self.nav.dialog == Some(Dialog::Error))
+                || before
+                    .iter()
+                    .zip(errors)
+                    .any(|(old, new)| !new.is_empty() && old != new)
+                || self
+                    .activity_notice
+                    .as_ref()
+                    .is_some_and(|(_, failed, end)| *failed && Some(*end) != notice)
+            {
+                crate::ui::effects::reject_press(origin);
+            }
+            return task.map(move |result| Message::PressResponse(origin, Box::new(result)));
+        }
+        if matches!(
+            &message,
+            Message::Key(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                ..
+            })
+        ) && self.motion_enabled()
+            && self.pending_motion.is_none()
+            && !self.storage.copying()
+            && (self.nav.overlay.is_some()
+                || self.nav.dialog.is_some()
+                || self.cinema_present()
+                || self.exchange.as_ref().is_some_and(|e| e.visible()))
+        {
+            let nested = self.nav.dialog.is_some() && self.nav.overlay.is_some()
+                || self.inspecting()
+                || self.note_editor.is_some();
+            return self.update(Message::Animate(Box::new(Message::Dismiss), nested));
+        }
+        if let Message::Animate(action, nested) = message {
+            let tab = match action.as_ref() {
+                Message::NoteSection(section) => {
+                    Some((true, self.notes_section as usize, *section as usize))
+                }
+                Message::Tab(i) => Some((
+                    false,
+                    self.tabs
+                        .iter()
+                        .position(|t| Some(t.id) == self.nav.list.tab)
+                        .map_or(0, |n| n + 1),
+                    *i,
+                )),
+                Message::Cinema(a) => self.cinema.switching(a),
+                _ => None,
+            };
+            if tab.is_some_and(|(_, from, to)| from == to) {
+                self.pending_motion = None;
+                return Task::none();
+            }
+            let tab = tab.map(|(vertical, _, to)| (vertical, to));
+            let page = if let Message::Navigate(Intent::Page(p)) = *action {
+                Some(p)
+            } else {
+                None
+            };
+            if !self.motion_enabled()
+                || self.nav.dirty
+                    && self.nav.dialog.is_none()
+                    && matches!(*action, Message::Navigate(Intent::Close) | Message::Dismiss)
+            {
+                return self.update(*action);
+            }
+            if let Some(p) = &self.pending_motion
+                && (p.closing() || (p.page == page && p.tab == tab))
+            {
+                return Task::none();
+            }
+            if page == Some(self.nav.page) {
+                self.pending_motion = None;
+                return Task::none();
+            }
+            let start = Instant::now();
+            let ms = if page.is_some() || tab.is_some() {
+                crate::ui::effects::PAGE_EXIT_MS
+            } else if nested {
+                194
+            } else {
+                223
+            };
+            self.pending_motion = Some(PendingMotion {
+                message: action,
+                start,
+                end: start + std::time::Duration::from_millis(ms),
+                page,
+                tab,
+                context: (self.nav.page, self.nav.overlay, self.nav.dialog),
+            });
+            if page.is_none()
+                && tab.is_none()
+                && self.native_visible()
+                && self.native_ready
+                && self.nav.dialog.is_none()
+            {
+                let generation = self.native_generation;
+                let layout = self.native_layout.clone();
+                let revision = layout.load(std::sync::atomic::Ordering::Relaxed);
+                return Self::on_window(move |_| {
+                    if layout.load(std::sync::atomic::Ordering::Relaxed) == revision {
+                        crate::platform::editor_host::dismiss(generation, ms);
+                    }
+                    Message::Noop
+                })
+                .discard();
+            }
+            return Task::none();
+        }
+        if let Some(p) = &self.pending_motion {
+            if p.context != (self.nav.page, self.nav.overlay, self.nav.dialog) {
+                self.pending_motion = None;
+            } else if matches!(message,Message::Tick(now) if now>=p.end)
+                || matches!(
+                    message,
+                    Message::WindowFocus(false) | Message::SystemMotion(true)
+                )
+            {
+                let p = self.pending_motion.take().unwrap();
+                return Task::batch([self.update(*p.message), self.update(message)]);
+            } else if matches!(
+                message,
+                Message::Key(..) | Message::AxPress(..) | Message::Dismiss
+            ) {
+                return Task::none();
+            }
+        }
         // Only selection and catalog changes can affect this preference. Scroll and
         // animation messages never open the settings database.
         let tracks_tabs = !self.demo
@@ -2311,7 +2514,8 @@ impl Shell {
                 return Self::on_window(move |parent| {
                     crate::platform::accessible::sync(parent, nodes);
                     Message::Noop
-                });
+                })
+                .discard();
             }
             Message::AxPress(id) => {
                 let action = self
@@ -2689,6 +2893,7 @@ impl Shell {
                     let generation = self.import_generation;
                     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
                     self.import_cancel = Some(cancel.clone());
+                    self.import_fraction = None;
                     self.focus = Some(Focus::MediaCancel);
                     self.nav.saving = true;
                     self.import_status = labels::PODGOTOVKA_VLOZHENIY.into();
@@ -2714,6 +2919,10 @@ impl Shell {
                         bytes,
                         size,
                     } => {
+                        self.import_fraction = (total > 0 && size > 0).then(|| {
+                            (index.saturating_sub(1) as f32 + bytes.min(size) as f32 / size as f32)
+                                / total as f32
+                        });
                         self.import_status = format!(
                             "{index}/{total} · {name} · {}%",
                             bytes
@@ -3060,7 +3269,12 @@ impl Shell {
                     Kind::Selection => return self.read_formatting(),
                     Kind::Focused => self.focus = Some(Focus::Description),
                     Kind::Blurred => {}
-                    Kind::Escape => return self.update(Message::Dismiss),
+                    Kind::Escape => {
+                        return self.update(Message::Animate(
+                            Box::new(Message::Dismiss),
+                            self.note_editor.is_some(),
+                        ));
+                    }
                     Kind::Tab(back) => {
                         self.keyboard_focus = true;
                         let targets = self.targets();
@@ -3126,6 +3340,7 @@ impl Shell {
                         crate::ui::effects::cascade_progress(self.cascade_ms, 4)
                     };
                     let generation = self.native_generation;
+                    let animate_mount = self.motion_enabled() && alpha == 1.;
                     let layout = self.native_layout.clone();
                     return Self::on_window(move |parent| {
                         if layout.load(std::sync::atomic::Ordering::Relaxed) != revision {
@@ -3138,6 +3353,7 @@ impl Shell {
                             bounds,
                             editable,
                             (focus, light),
+                            animate_mount,
                         );
                         crate::platform::editor_host::set_opacity(generation, alpha);
                         Message::NativeSynced(revision, synced)
@@ -3454,7 +3670,11 @@ impl Shell {
                     task = self.effect(effect);
                 }
             }
-            Message::Key(_) | Message::Noop | Message::AxRefresh => {}
+            Message::PressResponse(..)
+            | Message::Animate(..)
+            | Message::Key(_)
+            | Message::Noop
+            | Message::AxRefresh => {}
             Message::AxLayout(_) | Message::AxPress(_) => unreachable!("handled before update"),
             Message::Resize(size) => {
                 self.size = size;
@@ -5137,6 +5357,19 @@ impl Shell {
         let reduce = !self.motion_enabled();
         if reduce {
             self.cascade_ms = 400.;
+            if was_animating {
+                self.cinema.tick(1.);
+                if let Some(exchange) = self.exchange.as_deref_mut() {
+                    exchange.archive_motion.tick(1.);
+                }
+                for transition in self
+                    .tile_delete
+                    .values_mut()
+                    .chain(self.letter_motion.values_mut())
+                {
+                    transition.tick(1.);
+                }
+            }
         }
         let mut native_task = Task::none();
         if old_overlay != self.nav.overlay
@@ -5197,7 +5430,8 @@ impl Shell {
                         crate::platform::editor_host::set_opacity(generation, alpha);
                     }
                     Message::Noop
-                }),
+                })
+                .discard(),
             ]);
         }
         if old_dialog == Some(Dialog::Media) && self.nav.dialog != Some(Dialog::Media) {
@@ -5505,7 +5739,15 @@ impl Shell {
         };
         let active = state == Some(true);
         use crate::ui::icons::Icon;
+        let rail = matches!(
+            focus,
+            Focus::Home | Focus::List | Focus::Cinema | Focus::Tab(_) | Focus::AttachmentLayout(_)
+        );
+        let focused = focused && (!rail || self.keyboard_focus);
         let icon = match focus {
+            Focus::Home => Some(Icon::Home),
+            Focus::List => Some(Icon::Star),
+            Focus::Cinema => Some(Icon::Play),
             Focus::CardSection(n) => Some(match n {
                 0 => Icon::FileText,
                 1 => Icon::Links,
@@ -5622,8 +5864,10 @@ impl Shell {
                 .style(move |theme: &iced::Theme, _| {
                     let color = if card_primary {
                         tokens::surface(theme)
-                    } else if section_tab && active {
+                    } else if (section_tab || rail) && active {
                         theme.palette().primary
+                    } else if rail {
+                        tokens::muted(theme.palette().background.r >= 0.5)
                     } else {
                         theme.palette().text
                     };
@@ -5679,7 +5923,12 @@ impl Shell {
             Some(icon)
                 if matches!(
                     focus,
-                    Focus::AttachmentLayout(_) | Focus::CardSection(_) | Focus::AddTag
+                    Focus::Home
+                        | Focus::List
+                        | Focus::Cinema
+                        | Focus::AttachmentLayout(_)
+                        | Focus::CardSection(_)
+                        | Focus::AddTag
                 ) || (matches!(self.nav.overlay, Some(Overlay::NewCard | Overlay::Card(_)))
                     && matches!(focus, Focus::Save | Focus::CancelEdit | Focus::Edit))
                     || (self.media_section_open() && matches!(focus, Focus::MediaOpen(_))) =>
@@ -5729,7 +5978,8 @@ impl Shell {
                     | storage_manager::Control::Copy
             )
         );
-        let content = if equal_storage_width {
+        let main_tab = matches!(focus, Focus::Home | Focus::List | Focus::Cinema);
+        let content = if equal_storage_width || main_tab {
             container(content).center_x(Fill).into()
         } else {
             content
@@ -5739,6 +5989,8 @@ impl Shell {
             control.width(Fill)
         } else if equal_storage_width {
             control.width(154)
+        } else if main_tab {
+            control.width(118)
         } else {
             control
         };
@@ -5772,6 +6024,9 @@ impl Shell {
             )
             .on_press_maybe(enabled.then_some(message))
             .style(move |theme, status| {
+                if rail {
+                    return rail_style(theme, status, active, focused);
+                }
                 let mut style = tokens::control(theme, status, active, focused);
                 if card_control {
                     style.text_color = theme.palette().text;
@@ -6512,9 +6767,13 @@ impl Shell {
             let editor = container(
                 column![
                     caption,
-                    row![input, actions]
-                        .spacing(10)
-                        .align_y(iced::Alignment::Center)
+                    row![
+                        motion(MotionFx::Invalid(!self.catalog_error.is_empty()), input),
+                        actions
+                    ]
+                    .spacing(10)
+                    .align_y(iced::Alignment::Center),
+                    self.validation_slot(&self.catalog_error)
                 ]
                 .spacing(10),
             )
@@ -6567,12 +6826,11 @@ impl Shell {
             .style(tokens::panel);
             panel = panel.push(column![editor, list].spacing(12).height(Fill));
         }
-        if !self.catalog_error.is_empty() {
-            panel = panel.push(
-                text(&self.catalog_error)
-                    .size(13)
-                    .color(tokens::muted(self.light_theme)),
-            );
+        if !self.catalog_error.is_empty()
+            && self.catalog_cinema
+            && !self.cinema.load_error.is_empty()
+        {
+            panel = panel.push(self.confirm_warning(&self.catalog_error, Tone::Danger));
         }
         if self.nav.saving {
             panel = panel.push(text(labels::OBRABOTKA).size(13));
@@ -6773,24 +7031,27 @@ impl Shell {
                     &labels::format_label!(FORMAT_SORTIROVKA_SLEDUYUSHCHIY_KRITERIY[sort]),
                     enabled,
                     Message::Sort(sort.next()),
-                    pick_list(SortBy::ALL, Some(sort), move |sort| {
-                        if enabled {
-                            Message::Sort(sort)
-                        } else {
-                            Message::Noop
-                        }
-                    })
-                    .style(move |theme, status| {
-                        let mut style = tokens::dropdown(theme, status);
-                        if sort_focused {
-                            style.border.color = theme.palette().primary;
-                            style.border.width = 2.;
-                        }
-                        style
-                    })
-                    .menu_style(tokens::dropdown_menu)
-                    .text_size(13)
-                    .padding([6, 10])
+                    motion(
+                        MotionFx::Menu,
+                        pick_list(SortBy::ALL, Some(sort), move |sort| {
+                            if enabled {
+                                Message::Sort(sort)
+                            } else {
+                                Message::Noop
+                            }
+                        })
+                        .style(move |theme, status| {
+                            let mut style = tokens::dropdown(theme, status);
+                            if sort_focused {
+                                style.border.color = theme.palette().primary;
+                                style.border.width = 2.;
+                            }
+                            style
+                        })
+                        .menu_style(tokens::dropdown_menu)
+                        .text_size(13)
+                        .padding([6, 10])
+                    )
                 ),
                 self.accessible_control(
                     "notes-sort-direction".into(),
@@ -6837,19 +7098,32 @@ impl Shell {
                 ),
             ]
             .spacing(6);
+            let invalid_date = |input: &str| {
+                !self.filter_date_error.is_empty()
+                    && (self.filter_date_error == labels::NACHALO_DIAPAZONA_POZZHE_KONTSA
+                        || (!input.trim().is_empty()
+                            && chrono::NaiveDate::parse_from_str(input.trim(), "%d.%m.%Y")
+                                .is_err()))
+            };
             let dates = row![
-                text_input(labels::S_DD_MM_GGGG, &self.filter_from)
-                    .id("filter-from")
-                    .style(tokens::input)
-                    .on_input(|value| Message::FilterDate(false, value))
-                    .width(142)
-                    .padding(8),
-                text_input(labels::PO_DD_MM_GGGG, &self.filter_through)
-                    .id("filter-through")
-                    .style(tokens::input)
-                    .on_input(|value| Message::FilterDate(true, value))
-                    .width(142)
-                    .padding(8),
+                motion(
+                    MotionFx::Invalid(invalid_date(&self.filter_from)),
+                    text_input(labels::S_DD_MM_GGGG, &self.filter_from)
+                        .id("filter-from")
+                        .style(tokens::input)
+                        .on_input(|value| Message::FilterDate(false, value))
+                        .width(142)
+                        .padding(8)
+                ),
+                motion(
+                    MotionFx::Invalid(invalid_date(&self.filter_through)),
+                    text_input(labels::PO_DD_MM_GGGG, &self.filter_through)
+                        .id("filter-through")
+                        .style(tokens::input)
+                        .on_input(|value| Message::FilterDate(true, value))
+                        .width(142)
+                        .padding(8)
+                ),
             ]
             .spacing(6);
             let sorting = column![
@@ -6869,10 +7143,12 @@ impl Shell {
                 .align_y(iced::Alignment::Center),
             ]
             .spacing(12);
-            let mut date_panel = column![text(labels::DATA_ZAPISI).size(14), dates].spacing(9);
-            if !self.filter_date_error.is_empty() {
-                date_panel = date_panel.push(text(&self.filter_date_error).size(12));
-            }
+            let date_panel = column![
+                text(labels::DATA_ZAPISI).size(14),
+                dates,
+                self.validation_slot(&self.filter_date_error)
+            ]
+            .spacing(9);
             let mut tags = row![].spacing(6).width(Fill);
             if self.notes_section == NotesSection::Tags {
                 for tag in self.matching_filter_tags() {
@@ -6936,7 +7212,7 @@ impl Shell {
                     (Sort, labels::SORTIROVKA, self.grouped as usize),
                 ],
                 Message::NoteSection,
-                |v| self.focus == Some(Focus::NoteSection(v)),
+                |v| self.keyboard_focus && self.focus == Some(Focus::NoteSection(v)),
             );
             let content: Element<'_, Message> = match self.notes_section {
                 Dates => date_panel.into(),
@@ -6949,8 +7225,10 @@ impl Shell {
             panel = panel.push(
                 row![
                     menu,
-                    container(motion(
-                        MotionFx::Slide(format!("{:?}", self.notes_section)),
+                    container(crate::ui::effects::switch(
+                        true,
+                        self.notes_section as usize,
+                        format!("{:?}", self.notes_section),
                         content
                     ))
                     .id(if self.notes_section == Tags {
@@ -7083,6 +7361,24 @@ impl Shell {
         }
     }
 
+    fn home_value<'a>(
+        &self,
+        order: usize,
+        wide: bool,
+        child: impl Into<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
+        let loading = !self.demo
+            && (matches!(self.loader.state, LoadState::Loading)
+                || (order < 3 || wide) && self.catalog_scanning);
+        motion(
+            MotionFx::HomeValue {
+                loading,
+                order,
+                wide,
+            },
+            child,
+        )
+    }
     fn home_recommendations(&self, width: f32) -> Element<'_, Message> {
         const GAP: f32 = 12.;
         let suggestions: Vec<_> = self.cinema_suggestions().collect();
@@ -7101,7 +7397,20 @@ impl Shell {
                 cards = cards.push(self.cinema_suggestion(title, label, width));
             }
         }
-        container(column![text(labels::PODBORKI).size(17), cards].spacing(9))
+        let heading = row![
+            text(labels::PODBORKI).size(17),
+            iced::widget::Space::new().width(Fill)
+        ]
+        .align_y(iced::Alignment::Center)
+        .extend(
+            (!self.demo && matches!(self.loader.state, LoadState::Loading)).then(|| {
+                text(labels::ZAGRUZKA_BIBLIOTEKI)
+                    .size(13)
+                    .color(tokens::muted(self.light_theme))
+                    .into()
+            }),
+        );
+        container(column![heading, self.home_value(8, true, cards.width(Fill))].spacing(9))
             .id("home-recommendations")
             .width(Fill)
             .into()
@@ -7151,7 +7460,59 @@ impl Shell {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        crate::ui::effects::scoped(!self.motion_enabled(), || self.build_view())
+        let enabled = self.motion_enabled();
+        let pending = self.pending_motion.as_ref();
+        let tab = pending.and_then(|p| p.tab.map(|(vertical, i)| (vertical, i, p.start)));
+        let (view, layers) = crate::ui::effects::scoped(!enabled, || {
+            crate::ui::effects::with_tab(tab, || {
+                (
+                    motion(MotionFx::FramePacer, self.build_view()),
+                    crate::ui::effects::layers(),
+                )
+            })
+        });
+        if !enabled {
+            return view;
+        }
+        let closing = pending.is_some_and(PendingMotion::closing);
+        let saving = self.nav.saving;
+        let wizard = self.storage.copying();
+        let creating = self.nav.overlay == Some(Overlay::NewCard);
+        view.map(move |m| {
+            let origin = crate::ui::effects::take_press();
+            if closing {
+                return Message::Noop;
+            }
+            if layers == 0
+                && matches!(
+                    m,
+                    Message::Navigate(Intent::Page(_))
+                        | Message::Tab(_)
+                        | Message::NoteSection(_)
+                        | Message::Cinema(cinema::Action::Category(_) | cinema::Action::Section(_))
+                )
+                || layers > 0
+                    && !saving
+                    && !wizard
+                    && (creating && matches!(m, Message::CancelEdit)
+                        || matches!(
+                            m,
+                            Message::Dismiss
+                                | Message::Navigate(Intent::Close)
+                                | Message::Choice(LeaveChoice::Cancel)
+                                | Message::Cinema(cinema::Action::Close | cinema::Action::Stay)
+                                | Message::Exchange(
+                                    exchange::Action::Close | exchange::Action::Stay
+                                )
+                        ))
+            {
+                Message::Animate(Box::new(m), layers > 1)
+            } else if let Some(origin) = origin {
+                Message::PressResponse(origin, Box::new(m))
+            } else {
+                m
+            }
+        })
     }
     fn build_view(&self) -> Element<'_, Message> {
         self.accessible.borrow_mut().clear();
@@ -7160,28 +7521,41 @@ impl Shell {
         } else {
             tokens::PAGE_PADDING
         };
+        let selected_page = self
+            .pending_motion
+            .as_ref()
+            .and_then(|p| p.page)
+            .unwrap_or(self.nav.page);
         let navigation = row![
             self.action(
                 labels::GLAVNAYA,
                 Focus::Home,
                 Message::Navigate(Intent::Page(Page::Home)),
-                self.nav.page == Page::Home && self.nav.overlay != Some(Overlay::Settings)
+                selected_page == Page::Home && self.nav.overlay != Some(Overlay::Settings)
             ),
             self.action(
                 labels::ZAMETKI,
                 Focus::List,
                 Message::Navigate(Intent::Page(Page::List)),
-                self.nav.page == Page::List && self.nav.overlay != Some(Overlay::Settings)
+                selected_page == Page::List && self.nav.overlay != Some(Overlay::Settings)
             ),
             self.action(
                 labels::KINOTEKA,
                 Focus::Cinema,
                 Message::Navigate(Intent::Page(Page::Cinema)),
-                self.nav.page == Page::Cinema && self.nav.overlay != Some(Overlay::Settings)
+                selected_page == Page::Cinema && self.nav.overlay != Some(Overlay::Settings)
             )
         ]
         .spacing(4)
         .align_y(iced::Alignment::Center);
+        let pending = self
+            .pending_motion
+            .as_ref()
+            .and_then(|p| Some((p.page? as usize, p.start)));
+        let navigation = motion(
+            MotionFx::Rail(pending.map_or(self.nav.page as usize, |p| p.0)),
+            navigation,
+        );
         let header =
             container(
                 row![
@@ -7239,16 +7613,22 @@ impl Shell {
             } else {
                 labels::ZAMETKI
             };
-            let mut tabs = row![self.action(
-                &format!("{} · {}", labels::VSE, self.cards.len()),
-                Focus::Tab(0),
-                Message::Tab(0),
-                self.nav.list.tab.is_none()
-            )]
-            .spacing(8);
-            for (index, tab) in self.tabs.iter().enumerate() {
-                tabs = tabs.push(self.action(
-                    &format!(
+            let collection_index = self
+                .tabs
+                .iter()
+                .position(|t| Some(t.id) == self.nav.list.tab)
+                .map_or(0, |i| i + 1);
+            let collection_controls: Element<'_, Message> = if self.nav.page == Page::List {
+                let mut tabs = row![self.action(
+                    &format!("{} · {}", labels::VSE, self.cards.len()),
+                    Focus::Tab(0),
+                    Message::Tab(0),
+                    self.nav.list.tab.is_none()
+                )]
+                .spacing(8);
+                for (index, tab) in self.tabs.iter().enumerate() {
+                    tabs = tabs.push(self.action(
+                        &format!(
                         "{} · {}",
                         tab.name,
                         self.cards
@@ -7256,16 +7636,18 @@ impl Shell {
                             .filter(|c| c.manifest.tabs.first() == Some(&tab.id))
                             .count()
                     ),
-                    Focus::Tab(index + 1),
-                    Message::Tab(index + 1),
-                    self.nav.list.tab == Some(tab.id),
-                ));
-            }
-            let collection_controls: Element<'_, Message> = if self.nav.page == Page::List {
-                scrollable(tabs)
-                    .direction(iced::widget::scrollable::Direction::Horizontal(scrollbar()))
-                    .width(Fill)
-                    .into()
+                        Focus::Tab(index + 1),
+                        Message::Tab(index + 1),
+                        self.nav.list.tab == Some(tab.id),
+                    ));
+                }
+                scrollable(motion(
+                    MotionFx::Rail(crate::ui::effects::selected(false, collection_index)),
+                    tabs,
+                ))
+                .direction(iced::widget::scrollable::Direction::Horizontal(scrollbar()))
+                .width(Fill)
+                .into()
             } else {
                 iced::widget::Space::new().width(Fill).into()
             };
@@ -7282,7 +7664,9 @@ impl Shell {
             if self.nav.page == Page::List {
                 controls = controls.push(self.exchange_button(false));
             }
-            if self.can_create() {
+            if self.nav.page == Page::Home && matches!(self.loader.state, LoadState::Loading) {
+                controls = controls.push(iced::widget::Space::new().width(40).height(40));
+            } else if self.can_create() {
                 controls = controls.push(self.action(
                     labels::DOBAVIT_ZAMETKU,
                     Focus::New,
@@ -7346,15 +7730,25 @@ impl Shell {
                     ),
                 ];
                 let mut summary = row![].spacing(tokens::GAP).width(Fill);
-                for (heading, value, detail) in groups {
+                for (i, (heading, value, detail)) in groups.into_iter().enumerate() {
                     summary = summary.push(
                         container(
                             column![
                                 text(heading)
                                     .size(14)
                                     .color(tokens::muted(self.light_theme)),
-                                text(value).size(27),
-                                text(detail).size(13).color(tokens::muted(self.light_theme)),
+                                self.home_value(
+                                    i,
+                                    false,
+                                    column![
+                                        text(value).size(27),
+                                        text(detail)
+                                            .size(13)
+                                            .color(tokens::muted(self.light_theme)),
+                                    ]
+                                    .width(Fill)
+                                    .spacing(8)
+                                ),
                             ]
                             .spacing(8),
                         )
@@ -7401,7 +7795,8 @@ impl Shell {
                     notices = notices.push(text(diagnostic).color(tokens::muted(self.light_theme)));
                 }
                 if home {
-                    if session.partial || !session.diagnostics.is_empty() {
+                    if session.partial && !self.catalog_scanning || !session.diagnostics.is_empty()
+                    {
                         content = content.push(container(notices).max_height(36).clip(true));
                     }
                 } else {
@@ -7409,9 +7804,9 @@ impl Shell {
                 }
             }
             if cards.is_empty()
+                && !(home && matches!(self.loader.state, LoadState::Loading))
                 && (!home
-                    || (self.cards.is_empty()
-                        && !matches!(self.loader.state, LoadState::Ready(_) | LoadState::Loading)))
+                    || (self.cards.is_empty() && !matches!(self.loader.state, LoadState::Ready(_))))
             {
                 let (heading, detail) = match &self.loader.state {
                     LoadState::Loading if !self.demo => (
@@ -7437,7 +7832,17 @@ impl Shell {
                 content = content.push(
                     container(
                         column![
-                            text(heading).size(20),
+                            row![]
+                                .extend(
+                                    (!self.demo && matches!(self.loader.state, LoadState::Loading))
+                                        .then(|| motion(
+                                            MotionFx::Waiting(tokens::accent(self.light_theme)),
+                                            iced::widget::Space::new().width(52).height(24)
+                                        ))
+                                )
+                                .push(text(heading).size(20))
+                                .align_y(iced::Alignment::Center)
+                                .spacing(10),
                             text(detail).color(tokens::muted(self.light_theme))
                         ]
                         .spacing(12),
@@ -7491,8 +7896,9 @@ impl Shell {
                     if rows.before > 0. {
                         grid = grid.push(iced::widget::Space::new().height(rows.before));
                     }
-                    for cards in cards
+                    for (index, cards) in cards
                         .chunks(columns)
+                        .enumerate()
                         .skip(rows.start)
                         .take(rows.end - rows.start)
                     {
@@ -7508,7 +7914,7 @@ impl Shell {
                             ));
                         }
                         grid = grid
-                            .push(line)
+                            .push(motion(MotionFx::Item(index), line))
                             .push(iced::widget::Space::new().height(tokens::GAP));
                     }
                     if rows.after > 0. {
@@ -7517,14 +7923,16 @@ impl Shell {
                     top += count as f32 * stride;
                 }
                 content = content.push(
-                    container(motion(
-                        MotionFx::Slide(format!(
+                    container(crate::ui::effects::switch(
+                        false,
+                        collection_index,
+                        format!(
                             "{:?}|{:?}|{:?}|{:?}",
                             self.nav.list.tab,
                             self.nav.list.filter,
                             self.nav.list.sort,
                             self.nav.list.direction
-                        )),
+                        ),
                         grid,
                     ))
                     .id("catalog-grid"),
@@ -7618,7 +8026,7 @@ impl Shell {
             ]
             .into()
         };
-        let body = motion(MotionFx::Slide(format!("{:?}", self.nav.page)), body);
+        let body = motion(MotionFx::Page(self.nav.page as usize, pending), body);
         let mut layers = stack![column![header, body]];
         if self.cinema_present() {
             layers = layers.push(self.cinema_overlay());
@@ -7662,6 +8070,9 @@ impl Shell {
         }
         if self.nav.dialog == Some(Dialog::Storage) {
             layers = layers.push(self.storage_dialog());
+            if let Some(wizard) = self.storage_wizard_layer() {
+                layers = layers.push(wizard);
+            }
         }
         if matches!(
             self.nav.dialog,
@@ -7793,8 +8204,11 @@ impl Shell {
                                 self.action(labels::ZAKRYT, Focus::Close, Message::Dismiss, false)
                             ]
                             .align_y(iced::Alignment::Center),
-                            container(scrollable(text(&self.error)).height(iced::Length::Shrink))
-                                .max_height(self.size.height * 0.45),
+                            container(
+                                scrollable(self.confirm_warning(&self.error, Tone::Danger))
+                                    .height(iced::Length::Shrink)
+                            )
+                            .max_height(self.size.height * 0.45),
                         ]
                         .spacing(20),
                     )
@@ -7808,38 +8222,25 @@ impl Shell {
         }
         if self.nav.overlay == Some(Overlay::Settings)
             && self.activity_notice.is_none()
+            && !self.storage.copying()
             && let Some((message, end)) = &self.settings_notice
         {
             layers = layers.push(motion(
-                MotionFx::Notice(*end),
+                MotionFx::Notice(*end, message.to_string()),
                 container(
-                    container(if self.storage.copying() {
-                        Element::from(
-                            row![
-                                Icon::Shield.view().width(17).height(17),
-                                text(message).size(13)
-                            ]
-                            .spacing(9)
-                            .align_y(iced::Alignment::Center),
-                        )
-                    } else {
-                        Element::from(text(message).size(13))
-                    })
-                    .max_width(360)
-                    .padding([10, 14])
-                    .style(tokens::panel),
+                    container(text(message).size(13))
+                        .max_width(360)
+                        .padding([10, 14])
+                        .style(tokens::panel),
                 )
-                .padding(iced::Padding {
-                    bottom: if self.storage.copying() { 96. } else { 18. },
-                    ..iced::Padding::new(18.)
-                })
+                .padding(18)
                 .align_right(Fill)
                 .align_bottom(Fill),
             ));
         }
         if let Some((message, failed, end)) = &self.activity_notice {
             layers = layers.push(motion(
-                MotionFx::Notice(*end),
+                MotionFx::Notice(*end, message.to_string()),
                 container(
                     container(
                         column![
@@ -7873,7 +8274,7 @@ impl Shell {
         }
         if let Some(toast) = self.quality_import_toast() {
             layers = layers.push(
-                container(toast)
+                container(motion(MotionFx::Toast("quality"), toast))
                     .padding(iced::Padding {
                         right: 18.,
                         bottom: if self.activity_notice.is_some() {
@@ -7886,13 +8287,9 @@ impl Shell {
                     .align_right(Fill)
                     .align_bottom(Fill),
             );
-        }
-        if let Some(toast) = self
-            .optimization_toast()
-            .filter(|_| self.quality_import_toast().is_none())
-        {
+        } else if let Some(toast) = self.optimization_toast() {
             layers = layers.push(
-                container(toast)
+                container(motion(MotionFx::Toast("optimization"), toast))
                     .padding(iced::Padding {
                         bottom: if self.activity_notice.is_some() {
                             94.
@@ -7916,7 +8313,7 @@ impl Shell {
             }
             if let Some(toast) = state.toast(self) {
                 layers = layers.push(
-                    container(opaque(toast))
+                    container(opaque(motion(MotionFx::Toast("exchange"), toast)))
                         .padding(18)
                         .align_right(Fill)
                         .align_bottom(Fill),
@@ -7976,19 +8373,19 @@ impl Shell {
         } else {
             0.75
         };
-        let shade = mouse_area(
-            container(iced::widget::Space::new())
-                .width(Fill)
-                .height(Fill)
-                .style(move |_| container::Style {
-                    background: Some(iced::Color::from_rgba(0., 0., 0., opacity).into()),
-                    ..Default::default()
-                }),
-        )
+        let closing = self
+            .pending_motion
+            .as_ref()
+            .filter(|p| p.closing())
+            .map(|p| p.start);
+        let shade = mouse_area(motion(
+            crate::ui::effects::shade(closing, opacity),
+            iced::widget::Space::new().width(Fill).height(Fill),
+        ))
         .on_press(on_background);
         stack![
             opaque(shade),
-            container(opaque(motion(MotionFx::Panel, panel)))
+            container(opaque(motion(crate::ui::effects::depth(closing), panel)))
                 .center_x(Fill)
                 .center_y(Fill)
         ]
@@ -8295,12 +8692,13 @@ impl Shell {
             let height = ((self.size.height - 96.).clamp(440., 760.) - 144.) * self.viewer_zoom;
             body = body.push(
                 scrollable(
-                    container(
+                    container(motion(
+                        MotionFx::Photo(format!("{:?}", photo.id())),
                         iced::widget::image(photo.clone())
                             .width(width)
                             .height(height)
                             .content_fit(iced::ContentFit::Contain),
-                    )
+                    ))
                     .id("photo-content"),
                 )
                 .id("photo-viewport")
@@ -8313,11 +8711,14 @@ impl Shell {
             );
         } else {
             body = body.push(
-                container(text(labels::ZAGRUZKA_FOTO).color(tokens::muted(self.light_theme)))
-                    .width(Fill)
-                    .height(Fill)
-                    .center_x(Fill)
-                    .center_y(Fill),
+                container(motion(
+                    MotionFx::Waiting(tokens::accent(self.light_theme)),
+                    iced::widget::Space::new().width(58).height(32),
+                ))
+                .width(Fill)
+                .height(Fill)
+                .center_x(Fill)
+                .center_y(Fill),
             );
         }
         let mut controls = row![]
@@ -8730,26 +9131,16 @@ impl Shell {
                     )
                     .padding([8, 10])
                     .on_press_maybe((!self.nav.saving).then_some(action))
-                    .style(move |theme, status| {
-                        let mut style = tokens::note_card(theme, status);
-                        style.text_color = theme.palette().text;
-                        if selected
-                            || focused
-                            || matches!(status, button::Status::Hovered | button::Status::Pressed)
-                        {
-                            style.border.color = theme.palette().primary;
-                            style.text_color = theme.palette().primary;
-                        }
-                        if selected {
-                            style.background =
-                                Some(theme.palette().primary.scale_alpha(0.11).into());
-                        }
-                        style
-                    }),
+                    .style(move |theme, status| rail_style(theme, status, selected, focused)),
                 ),
             );
         }
-        container(directions).id("link-directions").into()
+        container(motion(
+            MotionFx::Rail(usize::from(self.incoming_links)),
+            directions,
+        ))
+        .id("link-directions")
+        .into()
     }
     fn link_counter(count: usize, filled: bool) -> iced::widget::Container<'static, Message> {
         let count = count.to_string();
@@ -8923,7 +9314,11 @@ impl Shell {
                 .center_x(Fill)
             },
             iced::widget::Space::new().height(Fill),
-            cinema::tile_label(card.manifest.title.as_deref().unwrap_or(""), width - 32.),
+            self.note_captions
+                .borrow_mut()
+                .entry(id)
+                .or_default()
+                .label(card.manifest.title.as_deref().unwrap_or(""), width - 32.),
             text(card.manifest.dream_at.format("%d.%m.%Y %H:%M").to_string())
                 .size(13)
                 .color(metadata_color),
@@ -9110,6 +9505,72 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delayed_open_failure_rejects_only_its_own_press() {
+        let mut shell = Shell::with_demo(true);
+        let origin = Instant::now();
+        let later = origin + std::time::Duration::from_millis(5);
+        let _ = shell.update(Message::PressResponse(
+            later,
+            Box::new(Message::FinderResult(Ok(()))),
+        ));
+        assert_ne!(crate::ui::effects::rejected_press(), Some(later));
+        let _ = shell.update(Message::PressResponse(
+            origin,
+            Box::new(Message::FinderResult(Err("Нет доступа".into()))),
+        ));
+        assert_eq!(shell.nav.dialog, Some(Dialog::Error));
+        assert_eq!(crate::ui::effects::rejected_press(), Some(origin));
+    }
+
+    #[test]
+    fn navigation_retargets_without_queuing_and_reduced_motion_skips_delay() {
+        let mut shell = Shell::with_demo(true);
+        let go = |page| Message::Animate(Box::new(Message::Navigate(Intent::Page(page))), false);
+        shell.nav.page = Page::Home;
+        shell.system_reduce = false;
+        shell.reduce = false;
+        let _ = shell.update(go(Page::List));
+        let first = shell.pending_motion.as_ref().unwrap().end;
+        let _ = shell.update(go(Page::List));
+        assert_eq!(shell.pending_motion.as_ref().unwrap().end, first);
+        let _ = shell.update(go(Page::Home));
+        assert!(shell.pending_motion.is_none());
+        let _ = shell.update(go(Page::Cinema));
+        let _ = shell.update(go(Page::List));
+        let end = shell.pending_motion.as_ref().unwrap().end;
+        let _ = shell.update(Message::Tick(end));
+        assert_eq!(shell.nav.page, Page::List);
+        assert!(shell.pending_motion.is_none());
+        shell.reduce = true;
+        let _ = shell.update(go(Page::Home));
+        assert_eq!(shell.nav.page, Page::Home);
+        assert!(shell.pending_motion.is_none());
+    }
+
+    #[test]
+    fn nested_exit_retains_parent_and_does_not_dismiss_replacement() {
+        let mut shell = Shell::with_demo(true);
+        shell.system_reduce = false;
+        shell.reduce = false;
+        shell.nav.overlay = Some(Overlay::Settings);
+        shell.nav.dialog = Some(Dialog::Error);
+        let close = || Message::Animate(Box::new(Message::Dismiss), true);
+        let _ = shell.update(close());
+        let p = shell.pending_motion.as_ref().unwrap();
+        assert_eq!(p.end.duration_since(p.start).as_millis(), 194);
+        let end = p.end;
+        let _ = shell.update(close());
+        assert_eq!(shell.pending_motion.as_ref().unwrap().end, end);
+        shell.nav.dialog = Some(Dialog::Calendar);
+        let _ = shell.update(Message::Tick(end));
+        assert_eq!(shell.nav.dialog, Some(Dialog::Calendar));
+        let _ = shell.update(close());
+        let end = shell.pending_motion.as_ref().unwrap().end;
+        let _ = shell.update(Message::Tick(end));
+        assert_eq!(shell.nav.dialog, None);
+        assert_eq!(shell.nav.overlay, Some(Overlay::Settings));
+    }
     #[test]
     fn note_list_keeps_title_ties_and_untitled_notes_in_catalog_order() {
         use crate::domain::query::{Direction, SortBy, compare};

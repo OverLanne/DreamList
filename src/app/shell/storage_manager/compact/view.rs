@@ -56,32 +56,48 @@ fn field(
     field: usize,
     value: usize,
     values: Vec<String>,
+    custom: Option<&str>,
 ) -> El<'static> {
     let selected = values[value].clone();
     let options = values.clone();
+    let mut controls = row![].spacing(6).align_y(Center);
+    if let Some(input) = custom {
+        controls = controls.push(motion(
+            MotionFx::Invalid(limit::parse(input).is_none()),
+            text_input("МБ", input)
+                .id("compact-limit")
+                .size(13)
+                .padding(9)
+                .style(tokens::input)
+                .on_input_maybe((!loading).then_some(|s| msg(Event::CustomLimit(s)))),
+        ));
+    }
     column![
         text(title)
             .size(12)
             .style(move |theme: &iced::Theme| iced::widget::text::Style {
                 color: loading.then(|| theme.palette().text.scale_alpha(0.56))
             }),
-        pick_list(values, Some(selected), move |s| msg(Event::Choice(
-            field,
-            options.iter().position(|x| x == &s).unwrap()
-        )))
-        .width(Fill)
-        .text_size(13)
-        .padding(9)
-        .style(move |theme, status| {
-            let mut st = tokens::dropdown(theme, status);
-            if loading {
-                st.text_color = st.text_color.scale_alpha(0.56);
-                st.handle_color = st.handle_color.scale_alpha(0.56);
-                st.border.color = st.border.color.scale_alpha(0.56);
-            }
-            st
-        })
-        .menu_style(tokens::dropdown_menu)
+        controls.push(motion(
+            MotionFx::Menu,
+            pick_list(values, Some(selected), move |s| msg(Event::Choice(
+                field,
+                options.iter().position(|x| x == &s).unwrap()
+            )))
+            .width(Fill)
+            .text_size(13)
+            .padding(9)
+            .style(move |theme, status| {
+                let mut st = tokens::dropdown(theme, status);
+                if loading {
+                    st.text_color = st.text_color.scale_alpha(0.56);
+                    st.handle_color = st.handle_color.scale_alpha(0.56);
+                    st.border.color = st.border.color.scale_alpha(0.56);
+                }
+                st
+            })
+            .menu_style(tokens::dropdown_menu)
+        ))
     ]
     .spacing(5)
     .width(Fill)
@@ -397,6 +413,37 @@ impl Shell {
         }
         let page_height = (self.size.height - 249.).min(613.);
         let mut body = column![].width(Fill).spacing(14);
+        // Reserve the same slot after timeout. The notification can slide
+        // out without covering the size meter, inputs or navigation buttons.
+        let toast = || -> El<'static> {
+            let content: El<'static> = if let Some((message, end)) = &self.settings_notice
+                && self.activity_notice.is_none()
+                && w.details.is_none()
+                && w.hint() == Some(message.as_str())
+            {
+                motion(
+                    MotionFx::Notice(*end, message.clone()),
+                    container(
+                        container(
+                            row![icon(Icon::Shield, accent), text(message.clone()).size(12)]
+                                .spacing(7)
+                                .align_y(Center),
+                        )
+                        .id("compact-toast")
+                        .padding([2, 10])
+                        .style(move |_| badge(accent.scale_alpha(0.08), 9.)),
+                    )
+                    .center_x(Fill),
+                )
+            } else {
+                space().into()
+            };
+            container(content)
+                .width(Fill)
+                .center_y(36)
+                .clip(true)
+                .into()
+        };
         let mut foot = row![].align_y(Center).spacing(8);
         if let Some((path, size)) = &w.done {
             body = body
@@ -434,7 +481,10 @@ impl Shell {
             let base = inv.sizes.iter().sum::<u64>();
             let sizes = w.sizes(inv);
             let total = sizes.iter().sum::<u64>();
-            let limit = LIMITS[w.limit];
+            let budget = w.limit_bytes();
+            let valid = budget.is_some();
+            let limit = budget.unwrap_or_default();
+            let over = w.plan.is_some() && limit != 0 && total > limit;
             let impact = if lossy {
                 format!(
                     "−{} · {:.0}%",
@@ -473,7 +523,9 @@ impl Shell {
                 true,
             );
             if w.step == 0 {
-                let mut tabs = row![].spacing(15).align_y(Center);
+                // Keep the meter and its legend together at the default window height.
+                body = body.spacing(8);
+                let mut tabs = row![].spacing(4).align_y(Center);
                 for (g, label) in ["Заметки", "Обложки"].into_iter().enumerate() {
                     let selected = g == w.group;
                     let color = if selected { accent } else { muted };
@@ -486,21 +538,23 @@ impl Shell {
                     };
                     tabs = tabs.push(
                         button(
-                            column![
-                                row![
-                                    icon(if g == 0 { Icon::Cover } else { Icon::Play }, color),
-                                    text(label).size(14).color(color)
-                                ]
-                                .spacing(6)
-                                .align_y(Center),
-                                container(Space::new()).height(2).width(92).style(move |_| {
-                                    badge(if selected { color } else { Color::TRANSPARENT }, 1.)
+                            row![
+                                icon(if g == 0 { Icon::Cover } else { Icon::Play }, color),
+                                text(label).size(14).style(move |t: &iced::Theme| {
+                                    iced::widget::text::Style {
+                                        color: Some(if selected && !loading {
+                                            t.palette().text
+                                        } else {
+                                            color
+                                        }),
+                                    }
                                 })
                             ]
-                            .spacing(6),
+                            .spacing(6)
+                            .align_y(Center),
                         )
                         .on_press_maybe((!loading).then(|| msg(Event::Click(Group(g)))))
-                        .padding(0)
+                        .padding([8, 10])
                         .style(move |t, s| {
                             let mut st = tokens::control(t, s, false, focused);
                             st.background = None;
@@ -514,33 +568,41 @@ impl Shell {
                 body = body.push(reveal(
                     w,
                     0,
-                    tabs.push(space())
+                    row![motion(MotionFx::Rail(w.group), tabs), space()]
+                        .spacing(7)
+                        .align_y(Center)
                         .push(
                             strong(format!("{}{}", if lossy { "≈ " } else { "" }, mb(total)))
-                                .color(if w.over() { warn } else { accent }),
+                                .color(if over { warn } else { accent }),
                         )
-                        .push(fine(if limit == 0 {
+                        .push(fine(if !valid {
+                            "Укажите лимит".into()
+                        } else if limit == 0 {
                             "на диске".into()
                         } else {
-                            format!("из {} МБ", limit / 1_000_000)
+                            format!("из {}", limit::label(limit))
                         })),
                 ));
                 let mut hint: El = Space::new().height(36).into();
+                let current = w.id();
                 let shown = if loading {
                     w.displayed.map(|(id, _, _)| id)
                 } else {
-                    w.id()
+                    current
                 };
                 if let (Some(sample), Some(id)) = (&w.sample, shown) {
                     let a = &inv.assets[id];
                     let kept = w.keep.contains(&id);
                     let after = sample.after.as_ref().filter(|_| !kept);
-                    let mut stage = stack![Element::new(Compare {
-                        sample: sample.clone(),
-                        split: after.map(|_| w.cut),
-                        height: 270.,
-                        zoom: w.zoom
-                    })];
+                    let mut stage = stack![motion(
+                        MotionFx::Photo(format!("sample-{id}")),
+                        Element::new(Compare {
+                            sample: sample.clone(),
+                            split: after.map(|_| w.cut),
+                            height: 270.,
+                            zoom: w.zoom
+                        })
+                    )];
                     let stamp = |s: String| {
                         container(text(s).size(11).color(WHITE))
                             .padding([5, 9])
@@ -709,7 +771,7 @@ impl Shell {
                     });
                     hint = button(
                         row![
-                            mark,
+                            motion(MotionFx::Check(checked), mark),
                             text("Сохранить оригинал этого файла").size(13),
                             space(),
                             text(delta).size(12).color(tone)
@@ -771,9 +833,9 @@ impl Shell {
                         1,
                         container(
                             row![
-                                btn(Prev, "", Some(Icon::Earlier), false, w.id().is_some()),
+                                btn(Prev, "", Some(Icon::Earlier), false, current.is_some()),
                                 fine("Нет доступных изображений для сравнения".into()),
-                                btn(Next, "", Some(Icon::Next), false, w.id().is_some())
+                                btn(Next, "", Some(Icon::Next), false, current.is_some())
                             ]
                             .spacing(12)
                             .align_y(Center),
@@ -783,18 +845,29 @@ impl Shell {
                         .style(move |_| badge(soft, 10.)),
                     ))
                 }
-                let mut fields = row![field(
-                    loading,
-                    "Лимит на диске".into(),
-                    0,
-                    w.limit,
-                    LIMITS
-                        .map(|n| if n == 0 {
+                let custom = (w.limit == limit::CUSTOM).then_some(w.custom_limit.as_str());
+                let mut choices = LIMITS
+                    .map(|n| {
+                        if n == 0 {
                             "Без лимита".into()
                         } else {
-                            format!("{} МБ", n / 1_000_000)
-                        })
-                        .to_vec()
+                            limit::label(n)
+                        }
+                    })
+                    .to_vec();
+                choices.push("Свой…".into());
+                let limit_title = if custom.is_none() {
+                    "Лимит на диске"
+                } else {
+                    "Лимит на диске · МБ"
+                };
+                let mut fields = row![field(
+                    loading,
+                    limit_title.into(),
+                    0,
+                    w.limit,
+                    choices,
+                    custom
                 )]
                 .spacing(10);
                 for (g, title) in ["Фото", "Обложки"].into_iter().enumerate() {
@@ -804,6 +877,7 @@ impl Shell {
                         g + 1,
                         w.profiles[g],
                         (0..4).map(|i| profile(g, i)).collect(),
+                        None,
                     ))
                 }
                 let fields: El = if loading {
@@ -811,6 +885,17 @@ impl Shell {
                 } else {
                     fields.into()
                 };
+                let problem = if !valid {
+                    "Укажите лимит от 0,01 МБ, не более двух знаков после запятой.".to_owned()
+                } else if over {
+                    format!(
+                        "Сверх лимита {}. Уменьшите изображения или увеличьте лимит.",
+                        mb(total - limit)
+                    )
+                } else {
+                    String::new()
+                };
+                let fields = column![fields, self.validation_slot(&problem)].spacing(5);
                 let mut legend = row![].spacing(14).align_y(Center);
                 for (i, (label, color)) in [
                     ("Фото", accent),
@@ -843,38 +928,35 @@ impl Shell {
                             space(),
                             btn(
                                 Example,
-                                if limit == 0 {
+                                if w.limit == 0 {
                                     "Пример до 95 МБ"
                                 } else {
                                     "Подобрать под лимит"
                                 },
                                 Some(Icon::Settings),
                                 false,
-                                true
+                                valid
                             )
                         ]
                         .align_y(Center),
                     ))
                     .push(reveal(w, 4, column![meter(), legend].spacing(7)));
-                if w.over() {
-                    body = body.push(note(
-                        format!(
-                            "Сверх лимита {}. Измените размер изображений или увеличьте лимит.",
-                            mb(total - limit)
-                        ),
-                        true,
-                    ));
-                }
                 foot = foot
                     .push(btn(
                         Reset,
                         "Как сейчас",
                         Some(Icon::Reset),
                         false,
-                        lossy || limit != 0,
+                        lossy || w.limit != 0,
                     ))
-                    .push(space())
-                    .push(btn(Step(1), "Проверить", Some(Icon::Next), true, !w.over()));
+                    .push(toast())
+                    .push(btn(
+                        Step(1),
+                        "Проверить",
+                        Some(Icon::Next),
+                        true,
+                        w.allowed(1),
+                    ));
             } else if w.step == 1 {
                 let margin = if limit == 0 {
                     "Без лимита".into()
@@ -899,9 +981,7 @@ impl Shell {
                     row![
                         strong(impact).color(accent),
                         space(),
-                        text(margin)
-                            .size(12)
-                            .color(if w.over() { warn } else { muted })
+                        text(margin).size(12).color(if over { warn } else { muted })
                     ]
                 ]
                 .spacing(12);
@@ -988,18 +1068,18 @@ impl Shell {
                         4,
                         container(extra).padding(12).style(storage_panel),
                     ));
-                if w.over() {
+                if over {
                     body = body.push(note(
                         "Превышен лимит. Измените профиль или исключения.".into(),
                         true,
                     ))
                 }
-                foot = foot.push(back).push(space()).push(btn(
+                foot = foot.push(back).push(toast()).push(btn(
                     Step(2),
                     "К размещению",
                     Some(Icon::Next),
                     true,
-                    !w.over(),
+                    !over,
                 ));
             } else {
                 let source = column![
@@ -1086,7 +1166,7 @@ impl Shell {
                 if w.folder.is_some() && w.dest.is_none() && w.error.is_none() {
                     body = body.push(fine("Проверяем расположение…".into()))
                 }
-                foot = foot.push(back).push(space()).push(btn(
+                foot = foot.push(back).push(toast()).push(btn(
                     Create,
                     "Создать копию",
                     Some(Icon::FolderPlus),
@@ -1096,7 +1176,7 @@ impl Shell {
             }
         }
         if let Some(err) = &w.error {
-            body = body.push(note(err.clone(), true))
+            body = body.push(self.confirm_warning(err.clone(), Tone::Danger))
         }
         let content = column![
             container(head).padding([14, 18]),
@@ -1111,7 +1191,7 @@ impl Shell {
                 .id("compact-page")
                 .height(page_height),
             rule::horizontal(1),
-            container(foot).padding([13, 18])
+            container(foot).id("compact-footer").padding([13, 18])
         ];
         let base = self.backdrop_with(
             container(content)
@@ -1126,7 +1206,11 @@ impl Shell {
             Message::Dismiss,
         );
         if let Some(panel) = &w.details {
-            return stack![base, self.inspector_view(panel, &w.keep, LIMITS[w.limit])].into();
+            return stack![
+                base,
+                self.inspector_view(panel, &w.keep, w.limit_bytes().unwrap_or_default())
+            ]
+            .into();
         }
         base
     }
