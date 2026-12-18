@@ -210,6 +210,12 @@ impl Shell {
     }
 
     pub(super) fn startup_optimize(&mut self) -> Task<Message> {
+        if self.storage.copying() || std::env::args_os().any(|arg| arg == "--no-auto-optimize") {
+            return Task::none();
+        }
+        self.run_optimization()
+    }
+    pub(super) fn run_optimization(&mut self) -> Task<Message> {
         let LoadState::Ready(session) = &self.loader.state else {
             return Task::none();
         };

@@ -23,6 +23,7 @@ pub mod errors;
 pub mod notes;
 
 pub mod cinema;
+pub(crate) mod compact;
 pub mod compatibility;
 pub mod exchange;
 mod jpeg_compaction;

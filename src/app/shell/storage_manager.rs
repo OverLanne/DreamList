@@ -1,4 +1,5 @@
 use super::*;
+pub mod compact;
 use crate::storage::compatibility::StorageInfo;
 use crate::ui::labels;
 use iced::widget::column;
@@ -8,6 +9,8 @@ use uuid::Uuid;
 pub enum Control {
     ClearPreviews,
     Optimize,
+    Copy,
+    Wizard(compact::Click),
     Zip(Uuid),
     Delete(Uuid),
     ClearAll,
@@ -28,6 +31,7 @@ impl Control {
 #[derive(Debug, Clone)]
 pub enum Action {
     Open,
+    Wizard(compact::Event),
     Request(Control),
     Confirm,
     Cancel,
@@ -42,6 +46,7 @@ pub struct Refresh {
 
 #[derive(Default)]
 pub(super) struct State {
+    wizard: Option<compact::Wizard>,
     info: Option<StorageInfo>,
     confirmation: Option<Control>,
     warning: Option<String>,
@@ -50,6 +55,9 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn copying(&self) -> bool {
+        self.wizard.is_some()
+    }
     pub(super) fn confirming_deletion(&self) -> bool {
         matches!(
             self.confirmation,
@@ -72,6 +80,9 @@ impl Shell {
                 self.storage_operation(None)
             }
             _ if self.nav.dialog != Some(Dialog::Storage) => Task::none(),
+            Action::Wizard(e) => self.update_wizard(e),
+            Action::Request(Control::Wizard(c)) => self.update_wizard(compact::Event::Click(c)),
+            _ if self.storage.wizard.is_some() => Task::none(),
             Action::Request(control) if !self.nav.saving && self.storage.confirmation.is_none() => {
                 let Some(info) = &self.storage.info else {
                     return Task::none();
@@ -90,9 +101,17 @@ impl Shell {
                     }
                     Control::Delete(id) if info.archives.iter().any(|a| a.id == id) => {}
                     Control::ClearAll if !info.archives.is_empty() => {}
+                    Control::Copy => {
+                        if self.startup_optimization_running() {
+                            self.storage.warning =
+                                Some("Дождитесь завершения фоновой проверки".into());
+                            return Task::none();
+                        }
+                        return self.open_wizard();
+                    }
                     Control::Optimize if !self.startup_optimization_running() => {
                         self.optimization = None;
-                        return self.startup_optimize();
+                        return self.run_optimization();
                     }
                     _ => return Task::none(),
                 }
@@ -128,6 +147,9 @@ impl Shell {
     }
 
     pub(super) fn storage_operation(&mut self, control: Option<Control>) -> Task<Message> {
+        if self.storage.copying() {
+            return Task::none();
+        }
         let LoadState::Ready(session) = &self.loader.state else {
             return Task::none();
         };
@@ -156,7 +178,9 @@ impl Shell {
                     Some(Control::Zip(id)) => library.compress_library_archive(id),
                     Some(Control::Delete(id)) => library.delete_library_archives(&[id]),
                     Some(Control::ClearAll) => library.delete_library_archives(&archive_ids),
-                    Some(Control::Confirm | Control::Cancel) => unreachable!(),
+                    Some(
+                        Control::Confirm | Control::Cancel | Control::Copy | Control::Wizard(_),
+                    ) => unreachable!(),
                 };
                 let warning = result.err().map(|error| error.to_string());
                 let info = library.storage_info().map_err(|error| error.to_string())?;
@@ -167,6 +191,9 @@ impl Shell {
     }
 
     pub(super) fn dismiss_storage(&mut self) -> Task<Message> {
+        if self.storage.wizard.is_some() {
+            return self.update_wizard(compact::Event::Click(compact::Click::Close));
+        }
         if self.nav.saving {
             return Task::none();
         }
@@ -182,6 +209,9 @@ impl Shell {
     }
 
     pub(super) fn storage_focus_targets(&self) -> Vec<Focus> {
+        if let Some(w) = &self.storage.wizard {
+            return w.targets();
+        }
         if self.storage.confirmation.is_some() {
             return vec![
                 Focus::StorageControl(Control::Cancel),
@@ -191,6 +221,7 @@ impl Shell {
         let mut targets = vec![Focus::Close];
         if let Some(info) = &self.storage.info {
             targets.push(Focus::StorageControl(Control::Optimize));
+            targets.push(Focus::StorageControl(Control::Copy));
             if info.preview_bytes > 0 {
                 targets.push(Focus::StorageControl(Control::ClearPreviews));
             }
@@ -208,6 +239,9 @@ impl Shell {
     }
 
     pub(super) fn storage_dialog(&self) -> Element<'_, Message> {
+        if let Some(w) = &self.storage.wizard {
+            return self.wizard_view(w);
+        }
         let control = |label, target, primary| {
             self.action(
                 label,
@@ -315,6 +349,22 @@ impl Shell {
             body = body.push(
                 container(column![
                     container(working).padding([9, 12]),
+                    iced::widget::rule::horizontal(1),
+                    container(
+                        row![
+                            column![
+                                text("Компактная копия").size(14),
+                                text("Сравнить качество и сохранить библиотеку отдельно")
+                                    .size(12)
+                                    .color(muted)
+                            ]
+                            .spacing(2)
+                            .width(Fill),
+                            control("Настроить…", Control::Copy, false)
+                        ]
+                        .align_y(iced::Alignment::Center)
+                    )
+                    .padding([9, 12]),
                     iced::widget::rule::horizontal(1),
                     container(previews).padding([9, 12]),
                 ])

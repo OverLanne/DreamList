@@ -59,10 +59,14 @@ fn inputs(files: Vec<WriteFile>, sources: Vec<SourceFile>) -> Vec<InputFile> {
         .collect()
 }
 pub(crate) fn hash_file(path: &Path) -> Result<String> {
+    hash_file_checked(path, || Ok(()))
+}
+pub(crate) fn hash_file_checked(path: &Path, check: impl Fn() -> Result<()>) -> Result<String> {
     let mut input = File::open(path)?;
     let mut digest = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
+        check()?;
         let count = input.read(&mut buffer)?;
         if count == 0 {
             break;

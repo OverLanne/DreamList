@@ -126,6 +126,21 @@ pub fn native_edit_shortcuts(main: MainThreadMarker, active: bool) {
 
 /// Native directory chooser. Library initialization happens only after the user chooses.
 pub fn pick_library_directory(_main: MainThreadMarker, create: bool) -> Option<std::path::PathBuf> {
+    pick_directory(
+        _main,
+        create,
+        if create {
+            labels::CHOOSE_EMPTY_LIBRARY_FOLDER
+        } else {
+            labels::OPEN_LIBRARY_PROMPT
+        },
+    )
+}
+pub fn pick_directory(
+    _main: MainThreadMarker,
+    create: bool,
+    prompt: &str,
+) -> Option<std::path::PathBuf> {
     // SAFETY: synchronous NSOpenPanel is used solely on AppKit's main thread.
     unsafe {
         let panel: *mut AnyObject = msg_send![class!(NSOpenPanel), openPanel];
@@ -133,11 +148,7 @@ pub fn pick_library_directory(_main: MainThreadMarker, create: bool) -> Option<s
         let _: () = msg_send![panel, setCanChooseFiles: false];
         let _: () = msg_send![panel, setAllowsMultipleSelection: false];
         let _: () = msg_send![panel, setCanCreateDirectories: create];
-        let title = NSString::from_str(if create {
-            labels::CHOOSE_EMPTY_LIBRARY_FOLDER
-        } else {
-            labels::OPEN_LIBRARY_PROMPT
-        });
+        let title = NSString::from_str(prompt);
         let _: () = msg_send![panel, setMessage: &*title];
         let response: isize = msg_send![panel, runModal];
         if response != 1 {

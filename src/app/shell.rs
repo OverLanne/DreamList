@@ -4831,7 +4831,7 @@ impl Shell {
                 if self.nav.saving
                     || matches!(
                         self.nav.dialog,
-                        Some(Dialog::QualityForecast | Dialog::QualityReview)
+                        Some(Dialog::Storage | Dialog::QualityForecast | Dialog::QualityReview)
                     )
                 {
                     return Task::none();
@@ -5724,7 +5724,9 @@ impl Shell {
         let equal_storage_width = matches!(
             focus,
             Focus::StorageControl(
-                storage_manager::Control::Optimize | storage_manager::Control::ClearPreviews
+                storage_manager::Control::Optimize
+                    | storage_manager::Control::ClearPreviews
+                    | storage_manager::Control::Copy
             )
         );
         let content = if equal_storage_width {
@@ -7811,12 +7813,26 @@ impl Shell {
             layers = layers.push(motion(
                 MotionFx::Notice(*end),
                 container(
-                    container(text(message).size(13))
-                        .max_width(360)
-                        .padding([10, 14])
-                        .style(tokens::panel),
+                    container(if self.storage.copying() {
+                        Element::from(
+                            row![
+                                Icon::Shield.view().width(17).height(17),
+                                text(message).size(13)
+                            ]
+                            .spacing(9)
+                            .align_y(iced::Alignment::Center),
+                        )
+                    } else {
+                        Element::from(text(message).size(13))
+                    })
+                    .max_width(360)
+                    .padding([10, 14])
+                    .style(tokens::panel),
                 )
-                .padding(18)
+                .padding(iced::Padding {
+                    bottom: if self.storage.copying() { 96. } else { 18. },
+                    ..iced::Padding::new(18.)
+                })
                 .align_right(Fill)
                 .align_bottom(Fill),
             ));

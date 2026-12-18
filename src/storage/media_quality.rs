@@ -132,7 +132,17 @@ fn chunks(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
 }
 
 pub(crate) fn compact(bytes: &[u8], preview: bool) -> Result<Option<Encoded>> {
-    if !(MIN_BYTES..=MAX_BYTES as usize).contains(&bytes.len()) {
+    encode_profile(bytes, preview, MAX_EDGE, 88., true)
+}
+
+pub(super) fn encode_profile(
+    bytes: &[u8],
+    preview: bool,
+    edge: u32,
+    quality: f32,
+    standard: bool,
+) -> Result<Option<Encoded>> {
+    if bytes.len() > MAX_BYTES as usize || (standard && bytes.len() < MIN_BYTES) {
         return Ok(None);
     }
     let format = image::guess_format(bytes)?;
@@ -192,13 +202,13 @@ pub(crate) fn compact(bytes: &[u8], preview: bool) -> Result<Option<Encoded>> {
     } else {
         None
     };
-    let resized = if w.max(h) > MAX_EDGE {
-        image.resize(MAX_EDGE, MAX_EDGE, image::imageops::FilterType::Lanczos3)
+    let resized = if w.max(h) > edge {
+        image.resize(edge, edge, image::imageops::FilterType::Lanczos3)
     } else {
         image
     };
     let mut config = webp::WebPConfig::new().map_err(|_| "Не удалось подготовить WebP.")?;
-    config.quality = 88.;
+    config.quality = quality;
     config.method = 2;
     let pixels = resized.into_rgba8();
     let (width, height) = pixels.dimensions();
@@ -243,7 +253,7 @@ pub(crate) fn compact(bytes: &[u8], preview: bool) -> Result<Option<Encoded>> {
     let size = (result.len() - 8) as u32;
     result[4..8].copy_from_slice(&size.to_le_bytes());
     let saved = bytes.len().saturating_sub(result.len());
-    if saved < 20_000 || saved * 100 < bytes.len() * 15 {
+    if saved == 0 || (standard && (saved < 20_000 || saved * 100 < bytes.len() * 15)) {
         return Ok(None);
     }
     let mut verified =

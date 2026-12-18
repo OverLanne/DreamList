@@ -6,6 +6,8 @@ pub enum Icon {
     Info,
     Settings,
     Shield,
+    Lock,
+    Compare,
     Warning,
     Sun,
     Moon,
@@ -80,6 +82,10 @@ impl Icon {
             }
             Self::Info => r#"<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.3"/>"#,
             Self::FileText => r#"<path d="M14 2H5v20h14V7Zm0 0v5h5M8 12h8m-8 4h6"/>"#,
+            Self::Lock => {
+                r#"<rect x="4" y="10" width="16" height="12" rx="3"/><path d="M7 10V7a5 5 0 0 1 10 0v3M12 15v2"/>"#
+            }
+            Self::Compare => r#"<path d="M3 12h18M8 7l-5 5 5 5M16 7l5 5-5 5"/>"#,
             Self::Shield => r#"<path d="M12 22s7-4 7-11V5l-7-3-7 3v6c0 7 7 11 7 11Z"/>"#,
             Self::Warning => r#"<path d="M12 3 2 20h20L12 3Zm0 6v4m0 3h.01"/>"#,
             Self::Calendar => {

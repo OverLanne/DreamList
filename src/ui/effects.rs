@@ -14,10 +14,21 @@ pub fn scoped<T>(reduce: bool, build: impl FnOnce() -> T) -> T {
     REDUCED.set(prev);
     view
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReviewStyle {
+    #[default]
+    Cascade,
+    Scan,
+    Assemble,
+}
+
 pub enum Effect {
     Panel,
     Notice(Instant),
     Slide(String),
+    WizardRow(Option<Instant>, usize),
+    WizardLine(bool, Color),
+    Review(ReviewStyle),
     Cascade(f32, usize),
     SectionMarker(f32, f32, u8, u8),
     Hover,
@@ -200,6 +211,33 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         let now = *now;
         let ms = match &self.effect {
             Cascade(..) | SectionMarker(..) => return,
+            WizardRow(start, row) => {
+                // Use one frame timestamp for every group, even when drawing
+                // the large image between rows takes a few milliseconds.
+                s.at = *start;
+                s.index = Some(*row);
+                s.value = if let Some(start) = start
+                    && !self.reduce
+                    && b.intersects(v)
+                {
+                    wizard_progress(now.saturating_duration_since(*start), *row)
+                } else {
+                    1.
+                };
+                if s.value < 1. {
+                    sh.request_redraw();
+                }
+                return;
+            }
+            WizardLine(filled, _) => {
+                s.target(
+                    if *filled { 1. } else { 0. },
+                    now,
+                    self.reduce || s.index.is_none(),
+                );
+                s.index = Some(usize::from(*filled));
+                305.
+            }
             Timeline { .. } => {
                 let chosen = self.effect.closest(l, v, c, s);
                 s.origin = v.y - b.y;
@@ -230,6 +268,11 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                     Panel => "panel",
                     Notice(_) => "notice",
                     Slide(k) => k.as_str(),
+                    Review(style) => match style {
+                        ReviewStyle::Cascade => "cascade",
+                        ReviewStyle::Scan => "scan",
+                        ReviewStyle::Assemble => "assemble",
+                    },
                     Episode(a, b) => match (a, b) {
                         (true, true) => "repeat",
                         (true, false) => "done",
@@ -266,6 +309,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 match self.effect {
                     Notice(..) if s.to == 0. => 200.,
                     Slide(_) => 290.,
+                    Review(_) => 420.,
                     Episode(..) => 330.,
                     _ => 340.,
                 }
@@ -328,6 +372,41 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 .as_widget()
                 .draw(&t.children[0], r, theme, style, l, c, v)
         };
+        if let WizardRow(start, row) = self.effect {
+            let Some(start) = start.filter(|_| !self.reduce) else {
+                draw(r);
+                return;
+            };
+            let Some(clip) = b.intersection(v) else {
+                return;
+            };
+            let progress = if s.at == Some(start) && s.index == Some(row) {
+                s.value
+            } else {
+                wizard_progress(start.elapsed(), row)
+            };
+            if progress >= 1. {
+                draw(r);
+                return;
+            }
+            if progress > 0. {
+                let dx = wizard_offset(row, progress);
+                r.with_layer(clip, |r| r.with_translation(Vector::new(dx, 0.), draw));
+                let surface = if theme.palette().background.r < 0.5 {
+                    Color::from_rgb8(16, 16, 18)
+                } else {
+                    crate::ui::theme::surface(theme)
+                };
+                r.fill_quad(
+                    renderer::Quad {
+                        bounds: clip,
+                        ..Default::default()
+                    },
+                    surface.scale_alpha(1. - progress),
+                );
+            }
+            return;
+        }
         if let SectionMarker(ms, from, i, to) = self.effect {
             draw(r);
             if i == to {
@@ -345,6 +424,31 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                     },
                     theme.palette().primary,
                 );
+            }
+            return;
+        }
+        if let WizardLine(filled, color) = self.effect {
+            draw(r);
+            let progress = if self.reduce || s.index.is_none() {
+                if filled { 1. } else { 0. }
+            } else {
+                s.value
+            };
+            if progress > 0.
+                && let Some(bounds) = (Rectangle {
+                    width: b.width * progress,
+                    ..b
+                })
+                .intersection(v)
+            {
+                r.fill_quad(
+                    renderer::Quad {
+                        bounds,
+                        border: iced::border::rounded(1.),
+                        ..Default::default()
+                    },
+                    color,
+                )
             }
             return;
         }
@@ -431,6 +535,36 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                     r.with_layer(clip, |r| r.with_translation(Vector::new(18. * q, 0.), draw))
                 }
             }
+            Review(style) => {
+                let Some(clip) = b.intersection(v) else {
+                    return;
+                };
+                let progress = s.value;
+                let remaining = 1. - progress;
+                r.with_layer(clip, |r| match style {
+                    ReviewStyle::Cascade => {
+                        r.with_translation(Vector::new(0., 28. * remaining), draw)
+                    }
+                    ReviewStyle::Scan => {
+                        if let Some(sweep) = (Rectangle {
+                            height: b.height * progress,
+                            ..b
+                        })
+                        .intersection(&clip)
+                        {
+                            r.with_layer(sweep, draw)
+                        }
+                    }
+                    ReviewStyle::Assemble => zoom(r, b, 1. + 0.13 * remaining, draw),
+                });
+                r.fill_quad(
+                    renderer::Quad {
+                        bounds: clip,
+                        ..Default::default()
+                    },
+                    crate::ui::theme::surface(theme).scale_alpha(remaining),
+                );
+            }
             Hover | Episode(..) => {
                 let k = if matches!(self.effect, Hover) {
                     1. + 0.045_f32.min(2. / b.width.max(1.)) * s.value
@@ -442,6 +576,32 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             _ => draw(r),
         }
     }
+}
+
+// Five groups start 24 ms apart. Each moves for 304 ms (400 ms overall).
+fn wizard_progress(elapsed: std::time::Duration, row: usize) -> f32 {
+    let x = (elapsed.as_secs_f64() * 1000. - 24. * row as f64) / 304.;
+    if x <= 0. {
+        return 0.;
+    }
+    if x >= 1. {
+        return 1.;
+    }
+    // Invert the time coordinate of the mockup's cubic-bezier(.2,.72,.22,1).
+    let bezier = |t: f64, a: f64, b: f64| 3. * (1. - t) * t * ((1. - t) * a + t * b) + t * t * t;
+    let (mut lo, mut hi) = (0., 1.);
+    for _ in 0..14 {
+        let t = (lo + hi) * 0.5;
+        if bezier(t, 0.2, 0.22) < x {
+            lo = t;
+        } else {
+            hi = t;
+        }
+    }
+    bezier((lo + hi) * 0.5, 0.72, 1.) as f32
+}
+fn wizard_offset(row: usize, progress: f32) -> f32 {
+    (if row.is_multiple_of(2) { 54. } else { -54. }) * (1. - progress)
 }
 
 fn zoom(r: &mut Renderer, b: Rectangle, k: f32, draw: impl FnOnce(&mut Renderer)) {
@@ -546,6 +706,19 @@ fn cascade_ease(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wizard_rows_alternate_and_finish_at_400ms() {
+        for row in 0..5 {
+            let at = |ms| wizard_progress(std::time::Duration::from_millis(ms), row);
+            let delay = row as u64 * 24;
+            assert_eq!(at(delay), 0.);
+            assert_eq!(wizard_offset(row, 0.), [54., -54., 54., -54., 54.][row]);
+            assert!(at(delay + 1) > 0. && at(delay + 1) < at(delay + 150));
+            assert!(at(delay + 303) < 1.);
+            assert_eq!(at(delay + 304), 1.);
+            assert_eq!(wizard_offset(row, at(400)), 0.);
+        }
+    }
     #[test]
     fn trail_uses_departure_even_on_reversal() {
         let mut s = State::default();

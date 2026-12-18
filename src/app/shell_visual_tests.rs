@@ -1316,4 +1316,10 @@ fn motion_redraw_requests_stop_after_settling() {
     assert_eq!(frame(MotionFx::Notice(at(8800)), 4900, false), NextFrame);
     assert_eq!(frame(MotionFx::Notice(at(8800)), 5300, false), At(at(8600)));
     assert_eq!(frame(MotionFx::Notice(at(8800)), 8800, false), Wait);
+    let last = || MotionFx::WizardRow(Some(at(9000)), 4);
+    assert_eq!(frame(last(), 9000, false), NextFrame);
+    assert_eq!(frame(last(), 9200, true), Wait);
+    assert_eq!(frame(last(), 9399, false), NextFrame);
+    assert_eq!(frame(last(), 9400, false), Wait);
+    assert_eq!(frame(last(), 9800, false), Wait);
 }
