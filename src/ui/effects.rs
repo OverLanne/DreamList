@@ -18,6 +18,8 @@ pub enum Effect {
     Panel,
     Notice(Instant),
     Slide(String),
+    Cascade(f32, usize),
+    SectionMarker(f32, f32, u8, u8),
     Hover,
     Episode(bool, bool),
     Timeline {
@@ -197,6 +199,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         };
         let now = *now;
         let ms = match &self.effect {
+            Cascade(..) | SectionMarker(..) => return,
             Timeline { .. } => {
                 let chosen = self.effect.closest(l, v, c, s);
                 s.origin = v.y - b.y;
@@ -325,6 +328,50 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 .as_widget()
                 .draw(&t.children[0], r, theme, style, l, c, v)
         };
+        if let SectionMarker(ms, from, i, to) = self.effect {
+            draw(r);
+            if i == to {
+                let y = b.y + 6. + (marker_position(from, to, ms) - to as f32) * (b.height + 8.);
+                r.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: b.x,
+                            y,
+                            width: 3.,
+                            height: b.height - 12.,
+                        },
+                        border: iced::Border::default().rounded(2),
+                        ..Default::default()
+                    },
+                    theme.palette().primary,
+                );
+            }
+            return;
+        }
+        if let Cascade(ms, index) = self.effect {
+            if self.reduce || ms >= 400. {
+                draw(r);
+                return;
+            }
+            let progress = cascade_progress(ms, index);
+            if progress <= 0. {
+                return;
+            }
+            let q = 1. - progress;
+            if let Some(clip) = b.intersection(v) {
+                r.with_layer(clip, |r| r.with_translation(Vector::new(12. * q, 0.), draw));
+                if q > 0.001 {
+                    r.fill_quad(
+                        renderer::Quad {
+                            bounds: clip,
+                            ..Default::default()
+                        },
+                        crate::ui::theme::surface(theme).scale_alpha(q),
+                    );
+                }
+            }
+            return;
+        }
         if let Timeline { x, .. } = &self.effect {
             draw(r);
             let Some(color) = s.color else { return };
@@ -464,6 +511,38 @@ impl<M> overlay::Overlay<M, Theme, Renderer> for Pop<'_, M> {
         self.child.as_overlay().index()
     }
 }
+pub fn marker_position(from: f32, to: u8, ms: f32) -> f32 {
+    from + (to as f32 - from) * cascade_ease(ms / 400.)
+}
+
+pub fn cascade_progress(ms: f32, index: usize) -> f32 {
+    // The last group finishes at 400 ms. Keep the delay short on rapid switches.
+    cascade_ease((ms - index.min(5) as f32 * 22.) / 290.)
+}
+
+// CSS cubic-bezier(.22,.75,.24,1), shared by the section marker and the content.
+fn cascade_ease(x: f32) -> f32 {
+    if x <= 0. {
+        return 0.;
+    }
+    if x >= 1. {
+        return 1.;
+    }
+    let (mut lo, mut hi) = (0., 1.);
+    for _ in 0..14 {
+        let t = (lo + hi) * 0.5;
+        let u = 1. - t;
+        if 0.66 * u * u * t + 0.72 * u * t * t + t * t * t < x {
+            lo = t
+        } else {
+            hi = t
+        }
+    }
+    let t = (lo + hi) * 0.5;
+    let u = 1. - t;
+    2.25 * u * u * t + 3. * u * t * t + t * t * t
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

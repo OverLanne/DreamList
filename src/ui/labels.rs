@@ -73,8 +73,17 @@ pub const DOBAV_TE_OPISANIE_NAZVANIE_ILI_ZAMECHANIE: &str =
 pub const DOBAV_TE_PERVYY_FIL_M_ILI_SEZON: &str = "Добавьте первый фильм или сезон.";
 pub const DOSMOTRET: &str = "Досмотреть";
 pub const DREAMLIST: &str = "DreamList";
-pub const DREAMLIST_SNACHALA_SOKHRANIT_ARKHIV_ZATEM: &str =
-    "DreamList сначала сохранит архив, затем перенесёт заметки и вложения в отдельную папку.";
+pub const MIGRATION_ARCHIVE: &str = "Сохранить архив";
+pub const MIGRATION_BEFORE: &str = "До начала изменений";
+pub const MIGRATION_MOVE: &str = "Перенести заметки и вложения";
+pub const MIGRATION_DESTINATION: &str = "В отдельную папку внутри библиотеки";
+pub const MIGRATION_CURRENT: &str = "Обновить текущую папку";
+pub const MIGRATION_EMPTY: &str = "Начать с пустой библиотеки";
+pub const MIGRATION_EXISTING: &str = "Выбрать существующую папку";
+pub const MIGRATION_NEW_DETAIL: &str =
+    "Выберите место для новой библиотеки. Текущая папка останется без изменений.";
+pub const MIGRATION_OTHER_DETAIL: &str =
+    "Выберите папку с другой библиотекой DreamList. Текущая папка останется без изменений.";
 pub const DREAMLIST_SNACHALA_SOKHRANIT_ARKHIV_ZATEM_2: &str =
     "DreamList сначала сохранит архив, затем разделит сезоны и произведения, сохранив их порядок.";
 pub const ETA_KARTOCHKA_SEYCHAS_OPTIMIZIRUETSYA_POPROBUYTE: &str =
@@ -265,7 +274,7 @@ pub const POSLEDNYAYA_SERIYA: &str = "Последняя серия";
 pub const POSLE_OBNOVLENIYA_DLYA_REDAKTIROVANIYA_KINOTEKI: &str =
     "После обновления для редактирования Кинотеки потребуется новая версия DreamList.";
 pub const POSLE_PERENOSA_DLYA_OTKRYTIYA_BIBLIOTEKI: &str =
-    "После переноса для открытия библиотеки потребуется новая версия DreamList.";
+    "После переноса библиотеку можно будет открыть только в новой версии DreamList.";
 pub const PO_DD_MM_GGGG: &str = "По · ДД.ММ.ГГГГ";
 pub const PO_NAZVANIYU_OPISANIYU_ILI: &str = "По названию, описанию или №";
 pub const PO_UBYVANIYU: &str = "По убыванию";

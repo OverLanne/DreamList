@@ -76,6 +76,15 @@ pub fn focus(generation: u64, focused: bool) {
         }
     });
 }
+pub fn set_opacity(generation: u64, opacity: f32) {
+    HOST.with(|host| {
+        if let Some((id, view)) = &*host.borrow()
+            && *id == generation
+        {
+            view.set_opacity(opacity);
+        }
+    });
+}
 pub fn hide() {
     HOST.with(|host| {
         if let Some((_, view)) = &*host.borrow() {

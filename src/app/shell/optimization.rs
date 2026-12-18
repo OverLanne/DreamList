@@ -334,6 +334,7 @@ impl Shell {
     }
 
     pub(super) fn update_optimization(&mut self, event: Event) -> Task<Message> {
+        let gallery_visible = self.media_section_open();
         let Some(run) = &mut self.optimization else {
             return Task::none();
         };
@@ -383,7 +384,7 @@ impl Shell {
                                 && !self.editing
                             {
                                 self.media.items.clone_from(&updated.manifest.media);
-                                reload_gallery = self.attachments_open;
+                                reload_gallery = gallery_visible;
                             }
                         }
                         run.first_error = report.warning;
@@ -468,6 +469,7 @@ impl Shell {
                                 }
                                 if applied.reload_previews {
                                     self.media.posters.clear();
+                                    self.media_sizes.clear();
                                     self.media_generation += 1;
                                     reload_gallery = true;
                                 }
@@ -484,7 +486,7 @@ impl Shell {
             _ => return Task::none(),
         }
         let gallery = if reload_gallery {
-            self.load_media_previews(self.attachments_open)
+            self.load_media_previews(self.media_section_open())
         } else {
             Task::none()
         };

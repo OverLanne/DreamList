@@ -178,7 +178,7 @@ impl Shell {
                 self.quality.files.clear();
                 return self.update_optimization(optimization::Event::Cancel);
             }
-            Action::Shield(id) if dialog.is_none() && self.attachments_open => {
+            Action::Shield(id) if dialog.is_none() && self.media_section_open() => {
                 if !self.editing {
                     return Task::done(Message::EditForMedia(Box::new(Message::Quality(action))));
                 }

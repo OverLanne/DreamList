@@ -27,6 +27,9 @@ pub enum Icon {
     Cancel,
     Folder,
     FolderPlus,
+    FolderSync,
+    FolderOpen,
+    FolderInput,
     Archive,
     FileText,
     Tag,
@@ -63,7 +66,7 @@ pub enum Icon {
     ZoomOut,
 }
 impl Icon {
-    pub fn view(self) -> svg::Svg<'static> {
+    pub fn view<'a>(self) -> svg::Svg<'a> {
         let path = match self {
             Self::Repeat => {
                 r#"<path d="m16 2 4 4-4 4M20 6H8a5 5 0 0 0-5 5m5 11-4-4 4-4M4 18h12a5 5 0 0 0 5-5"/>"#
@@ -108,6 +111,15 @@ impl Icon {
             Self::Edit => r#"<path d="m4 16-1 5 5-1L20 8l-4-4ZM14 6l4 4"/>"#,
             Self::Save => r#"<path d="M5 3h12l4 4v14H3V3ZM7 3v6h10V3M7 21v-8h10v8"/>"#,
             Self::Folder => r#"<path d="M3 6h7l2 3h9v11H3Z"/>"#,
+            Self::FolderSync => {
+                r#"<path d="M8 20H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v1m-1 5a5 5 0 0 0-9-1m9-2v3h-3m-6 3a5 5 0 0 0 9 1m-9 2v-3h3"/>"#
+            }
+            Self::FolderOpen => {
+                r#"<path d="M20 8H11L9 5H4a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h14a2 2 0 0 0 2-1.5L22 12H6l-2 7"/>"#
+            }
+            Self::FolderInput => {
+                r#"<path d="M2 10V6a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9M2 15h11m-4-4 4 4-4 4"/>"#
+            }
             Self::FolderPlus => r#"<path d="M3 6h7l2 3h9v11H3ZM12 11v7M8.5 14.5h7"/>"#,
             Self::Archive => {
                 r#"<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v11h14V9m-9 4h4"/>"#

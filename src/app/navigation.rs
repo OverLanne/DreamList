@@ -75,7 +75,6 @@ pub enum Overlay {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialog {
     Media,
-    LinkPicker,
     Calendar,
     Catalog,
     Trash,

@@ -34,6 +34,11 @@ impl iced::advanced::widget::Operation for Bounds {
     }
     fn container(&mut self, id: Option<&iced::advanced::widget::Id>, bounds: iced::Rectangle) {
         for key in [
+            "upgrade-panel",
+            "upgrade-options",
+            "upgrade-warning",
+            "upgrade-steps",
+            "upgrade-footer",
             "home-content",
             "home-cinema-summary",
             "home-recommendations",
@@ -44,6 +49,10 @@ impl iced::advanced::widget::Operation for Bounds {
             "media-view",
             "note-document",
             "note-cover-banner",
+            "format-toolbar",
+            "property-date",
+            "property-category",
+            "more-attachments",
             "card-panel",
             "card-sections",
             "card-edit-links",
@@ -65,8 +74,8 @@ impl iced::advanced::widget::Operation for Bounds {
             "notes-sort",
             "catalog-editor",
             "catalog-tabs",
-            "link-existing",
-            "link-available",
+            "links-title",
+            "link-directions",
         ] {
             if id == Some(&iced::advanced::widget::Id::new(key)) {
                 self.0.insert(key, bounds);
@@ -339,8 +348,8 @@ pub(super) fn render_with_scroll_offset(
         measured.0.get("card-timestamp"),
     ) {
         assert!(timestamp.y >= description.y + description.height);
-        assert_eq!(timestamp.x, description.x);
-        assert_eq!(timestamp.width, description.width);
+        assert!(timestamp.x >= measured.0["card-panel"].x);
+        assert!(timestamp.width > 120.);
     }
     if shell.note_editor.is_some() {
         let note = measured
@@ -570,11 +579,10 @@ fn render_visual_fixtures() {
     shell.title = "Очень длинное название ".repeat(200);
     render(&shell, "card-view-long-title");
     shell.title = title;
-    shell.details_open = true;
+    shell.card_section = 3;
     render(&shell, "card-view-details");
-    shell.details_open = false;
+    shell.card_section = 0;
     shell.editing = true;
-    shell.card_expansion.target(1., 0., true);
     render(&shell, "card-edit");
     let handle = iced::widget::image::Handle::from_rgba(32, 24, vec![90u8; 32 * 24 * 4]);
     for index in 0..20 {
@@ -599,10 +607,15 @@ fn render_visual_fixtures() {
         shell.media.posters.insert(id, handle.clone());
     }
     shell.media.cover = Some(shell.media.items[0].id);
-    render(&shell, "card-edit-20-media");
+    let edit = render(&shell, "card-edit-20-media");
+    assert!(edit.0["format-toolbar"].height > 32.);
+    let counter = edit.0["more-attachments"];
+    assert!(counter.x + counter.width <= edit.0["card-panel"].x + edit.0["card-panel"].width);
     let selected = shell.media.items[1].id;
     let _ = shell.update(Message::ToggleAttachments);
+    shell.cascade_ms = 400.;
     let _ = shell.update(Message::MediaSelect(selected));
+    let _ = shell.update(Message::AttachmentLayout(true));
     let grid = render(&shell, "note-attachments-edit-grid");
     assert!(grid.0.contains_key("note-attachments-scroll"));
     assert!(!shell.native_visible());
@@ -617,37 +630,49 @@ fn render_visual_fixtures() {
     render(&shell, "note-attachments-edit-list");
     assert_eq!(shell.attachment_selection(), Some(selected));
     let _ = shell.update(Message::ToggleAttachments);
+    shell.cascade_ms = 400.;
 
-    shell.details_open = true;
-    render(&shell, "card-edit-details");
-    shell.details_open = false;
-    shell.nav.dialog = Some(Dialog::LinkPicker);
+    shell.card_section = 3;
+    let details = render(&shell, "card-edit-details");
+    let date = details.0["property-date"];
+    assert!(date.y + date.height < details.0["property-category"].y);
+    shell.card_section = 1;
     let layout = render(&shell, "link-picker");
-    let existing = layout.0["link-existing"];
-    let available = layout.0["link-available"];
-    assert!(existing.x + existing.width <= available.x);
-    assert_eq!(existing.y, available.y);
-    shell.nav.dialog = None;
+    let title = layout.0["links-title"];
+    let directions = layout.0["link-directions"];
+    assert!(title.x + title.width <= directions.x);
+    assert!((title.center_y() - directions.center_y()).abs() < 1.);
+    shell.card_section = 4;
+    render(&shell, "card-tags");
+    shell.card_section = 0;
     resize(&mut shell, 1280., 850.);
     render(&shell, "card-edit");
     render(&shell, "card-edit-20-media");
     shell.editing = false;
-    shell.card_expansion.target(0., 0., true);
     render(&shell, "card-view");
     shell.light_theme = true;
     render(&shell, "card-view-light");
     shell.light_theme = false;
     shell.card_section = 1;
+    shell.outgoing = shell.cards.iter().take(2).map(|c| c.manifest.id).collect();
+    for id in &shell.outgoing {
+        shell.covers.insert(*id, handle.clone());
+    }
     render(&shell, "card-links");
     shell.card_section = 0;
     shell.note_editor = Some((None, Document::from_plain("Заметка")));
     render(&shell, "note-editor");
     shell.note_editor = None;
+    shell.media.items[0].height = 2400;
     let card = render(&shell, "note-cover-header");
-    assert!(card.0["note-cover-banner"].width > 400.);
+    assert!((card.0["note-cover-banner"].height - 255.).abs() < 1.);
+    shell.media.items[0].height = 900;
+    assert!((140. ..=198.).contains(&card.0["note-cover-banner"].width));
     let _ = shell.update(Message::ToggleAttachments);
+    shell.cascade_ms = 400.;
     render(&shell, "note-attachments-view");
     let _ = shell.update(Message::ToggleAttachments);
+    shell.cascade_ms = 400.;
     resize(&mut shell, 900., 640.);
     shell.viewer_media = Some(shell.media.items[1].id);
     shell.viewer_photo = Some(handle);
@@ -1036,7 +1061,57 @@ fn render_migration_confirmation() {
         path: "/Users/demo/Documents/Библиотека DreamList".into(),
         id: crate::domain::ids::LibraryId::new(),
     });
-    render(&shell, "migration-confirmation");
+    for (width, height, light) in [(1280., 850., false), (900., 640., true)] {
+        resize(&mut shell, width, height);
+        shell.light_theme = light;
+        for (choice, name) in [
+            (UpgradeChoice::Here, "migration-confirmation"),
+            (UpgradeChoice::Copy, "migration-new"),
+            (UpgradeChoice::Other, "migration-other"),
+        ] {
+            let _ = shell.update(Message::SelectUpgrade(choice));
+            assert_eq!(shell.upgrade_choice, choice);
+            let bounds = render(&shell, name).0;
+            let panel = bounds["upgrade-panel"];
+            let options = bounds["upgrade-options"];
+            let footer = bounds["upgrade-footer"];
+            assert_eq!(panel.width, 508.);
+            assert!(panel.y >= 0. && panel.y + panel.height <= height);
+            assert_eq!(options.width, 464.);
+            assert_eq!(options.height, 198.);
+            assert!(options.y + options.height <= footer.y);
+            assert_eq!(
+                bounds.contains_key("upgrade-steps"),
+                choice == UpgradeChoice::Here
+            );
+            assert_eq!(
+                bounds.contains_key("upgrade-warning"),
+                choice == UpgradeChoice::Here
+            );
+            if choice == UpgradeChoice::Here {
+                let steps = bounds["upgrade-steps"];
+                let warning = bounds["upgrade-warning"];
+                assert_eq!(steps.y + steps.height + 16., options.y);
+                assert_eq!(options.y + options.height + 16., warning.y);
+                assert!(warning.y + warning.height <= footer.y);
+            }
+            let controls = shell.accessible.borrow();
+            assert_eq!(
+                controls
+                    .values()
+                    .filter(|c| matches!(c.action, Message::SelectUpgrade(_)))
+                    .count(),
+                3
+            );
+            assert_eq!(
+                controls
+                    .values()
+                    .filter(|c| matches!(c.action, Message::ContinueUpgrade))
+                    .count(),
+                1
+            );
+        }
+    }
 }
 
 #[test]
@@ -1144,7 +1219,7 @@ fn render_media_quality_flow() {
     shell.nav.overlay = Some(Overlay::NewCard);
     shell.editing = true;
     shell.title = "Орбита над станцией".into();
-    shell.attachments_open = true;
+    shell.card_section = 2;
     let first = shell.media.items[0].id;
     let second = shell.media.items[1].id;
     let _ = shell.update(Message::Quality(quality::Action::Shield(first)));
@@ -1168,7 +1243,7 @@ fn render_media_quality_flow() {
     render(&shell, "quality-review");
 
     shell.editing = false;
-    shell.attachments_open = false;
+    shell.card_section = 0;
     shell.nav.overlay = None;
     shell.nav.dialog = None;
     shell.show_quality_forecast();

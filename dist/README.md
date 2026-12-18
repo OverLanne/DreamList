@@ -4,7 +4,26 @@
 
 Текущий установщик — `DreamList-1.2.7-macos-arm64.pkg`. Повторная сборка той же версии обновляет файл в `dist/`. Релизный бинарник с аргументом `--demo` открывает временную библиотеку с вымышленными записями. [Скриншоты приложения](../README.md#dreamlist)
 
-## Проверка карточки перед упаковкой
+## Проверка заметок и переноса библиотеки
+
+Перед упаковкой выполните `sh scripts/check.sh`. Для отдельной проверки карточек и диалога переноса используйте тестовые данные.
+
+```sh
+cargo test --locked --lib rapid_sections
+cargo test --locked --lib returning_to_description
+cargo test --locked --lib motion_redraw
+cargo test --locked --lib media_is_inline
+cargo test --locked --lib thumbnail_strip
+cargo test --locked --lib migration_choices
+cargo test --locked --lib render_migration_confirmation -- --ignored
+cargo test --locked --lib render_visual_fixtures -- --ignored
+```
+
+В `target/p12-visual/` проверьте светлую и тёмную темы. В `migration-confirmation` два шага идут перед тремя действиями, предупреждение находится под ними. В `migration-new` и `migration-other` появляется пояснение к выбору. Для проверки диалога не требуется переносить рабочую библиотеку.
+
+В `card-edit-20-media` проверьте рамку форматирования и счётчик вложений. В `card-edit-details` дата и коллекция разделены. В `note-attachments-edit-list` и `note-attachments-edit-grid` видна боковая панель карточки. В деморежиме проверьте быстрые переключения вкладок, возврат к описанию, просмотр фото и выход по Esc.
+
+## Проверка кинотеки перед упаковкой
 
 На временной библиотеке запустите проверки кликов и анимации, затем создайте снимки демонстрационных карточек.
 

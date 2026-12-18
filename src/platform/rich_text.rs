@@ -263,6 +263,12 @@ impl RichTextView {
             let _: () = msg_send![&*self.scroll, setFrame: frame];
         }
     }
+    pub fn set_opacity(&self, opacity: f32) {
+        // SAFETY: the scroll view is retained by this main-thread-only owner.
+        unsafe {
+            let _: () = msg_send![&*self.scroll,setAlphaValue:f64::from(opacity)];
+        }
+    }
     pub fn set_hidden(&self, hidden: bool) {
         if hidden {
             self.blur();
