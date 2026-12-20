@@ -79,10 +79,11 @@ impl Inspector {
         (panel, task)
     }
     pub fn editable(&self) -> Option<usize> {
-        self.current.filter(|&id| self.plan.has(id))
+        self.current
+            .filter(|&id| self.plan.has(id) || self.inv.originals.contains(&id))
     }
     pub fn reason(&self, id: usize) -> Option<&'static str> {
-        if self.plan.has(id) {
+        if self.plan.has(id) || self.inv.originals.contains(&id) {
             return None;
         }
         if let Some(index) = id.checked_sub(self.inv.assets.len()) {
@@ -304,6 +305,50 @@ mod tests {
         assert_eq!(inv.protected, [1, 1]);
         assert!(plan.has(0) && plan.has(1));
         (lib, inv, plan)
+    }
+
+    #[test]
+    fn manual_protection_can_be_removed_for_one_copy_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let (lib, _, _) = fixture(&temp.path().join("source"));
+        let cancel = AtomicBool::new(false);
+        let inv = Arc::new(Inventory::scan(lib.root(), &cancel).unwrap().for_wizard());
+        let id = *inv.originals.iter().next().unwrap();
+        let fixed = inv.assets.len();
+        let plan = Arc::new(Plan::prepare(&inv, [2, 0], &cancel).unwrap());
+        let mut shell = Shell::with_demo(true);
+        shell.storage.wizard = Some(Wizard {
+            inv: Some(inv.clone()),
+            plan: Some(plan.clone()),
+            keep: inv.originals.clone(),
+            step: 1,
+            profiles: plan.profiles,
+            ..Wizard::default()
+        });
+        let _ = shell.update_wizard(Event::Click(Click::Details));
+        let _ = shell.update_wizard(Event::Click(Click::Inspect(fixed)));
+        let _ = shell.update_wizard(Event::Click(Click::Keep(fixed)));
+        let w = shell.storage.wizard.as_ref().unwrap();
+        assert_eq!(w.keep, inv.originals);
+        let before = w.sizes(&inv);
+        let _ = shell.update_wizard(Event::Click(Click::Inspect(id)));
+        let _ = shell.update_wizard(Event::Click(Click::Keep(id)));
+        let w = shell.storage.wizard.as_ref().unwrap();
+        assert!(!w.keep.contains(&id));
+        assert!(w.sizes(&inv)[0] < before[0]);
+        let dest = store::destination(lib.root(), temp.path(), "copy").unwrap();
+        store::publish(&inv, &plan, &w.keep, &dest, 0, &cancel).unwrap();
+        assert_eq!(
+            Inventory::scan(lib.root(), &cancel).unwrap().protected,
+            [1, 1]
+        );
+        assert_eq!(Inventory::scan(&dest, &cancel).unwrap().protected, [0, 1]);
+        assert_eq!(
+            std::fs::read(dest.join(&inv.asset(fixed).unwrap().path)).unwrap(),
+            inv.read(fixed).unwrap()
+        );
+        let _ = shell.update_wizard(Event::Click(Click::Keep(id)));
+        assert_eq!(shell.storage.wizard.as_ref().unwrap().keep, inv.originals);
     }
 
     #[test]

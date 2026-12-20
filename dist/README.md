@@ -6,7 +6,7 @@
 
 ## Проверка плавности перед выпуском
 
-Запустите `sh scripts/check.sh`. Для ручной проверки используйте сборку release с демонстрационной библиотекой.
+Запустите `sh scripts/check.sh`. Проверки интерфейса сохраняют снимки в `target/p12-visual/`. Среди них меню и закладки приоритета, шаги обмена, открытие хранилища и уведомление о ходе оптимизации. Для ручной проверки используйте сборку release с демонстрационной библиотекой.
 
 ```sh
 cargo run --release --locked -- --demo --no-auto-optimize
@@ -152,6 +152,7 @@ payload="$work/payload"
 app="$payload/DreamList.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 755 "target/$target/release/dreamlist" "$app/Contents/MacOS/dreamlist"
+install -m 644 assets/icons/lucide/LICENSE "$app/Contents/Resources/Lucide-LICENSE.txt"
 install -m 644 assets/fonts/OFL.txt "$app/Contents/Resources/NotoSans-OFL.txt"
 jpeg_source=$(cargo metadata --locked --offline --format-version 1 --filter-platform "$target" | python3 -c '
 import json, pathlib, sys

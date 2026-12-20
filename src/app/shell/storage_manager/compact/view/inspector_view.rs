@@ -103,7 +103,8 @@ impl Shell {
             let id = p.ids[index];
             let a = p.inv.asset(id).unwrap();
             let active = Some(id) == p.current;
-            let locked = p.reason(id).is_some();
+            let locked =
+                p.reason(id).is_some() || p.inv.originals.contains(&id) && keep.contains(&id);
             let focus_ring = self.keyboard_focus && self.focus == Some(focus(Inspect(id)));
             let thumb: El = match p.thumbs.get(&id) {
                 Some(Some(handle)) => crate::ui::poster::Poster {
@@ -212,23 +213,21 @@ impl Shell {
                             fine(format!("{} × {}", pic.size.0, pic.size.1))
                         ]
                         .spacing(2)
-                        .align_x(if right {
-                            iced::Alignment::End
-                        } else {
-                            iced::Alignment::Start
-                        })
+                        .align_x(Center)
                     };
                     detail = detail.push(preview(sample.clone(), p.cut));
-                    let mut stat = row![stats(&sample.before, false), space()].align_y(Center);
-                    if let Some(after) = &sample.after {
-                        stat = stat
-                            .push(icon(Icon::Next, muted))
-                            .push(space())
-                            .push(stats(after, true))
-                    } else {
-                        stat = stat.push(fine("Без перекодирования".into()))
-                    }
-                    detail = detail.push(stat);
+                    let right: El = match &sample.after {
+                        Some(after) => stats(after, true).into(),
+                        None => fine("Без перекодирования".into()).into(),
+                    };
+                    detail = detail.push(
+                        row![
+                            container(stats(&sample.before, false)).center_x(Fill),
+                            icon(Icon::Next, muted),
+                            container(right).center_x(Fill)
+                        ]
+                        .align_y(Center),
+                    );
                 }
                 Some(Err(error)) => {
                     detail = detail.push(
@@ -294,7 +293,13 @@ impl Shell {
                                 }
                             )
                     ),
-                    text("Сохранить оригинал").size(13).width(Fill),
+                    text(if p.inv.originals.contains(&id) {
+                        "Сохранить оригинал в копии"
+                    } else {
+                        "Сохранить оригинал"
+                    })
+                    .size(13)
+                    .width(Fill),
                     crate::ui::tooltip::hint(
                         fine(format!("+ {}", kb(diff))),
                         "Дополнительное место на диске с учётом блоков по 4 КБ",

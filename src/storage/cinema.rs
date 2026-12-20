@@ -35,6 +35,18 @@ pub const CRITERIA: [&str; 4] = [
     labels::RATING_PROTAGONIST,
     labels::RATING_NARRATIVE,
 ];
+pub(super) const PRIORITIES: &str = ".dreamlist/planned-priorities.json";
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Ord, PartialOrd, Serialize, Deserialize)]
+pub enum Priority {
+    Low,
+    Medium,
+    High,
+}
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanEntry {
+    pub priority: Option<Priority>,
+    pub added: chrono::DateTime<chrono::Utc>,
+}
 pub(super) const SEASONS: &str = ".dreamlist/season-numbers.json";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -389,6 +401,7 @@ impl Default for Catalog {
 pub struct Cinema {
     pub catalog: Catalog,
     pub journal: BTreeMap<Uuid, Profile>,
+    pub plans: BTreeMap<Uuid, PlanEntry>,
     pub season_numbers: BTreeMap<Uuid, SeasonNumber>,
     pub titles: BTreeMap<Uuid, Title>,
     hashes: HashMap<String, Option<String>>,
@@ -396,6 +409,10 @@ pub struct Cinema {
     legacy_preview: Links,
 }
 impl Cinema {
+    pub fn priority(&self, id: Uuid) -> Option<Priority> {
+        self.plans.get(&id).and_then(|p| p.priority)
+    }
+
     pub fn needs_link_upgrade(&self) -> bool {
         self.catalog.version == 1
     }
@@ -738,6 +755,14 @@ impl Library {
             data.hashes
                 .insert(JOURNAL.into(), Some(transaction::hash(&bytes)));
         }
+        let plans = checked_path(self.root(), PRIORITIES)?;
+        if plans.try_exists()? {
+            let bytes = fs::read(plans)?;
+            data.plans = serde_json::from_slice(&bytes)?;
+            data.plans.retain(|id, _| data.titles.contains_key(id));
+            data.hashes
+                .insert(PRIORITIES.into(), Some(transaction::hash(&bytes)));
+        }
         let numbers = checked_path(self.root(), SEASONS)?;
         if numbers.try_exists()? {
             let bytes = fs::read(numbers)?;
@@ -922,6 +947,24 @@ impl Library {
         } else {
             None
         };
+        next.plans.retain(|id, _| next.titles.contains_key(id));
+        let now = chrono::Utc::now();
+        for t in next.titles.values() {
+            if t.status == PLANNED
+                && old
+                    .titles
+                    .get(&t.id)
+                    .is_none_or(|prev| prev.status != PLANNED)
+            {
+                next.plans
+                    .entry(t.id)
+                    .or_insert(PlanEntry {
+                        priority: None,
+                        added: now,
+                    })
+                    .added = now;
+            }
+        }
         next.journal.retain(|id, _| next.titles.contains_key(id));
         next.season_numbers
             .retain(|id, _| next.titles.get(id).is_some_and(|t| !t.film));
@@ -941,6 +984,9 @@ impl Library {
         };
         if Some(transaction::hash(&registry)) != old.hashes.get(review::PATH).cloned().flatten() {
             add(review::PATH.into(), registry);
+        }
+        if old.plans != next.plans {
+            add(PRIORITIES.into(), serde_json::to_vec(&next.plans)?);
         }
         if old.journal != next.journal {
             add(JOURNAL.into(), serde_json::to_vec_pretty(&next.journal)?);

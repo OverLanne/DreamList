@@ -1456,6 +1456,18 @@ fn page_nav(page: usize, len: usize) -> Element<'static, Message> {
     .into()
 }
 impl Shell {
+    pub(in crate::app::shell) fn journal_stays_open(&self) -> bool {
+        self.cinema.panel.is_some() && !self.closing_journal()
+    }
+    pub(in crate::app::shell) fn closing_journal(&self) -> bool {
+        self.cinema
+            .panel
+            .as_ref()
+            .is_some_and(|p| !p.dirty && !p.confirm && p.tab != Tab::Entry)
+    }
+    pub(in crate::app::shell) fn journal_over_title(&self) -> bool {
+        self.cinema.current.is_some() && self.cinema.panel.is_some()
+    }
     pub(super) fn journal_panel<'a>(&'a self, p: &'a Panel) -> Element<'a, Message> {
         use Command::*;
         let c = &self.cinema;
@@ -2193,12 +2205,7 @@ impl Shell {
             }
         }))
         .style(tokens::panel);
-        let overlay = self.backdrop_with(frame.into(), send(Close));
-        if c.current.is_some() {
-            iced::widget::stack![self.title_overlay(), overlay].into()
-        } else {
-            overlay
-        }
+        self.backdrop_with(frame.into(), send(Close))
     }
 }
 

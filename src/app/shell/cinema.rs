@@ -1,4 +1,6 @@
 mod episodes;
+mod priorities;
+use crate::storage::cinema::{PlanEntry, Priority};
 mod extras;
 pub(super) fn replay_pulses() -> impl iced::futures::Stream<Item = Message> {
     iced::futures::stream::unfold((), |()| async {
@@ -56,6 +58,12 @@ impl ReleaseDate {
         self as usize
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TileTicket {
+    Announcement,
+    Priority,
+}
+
 #[derive(Debug, Clone)]
 pub enum Action {
     Journal(journal::Command),
@@ -135,8 +143,10 @@ pub enum Action {
     Upcoming(bool),
     Downloaded(bool),
     Favorite(Uuid, bool),
+    SetPriority(Uuid, Option<Priority>),
+    HideUnranked(bool),
     HoverTicket(Uuid, bool),
-    HoverAnnouncement(Uuid, bool),
+    HoverTileTicket(Uuid, TileTicket, bool),
     FilmWatched(bool),
     Rate(usize, u8),
     Query(String),
@@ -238,11 +248,10 @@ pub enum CinemaSort {
     Premiere,
     Rating,
     Title,
+    Priority,
 }
 
 impl CinemaSort {
-    const ALL: [Self; 4] = [Self::Updated, Self::Premiere, Self::Rating, Self::Title];
-
     fn default_direction(self) -> Direction {
         match self {
             Self::Title => Direction::Ascending,
@@ -250,8 +259,17 @@ impl CinemaSort {
         }
     }
 
-    fn sort(self, titles: &mut [&Title], direction: Direction) {
+    fn sort(self, titles: &mut [&Title], direction: Direction, data: &Cinema) {
         match self {
+            Self::Priority => {
+                titles.sort_by_cached_key(|t| {
+                    (
+                        std::cmp::Reverse(data.plans.get(&t.id).map_or(t.updated, |p| p.added)),
+                        crate::domain::model::name_key(&t.name),
+                    )
+                });
+                sort_titles_by(titles, direction, |t| data.priority(t.id))
+            }
             Self::Updated => sort_titles_by(titles, direction, |t| Some(t.updated)),
             Self::Premiere => sort_titles_by(titles, direction, Title::premiere_date),
             Self::Rating => sort_titles_by(titles, direction, Title::score),
@@ -266,6 +284,7 @@ impl std::fmt::Display for CinemaSort {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Updated => labels::DATA_IZMENENIYA,
+            Self::Priority => "Приоритет",
             Self::Premiere => labels::PREM_ERA,
             Self::Rating => labels::REYTING,
             Self::Title => labels::NAZVANIE,
@@ -440,6 +459,7 @@ pub(super) struct State {
     ordered_ids: std::cell::OnceCell<Vec<Uuid>>,
     tile_captions: std::cell::RefCell<HashMap<Uuid, TileCaption>>,
     ticket_text_width: std::cell::OnceCell<f32>,
+    priority_widths: [std::cell::OnceCell<f32>; 3],
     counts: std::cell::OnceCell<HashMap<String, usize>>,
     pub(super) load_error: String,
     query: String,
@@ -451,9 +471,10 @@ pub(super) struct State {
     favorites_only: bool,
     ticket_reveal: Transition,
     ticket_star: Transition,
-    announcement_motion: HashMap<Uuid, Transition>,
+    tile_tickets: HashMap<(Uuid, TileTicket), Transition>,
     sort: CinemaSort,
     sort_direction: Direction,
+    hide_unranked: bool,
     filters_open: bool,
     section: FilterSection,
     years: std::cell::OnceCell<Vec<Year>>,
@@ -560,6 +581,9 @@ impl State {
         if let Some(y) = self.filter.year {
             out.push(format!("Год выпуска {y}"))
         }
+        if self.hide_unranked {
+            out.push("Только с приоритетом".into());
+        }
         if self.favorites_only {
             out.push("Избранное".into())
         }
@@ -599,6 +623,7 @@ impl State {
         self.data.active_titles().filter(move |t| {
             self.filter
                 .matches(t, projects.as_ref().is_some_and(|ids| ids.contains(&t.id)))
+                && (!self.hide_unranked || self.data.priority(t.id).is_some())
                 && (!self.downloaded_only || t.downloaded)
                 && (!self.favorites_only || t.favorite)
                 && self.category.as_ref().is_none_or(|cat| cat == &t.category)
@@ -616,7 +641,7 @@ impl State {
     pub(super) fn sorted_ids(&self) -> &[Uuid] {
         self.ordered_ids.get_or_init(|| {
             let mut titles = self.filtered_titles().collect::<Vec<_>>();
-            self.sort.sort(&mut titles, self.sort_direction);
+            self.sort.sort(&mut titles, self.sort_direction, &self.data);
             titles.into_iter().map(|title| title.id).collect()
         })
     }
@@ -648,41 +673,13 @@ impl State {
         self.counts.take();
         self.years.take();
         self.tile_captions.get_mut().clear();
-        self.announcement_motion
-            .retain(|id, _| self.data.titles.get(id).is_some_and(|t| t.upcoming));
+        self.tile_tickets.retain(|(id, kind), _| {
+            self.data.titles.get(id).is_some_and(|t| match kind {
+                TileTicket::Announcement => t.upcoming,
+                TileTicket::Priority => t.status == PLANNED && self.data.priority(*id).is_some(),
+            })
+        });
     }
-    fn sort_controls(&self) -> Element<'static, Message> {
-        let ascending = matches!(self.sort_direction, Direction::Ascending);
-        row![
-            motion(
-                MotionFx::Menu,
-                pick_list(CinemaSort::ALL, Some(self.sort), |sort| msg(Action::Sort(
-                    sort
-                )))
-                .style(tokens::dropdown)
-                .menu_style(tokens::dropdown_menu)
-                .text_size(13)
-                .padding([6, 10])
-            ),
-            icon(
-                if ascending {
-                    labels::PO_VOZRASTANIYU
-                } else {
-                    labels::PO_UBYVANIYU
-                },
-                if ascending {
-                    Icon::DirectionReverse
-                } else {
-                    Icon::Direction
-                },
-                Action::ReverseSort,
-            ),
-        ]
-        .spacing(8)
-        .align_y(iced::Alignment::Center)
-        .into()
-    }
-
     fn status_mode(&self) -> Element<'static, Message> {
         container(
             row![
@@ -862,12 +859,7 @@ impl State {
                     .text_size(14),
                 );
 
-                column![
-                    row![text("Год выпуска").size(13), Space::new().width(Fill), year]
-                        .align_y(iced::Alignment::Center),
-                    iced::widget::rule::horizontal(1),
-                    filter_line(labels::SORTIROVKA, self.sort_controls())
-                ]
+                self.quick_sort(year, shell.size.width, shell.light_theme)
             }
         };
         let content = options.spacing(10);
@@ -992,7 +984,7 @@ impl State {
             || self.format_motion.active()
             || self.ticket_reveal.active()
             || self.ticket_star.active()
-            || self.announcement_motion.values().any(Transition::active)
+            || self.tile_tickets.values().any(Transition::active)
             || self.tile_motion.values().any(Transition::active)
     }
 
@@ -1009,7 +1001,7 @@ impl State {
         self.format_motion.tick(seconds);
         self.ticket_reveal.tick(seconds);
         self.ticket_star.tick(seconds);
-        self.announcement_motion.retain(|_, motion| {
+        self.tile_tickets.retain(|_, motion| {
             motion.tick(seconds);
             motion.active() || motion.value() > 0.
         });
@@ -1021,7 +1013,7 @@ impl State {
 
     pub(super) fn clear_tile_hover(&mut self) {
         self.tile_motion.clear();
-        self.announcement_motion.clear();
+        self.tile_tickets.clear();
     }
 
     fn hover_tile(&mut self, id: Uuid, hovered: bool, reduce: bool) {
@@ -2004,14 +1996,15 @@ fn measured_width(value: &str, size: f32) -> f32 {
     .min_width()
 }
 
-fn announcement_ticket(
+fn tile_ticket(
+    label: &'static str,
+    glyph: Icon,
+    paper: iced::Color,
+    ink: iced::Color,
     reveal: f32,
     text_width: &std::cell::OnceCell<f32>,
 ) -> Element<'static, Message> {
-    use iced::{Color, widget::svg};
-    let paper = Color::from_rgb8(239, 180, 101);
-    let ink = Color::from_rgb8(67, 41, 11);
-    let label = "Анонс тайтла";
+    use iced::widget::svg;
     let width = if reveal == 0. {
         43.
     } else {
@@ -2042,7 +2035,7 @@ fn announcement_ticket(
         )
     ]
     .width(width);
-    let icon = Icon::Calendar
+    let icon = glyph
         .view()
         .width(16)
         .height(16)
@@ -2546,6 +2539,7 @@ impl Shell {
             | Action::Status(_)
             | Action::Rate(..) => self.cinema.current,
             Action::ToggleEpisode(id, _)
+            | Action::SetPriority(id, _)
             | Action::Favorite(id, _)
             | Action::RequestTrash(id)
             | Action::Trash(id, _) => Some(*id),
@@ -2589,6 +2583,9 @@ impl Shell {
         {
             return Task::none();
         }
+        if matches!(&a, Action::Sort(sort) if *sort == c.sort) {
+            return Task::none();
+        }
         let reset_scroll = matches!(
             a,
             Action::Query(_)
@@ -2602,6 +2599,7 @@ impl Shell {
                 | Action::Announcement(..)
                 | Action::FilterDownloaded(_)
                 | Action::FilterFavorite(_)
+                | Action::HideUnranked(_)
                 | Action::Sort(_)
                 | Action::ReverseSort
                 | Action::ResetFilters
@@ -2625,6 +2623,7 @@ impl Shell {
                 | Action::Announcement(..)
                 | Action::FilterDownloaded(_)
                 | Action::FilterFavorite(_)
+                | Action::HideUnranked(_)
                 | Action::Sort(_)
                 | Action::ReverseSort
                 | Action::ToggleFilters
@@ -3484,20 +3483,25 @@ impl Shell {
                     c.dirty = true;
                 }
             }
-            Action::HoverAnnouncement(id, hover) => {
+            Action::HoverTileTicket(id, kind, hover) => {
+                let key = (id, kind);
                 if c.current.is_none() {
                     if hover {
-                        for (other, motion) in &mut c.announcement_motion {
-                            if *other != id {
+                        for (other, motion) in &mut c.tile_tickets {
+                            if *other != key {
                                 motion.target(0., 0.3, self.reduce || self.system_reduce);
                             }
                         }
                     }
-                    c.announcement_motion.entry(id).or_default().target(
-                        u8::from(hover) as f32,
-                        0.34,
-                        self.reduce || self.system_reduce,
-                    );
+                    if !hover && (self.reduce || self.system_reduce) {
+                        c.tile_tickets.remove(&key);
+                    } else {
+                        c.tile_tickets.entry(key).or_default().target(
+                            u8::from(hover) as f32,
+                            0.34,
+                            self.reduce || self.system_reduce,
+                        );
+                    }
                 }
             }
             Action::HoverTicket(id, hover) => {
@@ -3507,6 +3511,25 @@ impl Shell {
                         0.28,
                         self.reduce || self.system_reduce,
                     );
+                }
+            }
+            Action::SetPriority(id, priority) => {
+                if c.current == Some(id)
+                    && c.draft.is_none()
+                    && !c.data.needs_link_upgrade()
+                    && let Some(t) = c.data.titles.get(&id)
+                    && t.status == PLANNED
+                    && c.data.priority(id) != priority
+                {
+                    let mut next = c.data.clone();
+                    next.plans
+                        .entry(id)
+                        .or_insert(PlanEntry {
+                            priority: None,
+                            added: t.updated,
+                        })
+                        .priority = priority;
+                    return self.persist_cinema(next, None, "Приоритет обновлён");
                 }
             }
             Action::Favorite(id, favorite) => {
@@ -3563,7 +3586,10 @@ impl Shell {
             Action::RatingOperator(operator) => c.rating_operator = operator,
             Action::RatingQuery(value) => c.rating_query = value,
             Action::Category(cat) => c.category = cat,
-            Action::Filter(status) => c.filter.select(status),
+            Action::Filter(status) => {
+                c.filter.select(status);
+                c.sync_priority_filter();
+            }
             Action::Section(section) => c.section = section,
             Action::Premiere(v) => {
                 c.filter.premiere = v;
@@ -3578,10 +3604,22 @@ impl Shell {
                     c.filter.premiere = journal::Premiere::All;
                 }
             }
-            Action::StatusExclusion(excluding) => c.filter.excluding = excluding,
+            Action::StatusExclusion(excluding) => {
+                c.filter.excluding = excluding;
+                c.sync_priority_filter();
+            }
             Action::FilterFavorite(v) => c.favorites_only = v,
             Action::FilterDownloaded(v) => c.downloaded_only = v,
+            Action::HideUnranked(on) => {
+                c.hide_unranked = on && c.sort == CinemaSort::Priority && c.planned_only()
+            }
             Action::Sort(sort) => {
+                if sort == CinemaSort::Priority && !c.planned_only() {
+                    return Task::none();
+                }
+                if sort != CinemaSort::Priority {
+                    c.hide_unranked = false;
+                }
                 if c.sort != sort {
                     c.sort = sort;
                     c.sort_direction = sort.default_direction();
@@ -3599,6 +3637,7 @@ impl Shell {
                 c.rating_query.clear();
                 c.rating_operator = RatingOperator::default();
                 c.filter = StatusFilter::default();
+                c.sync_priority_filter();
                 c.downloaded_only = false;
                 c.favorites_only = false;
             }
@@ -4228,6 +4267,13 @@ impl Shell {
             || (ordered && !c.filters_open)
         {
             let mut chips = row![].spacing(8);
+            if c.hide_unranked {
+                chips = chips.push(btn(
+                    "Только с приоритетом  ×",
+                    Action::HideUnranked(false),
+                    true,
+                ));
+            }
             for (i, label) in STATUSES
                 .into_iter()
                 .enumerate()
@@ -4377,6 +4423,7 @@ impl Shell {
                         c.downloaded_only,
                         c.favorites_only,
                         &c.sort,
+                        c.hide_unranked,
                         &c.sort_direction
                     )
                 ),
@@ -4409,11 +4456,17 @@ impl Shell {
         if t.downloaded {
             badges = badges.push(downloaded_badge());
         }
-        let reveal = self
-            .cinema
-            .announcement_motion
-            .get(&t.id)
-            .map_or(0., Transition::value);
+        let ticket_reveal = |kind| {
+            self.cinema
+                .tile_tickets
+                .get(&(t.id, kind))
+                .map_or(0., Transition::value)
+        };
+        let reveal = ticket_reveal(if t.upcoming {
+            TileTicket::Announcement
+        } else {
+            TileTicket::Priority
+        });
         let mut captions = self.cinema.tile_captions.borrow_mut();
         let caption = captions.entry(t.id).or_insert_with(|| TileCaption {
             shortened: shortened_title(&t.name, w - 32.),
@@ -4502,11 +4555,38 @@ impl Shell {
                     .align_right(w),
             );
         }
+        let flag = |kind, top: f32, ticket: Element<'static, Message>| {
+            let area = mouse_area(ticket)
+                .on_enter(msg(Action::HoverTileTicket(t.id, kind, true)))
+                .on_exit(msg(Action::HoverTileTicket(t.id, kind, false)));
+            container(area).padding(iced::Padding::ZERO.top(top))
+        };
         if t.upcoming {
-            let flag = mouse_area(announcement_ticket(reveal, &self.cinema.ticket_text_width))
-                .on_enter(msg(Action::HoverAnnouncement(t.id, true)))
-                .on_exit(msg(Action::HoverAnnouncement(t.id, false)));
-            face = face.push(container(flag).padding(iced::Padding::ZERO.top(20)));
+            face = face.push(flag(
+                TileTicket::Announcement,
+                20.,
+                tile_ticket(
+                    "Анонс тайтла",
+                    Icon::Calendar,
+                    iced::Color::from_rgb8(239, 180, 101),
+                    iced::Color::from_rgb8(67, 41, 11),
+                    reveal,
+                    &self.cinema.ticket_text_width,
+                ),
+            ));
+        }
+        if t.status == PLANNED
+            && let Some(level) = self.cinema.data.priority(t.id)
+        {
+            face = face.push(flag(
+                TileTicket::Priority,
+                if t.upcoming { 54. } else { 20. },
+                priorities::ticket(
+                    level,
+                    ticket_reveal(TileTicket::Priority),
+                    &self.cinema.priority_widths[level as usize],
+                ),
+            ));
         }
         let tile = button(face)
             .width(w)
@@ -5247,10 +5327,16 @@ impl Shell {
     }
 
     pub(super) fn cinema_overlay(&self) -> Element<'_, Message> {
-        if let Some(p) = &self.cinema.panel {
+        if self.cinema.current.is_none()
+            && let Some(p) = &self.cinema.panel
+        {
             return self.journal_panel(p);
         }
-        self.title_overlay()
+        let mut layers = stack![self.title_overlay()];
+        if let Some(p) = &self.cinema.panel {
+            layers = layers.push(self.journal_panel(p));
+        }
+        layers.into()
     }
 
     fn title_overlay(&self) -> Element<'_, Message> {
@@ -5521,12 +5607,15 @@ impl Shell {
             let mut rating =
                 row![stars(t, 0), Space::new().width(Fill)].align_y(iced::Alignment::Center);
             if !read_only {
-                rating = rating.push(episodes::labeled(
-                    labels::SKACHANO,
-                    Icon::Archive,
-                    Action::Downloaded(!t.downloaded),
-                    t.downloaded,
-                ));
+                rating = rating.push(
+                    container(episodes::labeled(
+                        labels::SKACHANO,
+                        Icon::Archive,
+                        Action::Downloaded(!t.downloaded),
+                        t.downloaded,
+                    ))
+                    .id("download-toggle"),
+                );
             } else if t.downloaded {
                 rating = rating.push(downloaded_badge());
             }
@@ -6306,6 +6395,17 @@ impl Shell {
                 container(favorite_ticket(0., 1.))
                     .padding(iced::Padding::ZERO.top(15))
                     .align_right(w)
+            ]
+            .into()
+        } else {
+            cover
+        };
+        let cover: Element<Message> = if !editing && t.status == PLANNED && !read_only {
+            let top = if notice.is_some() { 114. } else { 72. };
+            stack![
+                cover,
+                container(priorities::picker(t.id, c.data.priority(t.id)))
+                    .padding(iced::Padding::ZERO.top(top))
             ]
             .into()
         } else {

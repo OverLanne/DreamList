@@ -154,6 +154,9 @@ impl Wizard {
             return None;
         }
         match self.step {
+            0 if self.limit_bytes().is_none() => {
+                Some("Укажите лимит от 0,01 МБ. После запятой допускаются две цифры.")
+            }
             0 if self.profiles == [0, 0] && self.limit == 0 => {
                 Some("Исходное качество. Для сравнения выберите лимит или измените профиль.")
             }
@@ -201,6 +204,7 @@ impl Wizard {
         }
         sizes
     }
+    #[cfg(test)]
     fn over(&self) -> bool {
         let Some(limit) = self.limit_bytes() else {
             return false;
@@ -216,7 +220,6 @@ impl Wizard {
         self.step == 2
             && self.limit_bytes().is_some()
             && self.plan.is_some()
-            && !self.over()
             && self.dest.is_some()
             && self.done.is_none()
             && self.busy.is_none()
@@ -266,11 +269,7 @@ impl Wizard {
     fn allowed(&self, i: usize) -> bool {
         i == 0
             || i == 1 && self.limit_bytes().is_some()
-            || i == 2
-                && self.limit_bytes().is_some()
-                && self.step >= 1
-                && self.plan.is_some()
-                && !self.over()
+            || i == 2 && self.limit_bytes().is_some() && self.step >= 1 && self.plan.is_some()
     }
     fn location(&mut self) -> Task<Message> {
         self.version = Uuid::new_v4();
@@ -324,6 +323,7 @@ impl Shell {
         worker::run(
             move || {
                 Inventory::scan(&path, &cancel)
+                    .map(Inventory::for_wizard)
                     .map(Arc::new)
                     .map_err(|e| e.to_string())
             },
@@ -487,13 +487,16 @@ impl Shell {
         }
         match e {
             Event::Loaded(Ok(inv)) => {
+                w.keep.clone_from(&inv.originals);
                 if !inv.assets.iter().any(|a| a.group == 0) {
                     w.group = 1
                 }
                 w.inv = Some(inv)
             }
             Event::Prepared(Ok(plan)) => {
-                w.keep.retain(|i| plan.has(*i));
+                w.keep.retain(|i| {
+                    plan.has(*i) || w.inv.as_ref().is_some_and(|inv| inv.originals.contains(i))
+                });
                 w.plan = Some(plan);
                 w.step = 1;
                 self.focus = None;
@@ -607,9 +610,9 @@ impl Shell {
                         let dest = w.dest.clone().unwrap().0;
                         let plan = w.plan.clone().unwrap();
                         let keep = w.keep.clone();
-                        let Some(limit) = w.limit_bytes() else {
-                            return Task::none();
-                        };
+                        // The displayed budget is advisory. The destination's
+                        // free-space and integrity checks still run in publish.
+                        let limit = 0;
                         self.nav.saving = true;
                         w.started = Some(Instant::now());
                         w.busy = Some("Создаём копию и проверяем файлы и связи…");
@@ -664,7 +667,7 @@ impl Shell {
                         if c == Click::Reset {
                             w.limit = 0;
                             w.custom_limit.clear();
-                            w.keep.clear()
+                            w.keep.clone_from(&inv.originals)
                         } else if w.limit == 0 {
                             w.limit = 3
                         }
@@ -677,7 +680,9 @@ impl Shell {
                         w.profiles = profiles;
                     }
                     Click::Keep(id)
-                        if id < inv.assets.len() && w.plan.as_ref().is_none_or(|p| p.has(id)) =>
+                        if id < inv.assets.len()
+                            && (inv.originals.contains(&id)
+                                || w.plan.as_ref().is_none_or(|p| p.has(id))) =>
                     {
                         if w.step == 0 {
                             if w.id() != Some(id)
@@ -700,7 +705,8 @@ impl Shell {
             _ => return Task::none(),
         }
         let inv = w.inv.as_ref().unwrap().clone();
-        w.keep.retain(|&i| w.profiles[inv.assets[i].group] != 0);
+        w.keep
+            .retain(|&i| inv.originals.contains(&i) || w.profiles[inv.assets[i].group] != 0);
         w.cut = 50;
         let Some(id) = w.id() else {
             w.sample = None;

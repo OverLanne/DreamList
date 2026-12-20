@@ -69,7 +69,17 @@ fn render_compact_wizard() {
     render(&shell, "compact-original");
     let _ = shell.update_wizard(Event::Choice(0, limit::CUSTOM));
     let _ = shell.update_wizard(Event::CustomLimit("92,50".into()));
-    render(&shell, "compact-custom");
+    for size in [Size::new(1280., 850.), Shell::MIN_WINDOW_SIZE] {
+        shell.size = size;
+        let b = render(&shell, "compact-custom");
+        assert!(
+            b.0["compact-content"].height <= b.0["compact-page"].height,
+            "profile overflows at {size:?}: {:?} vs {:?}",
+            b.0["compact-content"],
+            b.0["compact-page"]
+        );
+    }
+    shell.size = Size::new(1280., 850.);
     let _ = shell.update_wizard(Event::Choice(0, 0));
     let w = shell.storage.wizard.as_mut().unwrap();
     w.busy = Some(PREVIEW);
@@ -407,7 +417,7 @@ fn render_inspector() {
         .unwrap();
     }
     let cancel = AtomicBool::new(false);
-    let inv = Arc::new(Inventory::scan(lib.root(), &cancel).unwrap());
+    let inv = Arc::new(Inventory::scan(lib.root(), &cancel).unwrap().for_wizard());
     let plan = Arc::new(Plan::prepare(&inv, PRESETS[3], &cancel).unwrap());
     let mut shell = Shell::with_demo(true);
     shell.nav.page = Page::List;
@@ -416,7 +426,8 @@ fn render_inspector() {
     shell.size = Size::new(1280., 850.);
     let id = inv.assets.iter().position(|a| a.label == "Пейзаж").unwrap();
     let cover = inv.assets.iter().position(|a| a.group == 1).unwrap();
-    let keep = HashSet::from([id, cover]);
+    let mut keep = inv.originals.clone();
+    keep.extend([id, cover]);
     let (mut panel, _) = inspector::Inspector::open(inv.clone(), plan.clone(), &keep, Some(id));
     panel.current = Some(id);
     panel.sample = Some(Ok(Arc::new(
@@ -450,16 +461,27 @@ fn render_inspector() {
         .details
         .as_mut()
         .unwrap();
-    let locked = inv.assets.len();
+    let locked = *inv.originals.iter().next().unwrap();
     panel.current = Some(locked);
     panel.sample = Some(Ok(Arc::new(
         inspector::Inspector::sample(&inv, &plan, locked, &cancel).unwrap(),
     )));
     render(&shell, "compact-inspector-locked");
+    let _ = shell.update_wizard(Event::Click(Click::Keep(locked)));
+    assert!(
+        !shell
+            .storage
+            .wizard
+            .as_ref()
+            .unwrap()
+            .keep
+            .contains(&locked)
+    );
+    render(&shell, "compact-inspector-unlocked");
 }
 
 #[test]
-fn custom_budget_keeps_quality_and_blocks_invalid_or_over_budget_copy() {
+fn custom_budget_blocks_invalid_input_but_allows_over_budget_copy() {
     let mut shell = Shell::with_demo(true);
     let mut inventory = Inventory::default();
     inventory.sizes[2] = 92_510_000;
@@ -479,15 +501,22 @@ fn custom_budget_keeps_quality_and_blocks_invalid_or_over_budget_copy() {
         let w = shell.storage.wizard.as_ref().unwrap();
         assert_eq!(w.step, 0);
         assert!(!w.allowed(1));
+        assert!(
+            shell
+                .settings_notice
+                .as_ref()
+                .is_some_and(|(text, _)| text.contains("Укажите лимит"))
+        );
     }
     let _ = shell.update_wizard(Event::CustomLimit("92,5".into()));
     let w = shell.storage.wizard.as_ref().unwrap();
     assert_eq!(w.profiles, [2, 2]);
     assert!(Arc::ptr_eq(w.plan.as_ref().unwrap(), &plan));
     assert!(w.over() && w.busy.is_none());
+    assert!(shell.settings_notice.is_none());
     let _ = shell.update_wizard(Event::Click(Click::Step(1)));
     let _ = shell.update_wizard(Event::Click(Click::Step(2)));
-    assert_eq!(shell.storage.wizard.as_ref().unwrap().step, 1);
+    assert_eq!(shell.storage.wizard.as_ref().unwrap().step, 2);
     let _ = shell.update_wizard(Event::Click(Click::Step(0)));
     let _ = shell.update_wizard(Event::CustomLimit("92.51".into()));
     let _ = shell.update_wizard(Event::Click(Click::Step(1)));

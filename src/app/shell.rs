@@ -2354,8 +2354,12 @@ impl Shell {
                 || self.cinema_present()
                 || self.exchange.as_ref().is_some_and(|e| e.visible()))
         {
+            if self.nav.dialog.is_none() && self.journal_stays_open() {
+                return self.update(Message::Dismiss);
+            }
             let nested = self.nav.dialog.is_some() && self.nav.overlay.is_some()
                 || self.inspecting()
+                || self.journal_over_title()
                 || self.note_editor.is_some();
             return self.update(Message::Animate(Box::new(Message::Dismiss), nested));
         }
@@ -7477,6 +7481,7 @@ impl Shell {
         let closing = pending.is_some_and(PendingMotion::closing);
         let saving = self.nav.saving;
         let wizard = self.storage.copying();
+        let journal_close = self.closing_journal();
         let creating = self.nav.overlay == Some(Overlay::NewCard);
         view.map(move |m| {
             let origin = crate::ui::effects::take_press();
@@ -7494,7 +7499,14 @@ impl Shell {
                 || layers > 0
                     && !saving
                     && !wizard
-                    && (creating && matches!(m, Message::CancelEdit)
+                    && (journal_close
+                        && matches!(
+                            m,
+                            Message::Cinema(cinema::Action::Journal(
+                                cinema::journal::Command::Close
+                            ))
+                        )
+                        || creating && matches!(m, Message::CancelEdit)
                         || matches!(
                             m,
                             Message::Dismiss

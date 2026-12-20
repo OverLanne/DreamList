@@ -85,7 +85,11 @@ impl Shell {
         container(
             column![
                 row![
-                    text(card.header).size(12).color(color).width(Fill),
+                    text(card.header)
+                        .size(12)
+                        .color(color)
+                        .width(Fill)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                     controls
                 ]
                 .align_y(iced::Alignment::Center),
@@ -95,8 +99,10 @@ impl Shell {
                         text(card.title)
                             .size(15)
                             .font(bold)
-                            .wrapping(iced::widget::text::Wrapping::None),
+                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                         text(card.detail)
+                            .width(Fill)
+                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                             .size(12)
                             .color(tokens::muted(self.light_theme))
                     ]
@@ -109,7 +115,7 @@ impl Shell {
             ]
             .spacing(5),
         )
-        .width(280)
+        .width(322)
         .padding([9, 12])
         .style(tokens::panel)
         .into()

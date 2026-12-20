@@ -1,4 +1,4 @@
-//! State exists only while the transfer sheet is open. Last-page previews are paged;
+//! State exists only while the transfer sheet is open. Composition lists are paged;
 //! file parsing, joins, media copies and archive compression run on explicit worker requests.
 use super::*;
 use crate::storage::{
@@ -10,7 +10,7 @@ use std::{collections::HashSet, path::PathBuf};
 mod operation;
 use operation::Job;
 pub(super) use operation::pulses;
-const PAGE: usize = 4;
+const PAGE: usize = 64;
 
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -30,13 +30,12 @@ pub enum Action {
     Group(String),
     Filter(String),
     Current(bool),
-    Contents,
+    ToggleRecord(usize),
     ArchivePreview,
     Format(String),
     Delimiter(String),
     Custom,
     Preset(String),
-    ToggleDuplicate(usize),
     Copy,
     Review,
     Page(usize),
@@ -55,7 +54,6 @@ fn msg(a: Action) -> Message {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Preview {
     Closed,
-    Records,
     Archive,
 }
 
@@ -80,12 +78,14 @@ pub(super) struct State {
     custom: bool,
     copy: bool,
     exceptions: HashSet<usize>,
+    skipped: HashSet<usize>,
     collapsed_folders: HashSet<usize>,
     library: Arc<Vec<Record>>,
     input: Arc<Vec<Record>>,
     groups: Vec<String>,
     known: HashSet<Vec<String>>,
     selected: Vec<usize>,
+    included_count: usize,
     media_only: usize,
     load_failed: bool,
     warnings: HashSet<usize>,
@@ -114,7 +114,7 @@ impl State {
     }
     fn refresh(&mut self) {
         let mut selected = Vec::new();
-        let mut warnings = HashSet::new();
+
         let mut duplicates = HashSet::new();
         let mut file_keys = HashSet::new();
         for (i, r) in self.rows().iter().enumerate() {
@@ -147,56 +147,126 @@ impl State {
                     duplicates.insert(i);
                 }
             }
-            if self.format == "TXT" && r.collision(&self.sep) {
-                warnings.insert(i);
-            }
+
             selected.push(i)
         }
         self.exceptions.retain(|i| duplicates.contains(i));
-        self.media_only = if self.section == Section::Notes && !self.importing {
-            selected
-                .iter()
-                .filter(|&&i| !self.rows()[i].has_note_text())
-                .count()
-        } else {
-            0
-        };
+        // Manual exclusions belong to the open file, even if a filter hides them.
         self.review = false;
         self.preview = Preview::Closed;
         self.archive_motion = Transition::default();
         self.collapsed_folders.clear();
         self.selected = selected;
-        self.warnings = warnings;
+
         self.duplicates = duplicates;
+        self.recheck();
         self.page = 0;
         self.inspect = None;
     }
+    fn recheck(&mut self) {
+        let mut warnings = HashSet::new();
+        let mut media = 0;
+        let mut count = 0;
+        for i in self.included() {
+            count += 1;
+            let row = &self.rows()[i];
+            if self.format == "TXT" && row.collision(&self.sep) {
+                warnings.insert(i);
+            }
+            if self.section == Section::Notes && !self.importing && !row.has_note_text() {
+                media += 1;
+            }
+        }
+        self.warnings = warnings;
+        self.media_only = media;
+        self.included_count = count;
+        self.clamp_review();
+    }
+    fn toggle_record(&mut self, i: usize) {
+        if self.selected.binary_search(&i).is_err() {
+            return;
+        }
+        let exceptions = if self.duplicates.contains(&i) {
+            &mut self.exceptions
+        } else {
+            &mut self.skipped
+        };
+        if !exceptions.remove(&i) {
+            exceptions.insert(i);
+        }
+        // Only this row can change the totals. Do not scan other descriptions on a click.
+        let media_only =
+            self.section == Section::Notes && !self.importing && !self.rows()[i].has_note_text();
+        if self.keep(i) {
+            self.included_count += 1;
+            self.media_only += usize::from(media_only);
+            if self.format == "TXT" && self.rows()[i].collision(&self.sep) {
+                self.warnings.insert(i);
+            }
+        } else {
+            self.included_count -= 1;
+            self.media_only -= usize::from(media_only);
+            self.warnings.remove(&i);
+            if self.inspect == Some(i) {
+                self.inspect = None;
+            }
+        }
+        self.clamp_review();
+    }
+    fn clamp_review(&mut self) {
+        if self.review && self.warnings.is_empty() {
+            self.review = false;
+            self.inspect = None;
+        }
+        let total = if self.review {
+            self.warnings.len()
+        } else {
+            self.selected.len()
+        };
+        self.page = self.page.min(total.saturating_sub(1) / PAGE);
+    }
     fn keep(&self, i: usize) -> bool {
-        !self.duplicates.contains(&i) || (self.copy ^ self.exceptions.contains(&i))
+        if self.duplicates.contains(&i) {
+            self.copy ^ self.exceptions.contains(&i)
+        } else {
+            !self.skipped.contains(&i)
+        }
+    }
+    fn included(&self) -> impl Iterator<Item = usize> + '_ {
+        self.selected.iter().copied().filter(|i| self.keep(*i))
     }
     fn count(&self) -> usize {
-        if !self.importing {
-            return self.selected.len();
-        }
-        self.selected.len()
-            - if self.copy {
-                self.exceptions.len()
-            } else {
-                self.duplicates.len() - self.exceptions.len()
-            }
+        self.included_count
+    }
+    fn format_valid(&self) -> bool {
+        self.format != "TXT" || (self.media_only == 0 && files::valid_separator(&self.sep))
+    }
+    fn archive_page(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let offset = self.page * PAGE;
+        let before = offset
+            - self
+                .skipped
+                .iter()
+                .filter(|i| self.selected.binary_search(i).is_ok_and(|n| n < offset))
+                .count();
+        self.selected
+            .iter()
+            .copied()
+            .skip(offset)
+            .take(PAGE)
+            .filter(|i| self.keep(*i))
+            .enumerate()
+            .map(move |(n, i)| (before + n, i))
     }
     fn can_visit(&self, step: usize) -> bool {
-        step <= 2
-            && (step < self.step
-                || self.can_advance() && (step < 2 || self.media_only == 0 || self.format != "TXT"))
+        step <= 2 && (step < self.step || self.can_advance() && (step < 2 || self.format_valid()))
     }
     fn can_advance(&self) -> bool {
         !self.busy
             && !self.load_failed
-            && (self.step == 0 || self.format != "TXT" || self.media_only == 0)
+            && (self.step == 0 || self.format_valid())
             && (!self.importing || self.file.is_some())
             && self.count() > 0
-            && (self.format != "TXT" || files::valid_separator(&self.sep))
     }
 }
 fn collision_details(r: &Record, separator: &str) -> String {
@@ -419,12 +489,14 @@ impl Shell {
                 custom: false,
                 copy: false,
                 exceptions: HashSet::new(),
+                skipped: HashSet::new(),
                 collapsed_folders: HashSet::new(),
                 library: Arc::default(),
                 input: Arc::default(),
                 groups,
                 known: HashSet::new(),
                 selected: vec![],
+                included_count: 0,
                 media_only: 0,
                 load_failed: false,
                 warnings: HashSet::new(),
@@ -468,6 +540,18 @@ impl Shell {
         {
             return Task::none();
         }
+        let reset_list = matches!(
+            a,
+            Action::Mode(_)
+                | Action::Page(_)
+                | Action::Review
+                | Action::Read(..)
+                | Action::Filter(_)
+                | Action::Group(_)
+                | Action::Current(_)
+                | Action::Step(_)
+                | Action::Format(_)
+        );
         match a {
             Action::Open(_)
             | Action::Pulse
@@ -495,13 +579,14 @@ impl Shell {
                 }
             }
             Action::Mode(importing) => {
-                if s.load_failed {
+                if s.load_failed || importing == s.importing {
                     return Task::none();
                 }
                 s.sep = "---".into();
                 s.custom = false;
                 s.copy = false;
                 s.exceptions.clear();
+                s.skipped.clear();
                 s.importing = importing;
                 s.step = 0;
                 s.furthest_step = 0;
@@ -545,18 +630,11 @@ impl Shell {
                     );
                 }
             }
-            Action::Contents => {
-                s.archive_motion = Transition::default();
-                s.preview = if s.preview == Preview::Records {
-                    Preview::Closed
-                } else {
-                    Preview::Records
-                };
-                s.inspect = None;
-                s.page = 0;
-                s.review = false;
-            }
+            Action::ToggleRecord(i) => s.toggle_record(i),
             Action::Current(current) => {
+                if s.limit_current == current {
+                    return Task::none();
+                }
                 s.limit_current = current;
                 s.refresh()
             }
@@ -573,6 +651,9 @@ impl Shell {
                 }
             }
             Action::Format(f) => {
+                if s.format == f {
+                    return Task::none();
+                }
                 s.format = f;
                 s.error.clear();
                 s.review = false;
@@ -584,25 +665,21 @@ impl Shell {
             Action::Delimiter(d) => {
                 s.sep = d;
                 s.error.clear();
-                s.refresh()
+                s.recheck()
             }
             Action::Copy => {
                 s.copy = !s.copy;
                 s.exceptions.clear();
-            }
-            Action::ToggleDuplicate(i) => {
-                if s.duplicates.contains(&i) && !s.exceptions.remove(&i) {
-                    s.exceptions.insert(i);
-                }
+                s.recheck();
             }
             Action::Preset(d) => {
                 s.custom = false;
                 s.sep = d;
-                s.refresh();
+                s.error.clear();
+                s.recheck();
             }
             Action::Review => {
-                s.review = true;
-                s.preview = Preview::Records;
+                s.review = !s.review;
                 s.page = 0;
                 s.inspect = s
                     .selected
@@ -708,7 +785,7 @@ impl Shell {
                 };
                 let lib = session.library.clone();
                 let rows = s.library.clone();
-                let selected = s.selected.clone();
+                let selected = s.included().collect::<Vec<_>>();
                 let sep = s.sep.clone();
                 let format = s.format.clone();
                 let backup = s.backup;
@@ -734,6 +811,7 @@ impl Shell {
                 s.busy = false;
                 match r {
                     Ok((data, sep)) => {
+                        s.skipped.clear();
                         s.input = data;
                         s.copy = false;
                         s.exceptions.clear();
@@ -806,6 +884,15 @@ impl Shell {
                 }
             }
         }
+        if reset_list {
+            return iced::widget::operation::scroll_to(
+                "exchange-rows",
+                iced::widget::operation::AbsoluteOffset {
+                    x: None,
+                    y: Some(0.),
+                },
+            );
+        }
         Task::none()
     }
 }
@@ -813,39 +900,34 @@ impl State {
     pub(super) fn panel<'a>(&'a self, shell: &Shell) -> Element<'a, Message> {
         use iced::widget::{Space, scrollable};
         let muted = tokens::muted(shell.light_theme);
-        let title = if self.backup {
-            "Архив библиотеки"
-        } else {
-            match (self.section, self.importing) {
-                (Section::Cinema, false) => "Экспорт кинотеки",
-                (Section::Cinema, true) => "Импорт в кинотеку",
-                (Section::Notes, false) => "Экспорт заметок",
-                (Section::Notes, true) => "Импорт заметок",
-            }
-        };
+        use crate::ui::icons::Icon;
         let bold = iced::Font {
             weight: iced::font::Weight::Bold,
             ..crate::ui::fonts::FAMILY
         };
         let accent = tokens::accent(shell.light_theme);
-        let tag = self.section.label();
-        let mut heading = row![
-            container(
-                column![
-                    text(if self.backup {
-                        "Настройки / Библиотека"
-                    } else {
-                        tag
-                    })
-                    .size(12)
-                    .color(muted),
-                    text(title).size(17).font(bold)
-                ]
-                .spacing(2)
-            )
-            .width(Fill)
-        ]
-        .align_y(iced::Alignment::Center);
+        let title: Element<Message> = if self.backup {
+            column![
+                text("Настройки / Библиотека").size(12).color(muted),
+                text("Архив библиотеки").size(17).font(bold)
+            ]
+            .into()
+        } else {
+            row![
+                Icon::FolderSync
+                    .view()
+                    .width(21)
+                    .height(21)
+                    .style(move |_, _| iced::widget::svg::Style {
+                        color: Some(accent)
+                    }),
+                text("Обмен данными").size(19).font(bold)
+            ]
+            .spacing(10)
+            .align_y(iced::Alignment::Center)
+            .into()
+        };
+        let mut heading = row![container(title).width(Fill)].align_y(iced::Alignment::Center);
         if !self.backup {
             heading = heading.push(
                 container(
@@ -856,6 +938,7 @@ impl State {
                     .spacing(2),
                 )
                 .padding(3)
+                .id("exchange-mode")
                 .style(tokens::card_frame),
             );
         }
@@ -918,7 +1001,7 @@ impl State {
         let next = if self.backup {
             "Сохранить в ZIP…"
         } else if self.step == 0 {
-            "К файлу →"
+            "К формату →"
         } else if self.step == 1 {
             "К проверке →"
         } else if self.importing {
@@ -926,106 +1009,192 @@ impl State {
         } else {
             "Сохранить…"
         };
-        let footer =
-            row![
-                control(
-                    if self.step == 0 {
-                        "Отмена"
-                    } else {
-                        "Назад"
-                    },
-                    if self.step == 0 {
-                        Action::Close
-                    } else {
-                        Action::Step(self.step - 1)
-                    },
-                    false
-                ),
-                Space::new().width(Fill),
-                text(if self.busy {
-                    "Обработка…"
+        let footer = row![
+            control(
+                if self.step == 0 {
+                    "Отмена"
                 } else {
-                    ""
-                })
-                .size(13),
-                (!self.backup).then(|| match self.preview {
-                    Preview::Records => control("Скрыть состав", Action::Contents, true),
-                    Preview::Archive | Preview::Closed => control(
-                        format!("Состав · {}", self.count()),
-                        Action::Contents,
-                        false
-                    ),
-                }),
-                button(text(next).size(14))
-                    .style(move |t, status| {
-                        let mut style = tokens::control(t, status, true, false);
-                        if status != button::Status::Disabled {
-                            style.background = Some(accent.into());
-                            style.text_color = t.extended_palette().primary.base.text;
-                        }
-                        style
-                    })
-                    .padding([7, 12])
-                    .on_press_maybe((!self.busy && (self.backup || self.can_advance())).then(
-                        || msg(if self.step == 2 || self.backup {
-                            Action::Finish
-                        } else {
-                            Action::Step(self.step + 1)
-                        })
-                    ))
-            ]
-            .spacing(8)
-            .align_y(iced::Alignment::Center);
+                    "Назад"
+                },
+                if self.step == 0 {
+                    Action::Close
+                } else {
+                    Action::Step(self.step - 1)
+                },
+                false
+            ),
+            Space::new().width(Fill),
+            text(if self.busy {
+                "Обработка…".to_owned()
+            } else if self.backup {
+                String::new()
+            } else {
+                format!(
+                    "{}   ·   {}   ·   Выбрано: {}",
+                    self.section.label(),
+                    self.format,
+                    self.count()
+                )
+            })
+            .size(13)
+            .color(muted),
+            button(text(next).size(14).color(
+                if self.busy || !self.backup && !self.can_advance() {
+                    muted
+                } else {
+                    accent
+                }
+            ))
+            .style(move |t, status| {
+                let mut style = tokens::control(t, status, true, false);
+                if status != button::Status::Disabled {
+                    style.text_color = accent;
+                }
+                style
+            })
+            .padding([7, 12])
+            .on_press_maybe(
+                (!self.busy && (self.backup || self.can_advance())).then(|| msg(
+                    if self.step == 2 || self.backup {
+                        Action::Finish
+                    } else {
+                        Action::Step(self.step + 1)
+                    }
+                ))
+            )
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
         let mut hint = None;
         let mut main = column![].spacing(12);
         let mut top = column![].spacing(16);
         if self.backup {
             main=main.push(text("В архив войдут заметки, кинотека, вложения, обложки, связи и корзина. Место сохранения вы выберете на следующем шаге.").size(15));
         } else {
-            let steps = if self.importing {
-                ["Источник", "Файл", "Проверка"]
+            let filename = if self.importing {
+                self.file
+                    .as_deref()
+                    .and_then(|p| p.file_name())
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Выберите файл".into())
             } else {
-                ["Выборка", "Файл", "Проверка"]
+                self.export_name()
             };
-            let mut strip = row![].spacing(6);
-            for (i, label) in steps.iter().enumerate() {
-                let current = self.step == i;
-                let ink = if i <= self.step { accent } else { muted };
-                let line = if i <= self.step {
-                    accent
+            let info = if self.importing && self.file.is_none() {
+                if self.section == Section::Cinema {
+                    "TXT или XLSX".into()
                 } else {
-                    muted.scale_alpha(0.4)
+                    "TXT".into()
+                }
+            } else {
+                let kind = match self.format.as_str() {
+                    "XLSX" => "Таблица Excel",
+                    "ZIP" => "Архив с вложениями",
+                    _ => "Текстовый файл",
                 };
-                let step = column![
-                    row![
-                        text(if i < self.step {
-                            "✓".into()
-                        } else {
-                            (i + 1).to_string()
-                        })
-                        .size(11)
-                        .font(bold)
-                        .color(ink),
-                        text(*label).size(14).color(ink)
-                    ]
-                    .spacing(6)
-                    .align_y(iced::Alignment::Center),
-                    container(Space::new())
-                        .height(2)
-                        .width(Fill)
-                        .style(move |_| container::Style::default().background(line))
+                format!(
+                    "{kind}   ·   Записей: {}   ·   {}",
+                    self.count(),
+                    if self.importing {
+                        "Импорт"
+                    } else if self.format == "ZIP" {
+                        "С медиа"
+                    } else if self.section == Section::Cinema {
+                        "Без обложек"
+                    } else {
+                        "Без вложений"
+                    }
+                )
+            };
+            let hero = column![
+                (if self.format == "ZIP" {
+                    Icon::Archive
+                } else {
+                    Icon::FileText
+                })
+                .view()
+                .width(40)
+                .height(40)
+                .style(move |_, _| iced::widget::svg::Style {
+                    color: Some(accent)
+                }),
+                container(text(filename).size(21).font(bold))
+                    .height(28)
+                    .clip(true),
+                text(info).size(12).color(muted)
+            ]
+            .spacing(5)
+            .align_x(iced::Alignment::Center);
+            let mut strip = row![].spacing(10).align_y(iced::Alignment::Center);
+            let icons: [&[u8]; 3] = [
+                include_bytes!("../../../assets/icons/lucide/list-filter.svg"),
+                include_bytes!("../../../assets/icons/lucide/file-cog.svg"),
+                include_bytes!("../../../assets/icons/lucide/list-checks.svg"),
+            ];
+            for (i, label) in [
+                if self.importing {
+                    "Источник"
+                } else {
+                    "Выборка"
+                },
+                "Формат",
+                "Проверка",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let current = i == self.step;
+                let color = if i <= self.step { accent } else { muted };
+                if i > 0 {
+                    strip =
+                        strip.push(container(Space::new()).width(74).height(2).style(move |_| {
+                            container::Style::default().background(
+                                color.scale_alpha(if i <= self.step { 1. } else { 0.28 }),
+                            )
+                        }));
+                }
+                let num = container(text((i + 1).to_string()).size(13).color(if current {
+                    shell.theme().extended_palette().primary.base.text
+                } else {
+                    color
+                }))
+                .center(26)
+                .style(move |_| container::Style {
+                    background: current.then_some(accent.into()),
+                    border: iced::border::rounded(13)
+                        .width(1.)
+                        .color(color.scale_alpha(0.65)),
+                    ..Default::default()
+                });
+                let glyph = iced::widget::svg(iced::widget::svg::Handle::from_memory(icons[i]))
+                    .width(16)
+                    .height(16)
+                    .style(move |_, _| iced::widget::svg::Style { color: Some(color) });
+                let line = row![
+                    num,
+                    glyph,
+                    text(label).size(14).color(if current {
+                        accent
+                    } else {
+                        shell.theme().palette().text
+                    })
                 ]
-                .spacing(3);
-                let reachable = i <= self.furthest_step && self.can_visit(i);
+                .spacing(8)
+                .align_y(iced::Alignment::Center);
                 strip = strip.push(
-                    button(step)
-                        .width(Fill)
-                        .padding([2, 0])
+                    button(line)
+                        .padding([2, 6])
                         .style(button::text)
-                        .on_press_maybe((!current && reachable).then(|| msg(Action::Step(i)))),
+                        .on_press_maybe(
+                            (!current && i <= self.furthest_step && self.can_visit(i))
+                                .then(|| msg(Action::Step(i))),
+                        ),
                 );
             }
-            top = top.push(strip);
+            top = top
+                .push(container(hero).center_x(Fill))
+                .push(container(strip).center_x(Fill))
+                .push(iced::widget::rule::horizontal(1));
             match self.step {
                 0 if self.importing => {
                     hint = Some(if self.section == Section::Cinema {
@@ -1075,9 +1244,9 @@ impl State {
                     } else {
                         "Коллекция"
                     })
-                    .font(bold)
-                    .size(13);
-                    let filter_label = text("Фильтр").font(bold).size(13);
+                    .color(muted)
+                    .size(12);
+                    let filter_label = text("Фильтр").color(muted).size(12);
                     let locked = |value: &'a str| -> Element<'a, Message> {
                         iced::widget::tooltip(
                             text_input("", value)
@@ -1099,50 +1268,29 @@ impl State {
                     } else {
                         filter
                     };
-                    let fields = column![
-                        row![group_label.width(84), group].align_y(iced::Alignment::Center),
-                        row![filter_label.width(84), filter].align_y(iced::Alignment::Center)
-                    ]
-                    .spacing(7);
-                    let source = |current, title: &'static str, hint: &'static str| {
-                        button(
-                            column![
-                                text(title).size(14).font(bold),
-                                text(hint).size(12).color(muted)
-                            ]
-                            .spacing(2),
-                        )
-                        .width(Fill)
-                        .padding([8, 10])
-                        .style(move |t, st| {
-                            let selected = current == self.limit_current;
-                            let mut style = tokens::control(t, st, selected, false);
-                            style.border.color = if selected {
-                                accent.scale_alpha(0.65)
-                            } else {
-                                muted.scale_alpha(0.35)
-                            };
-                            if selected {
-                                style.background = Some(accent.scale_alpha(0.16).into())
-                            };
-                            style
-                        })
-                        .on_press(msg(Action::Current(current)))
+                    let source = container(
+                        row![
+                            control("Из библиотеки", Action::Current(false), !self.limit_current),
+                            control("С экрана", Action::Current(true), self.limit_current)
+                        ]
+                        .spacing(3),
+                    )
+                    .padding(3)
+                    .style(tokens::card_frame);
+                    let title = if self.section == Section::Cinema {
+                        "Откуда взять тайтлы"
+                    } else {
+                        "Откуда взять заметки"
                     };
                     main = main
-                        .push(text("Какие записи взять?").size(16).font(bold))
-                        .push(
-                            row![
-                                source(false, "Из библиотеки", "Задать условия ниже"),
-                                source(true, "С экрана", "Использовать поиск и фильтры")
-                            ]
-                            .spacing(8),
-                        )
-                        .push(fields);
+                        .push(text(title).size(15).font(bold))
+                        .push(source)
+                        .push(column![group_label, group].spacing(6))
+                        .push(column![filter_label, filter].spacing(6));
                     hint = Some(if self.limit_current {
-                        "Условия взяты с экрана. В состав входят все результаты этой выдачи."
+                        "Используются текущие поиск и фильтры. Снимите галочки у лишних записей."
                     } else {
-                        "В состав автоматически войдут все записи, подходящие под условия."
+                        "Снимите галочки у записей, которые не нужно экспортировать."
                     });
                 }
                 1 if self.importing => {
@@ -1190,115 +1338,34 @@ impl State {
                     } else {
                         "ZIP"
                     };
-                    let tile = |code: &'static str, name: &'static str, hint: &'static str| {
-                        let selected = self.format == code;
-                        let light = shell.light_theme;
-                        let ink = match (code, light) {
-                            ("ZIP", true) => iced::Color::from_rgb8(128, 82, 30),
-                            ("ZIP", false) => iced::Color::from_rgb8(234, 192, 138),
-                            ("XLSX", true) => iced::Color::from_rgb8(50, 99, 66),
-                            ("XLSX", false) => iced::Color::from_rgb8(164, 212, 173),
-                            (_, true) => iced::Color::from_rgb8(39, 87, 131),
-                            (_, false) => iced::Color::from_rgb8(160, 198, 238),
-                        };
-                        let outline = iced::widget::svg(iced::widget::svg::Handle::from_memory(
-                                br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 46 52"><path d="M4 1h28l12 12v35a3 3 0 0 1-3 3H4a3 3 0 0 1-3-3V4a3 3 0 0 1 3-3ZM32 1v12h12" fill="none" stroke="white" stroke-width="1.6" stroke-linejoin="round"/></svg>"#.as_slice()
-                            )).width(46).height(52).style(move |_,_| iced::widget::svg::Style {color:Some(ink)});
-                        let cover = stack![
-                            outline,
-                            container(text(code).size(13).font(iced::Font::MONOSPACE).color(ink))
-                                .width(46)
-                                .align_x(iced::Alignment::Center)
-                                .align_bottom(46)
-                        ];
-                        let check = selected.then(|| {
-                            crate::ui::icons::Icon::Check
-                                .view()
-                                .width(16)
-                                .height(16)
-                                .style(move |_, _| iced::widget::svg::Style {
-                                    color: Some(accent),
-                                })
-                        });
-                        button(
-                            row![
-                                cover,
-                                column![
-                                    text(name)
-                                        .size(14)
-                                        .font(bold)
-                                        .color(shell.theme().palette().text),
-                                    text(hint).size(12).color(muted)
-                                ]
-                                .width(Fill)
-                                .spacing(4),
-                                container(check).width(16).align_top(52)
-                            ]
-                            .align_y(iced::Alignment::Center)
-                            .spacing(10),
-                        )
-                        .width(Fill)
-                        .padding([12, 10])
-                        .on_press(msg(Action::Format(code.into())))
-                        .style(move |theme, status| {
-                            let mut style = tokens::note_card(theme, status);
-                            let fill = if selected {
-                                accent.scale_alpha(0.18)
-                            } else {
-                                theme.palette().text.scale_alpha(0.08)
-                            };
-                            style.background = Some(fill.into());
-                            style.border =
-                                iced::Border::default()
-                                    .rounded(7)
-                                    .width(1)
-                                    .color(if selected {
-                                        accent.scale_alpha(0.65)
-                                    } else {
-                                        muted.scale_alpha(0.45)
-                                    });
-                            style
-                        })
-                    };
                     let notes = self.section == Section::Notes;
-                    main = main
-                        .push(
-                            text(if notes {
-                                "Как сохранить заметки?"
-                            } else {
-                                "Как сохранить тайтлы?"
-                            })
-                            .size(15)
-                            .font(bold),
-                        )
-                        .push(
+                    main = main.push(text("Формат файла").size(15).font(bold)).push(
+                        container(
                             row![
-                                tile(
-                                    "TXT",
+                                control(
                                     if notes {
-                                        "Без вложений"
+                                        "TXT · Без вложений"
                                     } else {
-                                        "Текстовый список"
+                                        "TXT · Текст"
                                     },
-                                    "Один текстовый файл"
+                                    Action::Format("TXT".into()),
+                                    self.format == "TXT"
                                 ),
-                                tile(
-                                    other,
+                                control(
                                     if notes {
-                                        "С вложениями"
+                                        "ZIP · С вложениями"
                                     } else {
-                                        "Таблица Excel"
+                                        "XLSX · Excel"
                                     },
-                                    if notes {
-                                        "Папка на заметку"
-                                    } else {
-                                        "Лист «Тайтлы»"
-                                    }
+                                    Action::Format(other.into()),
+                                    self.format == other
                                 )
                             ]
-                            .spacing(8),
+                            .spacing(3),
                         )
-                        .push(iced::widget::rule::horizontal(1));
+                        .padding(3)
+                        .style(tokens::card_frame),
+                    );
                     if self.format == "TXT" {
                         let mut opts = row![].spacing(4);
                         for d in ["---", "***", "==="] {
@@ -1348,10 +1415,10 @@ impl State {
                     } else if self.format == "ZIP" {
                         let progress = self.archive_motion.value();
                         let open = self.preview == Preview::Archive;
-                        let selector_height = 138. * (1. - progress);
+                        let selector_height = 88. * (1. - progress);
                         let selector = container(
                             iced::widget::pin(main)
-                                .y(selector_height - 138.)
+                                .y(selector_height - 88.)
                                 .height(selector_height),
                         )
                         .clip(true);
@@ -1418,7 +1485,15 @@ impl State {
                         .spacing(4);
                         if progress > 0. || open {
                             let mut folders = column![].spacing(6);
-                            for (index, &i) in self.selected.iter().enumerate() {
+                            let mut page = self.archive_page().peekable();
+                            if page.peek().is_none() {
+                                folders = folders.push(
+                                    text("На этой странице нет выбранных записей")
+                                        .size(12)
+                                        .color(muted),
+                                );
+                            }
+                            for (index, i) in page {
                                 let record = &self.rows()[i];
                                 let closed = self.collapsed_folders.contains(&i);
                                 let chevron = if closed {
@@ -1491,7 +1566,9 @@ impl State {
                             );
                         }
                         main = column![selector, archive];
-                        hint = Some(if open {
+                        hint = Some(if open && self.selected.len() > PAGE {
+                            "Показаны выбранные папки текущей страницы. Листайте состав файла справа."
+                        } else if open {
                             "Для заметки без заголовка имя папки состоит из даты и номера в архиве."
                         } else {
                             "Для каждой заметки в ZIP будет создана папка с описанием и вложениями."
@@ -1504,46 +1581,17 @@ impl State {
                 }
                 _ => {
                     use crate::ui::icons::Icon;
-                    let (kind, icon, format_detail) = match self.format.as_str() {
-                        "ZIP" => (
-                            "Архив с вложениями",
-                            Icon::Archive,
-                            "ZIP · отдельная папка на заметку".to_owned(),
-                        ),
-                        "XLSX" => (
-                            "Таблица Excel",
-                            Icon::FileText,
-                            "XLSX · лист «Тайтлы»".to_owned(),
-                        ),
-                        _ => (
-                            "Текстовый файл",
-                            Icon::FileText,
-                            format!("TXT · разделитель {}", self.sep),
-                        ),
+                    let format_detail = match self.format.as_str() {
+                        "ZIP" => "ZIP · отдельная папка на заметку".to_owned(),
+                        "XLSX" => "XLSX · лист «Тайтлы»".to_owned(),
+                        _ => format!("TXT · разделитель {}", self.sep),
                     };
-                    let file_name = self
-                        .file
-                        .as_deref()
-                        .filter(|_| self.importing)
-                        .and_then(|p| p.file_name())
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| self.export_name());
                     let symbol = |icon: Icon, size, color| {
                         icon.view()
                             .width(size)
                             .height(size)
                             .style(move |_, _| iced::widget::svg::Style { color: Some(color) })
                     };
-                    let file = row![
-                        symbol(icon, 32, accent),
-                        column![
-                            text(kind).size(12).color(muted),
-                            text(file_name).size(18).font(bold)
-                        ]
-                        .spacing(1)
-                    ]
-                    .spacing(12)
-                    .align_y(iced::Alignment::Center);
                     let point = |title: &'static str, detail: String| {
                         row![
                             symbol(Icon::Check, 18, accent),
@@ -1576,8 +1624,6 @@ impl State {
                         )
                     };
                     let mut checks = column![
-                        file,
-                        iced::widget::rule::horizontal(1),
                         container(
                             text(if self.importing {
                                 "Перед импортом"
@@ -1650,13 +1696,14 @@ impl State {
                 }
             }
         }
-        let mut body: Element<'_, Message> =
-            if self.step == 1 && !self.importing && self.format == "TXT" {
-                super::scrollable(main).height(Fill).into()
-            } else {
-                main.into()
-            };
-        if self.preview == Preview::Records && !self.backup {
+        let mut body: Element<'_, Message> = if !self.backup
+            && (self.step == 0 || self.step == 1 && (self.importing || self.format != "ZIP"))
+        {
+            super::scrollable(main).height(Fill).into()
+        } else {
+            main.into()
+        };
+        if !self.backup {
             let warn = if shell.light_theme {
                 iced::Color::from_rgb8(143, 83, 25)
             } else {
@@ -1667,7 +1714,11 @@ impl State {
                 text(if only_warn {
                     "Проверка совпадений"
                 } else {
-                    "Состав файла"
+                    if self.importing {
+                        "К добавлению"
+                    } else {
+                        "Состав файла"
+                    }
                 })
                 .font(bold)
                 .size(15)
@@ -1675,13 +1726,13 @@ impl State {
                 text(if only_warn {
                     format!("Совпадений: {}", self.warnings.len())
                 } else {
-                    format!("Выбрано: {}", self.count())
+                    format!("{} из {}", self.count(), self.selected.len())
                 })
                 .size(13)
                 .color(accent)
             ]
             .align_y(iced::Alignment::Center);
-            let mut side = column![].spacing(5);
+            let mut side = column![].spacing(8);
             let total = if only_warn {
                 self.warnings.len()
             } else {
@@ -1714,36 +1765,47 @@ impl State {
                         .height(15)
                         .clip(true),
                 );
-                let mut item = row![
-                    text("●").size(11).color(if warning {
-                        warn
-                    } else {
-                        iced::Color::from_rgb8(133, 194, 161)
-                    }),
-                    label
-                ]
-                .spacing(7)
-                .align_y(iced::Alignment::Center);
+                let kept = self.keep(i);
+                let check = iced::widget::checkbox(kept)
+                    .size(16)
+                    .on_toggle(move |_| msg(Action::ToggleRecord(i)))
+                    .style(
+                        move |theme: &iced::Theme, _| iced::widget::checkbox::Style {
+                            background: if kept {
+                                accent
+                            } else {
+                                theme.palette().background
+                            }
+                            .into(),
+                            icon_color: theme.extended_palette().primary.base.text,
+                            border: iced::border::rounded(4).width(1.).color(if kept {
+                                accent
+                            } else {
+                                muted
+                            }),
+                            text_color: None,
+                        },
+                    );
+                let mut item = row![motion(MotionFx::Check(kept), check), label]
+                    .spacing(10)
+                    .align_y(iced::Alignment::Center);
                 if warning {
                     item = item.push(
-                        text(if self.inspect == Some(i) {
-                            "⌄"
-                        } else {
-                            "›"
-                        })
-                        .size(14)
-                        .color(muted),
+                        button(
+                            text(if self.inspect == Some(i) {
+                                "⌄"
+                            } else {
+                                "›"
+                            })
+                            .size(17)
+                            .color(warn),
+                        )
+                        .padding([4, 8])
+                        .style(button::text)
+                        .on_press(msg(Action::Inspect(i))),
                     );
-                    side = side.push(
-                        button(item)
-                            .padding([1, 4])
-                            .width(Fill)
-                            .style(button::text)
-                            .on_press(msg(Action::Inspect(i))),
-                    );
-                } else {
-                    side = side.push(container(item).padding([1, 4]).width(Fill));
                 }
+                side = side.push(item);
                 if warning && self.inspect == Some(i) {
                     if self.warnings.contains(&i) {
                         let snippet = collision_details(r, &self.sep);
@@ -1781,12 +1843,11 @@ impl State {
                             } else {
                                 "Пропущено · добавить копию"
                             },
-                            Action::ToggleDuplicate(i),
+                            Action::ToggleRecord(i),
                             self.keep(i),
                         ))
                     }
                 }
-                side = side.push(iced::widget::rule::horizontal(1));
             }
             let pagebar = (total > PAGE).then(|| {
                 row![
@@ -1815,27 +1876,52 @@ impl State {
                 .spacing(8)
                 .align_y(iced::Alignment::Center)
             });
-            body = column![
-                heading,
+            if total == 0 {
+                side = side.push(
+                    text(if self.busy {
+                        "Загрузка…"
+                    } else if self.importing && self.file.is_none() {
+                        "Здесь появятся записи из файла"
+                    } else {
+                        "Нет подходящих записей"
+                    })
+                    .size(13)
+                    .color(muted),
+                );
+            }
+            let list = super::scrollable(container(side).padding(iced::Padding::ZERO.right(14)))
+                .id("exchange-rows")
+                .height(Fill)
+                .width(Fill);
+            let records = column![
+                container(heading).id("exchange-count"),
                 iced::widget::rule::horizontal(1),
-                if self.inspect.is_some() {
-                    Element::from(super::scrollable(side).height(Fill))
-                } else {
-                    Element::from(side)
-                },
+                list,
                 pagebar
             ]
             .spacing(9)
+            .width(346);
+            let left = motion(
+                MotionFx::Switch(
+                    self.step,
+                    format!("exchange-{}-{}", self.importing, self.step),
+                ),
+                body,
+            );
+            body = row![
+                container(left).width(Fill).height(Fill),
+                iced::widget::rule::vertical(1),
+                records
+            ]
+            .spacing(20)
             .into();
         }
         let mut panel = column![
             container(heading).padding([10, 18]),
             iced::widget::rule::horizontal(1),
             container(
-                top.push(container(body).height(Fill)).push(
-                    hint.filter(|_| self.preview != Preview::Records)
-                        .map(|label| text(label).size(12).color(muted))
-                )
+                top.push(container(body).height(Fill))
+                    .push(hint.map(|label| text(label).size(12).color(muted)))
             )
             .padding([12, 18])
             .width(Fill)
@@ -1853,8 +1939,12 @@ impl State {
                 .push(container(footer).padding([10, 18])),
         )
         .padding(1)
-        .height(if self.backup { 220. } else { 436. })
-        .width((shell.size.width - 40.).min(if self.backup { 456. } else { 596. }))
+        .height(if self.backup {
+            220.
+        } else {
+            (shell.size.height - 40.).min(624.)
+        })
+        .width((shell.size.width - 40.).min(if self.backup { 456. } else { 844. }))
         .style(tokens::panel)
         .into()
     }
@@ -1919,5 +2009,138 @@ mod tests {
             collision_details(&rows[0], &separator),
             format!("Описание · строка 2\n…{short}\n***\n{short}…")
         );
+    }
+}
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    fn setup() -> (tempfile::TempDir, Shell) {
+        let profile = Shell::create_demo_profile().unwrap();
+        let session = Session::from_settings(&profile.path().join("settings"))
+            .unwrap()
+            .unwrap();
+        let rows = files::load(&session.library.lock().unwrap(), Section::Cinema).unwrap();
+        let mut shell = Shell::with_demo(true);
+        let _ = shell.update(Message::Navigate(Intent::Page(Page::Cinema)));
+        shell.loader.state = LoadState::Ready(session);
+        let _ = shell.exchange_update(Action::Open(false));
+        let generation = shell.exchange.as_ref().unwrap().generation;
+        let _ = shell.exchange_update(Action::Loaded(generation, Ok(Arc::new(rows))));
+        (profile, shell)
+    }
+    #[test]
+    fn invalid_separator_can_be_corrected_after_going_back() {
+        let (_profile, mut shell) = setup();
+        for action in [
+            Action::Step(1),
+            Action::Format("TXT".into()),
+            Action::Custom,
+            Action::Delimiter(String::new()),
+            Action::Step(0),
+            Action::Step(2),
+        ] {
+            let _ = shell.exchange_update(action);
+        }
+        let s = shell.exchange.as_ref().unwrap();
+        assert_eq!(s.step, 0);
+        assert!(s.can_advance());
+        let _ = shell.exchange_update(Action::Step(1));
+        let s = shell.exchange.as_ref().unwrap();
+        assert_eq!(s.step, 1);
+        assert!(!s.can_advance());
+        let _ = shell.exchange_update(Action::Preset("---".into()));
+        assert!(shell.exchange.as_ref().unwrap().can_advance());
+    }
+    #[test]
+    fn archive_pages_keep_global_folder_numbers_after_exclusions() {
+        let (_profile, mut shell) = setup();
+        let s = shell.exchange.as_mut().unwrap();
+        s.selected = (1..=PAGE + 3).collect();
+        s.skipped.extend([0, 2, PAGE + 1]);
+        assert_eq!(s.archive_page().count(), PAGE - 1);
+        s.page = 1;
+        assert_eq!(
+            s.archive_page().collect::<Vec<_>>(),
+            [(PAGE - 1, PAGE + 2), (PAGE, PAGE + 3)]
+        );
+    }
+    #[test]
+    fn exclusions_survive_filters_and_match_the_export_count() {
+        let (_profile, mut shell) = setup();
+        let s = shell.exchange.as_mut().unwrap();
+        let first = s.selected[0];
+        s.toggle_record(first);
+        s.limit_current = true;
+        s.visible.clear();
+        s.refresh();
+        assert_eq!(s.count(), 0);
+        s.limit_current = false;
+        s.refresh();
+        assert!(!s.keep(first));
+        for i in s.selected.clone() {
+            s.toggle_record(i);
+            assert_eq!(s.count(), s.included().count());
+        }
+        assert_eq!(s.count(), 1);
+        s.toggle_record(first);
+        assert!(!s.can_advance());
+        s.toggle_record(usize::MAX);
+        assert_eq!(s.count(), 0);
+    }
+    #[test]
+    fn manual_choice_drives_file_and_import() {
+        let (_profile, mut shell) = setup();
+        let _ = shell.exchange_update(Action::ToggleRecord(0));
+        let dir = tempfile::tempdir().unwrap();
+        for fmt in ["TXT", "XLSX"] {
+            let _ = shell.exchange_update(Action::Format(fmt.into()));
+            let s = shell.exchange.as_ref().unwrap();
+            let LoadState::Ready(session) = &shell.loader.state else {
+                panic!()
+            };
+            let path = dir.path().join(format!("test.{}", fmt.to_lowercase()));
+            let ids = s.included().collect::<Vec<_>>();
+            assert_eq!(ids.len(), s.count());
+            assert_eq!(ids.len(), 6);
+            files::export(
+                &session.library.lock().unwrap(),
+                s.section,
+                s.rows(),
+                &ids,
+                fmt,
+                "---",
+                &path,
+            )
+            .unwrap();
+            let (rows, _) = files::read(s.section, &path).unwrap();
+            assert_eq!(rows.len(), 6);
+            assert!(rows.iter().all(|row| row.name() != s.rows()[0].name()));
+        }
+        let _ = shell.exchange_update(Action::Mode(true));
+        let s = shell.exchange.as_mut().unwrap();
+        s.input = s.library.clone();
+        s.refresh();
+        assert_eq!(s.count(), 0);
+        let _ = shell.exchange_update(Action::ToggleRecord(0));
+        assert_eq!(shell.exchange.as_ref().unwrap().count(), 1);
+        let _ = shell.exchange_update(Action::Copy);
+        assert_eq!(shell.exchange.as_ref().unwrap().count(), 7);
+    }
+    #[test]
+    #[ignore]
+    fn render_exchange_steps() {
+        let (_profile, mut s) = setup();
+        for (w, h) in [(900., 640.), (1280., 850.)] {
+            s.size = Size::new(w, h);
+            for step in 0..=2 {
+                let _ = s.exchange_update(Action::Step(step));
+                let layout = super::super::visual_tests::render(&s, &format!("transfer-{step}"));
+                assert!((layout.0["exchange-mode"].center_x() - w / 2.).abs() < 1.);
+                assert!(
+                    layout.0["exchange-count"].y + layout.0["exchange-count"].height
+                        < layout.0["exchange-rows"].y
+                );
+            }
+        }
     }
 }

@@ -15,6 +15,13 @@ impl iced::advanced::widget::Operation for Bounds {
         _translation: iced::Vector,
         _state: &mut dyn iced::advanced::widget::operation::Scrollable,
     ) {
+        if id == Some(&iced::advanced::widget::Id::new("exchange-rows")) {
+            self.0.insert("exchange-rows", bounds);
+        }
+        if id == Some(&iced::advanced::widget::Id::new("compact-page")) {
+            self.0.insert("compact-page", bounds);
+            self.0.insert("compact-content", content_bounds);
+        }
         if id == Some(&iced::advanced::widget::Id::new("filter-tag-results")) {
             self.0.insert("filter-tag-results", bounds);
             self.0.insert("filter-tag-results-content", content_bounds);
@@ -34,6 +41,11 @@ impl iced::advanced::widget::Operation for Bounds {
     }
     fn container(&mut self, id: Option<&iced::advanced::widget::Id>, bounds: iced::Rectangle) {
         for key in [
+            "exchange-mode",
+            "priority-picker",
+            "download-toggle",
+            "exchange-count",
+            "storage-panel",
             "compact-toast",
             "compact-footer",
             "upgrade-panel",
@@ -224,16 +236,18 @@ pub(super) fn render_with_scroll_offset(
         text_color: theme.palette().text,
     };
     let sort = (name == "notes-sort-menu").then(|| measured.0["notes-sort"]);
+    let picker = (name == "priority-menu").then(|| measured.0["priority-picker"]);
+    let menu_trigger = sort.or(picker);
     let mut messages = Vec::new();
     let mut clipboard = iced::advanced::clipboard::Null;
     let press = iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left));
     let help = (name == "ep-help").then(|| measured.0["episode-help"]);
-    let cursor = sort
+    let cursor = menu_trigger
         .or(help)
         .map_or(iced::mouse::Cursor::Unavailable, |rect| {
             iced::mouse::Cursor::Available(rect.center())
         });
-    if sort.is_some() || help.is_some() {
+    if menu_trigger.is_some() || help.is_some() {
         element.as_widget_mut().update(
             &mut tree,
             &press,
@@ -254,7 +268,7 @@ pub(super) fn render_with_scroll_offset(
         cursor,
         &bounds,
     );
-    if sort.is_some() || help.is_some() {
+    if menu_trigger.is_some() || help.is_some() {
         let overlay = element
             .as_widget_mut()
             .overlay(
@@ -267,13 +281,108 @@ pub(super) fn render_with_scroll_offset(
             .expect("overlay opens");
         let mut overlay = iced::advanced::overlay::Nested::new(overlay);
         let menu = overlay.layout(&renderer, shell.size);
-        if sort.is_some() && shell.motion_enabled() {
+        if menu_trigger.is_some() && shell.motion_enabled() {
             // Render the expanded menu, not its first (fully clipped) frame.
             std::thread::sleep(std::time::Duration::from_millis(206));
         }
         overlay.draw(&mut renderer, &theme, &style, Layout::new(&menu), cursor);
 
-        if let Some(sort) = sort {
+        if let Some(field) = picker {
+            let last = iced::Point::new(field.center_x(), field.y + 4.5 * field.height);
+            let download = measured.0["download-toggle"].center();
+            drop(overlay);
+            messages.clear();
+            for (event, point) in [
+                (
+                    iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: last }),
+                    last,
+                ),
+                (
+                    iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: download }),
+                    download,
+                ),
+                (press.clone(), download),
+                (
+                    iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                        iced::mouse::Button::Left,
+                    )),
+                    download,
+                ),
+                (
+                    iced::Event::Window(iced::window::Event::RedrawRequested(
+                        Instant::now() + std::time::Duration::from_millis(180),
+                    )),
+                    download,
+                ),
+            ] {
+                let mut cursor = iced::mouse::Cursor::Available(point);
+                if let Some(layer) = element.as_widget_mut().overlay(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &bounds,
+                    iced::Vector::ZERO,
+                ) {
+                    let mut overlay = iced::advanced::overlay::Nested::new(layer);
+                    let menu = overlay.layout(&renderer, shell.size);
+                    let mut dispatch = iced::advanced::Shell::new(&mut messages);
+                    overlay.update(
+                        &event,
+                        Layout::new(&menu),
+                        cursor,
+                        &renderer,
+                        &mut clipboard,
+                        &mut dispatch,
+                    );
+                    if dispatch.is_event_captured() {
+                        continue;
+                    }
+                    if overlay.mouse_interaction(Layout::new(&menu), cursor, &renderer)
+                        != iced::mouse::Interaction::None
+                    {
+                        cursor = iced::mouse::Cursor::Unavailable;
+                    }
+                }
+                element.as_widget_mut().update(
+                    &mut tree,
+                    &event,
+                    Layout::new(&node),
+                    cursor,
+                    &renderer,
+                    &mut clipboard,
+                    &mut iced::advanced::Shell::new(&mut messages),
+                    &bounds,
+                );
+            }
+            let mut actions = messages.iter().map(|m| match m {
+                Message::PressResponse(_, inner) => inner.as_ref(),
+                other => other,
+            });
+            assert_eq!(
+                actions
+                    .clone()
+                    .filter(|m| matches!(m, Message::Cinema(cinema::Action::Downloaded(true))))
+                    .count(),
+                1,
+                "{messages:?}"
+            );
+            assert!(
+                !actions.any(|m| matches!(m, Message::Cinema(cinema::Action::SetPriority(..))))
+            );
+            assert!(
+                element
+                    .as_widget_mut()
+                    .overlay(
+                        &mut tree,
+                        Layout::new(&node),
+                        &renderer,
+                        &bounds,
+                        iced::Vector::ZERO
+                    )
+                    .is_none(),
+                "priority menu still open"
+            );
+        } else if let Some(sort) = sort {
             let option = iced::Point::new(sort.center_x(), sort.y + sort.height * 5.5);
             for event in [
                 iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: option }),

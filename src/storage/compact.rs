@@ -29,6 +29,7 @@ pub fn disk(n: u64) -> u64 {
 }
 #[derive(Debug)]
 pub struct Asset {
+    manual: bool,
     pub path: PathBuf,
     pub label: String,
     pub bytes: u64,
@@ -45,6 +46,7 @@ pub struct Inventory {
     pub protected: [usize; 2],
     pub exclusions: Vec<(Asset, &'static str)>,
     pub assets: Vec<Asset>,
+    pub(crate) originals: HashSet<usize>,
     files: BTreeMap<PathBuf, (u64, String)>,
     directories: Vec<PathBuf>,
 }
@@ -96,7 +98,8 @@ impl Inventory {
         self.sizes[asset.group] += disk(*bytes);
         self.sizes[2] -= disk(*bytes);
         let mode = asset.note.and_then(|(c, m)| policies.get(c, m, digest));
-        if mode == Some(Mode::Original) {
+        if mode == Some(Mode::Original) && *bytes <= 64 * 1024 * 1024 {
+            asset.manual = true;
             self.exclusions.push((asset, "Оригинал защищён"));
             self.protected[0] += 1
         } else if mode == Some(Mode::Ineligible) || *bytes > 64 * 1024 * 1024 {
@@ -156,6 +159,7 @@ impl Inventory {
                 {
                     inv.add(
                         Asset {
+                            manual: false,
                             path: dir.join(media.path),
                             label: media.original_name,
                             group: 0,
@@ -185,6 +189,7 @@ impl Inventory {
                 .ok_or("Не найдена обложка")?;
                 inv.add(
                     Asset {
+                        manual: false,
                         path: path.strip_prefix(&inv.root)?.to_owned(),
                         label: title.name,
                         group: 1,
@@ -199,6 +204,22 @@ impl Inventory {
         }
         inv.assets.sort_by_key(|a| std::cmp::Reverse(a.bytes));
         Ok(inv)
+    }
+    // Only the interactive wizard can override a user's choice for a copy.
+    // Ordinary scans and technical exclusions stay protected.
+    pub(crate) fn for_wizard(mut self) -> Self {
+        if self.protected[0] != 0 {
+            for (asset, reason) in std::mem::take(&mut self.exclusions) {
+                if asset.manual && asset.bytes <= 64 * 1024 * 1024 {
+                    self.originals.insert(self.assets.len());
+                    self.assets.push(asset);
+                    self.protected[0] -= 1;
+                } else {
+                    self.exclusions.push((asset, reason));
+                }
+            }
+        }
+        self
     }
     // Protected entries have separate IDs beyond the range accepted by Plan.
     pub fn asset(&self, id: usize) -> Option<&Asset> {
@@ -268,8 +289,15 @@ impl Plan {
                 continue;
             }
             let bytes = inv.read(id)?;
-            let Some(out) = encode(&bytes, a.group, profiles[a.group])? else {
-                plan.skipped += 1;
+            let result = encode(&bytes, a.group, profiles[a.group]);
+            let Some(out) = (if inv.originals.contains(&id) {
+                result.unwrap_or(None)
+            } else {
+                result?
+            }) else {
+                if !inv.originals.contains(&id) {
+                    plan.skipped += 1;
+                }
                 continue;
             };
             check(cancel)?;
@@ -327,6 +355,18 @@ impl Plan {
         };
         let mut changed = false;
         for (id, a) in inv.assets.iter().enumerate() {
+            if inv.originals.contains(&id)
+                && !keep.contains(&id)
+                && !self.has(id)
+                && let Some((card, media)) = a.note
+                && let Some(edits) = policies.get_mut(&card)
+                && edits
+                    .get(&media)
+                    .is_some_and(|e| e.mode == Mode::Original && e.hash == a.digest)
+            {
+                edits.remove(&media);
+                changed = true;
+            }
             if (keep.contains(&id) || self.profiles[a.group] == 0)
                 && let Some((card, media)) = a.note
                 && let Some(decision) = policies.get_mut(&card).and_then(|e| e.get_mut(&media))

@@ -46,5 +46,7 @@ pathlib.Path(bundle, 'Contents', 'Info.plist').write_bytes(plistlib.dumps({
  'CFBundleName': name, 'CFBundlePackageType': 'APPL', 'NSHighResolutionCapable': True,
 }))
 PY
+mkdir -p "$app_bundle/Contents/Resources"
+install -m 644 assets/icons/lucide/LICENSE "$app_bundle/Contents/Resources/Lucide-LICENSE.txt"
 codesign --force --sign - "$app_bundle"
 echo "$app_bundle"

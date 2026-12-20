@@ -425,9 +425,23 @@ impl Shell {
                     MotionFx::Notice(*end, message.clone()),
                     container(
                         container(
-                            row![icon(Icon::Shield, accent), text(message.clone()).size(12)]
-                                .spacing(7)
-                                .align_y(Center),
+                            row![
+                                icon(
+                                    if w.limit_bytes().is_none() {
+                                        Icon::Warning
+                                    } else {
+                                        Icon::Shield
+                                    },
+                                    if w.limit_bytes().is_none() {
+                                        warn
+                                    } else {
+                                        accent
+                                    }
+                                ),
+                                text(message.clone()).size(12)
+                            ]
+                            .spacing(7)
+                            .align_y(Center),
                         )
                         .id("compact-toast")
                         .padding([2, 10])
@@ -457,6 +471,15 @@ impl Shell {
             foot = foot
                 .push(space())
                 .push(btn(Close, "Закрыть", None, true, true));
+            if let Some(limit) = w.limit_bytes()
+                && limit > 0
+                && *size > limit
+            {
+                body = body.push(note(
+                    format!("Копия превышает лимит на {}.", mb(*size - limit)),
+                    true,
+                ));
+            }
         } else if let Some(busy) = w.busy.filter(|_| !loading) {
             body = body.push(
                 container(
@@ -524,7 +547,10 @@ impl Shell {
             );
             if w.step == 0 {
                 // Keep the meter and its legend together at the default window height.
-                body = body.spacing(8);
+                let compact = page_height < 540.;
+                body = body.spacing(if compact { 4 } else { 7 });
+                let preview_height =
+                    (page_height - if compact { 286. } else { 304. }).clamp(88., 270.);
                 let mut tabs = row![].spacing(4).align_y(Center);
                 for (g, label) in ["Заметки", "Обложки"].into_iter().enumerate() {
                     let selected = g == w.group;
@@ -575,9 +601,7 @@ impl Shell {
                             strong(format!("{}{}", if lossy { "≈ " } else { "" }, mb(total)))
                                 .color(if over { warn } else { accent }),
                         )
-                        .push(fine(if !valid {
-                            "Укажите лимит".into()
-                        } else if limit == 0 {
+                        .push(fine(if limit == 0 {
                             "на диске".into()
                         } else {
                             format!("из {}", limit::label(limit))
@@ -599,7 +623,7 @@ impl Shell {
                         Element::new(Compare {
                             sample: sample.clone(),
                             split: after.map(|_| w.cut),
-                            height: 270.,
+                            height: preview_height,
                             zoom: w.zoom
                         })
                     )];
@@ -621,7 +645,7 @@ impl Shell {
                         stamps = stamps.push(stamp("После".into()));
                         stage = stage.push(
                             slider(0..=100, w.cut, |x| msg(Event::Cut(x)))
-                                .height(270)
+                                .height(preview_height)
                                 .style(|theme, s| {
                                     let mut style =
                                         slider::default(theme, s).with_circular_handle(14);
@@ -823,7 +847,7 @@ impl Shell {
                             1,
                             container(indicator())
                                 .center_x(Fill)
-                                .center_y(270)
+                                .center_y(preview_height)
                                 .style(move |_| badge(soft, 10.)),
                         ))
                         .push(Space::new().height(29));
@@ -841,7 +865,7 @@ impl Shell {
                             .align_y(Center),
                         )
                         .center_x(Fill)
-                        .center_y(270)
+                        .center_y(preview_height)
                         .style(move |_| badge(soft, 10.)),
                     ))
                 }
@@ -885,17 +909,6 @@ impl Shell {
                 } else {
                     fields.into()
                 };
-                let problem = if !valid {
-                    "Укажите лимит от 0,01 МБ, не более двух знаков после запятой.".to_owned()
-                } else if over {
-                    format!(
-                        "Сверх лимита {}. Уменьшите изображения или увеличьте лимит.",
-                        mb(total - limit)
-                    )
-                } else {
-                    String::new()
-                };
-                let fields = column![fields, self.validation_slot(&problem)].spacing(5);
                 let mut legend = row![].spacing(14).align_y(Center);
                 for (i, (label, color)) in [
                     ("Фото", accent),
@@ -1070,7 +1083,8 @@ impl Shell {
                     ));
                 if over {
                     body = body.push(note(
-                        "Превышен лимит. Измените профиль или исключения.".into(),
+                        "Лимит превышен. Можно продолжить или изменить профиль и исключения."
+                            .into(),
                         true,
                     ))
                 }
@@ -1079,7 +1093,7 @@ impl Shell {
                     "К размещению",
                     Some(Icon::Next),
                     true,
-                    !over,
+                    true,
                 ));
             } else {
                 let source = column![
@@ -1132,6 +1146,16 @@ impl Shell {
                     pair("Изменения в исходной папке", "Нет".into()),
                 ]
                 .spacing(10);
+                if over {
+                    summary = summary.push(
+                        text(format!(
+                            "Превышение лимита на {}. Копия будет создана полностью.",
+                            mb(total - limit)
+                        ))
+                        .size(13)
+                        .color(warn),
+                    );
+                }
                 let disk_note = fine(format!(
                     "Для записи и временных файлов нужно {}. На одном диске обе папки займут около {}.",
                     mb(store::required(inv)),
@@ -1168,7 +1192,11 @@ impl Shell {
                 }
                 foot = foot.push(back).push(toast()).push(btn(
                     Create,
-                    "Создать копию",
+                    if over {
+                        "Создать сверх лимита"
+                    } else {
+                        "Создать копию"
+                    },
                     Some(Icon::FolderPlus),
                     true,
                     w.can_create(),
@@ -1205,14 +1233,15 @@ impl Shell {
                 .into(),
             Message::Dismiss,
         );
+        let mut layers = stack![base];
         if let Some(panel) = &w.details {
-            return stack![
-                base,
-                self.inspector_view(panel, &w.keep, w.limit_bytes().unwrap_or_default())
-            ]
-            .into();
+            layers = layers.push(self.inspector_view(
+                panel,
+                &w.keep,
+                w.limit_bytes().unwrap_or_default(),
+            ));
         }
-        base
+        layers.into()
     }
 }
 fn green(light: bool) -> Color {

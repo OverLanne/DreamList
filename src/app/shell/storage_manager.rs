@@ -2,7 +2,7 @@ use super::*;
 pub mod compact;
 use crate::storage::compatibility::StorageInfo;
 use crate::ui::labels;
-use iced::widget::column;
+use iced::widget::{Space, column};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,7 +312,24 @@ impl Shell {
             .align_y(iced::Alignment::Center),
         ]
         .spacing(14);
-        if self.nav.saving && !self.storage.copying() {
+        let opening = self.storage.info.is_none() && self.nav.saving;
+        if opening {
+            body = body.push(
+                container(
+                    column![
+                        motion(
+                            MotionFx::Waiting(tokens::accent(self.light_theme)),
+                            Space::new().width(54).height(38)
+                        ),
+                        text("Считаем размер библиотеки…").size(14).color(muted)
+                    ]
+                    .spacing(8)
+                    .align_x(iced::Alignment::Center),
+                )
+                .center_x(Fill)
+                .center_y(390),
+            );
+        } else if self.nav.saving && !self.storage.copying() {
             let status = match self.storage.running {
                 Some(Control::Optimize) => labels::SZHIMAEM_VLOZHENIYA_I_OBLOZHKI_ETO,
                 Some(Control::Zip(_)) => labels::SOZDAYOM_I_PROVERYAEM_ZIP_ARKHIV,
@@ -483,8 +500,9 @@ impl Shell {
                 right: 9.,
                 ..iced::Padding::ZERO
             }))
-            .height(iced::Length::Shrink),
+            .height((self.size.height - 88.).min(502.)),
         )
+        .id("storage-panel")
         .width((self.size.width - 48.).clamp(270., 670.))
         .max_height(self.size.height - 48.)
         .padding(20)
@@ -530,6 +548,27 @@ fn archive_count(count: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "check stable storage panel dimensions on first load"]
+    fn render_storage_opening() {
+        use super::super::visual_tests::render;
+        let mut shell = Shell::with_demo(true);
+        shell.nav.overlay = Some(Overlay::Settings);
+        shell.nav.dialog = Some(Dialog::Storage);
+        shell.size = Shell::MIN_WINDOW_SIZE;
+        shell.nav.saving = true;
+        let opening = render(&shell, "storage-opening");
+        shell.nav.saving = false;
+        shell.storage.info = Some(StorageInfo {
+            library_bytes: 150_000_000,
+            preview_bytes: 4_000_000,
+            cinema_bytes: 40_000_000,
+            archives: vec![],
+        });
+        let ready = render(&shell, "storage-loaded");
+        assert_eq!(opening.0["storage-panel"], ready.0["storage-panel"]);
+    }
 
     #[test]
     fn optimize_now_enters_the_shared_preflight_without_an_extra_confirmation() {

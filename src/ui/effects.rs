@@ -107,6 +107,8 @@ pub enum Effect {
     Press(bool, std::rc::Rc<Cell<Option<f32>>>),
     Check(bool),
     Menu,
+    // An outside click also activates the other control in the same card.
+    InlineMenu,
     Rail(usize),
     RailVertical(usize),
     Switch(usize, String),
@@ -257,9 +259,10 @@ impl State {
     fn select(&mut self, index: usize, y: f32, color: Color, now: Instant, reduce: bool) {
         if self.index != Some(index) {
             self.source = self.color;
-            self.start = self.value;
+            // A retarget keeps the ring in flight, but the trail always
+            // departs from the previous row's dot, never a fractional position.
+            self.start = self.to;
             self.target(y, now, reduce || self.color.is_none());
-            self.color = Some(color);
             self.index = Some(index)
         } else if self.to != y || reduce {
             self.target(y, now, true)
@@ -369,9 +372,39 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         {
             return;
         }
+        if matches!(self.effect, InlineMenu) && menu_press(e) {
+            if c.is_over(l.bounds()) && s.closing.is_some() {
+                sh.capture_event();
+                return;
+            }
+            // The overlay schedules dismissal. Leave this press for the next
+            // control, including its matching release while the list collapses.
+            if s.closing.as_ref().is_some_and(|close| !close.inside) {
+                return;
+            }
+            if self.reduce && !c.is_over(l.bounds()) && s.tip_at.take().is_some() {
+                let mut messages = Vec::new();
+                self.content.as_widget_mut().update(
+                    &mut t.children[0],
+                    e,
+                    l,
+                    c,
+                    r,
+                    cb,
+                    &mut Shell::new(&mut messages),
+                    v,
+                );
+                for message in messages {
+                    sh.publish(message);
+                }
+                sh.invalidate_layout();
+                sh.request_redraw();
+                return;
+            }
+        }
         // iced sends outside clicks to the field, selections to its overlay.
         // Keep each event with its original owner until the reveal collapses.
-        if matches!(self.effect, Menu)
+        if matches!(self.effect, Menu | InlineMenu)
             && s.closing
                 .as_ref()
                 .is_some_and(|close| !close.inside && (self.reduce || close.ready(e)))
@@ -468,7 +501,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         };
         let now = *now;
         let ms = match &self.effect {
-            Cascade(..) | SectionMarker(..) | Menu => return,
+            Cascade(..) | SectionMarker(..) | Menu | InlineMenu => return,
             HomeValue { loading, order, .. } => {
                 let visible = b.intersects(v) && !self.reduce;
                 if *loading {
@@ -605,31 +638,27 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             Depth(count, level, close) | Shade(count, level, close, _) => {
                 let above = count.get().saturating_sub(level + 1);
                 let leaving = close.is_some() && above == 0;
+                // An already mounted parent is stationary under its child.
+                if above > 0 {
+                    s.index = Some(*level);
+                    s.target(1., now, true);
+                    return;
+                }
                 let shade = matches!(self.effect, Shade(..));
                 let initial = if shade { 0. } else { 0.91 };
                 if s.index.replace(*level).is_none() {
                     s.target(initial, now, true)
                 }
-                let target = if leaving {
-                    0.
-                } else if !shade && above > usize::from(close.is_some()) {
-                    0.96
-                } else {
-                    1.
-                };
-                s.target(target, now, self.reduce);
+                s.target(if leaving { 0. } else { 1. }, now, self.reduce);
                 if let Some(start) = close
                     && s.at.is_some()
-                    && above < 2
                 {
                     s.at = Some(*start)
                 }
-                match (*level > 0, close.is_some()) {
-                    (_, true) if above == 1 => 194.,
+                match (*level > 0, leaving) {
                     (true, true) => 194.,
                     (true, false) => 270.,
                     (false, true) => 223.,
-                    (false, false) if above > 0 => 270.,
                     (false, false) => 310.,
                 }
             }
@@ -703,6 +732,9 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 305.
             }
             Timeline { .. } => {
+                // Advance the old motion before changing its destination on
+                // this frame. Fast pointer movement must not stall the ring.
+                s.tick(now, 128.);
                 let chosen = self.effect.closest(l, v, c, s);
                 s.origin = v.y - b.y;
                 if let Some((i, y, color)) = chosen {
@@ -713,7 +745,10 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                     s.index = None;
                     s.at = None
                 }
-                340.
+                if s.at.is_some() {
+                    sh.request_redraw();
+                }
+                return;
             }
             Hover => {
                 s.target(
@@ -864,11 +899,11 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             .as_widget_mut()
             .overlay(&mut t.children[0], l, r, v, tr);
         let s = t.state.downcast_mut::<State>();
-        if !matches!(self.effect, Menu | Hover | Episode(..)) {
+        if !matches!(self.effect, Menu | InlineMenu | Hover | Episode(..)) {
             return child;
         }
         if self.reduce && s.closing.is_none() {
-            s.tip_at = None;
+            s.tip_at = (matches!(self.effect, InlineMenu) && child.is_some()).then(Instant::now);
             return child;
         }
         let Some(child) = child else {
@@ -880,7 +915,9 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         Some(overlay::Element::new(Box::new(Pop {
             child,
             start,
-            anchor: matches!(self.effect, Menu).then_some(l.bounds().center_y() + tr.y),
+            anchor: matches!(self.effect, Menu | InlineMenu)
+                .then_some(l.bounds().center_y() + tr.y),
+            inline: matches!(self.effect, InlineMenu),
             closing: &mut s.closing,
         })))
     }
@@ -1063,19 +1100,36 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                             blur_radius: 6.,
                         },
                     );
+                    let (indicator, offset) = if matches!(self.effect, RailVertical(_)) {
+                        let height = (rect.height - 12.).clamp(0., 24.);
+                        (
+                            Rectangle {
+                                x: rect.x + 2.,
+                                y: rect.center_y() - height / 2.,
+                                width: 3.,
+                                height,
+                            },
+                            Vector::new(2., 0.),
+                        )
+                    } else {
+                        (
+                            Rectangle {
+                                x: rect.center_x() - 14.,
+                                y: rect.y + rect.height - 4.,
+                                width: 28.,
+                                height: 3.,
+                            },
+                            Vector::new(0., -2.),
+                        )
+                    };
                     quad(
                         r,
-                        Rectangle {
-                            x: rect.center_x() - 14.,
-                            y: rect.y + rect.height - 4.,
-                            width: 28.,
-                            height: 3.,
-                        },
+                        indicator,
                         1.5,
                         primary,
                         iced::Shadow {
                             color: primary.scale_alpha(0.50),
-                            offset: Vector::new(0., -2.),
+                            offset,
                             blur_radius: 9.,
                         },
                     );
@@ -1126,7 +1180,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             }
             Depth(ref count, level, _) => {
                 let k = if s.index.is_none() || self.reduce {
-                    if count.get() > level + 1 { 0.96 } else { 1. }
+                    1.
                 } else {
                     s.value
                 };
@@ -1382,7 +1436,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             };
             if let Some(source) = s.source.filter(|_| s.at.is_some()) {
                 let d = (s.to - s.start).abs().max(1.);
-                let alpha = ((s.to - s.value).abs() / d).sqrt();
+                let alpha = ((s.to - s.value).abs() / d).min(1.).sqrt();
                 shape(
                     2.,
                     (s.start - s.value).abs(),
@@ -1609,7 +1663,15 @@ impl MenuClose {
             || matches!(event, Event::Window(iced::window::Event::Unfocused))
     }
 }
+fn menu_press(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            | Event::Touch(iced::touch::Event::FingerPressed { .. })
+    )
+}
 struct Pop<'a, M> {
+    inline: bool,
     child: overlay::Element<'a, M, Theme, Renderer>,
     start: Instant,
     anchor: Option<f32>,
@@ -1690,17 +1752,15 @@ impl<M> overlay::Overlay<M, Theme, Renderer> for Pop<'_, M> {
                 } else {
                     sh.request_redraw();
                     pace(e, sh);
-                    if matches!(e, Event::Mouse(_) | Event::Touch(_)) {
+                    if (!self.inline || close.inside)
+                        && matches!(e, Event::Mouse(_) | Event::Touch(_))
+                    {
                         sh.capture_event()
                     }
                 }
                 return;
             }
-            if matches!(
-                e,
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-                    | Event::Touch(iced::touch::Event::FingerPressed { .. })
-            ) {
+            if menu_press(e) {
                 let inside = c.is_over(l.bounds());
                 // Give a scrollable menu's scrollbar its normal drag sequence.
                 if inside
@@ -1719,7 +1779,9 @@ impl<M> overlay::Overlay<M, Theme, Renderer> for Pop<'_, M> {
                 });
                 sh.request_redraw();
                 pace(e, sh);
-                sh.capture_event();
+                if inside || !self.inline {
+                    sh.capture_event();
+                }
                 return;
             }
             if self.start.elapsed().as_millis() < 205 {
@@ -2073,6 +2135,8 @@ mod tests {
         assert!(s.value > 30. && s.value < 90.);
         s.select(0, 30., green, now, false);
         assert_eq!(s.source, Some(purple));
+        assert_eq!(s.start, 90.);
+        assert!(s.from > 30. && s.from < 90.);
         s.tick(now + std::time::Duration::from_millis(350), 340.);
         assert_eq!(s.value, 30.);
         assert!(s.at.is_none());
