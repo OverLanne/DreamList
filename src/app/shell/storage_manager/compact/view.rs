@@ -19,6 +19,14 @@ fn mb(bytes: u64) -> String {
 fn kb(bytes: u64) -> String {
     format!("{:.1} КБ", bytes as f64 / 1e3).replace('.', ",")
 }
+// Avoid displaying identical rounded sizes for distinct byte counts.
+fn comparison_sizes(original: u64, candidate: u64) -> (String, String) {
+    if kb(original) == kb(candidate) {
+        (format!("{original} Б"), format!("{candidate} Б"))
+    } else {
+        (kb(original), kb(candidate))
+    }
+}
 fn profile(group: usize, i: usize) -> String {
     let (edge, q) = store::OPTIONS[group][i];
     if i == 0 {
@@ -489,7 +497,11 @@ impl Shell {
                         } else {
                             indicator().into()
                         },
-                        strong(busy)
+                        strong(if checking && w.cancel.load(Ordering::Relaxed) {
+                            "Отменяем проверку…"
+                        } else {
+                            busy
+                        })
                     ]
                     .spacing(12)
                     .align_x(Center),
@@ -497,9 +509,13 @@ impl Shell {
                 .center_x(Fill)
                 .center_y(page_height - 24.),
             );
-            foot = foot
-                .push(space())
-                .push(btn(Close, "Отмена", None, false, true));
+            foot = foot.push(space()).push(btn(
+                Close,
+                "Отмена",
+                None,
+                false,
+                !w.cancel.load(Ordering::Relaxed),
+            ));
         } else if let Some(inv) = &w.inv {
             let base = inv.sizes.iter().sum::<u64>();
             let sizes = w.sizes(inv);
@@ -694,8 +710,15 @@ impl Shell {
                             kb(p.bytes),
                             100 - p.bytes * 100 / sample.before.bytes.max(1)
                         )
+                    } else if let Some(bytes) = sample.rejected_bytes {
+                        let (before, after) = comparison_sizes(a.bytes, bytes);
+                        format!("{before} → {after}")
+                    } else if kept {
+                        "Оригинал защищён".into()
+                    } else if w.profiles[w.group] == 0 {
+                        "Профиль «Как сейчас»".into()
                     } else {
-                        "Без перекодирования".into()
+                        "Оригинал без изменений".into()
                     };
                     let count = inv.assets.iter().filter(|a| a.group == w.group).count();
                     body = body.push(reveal(
@@ -715,15 +738,18 @@ impl Shell {
                             .size(12)
                             .color(muted),
                             btn(Next, "", Some(Icon::Next), false, count > 1),
-                            text(format!(
-                                "{} · {}",
-                                if a.label.chars().count() > 26 {
+                            text({
+                                let name = if a.label.chars().count() > 26 {
                                     format!("{}…", a.label.chars().take(25).collect::<String>())
                                 } else {
                                     a.label.clone()
-                                },
-                                kb(a.bytes)
-                            ))
+                                };
+                                if sample.rejected_bytes.is_some() {
+                                    name
+                                } else {
+                                    format!("{name} · {}", kb(a.bytes))
+                                }
+                            })
                             .color(if loading {
                                 muted.scale_alpha(0.55)
                             } else {
@@ -744,8 +770,8 @@ impl Shell {
                         .spacing(6)
                         .align_y(Center),
                     ));
-                    let enabled = !loading && sample.after.is_some();
-                    let checked = kept || sample.after.is_none();
+                    let enabled = !loading && w.can_toggle_original(id);
+                    let checked = kept;
                     let focused =
                         enabled && self.keyboard_focus && self.focus == Some(focus(Keep(id)));
                     let tone = if !enabled {
@@ -755,8 +781,8 @@ impl Shell {
                     } else {
                         muted
                     };
-                    let delta = match &sample.after {
-                        Some(p) => format!(
+                    let delta = match (&sample.after, sample.rejected_bytes) {
+                        (Some(p), _) => format!(
                             "{} {}",
                             if kept {
                                 "К размеру копии +"
@@ -765,8 +791,9 @@ impl Shell {
                             },
                             kb(store::disk(a.bytes).saturating_sub(store::disk(p.bytes)))
                         ),
-                        None if w.profiles[w.group] == 0 => "Исходное качество".to_owned(),
-                        None => "Нет экономии".to_owned(),
+                        (_, Some(bytes)) => inspector::size_reason(a.bytes, bytes).to_owned(),
+                        _ if w.profiles[w.group] == 0 => "Выберите профиль сжатия".to_owned(),
+                        _ => "Нет подходящей замены".to_owned(),
                     };
                     let mark = container(if checked {
                         icon(
@@ -1063,13 +1090,12 @@ impl Shell {
                     }
                     items = items.push(reveal(w, i + 1, line));
                 }
-                let [orig, skip] = inv.protected;
-                let skipped = w.plan.as_ref().map_or(0, |p| p.skipped);
+                let count = w
+                    .plan
+                    .as_ref()
+                    .map_or(0, |p| p.exception_count(inv, &w.keep));
                 let extra = row![
-                    strong(format!(
-                        "Исключения · {}",
-                        orig + skip + skipped + w.keep.len()
-                    )),
+                    strong(format!("Исключения · {count}")),
                     space(),
                     btn(Details, "Подробнее", Some(Icon::ChevronRight), false, true)
                 ]

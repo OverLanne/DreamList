@@ -74,16 +74,10 @@ impl Job {
     }
 }
 pub(in crate::app::shell) fn pulses() -> impl iced::futures::Stream<Item = Message> {
-    let (tx, rx) = iced::futures::channel::mpsc::unbounded();
-    std::thread::spawn(move || {
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            if tx.unbounded_send(msg(Action::Pulse)).is_err() {
-                break;
-            }
-        }
-    });
-    rx
+    iced::futures::stream::unfold((), |()| async {
+        async_io::Timer::after(std::time::Duration::from_millis(150)).await;
+        Some((msg(Action::Pulse), ()))
+    })
 }
 impl Shell {
     pub(in crate::app::shell) fn exchange_icon(

@@ -71,19 +71,23 @@ pub enum Icon {
 }
 impl Icon {
     pub fn view<'a>(self) -> svg::Svg<'a> {
-        // SVG handles hash their source. Share the immutable vector data across
-        // every button and frame, leaving tint and dimensions to each widget.
-        static ICONS: [std::sync::OnceLock<svg::Handle>; Icon::ZoomOut as usize + 1] =
-            [const { std::sync::OnceLock::new() }; Icon::ZoomOut as usize + 1];
-        let handle = ICONS[self as usize].get_or_init(|| self.handle());
-        svg(handle.clone())
+        svg(self.handle())
             .width(20)
             .height(20)
             .style(|theme: &iced::Theme, _| svg::Style {
                 color: Some(theme.palette().text),
             })
     }
-    fn handle(self) -> svg::Handle {
+    pub(super) fn handle(self) -> svg::Handle {
+        // SVG handles hash their source. Share the immutable vector data across
+        // every button and frame, leaving tint and dimensions to each widget.
+        static ICONS: [std::sync::OnceLock<svg::Handle>; Icon::ZoomOut as usize + 1] =
+            [const { std::sync::OnceLock::new() }; Icon::ZoomOut as usize + 1];
+        ICONS[self as usize]
+            .get_or_init(|| self.build_handle())
+            .clone()
+    }
+    fn build_handle(self) -> svg::Handle {
         let path = match self {
             Self::Home => {
                 r#"<path d="m3 10 9-8 9 8v10a2 2 0 0 1-2 2h-5v-8h-4v8H5a2 2 0 0 1-2-2Z"/>"#

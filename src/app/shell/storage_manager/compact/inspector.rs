@@ -22,6 +22,7 @@ pub(super) struct Inspector {
     pub cut: u8,
     pub started: Instant,
     pub thumbs: HashMap<usize, Option<Handle>>,
+    initially_kept: HashSet<usize>,
     token: Uuid,
     cancel: Arc<AtomicBool>,
     pending: Option<usize>,
@@ -30,6 +31,13 @@ pub(super) struct Inspector {
 impl Drop for Inspector {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed)
+    }
+}
+pub(super) fn size_reason(original: u64, encoded: u64) -> &'static str {
+    if original == encoded {
+        "Размер файла не изменился"
+    } else {
+        "Оригинал меньше сжатой версии"
     }
 }
 impl Inspector {
@@ -66,6 +74,7 @@ impl Inspector {
             cut: 53,
             started: Instant::now(),
             thumbs: HashMap::new(),
+            initially_kept: keep.clone(),
             token: Uuid::new_v4(),
             cancel: Arc::default(),
             pending: None,
@@ -79,20 +88,29 @@ impl Inspector {
         (panel, task)
     }
     pub fn editable(&self) -> Option<usize> {
-        self.current
-            .filter(|&id| self.plan.has(id) || self.inv.originals.contains(&id))
+        self.current.filter(|&id| {
+            self.plan.has(id)
+                || self.inv.originals.contains(&id)
+                || self.initially_kept.contains(&id)
+        })
     }
     pub fn reason(&self, id: usize) -> Option<&'static str> {
-        if self.plan.has(id) || self.inv.originals.contains(&id) {
+        if self.plan.has(id)
+            || self.inv.originals.contains(&id)
+            || self.initially_kept.contains(&id)
+        {
             return None;
         }
         if let Some(index) = id.checked_sub(self.inv.assets.len()) {
             return self.inv.exclusions.get(index).map(|item| item.1);
         }
+        if let Some(bytes) = self.plan.rejected_size(id) {
+            return Some(size_reason(self.inv.assets[id].bytes, bytes));
+        }
         Some(if self.plan.profiles[self.inv.assets[id].group] == 0 {
-            "Исходное качество"
+            "Выберите сжатие на шаге «Профиль»"
         } else {
-            "Без перекодирования"
+            "Нет подходящей замены для этого профиля"
         })
     }
     pub fn targets(&self) -> Vec<Focus> {
@@ -151,17 +169,14 @@ impl Inspector {
         store::check(cancel)?;
         let after = if plan.has(id) {
             Some(picture(&plan.prepared(id)?)?)
-        } else if id >= inv.assets.len() {
-            // A comparison of a protected original is transient and never enters Plan.
-            let group = inv.asset(id).ok_or("Файл не найден")?.group;
-            store::encode(&bytes, group, plan.profiles[group])
-                .ok()
-                .flatten()
-                .and_then(|p| picture(&p.bytes).ok())
         } else {
             None
         };
-        Ok(Sample { before, after })
+        Ok(Sample {
+            before,
+            after,
+            rejected_bytes: plan.rejected_size(id),
+        })
     }
     pub fn range(&self) -> std::ops::Range<usize> {
         self.first.saturating_sub(2)..(self.first + VISIBLE + 3).min(self.ids.len())
@@ -308,13 +323,51 @@ mod tests {
     }
 
     #[test]
+    fn profile_can_clear_manual_protection_without_a_compressed_preview() {
+        let temp = tempfile::tempdir().unwrap();
+        let (lib, _, _) = fixture(&temp.path().join("source"));
+        let cancel = AtomicBool::new(false);
+        let inv = Arc::new(Inventory::scan(lib.root(), &cancel).unwrap().for_wizard());
+        let id = *inv.originals.iter().next().unwrap();
+        let plan = Plan::prepare(&inv, [0, 0], &cancel).unwrap();
+        let sample = Inspector::sample(&inv, &plan, id, &cancel).unwrap();
+        assert!(sample.after.is_none());
+        let mut shell = Shell::with_demo(true);
+        shell.storage.wizard = Some(Wizard {
+            inv: Some(inv.clone()),
+            sample: Some(Arc::new(sample)),
+            keep: inv.originals.clone(),
+            indices: [id, 0],
+            ..Wizard::default()
+        });
+        let w = shell.storage.wizard.as_ref().unwrap();
+        assert!(w.targets().contains(&focus(Click::Keep(id))));
+        let _ = shell.update_wizard(Event::Click(Click::Keep(id)));
+        let w = shell.storage.wizard.as_ref().unwrap();
+        assert!(!w.keep.contains(&id));
+        let dest = store::destination(lib.root(), temp.path(), "copy").unwrap();
+        store::publish(&inv, &plan, &w.keep, &dest, 0, &cancel).unwrap();
+        assert_eq!(
+            Inventory::scan(lib.root(), &cancel).unwrap().protected,
+            [1, 1]
+        );
+        assert_eq!(Inventory::scan(&dest, &cancel).unwrap().protected, [0, 1]);
+        assert_eq!(
+            std::fs::read(dest.join(&inv.assets[id].path)).unwrap(),
+            inv.read(id).unwrap()
+        );
+    }
+
+    #[test]
     fn manual_protection_can_be_removed_for_one_copy_only() {
         let temp = tempfile::tempdir().unwrap();
         let (lib, _, _) = fixture(&temp.path().join("source"));
         let cancel = AtomicBool::new(false);
         let inv = Arc::new(Inventory::scan(lib.root(), &cancel).unwrap().for_wizard());
         let id = *inv.originals.iter().next().unwrap();
-        let fixed = inv.assets.len();
+        let retry = inv.assets.iter().position(|a| a.label == "Фото 3").unwrap();
+        assert_eq!(inv.protected, [0, 0]);
+        assert!(!inv.originals.contains(&retry));
         let plan = Arc::new(Plan::prepare(&inv, [2, 0], &cancel).unwrap());
         let mut shell = Shell::with_demo(true);
         shell.storage.wizard = Some(Wizard {
@@ -326,8 +379,27 @@ mod tests {
             ..Wizard::default()
         });
         let _ = shell.update_wizard(Event::Click(Click::Details));
-        let _ = shell.update_wizard(Event::Click(Click::Inspect(fixed)));
-        let _ = shell.update_wizard(Event::Click(Click::Keep(fixed)));
+        assert!(plan.has(retry));
+        let _ = shell.update_wizard(Event::Click(Click::Inspect(retry)));
+        let _ = shell.update_wizard(Event::Click(Click::Keep(retry)));
+        assert!(shell.storage.wizard.as_ref().unwrap().keep.contains(&retry));
+        let protected = store::destination(lib.root(), temp.path(), "protected").unwrap();
+        store::publish(
+            &inv,
+            &plan,
+            &shell.storage.wizard.as_ref().unwrap().keep,
+            &protected,
+            0,
+            &cancel,
+        )
+        .unwrap();
+        let copy = Inventory::scan(&protected, &cancel).unwrap();
+        assert_eq!(copy.protected, [2, 0]);
+        assert_eq!(
+            std::fs::read(protected.join(&inv.assets[retry].path)).unwrap(),
+            inv.read(retry).unwrap()
+        );
+        let _ = shell.update_wizard(Event::Click(Click::Keep(retry)));
         let w = shell.storage.wizard.as_ref().unwrap();
         assert_eq!(w.keep, inv.originals);
         let before = w.sizes(&inv);
@@ -342,11 +414,15 @@ mod tests {
             Inventory::scan(lib.root(), &cancel).unwrap().protected,
             [1, 1]
         );
-        assert_eq!(Inventory::scan(&dest, &cancel).unwrap().protected, [0, 1]);
-        assert_eq!(
-            std::fs::read(dest.join(&inv.asset(fixed).unwrap().path)).unwrap(),
-            inv.read(fixed).unwrap()
-        );
+        let copy = Inventory::scan(&dest, &cancel).unwrap();
+        assert_eq!(copy.protected, [0, 0]);
+        let output = copy
+            .assets
+            .iter()
+            .position(|a| a.label == "Фото 3")
+            .unwrap();
+        assert_eq!(copy.read(output).unwrap(), plan.prepared(retry).unwrap());
+        assert!(copy.assets[output].bytes < inv.assets[retry].bytes);
         let _ = shell.update_wizard(Event::Click(Click::Keep(id)));
         assert_eq!(shell.storage.wizard.as_ref().unwrap().keep, inv.originals);
     }
@@ -383,6 +459,34 @@ mod tests {
         let cancel = panel.cancel.clone();
         drop(panel);
         assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn changing_profile_preserves_manual_choice_and_allows_undo() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_lib, inv, plan) = fixture(&temp.path().join("source"));
+        let mut shell = Shell::with_demo(true);
+        shell.storage.wizard = Some(Wizard {
+            inv: Some(inv.clone()),
+            profiles: plan.profiles,
+            keep: HashSet::from([0]),
+            ..Wizard::default()
+        });
+        let _ = shell.update_wizard(Event::Choice(1, 0));
+        assert!(shell.storage.wizard.as_ref().unwrap().keep.contains(&0));
+        let plan = Plan::prepare(&inv, [0, 0], &AtomicBool::new(false)).unwrap();
+        assert!(!plan.has(0));
+        let _ = shell.update_wizard(Event::Prepared(Ok(Arc::new(plan))));
+        let _ = shell.update_wizard(Event::Click(Click::Details));
+        assert!(shell.storage.wizard.as_ref().unwrap().keep.contains(&0));
+        for expected in [false, true] {
+            let _ = shell.update_wizard(Event::Click(Click::Keep(0)));
+            assert_eq!(
+                shell.storage.wizard.as_ref().unwrap().keep.contains(&0),
+                expected
+            );
+        }
     }
 
     #[test]

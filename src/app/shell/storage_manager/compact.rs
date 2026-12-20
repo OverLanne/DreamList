@@ -16,17 +16,29 @@ const CHECK: &str = "Проверяем качество и размер фай�
 const PREVIEW: &str = "Загружаем изображение…";
 use crate::ui::effects::ReviewStyle;
 
-fn random_review_style() -> ReviewStyle {
-    // Use an unrestricted random byte from UUID v4. Reject 255 to avoid modulo bias.
-    loop {
-        let byte = Uuid::new_v4().as_bytes()[0];
-        if byte != 255 {
-            return [
-                ReviewStyle::Cascade,
-                ReviewStyle::Scan,
-                ReviewStyle::Assemble,
-            ][usize::from(byte % 3)];
+const STYLES: [ReviewStyle; 3] = [
+    ReviewStyle::Cascade,
+    ReviewStyle::Scan,
+    ReviewStyle::Assemble,
+];
+
+#[derive(Default)]
+pub(super) struct ReviewStyles {
+    remaining: Vec<ReviewStyle>,
+    last: Option<ReviewStyle>,
+}
+impl ReviewStyles {
+    fn next(&mut self) -> ReviewStyle {
+        if self.remaining.is_empty() {
+            self.remaining.extend(STYLES);
         }
+        let mut i = Uuid::new_v4().as_bytes()[0] as usize % self.remaining.len();
+        if Some(self.remaining[i]) == self.last {
+            i = (i + 1) % self.remaining.len();
+        }
+        let style = self.remaining.swap_remove(i);
+        self.last = Some(style);
+        style
     }
 }
 
@@ -79,6 +91,7 @@ struct Picture {
 pub struct Sample {
     before: Picture,
     after: Option<Picture>,
+    rejected_bytes: Option<u64>,
 }
 fn picture(data: &[u8]) -> store_result::Result<Picture> {
     scaled_picture(data, 2048)
@@ -174,6 +187,16 @@ impl Wizard {
     fn id(&self) -> Option<usize> {
         self.selected(self.group)
     }
+    fn can_toggle_original(&self, id: usize) -> bool {
+        self.sample.as_ref().is_some_and(|s| {
+            s.after.is_some()
+                || self.keep.contains(&id)
+                || self
+                    .inv
+                    .as_ref()
+                    .is_some_and(|inv| inv.originals.contains(&id))
+        })
+    }
     fn selected(&self, group: usize) -> Option<usize> {
         self.inv
             .as_ref()?
@@ -250,7 +273,7 @@ impl Wizard {
                         .map(focus),
                     );
                     if let Some(id) = self.id()
-                        && self.sample.as_ref().is_some_and(|s| s.after.is_some())
+                        && self.can_toggle_original(id)
                     {
                         t.push(focus(Click::Keep(id)))
                     }
@@ -313,7 +336,7 @@ impl Shell {
             name: "DreamList — копия".into(),
             cut: 50,
             busy: Some(OPENING),
-            style: random_review_style(),
+            style: self.storage.styles.next(),
             ..Default::default()
         };
         let cancel = w.cancel.clone();
@@ -449,6 +472,21 @@ impl Shell {
                 _ => return Task::none(),
             }
         }
+        // A check never publishes files. Discard even a successful result if
+        // cancellation raced with completion, without closing the wizard.
+        if w.busy == Some(CHECK)
+            && w.cancel.load(Ordering::Relaxed)
+            && matches!(e, Event::Reviewed(..) | Event::Prepared(_))
+        {
+            self.nav.saving = false;
+            w.cancel = Arc::default();
+            w.busy = None;
+            w.started = None;
+            w.step = 0;
+            w.notice = None;
+            self.focus = None;
+            return Task::none();
+        }
         let e = match e {
             Event::Reviewed(plan, thumbs) => {
                 w.thumbs = thumbs;
@@ -460,7 +498,9 @@ impl Shell {
         if matches!(e, Event::Click(Click::Close)) {
             if w.busy.is_some() {
                 w.cancel.store(true, Ordering::Relaxed);
-                w.busy = Some("Завершаем операцию…");
+                if w.busy != Some(CHECK) {
+                    w.busy = Some("Завершаем операцию…");
+                }
                 return Task::none();
             }
             self.storage.wizard = None;
@@ -494,9 +534,8 @@ impl Shell {
                 w.inv = Some(inv)
             }
             Event::Prepared(Ok(plan)) => {
-                w.keep.retain(|i| {
-                    plan.has(*i) || w.inv.as_ref().is_some_and(|inv| inv.originals.contains(i))
-                });
+                // Manual choices belong to the wizard, even when a new
+                // profile offers no smaller replacement for this file.
                 w.plan = Some(plan);
                 w.step = 1;
                 self.focus = None;
@@ -575,7 +614,7 @@ impl Shell {
                     Click::Step(step) if w.allowed(step) => {
                         if step == 1 && w.plan.is_none() {
                             self.nav.saving = true;
-                            w.style = random_review_style();
+                            w.style = self.storage.styles.next();
                             w.busy = Some(CHECK);
                             w.started = Some(Instant::now());
                             let profiles = w.profiles;
@@ -679,15 +718,9 @@ impl Shell {
                         }
                         w.profiles = profiles;
                     }
-                    Click::Keep(id)
-                        if id < inv.assets.len()
-                            && (inv.originals.contains(&id)
-                                || w.plan.as_ref().is_none_or(|p| p.has(id))) =>
-                    {
+                    Click::Keep(id) if id < inv.assets.len() => {
                         if w.step == 0 {
-                            if w.id() != Some(id)
-                                || w.sample.as_ref().is_none_or(|s| s.after.is_none())
-                            {
+                            if w.id() != Some(id) || !w.can_toggle_original(id) {
                                 return Task::none();
                             }
                             self.focus = Some(focus(Click::Keep(id)));
@@ -705,8 +738,6 @@ impl Shell {
             _ => return Task::none(),
         }
         let inv = w.inv.as_ref().unwrap().clone();
-        w.keep
-            .retain(|&i| inv.originals.contains(&i) || w.profiles[inv.assets[i].group] != 0);
         w.cut = 50;
         let Some(id) = w.id() else {
             w.sample = None;
@@ -736,10 +767,19 @@ impl Shell {
                 store::check(&cancel).map_err(|e| e.to_string())?;
                 let before = picture(&bytes).map_err(|e| e.to_string())?;
                 store::check(&cancel).map_err(|e| e.to_string())?;
-                let after = store::encode(&bytes, group, profile)
-                    .and_then(|o| o.map(|x| picture(&x.bytes)).transpose())
-                    .map_err(|e| e.to_string())?;
-                Ok(Arc::new(Sample { before, after }))
+                let (after, rejected_bytes) =
+                    match store::encode(&bytes, group, profile).map_err(|e| e.to_string())? {
+                        store::Encoding::Smaller(x) => {
+                            (Some(picture(&x.bytes).map_err(|e| e.to_string())?), None)
+                        }
+                        store::Encoding::NotSmaller(n) => (None, Some(n)),
+                        store::Encoding::Skipped => (None, None),
+                    };
+                Ok(Arc::new(Sample {
+                    before,
+                    after,
+                    rejected_bytes,
+                }))
             },
             |r| msg(Event::Preview(r)),
         )

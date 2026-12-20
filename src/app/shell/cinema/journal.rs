@@ -1468,8 +1468,65 @@ impl Shell {
     pub(in crate::app::shell) fn journal_over_title(&self) -> bool {
         self.cinema.current.is_some() && self.cinema.panel.is_some()
     }
+    fn audit_success(&self) -> Element<'static, Message> {
+        use iced::Alignment::Center;
+        let accent = tokens::accent(self.light_theme);
+        let count = self.cinema.data.active_titles().count();
+        let bold = iced::Font {
+            weight: iced::font::Weight::Bold,
+            ..crate::ui::fonts::FAMILY
+        };
+        let header = row![
+            text("Проверка кинотеки").size(19).font(bold).width(Fill),
+            icon("Закрыть", Icon::Close, Command::Close.into())
+        ]
+        .align_y(Center);
+        let check = container(Icon::Check.view().width(34).height(34).style(move |_, _| {
+            iced::widget::svg::Style {
+                color: Some(accent),
+            }
+        }))
+        .center(68)
+        .style(move |_| {
+            container::Style::default()
+                .background(accent.scale_alpha(0.11))
+                .border(iced::border::rounded(34))
+        });
+        let result = column![
+            check,
+            text("Всё в порядке").size(23).font(bold),
+            hint(
+                format!("Проверено карточек: {count}  ·  Замечаний нет"),
+                self.light_theme
+            )
+        ]
+        .spacing(10)
+        .align_x(Center);
+        let panel = column![
+            header,
+            iced::widget::rule::horizontal(1),
+            container(result).center_x(Fill).padding([12, 0]),
+            button(text("Готово").size(14).center().width(Fill))
+                .padding(10)
+                .style(|t, s| tokens::control(t, s, true, false))
+                .on_press(send(Command::Close))
+        ]
+        .spacing(16);
+        self.backdrop_with(
+            container(panel)
+                .id("audit-success")
+                .width(410)
+                .padding(20)
+                .style(tokens::panel)
+                .into(),
+            send(Command::Close),
+        )
+    }
     pub(super) fn journal_panel<'a>(&'a self, p: &'a Panel) -> Element<'a, Message> {
         use Command::*;
+        if p.tab == Tab::Audit && p.issues.is_empty() && self.cinema.error.is_empty() {
+            return self.audit_success();
+        }
         let c = &self.cinema;
         let data = &c.data;
         let t = c.current.and_then(|id| data.titles.get(&id));
@@ -2046,7 +2103,12 @@ impl Shell {
                     let day_width = if p.range == StatsRange::All { 86. } else { 59. };
                     const GAP: f32 = 8.;
                     let window = feed_window(len, (p.stats_offset / FEED_ROW) as usize);
-                    feed = feed.push(Space::new().height(window.before));
+                    // Iced omits zero-height children. Skip a spacer only when
+                    // one is actually present, otherwise row zero owns color zero.
+                    let leading = window.before > 0.;
+                    if leading {
+                        feed = feed.push(Space::new().height(window.before));
+                    }
                     for (relative, &(group, child)) in
                         rows[window.start..window.end].iter().enumerate()
                     {
@@ -2125,7 +2187,7 @@ impl Shell {
                                     motion(
                                         MotionFx::Timeline {
                                             base: window.start,
-                                            skip: 1,
+                                            skip: usize::from(leading),
                                             x: 6. + day_width + GAP + 14.,
                                             colors
                                         },
@@ -2212,6 +2274,77 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "verify first repeat and second regular stats markers"]
+    fn render_stats_ring() {
+        use super::super::super::visual_tests::render;
+        let mut shell = Shell::with_demo(true);
+        shell.size = Size::new(1100., 740.);
+        shell.nav.page = Page::Cinema;
+        shell.cinema.data.journal.clear();
+        let today = Local::now().date_naive();
+        let id = shell.cinema.data.catalog.ids[0];
+        for repeat in [true, false] {
+            shell
+                .cinema
+                .data
+                .journal
+                .entry(id)
+                .or_default()
+                .history
+                .push(Visit {
+                    date: today,
+                    first: 1,
+                    last: 1,
+                    film: false,
+                    repeat,
+                    replay: None,
+                    minutes: Some("24".parse().unwrap()),
+                    custom_time: false,
+                });
+        }
+        let _ = shell.journal_action(Command::Stats);
+        for n in 0..2 {
+            render(&shell, &format!("stats-ring-{n}"));
+        }
+    }
+    #[test]
+    #[ignore = "render clean audit and verify the issues view is still available"]
+    fn render_clean_audit() {
+        use super::super::super::visual_tests::render;
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::Cinema;
+        shell.size = Size::new(900., 640.);
+        let _ = shell.journal_action(Command::Audit);
+        shell.cinema.panel.as_mut().unwrap().issues.clear();
+        for light in [false, true] {
+            shell.light_theme = light;
+            let layout = render(
+                &shell,
+                if light {
+                    "audit-success-light"
+                } else {
+                    "audit-success"
+                },
+            );
+            let rect = layout.0["audit-success"];
+            assert_eq!(rect.width, 410.);
+            assert!(rect.height < 340.);
+        }
+        let id = shell.cinema.data.catalog.ids[0];
+        shell.cinema.panel.as_mut().unwrap().issues.push((
+            id,
+            IssueKind::Progress,
+            "Проверьте прогресс".into(),
+        ));
+        assert!(
+            !render(&shell, "audit-issues")
+                .0
+                .contains_key("audit-success")
+        );
+        let _ = shell.journal_action(Command::Close);
+        assert!(shell.cinema.panel.is_none());
+    }
     #[test]
     fn single_visit_range_expands_and_child_changes_preserve_neighbours() {
         let mut shell = Shell::with_demo(false);

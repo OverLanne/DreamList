@@ -49,6 +49,7 @@ fn render_compact_wizard() {
     let _ = shell.update_wizard(Event::Preview(Ok(Arc::new(Sample {
         before: picture(bytes).unwrap(),
         after: None,
+        rejected_bytes: None,
     }))));
     let ready = shell.storage.wizard.as_ref().unwrap();
     assert!(ready.busy.is_none() && ready.started.is_none());
@@ -63,6 +64,7 @@ fn render_compact_wizard() {
         sample: Some(Arc::new(Sample {
             before: picture(bytes).unwrap(),
             after: None,
+            rejected_bytes: None,
         })),
         ..Default::default()
     });
@@ -100,10 +102,13 @@ fn render_compact_wizard() {
     let w = shell.storage.wizard.as_mut().unwrap();
     w.profiles = PRESETS[3];
     w.limit = 3;
-    let after = store::encode(bytes, 0, w.profiles[0]).unwrap().unwrap();
+    let store::Encoding::Smaller(after) = store::encode(bytes, 0, w.profiles[0]).unwrap() else {
+        panic!()
+    };
     w.sample = Some(Arc::new(Sample {
         before: picture(bytes).unwrap(),
         after: Some(picture(&after.bytes).unwrap()),
+        rejected_bytes: None,
     }));
     render(&shell, "compact-compare");
     let _ = shell.update_wizard(Event::Click(Click::Keep(0)));
@@ -594,4 +599,129 @@ fn wizard_cancellation_waits_for_worker_before_exit() {
     let _ = shell.update(Message::Tick(end));
     assert!(!shell.storage.copying());
     assert!(!shell.nav.saving);
+}
+
+#[test]
+fn review_rotation_visits_each_style_and_changes_during_long_waits() {
+    use activity::Kind;
+    let mut styles = ReviewStyles::default();
+    let mut last = None;
+    for _ in 0..12 {
+        let batch = [styles.next(), styles.next(), styles.next()];
+        assert!(STYLES.iter().all(|s| batch.contains(s)));
+        assert_ne!(last, Some(batch[0]));
+        last = Some(batch[2]);
+    }
+    for initial in STYLES {
+        let phases = [0.5, 5.5, 10.5].map(|t| {
+            let (Kind::Review(style), opacity) = Kind::Review(initial).phase(t) else {
+                unreachable!()
+            };
+            assert_eq!(opacity, 1.);
+            style
+        });
+        assert_eq!(phases[0], initial);
+        assert!(STYLES.iter().all(|s| phases.contains(s)));
+    }
+}
+
+#[test]
+fn cancel_check_returns_to_profile_even_if_result_was_ready() {
+    for success in [true, false] {
+        let mut shell = open_test_wizard();
+        let inv = Arc::new(Inventory::default());
+        let w = shell.storage.wizard.as_mut().unwrap();
+        w.inv = Some(inv.clone());
+        w.profiles = [2, 1];
+        w.limit = 3;
+        w.busy = Some(CHECK);
+        w.started = Some(Instant::now());
+        let old_cancel = w.cancel.clone();
+        shell.nav.saving = true;
+        let _ = shell.update(if success {
+            Message::Dismiss
+        } else {
+            msg(Event::Click(Click::Close))
+        });
+        assert!(old_cancel.load(Ordering::Relaxed));
+        assert!(shell.nav.saving);
+        let result = if success {
+            Event::Reviewed(
+                Arc::new(Plan::prepare(&inv, [2, 1], &AtomicBool::new(false)).unwrap()),
+                [None, None],
+            )
+        } else {
+            Event::Prepared(Err("Отменено".into()))
+        };
+        let _ = shell.update(msg(result));
+        let w = shell.storage.wizard.as_ref().unwrap();
+        assert!(!shell.nav.saving && shell.pending_motion.is_none());
+        assert_eq!(w.step, 0);
+        assert_eq!((w.profiles, w.limit), ([2, 1], 3));
+        assert!(w.busy.is_none() && w.plan.is_none() && w.error.is_none());
+        assert!(w.reveal.is_some() && !w.cancel.load(Ordering::Relaxed));
+        let _ = shell.update(msg(Event::Click(Click::Step(1))));
+        assert_eq!(shell.storage.wizard.as_ref().unwrap().busy, Some(CHECK));
+    }
+}
+
+#[test]
+fn larger_webp_is_only_measured_and_never_published() {
+    use crate::storage::{
+        media_quality::{self, Decision, Mode},
+        transaction::hash,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let mut lib = Library::create_for_ui(&temp.path().join("source")).unwrap();
+    let mut draft = DraftCard::new("2026-12-02T09:00:00+03:00".parse().unwrap());
+    let bytes = webp::Encoder::from_rgb(&vec![175; 128 * 128 * 3], 128, 128)
+        .encode_lossless()
+        .to_vec();
+    let mut files = HashMap::new();
+    let mut policies = BTreeMap::new();
+    for mode in [Mode::Original, Mode::Ineligible] {
+        let id = MediaId::new();
+        draft.media.push(Media {
+            id,
+            path: format!("media/{id}.webp"),
+            original_name: format!("{mode:?}"),
+            kind: MediaKind::Photo,
+            width: 128,
+            height: 128,
+            duration_ms: None,
+        });
+        files.insert(id, bytes.clone());
+        policies.insert(
+            id,
+            Decision {
+                hash: hash(&bytes),
+                mode,
+            },
+        );
+    }
+    lib.save_new(&draft, &[], &files).unwrap();
+    std::fs::write(
+        lib.root().join(media_quality::STORE),
+        serde_json::to_vec(&BTreeMap::from([(draft.id, policies)])).unwrap(),
+    )
+    .unwrap();
+    let cancel = AtomicBool::new(false);
+    let inv = Inventory::scan(lib.root(), &cancel).unwrap().for_wizard();
+    assert_eq!(inv.assets.len(), 2);
+    let plan = Plan::prepare(&inv, [2, 0], &cancel).unwrap();
+    for id in 0..2 {
+        assert!(!plan.has(id));
+        let candidate = plan.rejected_size(id).unwrap();
+        assert!(candidate > bytes.len() as u64);
+        let sample = inspector::Inspector::sample(&inv, &plan, id, &cancel).unwrap();
+        assert!(sample.after.is_none());
+        assert_eq!(sample.rejected_bytes, Some(candidate));
+    }
+    assert_eq!(plan.exception_count(&inv, &inv.originals), 2);
+    assert_eq!(plan.exception_count(&inv, &HashSet::new()), 2);
+    let dest = store::destination(lib.root(), temp.path(), "result").unwrap();
+    store::publish(&inv, &plan, &inv.originals, &dest, 0, &cancel).unwrap();
+    for item in &inv.assets {
+        assert_eq!(std::fs::read(dest.join(&item.path)).unwrap(), bytes);
+    }
 }

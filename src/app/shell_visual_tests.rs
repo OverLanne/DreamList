@@ -15,6 +15,12 @@ impl iced::advanced::widget::Operation for Bounds {
         _translation: iced::Vector,
         _state: &mut dyn iced::advanced::widget::operation::Scrollable,
     ) {
+        if id == Some(&iced::advanced::widget::Id::new("extra-episode-lengths")) {
+            self.0.insert("extra-episode-lengths", bounds);
+        }
+        if id == Some(&iced::advanced::widget::Id::new("journal-stats-feed")) {
+            self.0.insert("journal-stats-feed", bounds);
+        }
         if id == Some(&iced::advanced::widget::Id::new("exchange-rows")) {
             self.0.insert("exchange-rows", bounds);
         }
@@ -41,7 +47,13 @@ impl iced::advanced::widget::Operation for Bounds {
     }
     fn container(&mut self, id: Option<&iced::advanced::widget::Id>, bounds: iced::Rectangle) {
         for key in [
+            "audit-success",
             "exchange-mode",
+            "exchange-step-0",
+            "exchange-step-1",
+            "exchange-step-2",
+            "exchange-tip",
+            "exchange-options",
             "priority-picker",
             "download-toggle",
             "exchange-count",
@@ -181,6 +193,48 @@ pub(super) fn render_with_scroll_offset(
         .operate(&mut tree, Layout::new(&node), &renderer, &mut measured);
     let bounds = iced::Rectangle::with_size(shell.size);
     assert_eq!(node.size(), shell.size);
+    if let Some(current) = name
+        .strip_prefix("transfer-")
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        let steps =
+            ["exchange-step-0", "exchange-step-1", "exchange-step-2"].map(|key| measured.0[key]);
+        let options = measured.0["exchange-options"];
+        assert!(
+            steps
+                .windows(2)
+                .all(|w| w[0].x == w[1].x && w[0].y + w[0].height < w[1].y)
+        );
+        assert!(steps[0].x + steps[0].width < options.x);
+        assert!(options.x + options.width < measured.0["exchange-count"].x);
+        assert_eq!(measured.0.contains_key("exchange-tip"), current == 0);
+        for (index, step) in steps.into_iter().enumerate() {
+            let mut messages = Vec::new();
+            for event in [
+                iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left),
+                iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left),
+            ] {
+                element.as_widget_mut().update(
+                    &mut tree,
+                    &iced::Event::Mouse(event),
+                    Layout::new(&node),
+                    iced::mouse::Cursor::Available(step.center()),
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut iced::advanced::Shell::new(&mut messages),
+                    &bounds,
+                );
+            }
+            let chosen = messages
+                .iter()
+                .map(|m| match m {
+                    Message::PressResponse(_, inner) => inner.as_ref(),
+                    other => other,
+                })
+                .any(|m| matches!(m, Message::Exchange(exchange::Action::Step(i)) if *i == index));
+            assert_eq!(chosen, current != index, "{messages:?}");
+        }
+    }
     if let Some((_, expected)) = copy {
         use iced::keyboard::{Key, Location, Modifiers, key};
         let key = Key::Character("c".into());
@@ -242,11 +296,39 @@ pub(super) fn render_with_scroll_offset(
     let mut clipboard = iced::advanced::clipboard::Null;
     let press = iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left));
     let help = (name == "ep-help").then(|| measured.0["episode-help"]);
-    let cursor = menu_trigger
+    let mut cursor = menu_trigger
         .or(help)
         .map_or(iced::mouse::Cursor::Unavailable, |rect| {
             iced::mouse::Cursor::Available(rect.center())
         });
+    let stats_row = name
+        .strip_prefix("stats-ring-")
+        .and_then(|v| v.parse::<usize>().ok());
+    if let Some(n) = stats_row {
+        let feed = measured.0["journal-stats-feed"];
+        let position = iced::Point::new(feed.center_x(), feed.y + 40. + n as f32 * 80.);
+        cursor = iced::mouse::Cursor::Available(position);
+        let start = Instant::now();
+        for event in [
+            iced::Event::Window(iced::window::Event::RedrawRequested(start)),
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }),
+            // Sample pixels after the window's depth transform has settled.
+            iced::Event::Window(iced::window::Event::RedrawRequested(
+                start + std::time::Duration::from_millis(500),
+            )),
+        ] {
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                cursor,
+                &renderer,
+                &mut clipboard,
+                &mut iced::advanced::Shell::new(&mut messages),
+                &bounds,
+            );
+        }
+    }
     if menu_trigger.is_some() || help.is_some() {
         element.as_widget_mut().update(
             &mut tree,
@@ -436,6 +518,22 @@ pub(super) fn render_with_scroll_offset(
     // The software compositor writes BGRA while the PNG encoder expects RGBA.
     for pixel in pixmap.data_mut().chunks_exact_mut(4) {
         pixel.swap(0, 2);
+    }
+    if let Some(n) = stats_row {
+        // Sample the rendered dot and outline independently. A shifted ring or
+        // a stale repeat color fails even if hover still highlights the button.
+        let feed = measured.0["journal-stats-feed"];
+        let x = (feed.x + 6. + 59. + 8. + 14.).round() as u32;
+        for i in 0..2 {
+            let y = (feed.y + 40. + i as f32 * 80.).round() as u32;
+            let dot = pixmap.pixel(x, y).unwrap();
+            assert!(dot.blue().max(dot.green()) > 120, "Missing dot at {x},{y}");
+            let ring = pixmap.pixel(x + 6, y).unwrap();
+            let same_color = dot.red().abs_diff(ring.red()) < 35
+                && dot.green().abs_diff(ring.green()) < 35
+                && dot.blue().abs_diff(ring.blue()) < 35;
+            assert_eq!(same_color, i == n, "row {i} at {x},{y}: {dot:?}, {ring:?}");
+        }
     }
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/p12-visual");
     std::fs::create_dir_all(&folder).unwrap();
@@ -1010,13 +1108,13 @@ fn rail_hover_expands_right_and_stops_at_rest() {
         }
         let expanded = frame(&shell, Some(cursor)).0;
         assert!(expanded.width > compact.width + 90.);
-        assert!(!shell.cinema.animating(shell.motion_enabled()));
+        assert!(!shell.cinema.animating());
         let outside = iced::Point::new(compact.x - 3., cursor.y);
         assert_eq!(frame(&shell, Some(outside)).1, [false]);
         let _ = shell.update(Message::Cinema(Action::HoverRail(false)));
         shell.cinema.tick(0.3);
         assert_eq!(frame(&shell, Some(outside)), (compact, vec![]));
-        assert!(!shell.cinema.animating(shell.motion_enabled()));
+        assert!(!shell.cinema.animating());
         let _ = shell.update(Message::Cinema(Action::ToggleRail));
         shell.cinema.tick(0.3);
     }
@@ -1244,6 +1342,37 @@ fn render_migration_confirmation() {
 }
 
 #[test]
+#[ignore = "compare episode duration controls with and without a known season length"]
+fn render_cinema_episode_durations() {
+    use cinema::{Action, Field};
+    let mut shell = Shell::with_demo(true);
+    resize(&mut shell, 900., 640.);
+    shell.nav.page = Page::Cinema;
+    for action in [
+        Action::Open(uuid::Uuid::from_u128(100)),
+        Action::Edit,
+        Action::Film(false),
+        Action::Field(Field::Seen, "1".into()),
+        Action::Field(Field::Minutes, "24".into()),
+    ] {
+        let _ = shell.update(Message::Cinema(action));
+    }
+    for (total, name) in [("24", "cinema-known-total"), ("", "cinema-unknown-total")] {
+        let _ = shell.update(Message::Cinema(Action::DetailRatings(false)));
+        let _ = shell.update(Message::Cinema(Action::Field(
+            Field::Episodes,
+            total.into(),
+        )));
+        let _ = shell.update(Message::Cinema(Action::ExtraSettings));
+        let layout = render(&shell, name);
+        assert_eq!(
+            layout.0.contains_key("extra-episode-lengths"),
+            !total.is_empty()
+        );
+    }
+}
+
+#[test]
 #[ignore = "render cinema editor alternatives"]
 fn render_cinema_editor_options() {
     use cinema::Action;
@@ -1410,6 +1539,7 @@ fn motion_redraw_requests_stop_after_settling() {
     let now = Instant::now();
     let at = |ms| now + Duration::from_millis(ms);
     let mut tree = Tree::empty();
+    let viewport = std::cell::Cell::new(bounds);
     let mut frame = |effect, ms, reduce| {
         let mut el: Element<'_, ()> = crate::ui::effects::scoped(reduce, || {
             motion(effect, iced::widget::Space::new().width(100).height(100))
@@ -1430,7 +1560,7 @@ fn motion_redraw_requests_stop_after_settling() {
             &renderer,
             &mut iced::advanced::clipboard::Null,
             &mut shell,
-            &bounds,
+            &viewport.get(),
         );
         shell.redraw_request()
     };
@@ -1470,6 +1600,8 @@ fn motion_redraw_requests_stop_after_settling() {
     assert_eq!(frame(last(), 9400, false), Wait);
     assert_eq!(frame(last(), 9800, false), Wait);
     let color = iced::Color::WHITE;
+    assert_eq!(frame(MotionFx::Spinner, 9800, false), NextFrame);
+    assert_eq!(frame(MotionFx::Spinner, 9810, true), Wait);
     assert_eq!(frame(MotionFx::Waiting(color), 9900, false), At(at(10050)));
     assert_eq!(frame(MotionFx::Waiting(color), 10050, false), NextFrame);
     assert_eq!(frame(MotionFx::Waiting(color), 10055, true), Wait);
@@ -1518,6 +1650,26 @@ fn motion_redraw_requests_stop_after_settling() {
     assert_eq!(frame(MotionFx::Item(2), 13200, false), At(at(13312)));
     assert_eq!(frame(MotionFx::Item(2), 13312, false), NextFrame);
     assert_eq!(frame(MotionFx::Item(2), 13582, false), Wait);
+    let button: fn() -> MotionFx = || MotionFx::Press(true, Default::default());
+    for effect in [
+        button,
+        || MotionFx::Hover,
+        || MotionFx::Photo("scroll".into()),
+    ] {
+        viewport.set(bounds);
+        assert_eq!(frame(effect(), 14000, false), NextFrame);
+        assert_eq!(frame(effect(), 14020, false), NextFrame);
+        viewport.set(iced::Rectangle { y: 150., ..bounds });
+        assert_eq!(frame(effect(), 14040, false), Wait);
+        viewport.set(bounds);
+        let expected = if matches!(effect(), MotionFx::Photo(_)) {
+            Wait
+        } else {
+            NextFrame
+        };
+        assert_eq!(frame(effect(), 14060, false), expected);
+        assert_eq!(frame(effect(), 14500, false), Wait);
+    }
     let mut out = Vec::<()>::new();
     let mut sh = iced::advanced::Shell::new(&mut out);
     let event = iced::Event::Window(iced::window::Event::RedrawRequested(now));

@@ -120,6 +120,7 @@ pub enum Effect {
     Ring(f32, Color, Color),
     Toast(&'static str),
     Waiting(Color),
+    Spinner,
     Notice(Instant, String),
     Slide(String),
     WizardRow(Option<Instant>, usize),
@@ -256,6 +257,33 @@ impl State {
             }
         }
     }
+    fn track_row(
+        &mut self,
+        chosen: Option<(usize, f32, Color)>,
+        origin: f32,
+        height: f32,
+        now: Instant,
+        reduce: bool,
+    ) {
+        self.origin = origin;
+        if let Some((i, y, color)) = chosen {
+            let offscreen = self.value < origin || self.value > origin + height;
+            self.select(i, y, color, now, reduce || offscreen);
+        } else {
+            self.color = None;
+            self.index = None;
+            self.at = None;
+        }
+    }
+    fn advance_ring(&mut self, now: Instant) {
+        // Reversals and skipped rows must catch up before the next hover.
+        let ms = if self.from != self.start || (self.to - self.from).abs() > 100. {
+            72.
+        } else {
+            112.
+        };
+        self.tick(now, ms);
+    }
     fn select(&mut self, index: usize, y: f32, color: Color, now: Instant, reduce: bool) {
         if self.index != Some(index) {
             self.source = self.color;
@@ -294,7 +322,15 @@ impl Effect {
         let mut chosen = None;
         let mut distance = f32::MAX;
         for (offset, (row, &color)) in l.children().skip(*skip).zip(colors).enumerate() {
-            let y = row.bounds().center_y();
+            let bounds = row.bounds();
+            let y = bounds.center_y();
+            if pointer.is_some_and(|p| p.y >= bounds.y && p.y < bounds.y + bounds.height) {
+                return (y > view.y && y < view.y + view.height).then_some((
+                    base + offset,
+                    y - b.y,
+                    color,
+                ));
+            }
             if y < view.y + 12. {
                 continue;
             }
@@ -435,7 +471,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         }
         let b = l.bounds();
         if let Press(enabled, ref hover) = self.effect {
-            if !enabled || self.reduce {
+            if !enabled || self.reduce || !b.intersects(v) {
                 hover.set(None);
                 s.at = None;
                 s.pressed = None;
@@ -489,12 +525,15 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             && matches!(self.effect, Timeline { .. })
             && c.is_over(b)
             && c.is_over(*v)
-            && self
-                .effect
-                .closest(l, v, c, s)
-                .is_some_and(|(i, _, _)| s.index != Some(i))
         {
-            sh.request_redraw()
+            let chosen = self.effect.closest(l, v, c, s);
+            if chosen.map(|(i, _, _)| i) != s.index {
+                let now = Instant::now();
+                s.advance_ring(now);
+                s.track_row(chosen, v.y - b.y, v.height, now, self.reduce);
+                sh.request_redraw();
+            }
+            return;
         }
         let Event::Window(iced::window::Event::RedrawRequested(now)) = e else {
             return;
@@ -535,7 +574,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 }
                 285.
             }
-            Press(..) | Check(_) | Waiting(_) | Item(_) => {
+            Press(..) | Check(_) | Waiting(_) | Spinner | Item(_) => {
                 if let Check(on) = self.effect
                     && s.index
                         .replace(on as usize)
@@ -564,6 +603,17 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 if self.reduce || !b.intersects(v) {
                     s.at = None;
                     s.phase = 0.;
+                    return;
+                }
+                if matches!(self.effect, Spinner) {
+                    if s.key.as_deref() != Some("spinner") {
+                        s.key = Some("spinner".to_owned());
+                        s.at = None;
+                    }
+                    s.phase = now
+                        .saturating_duration_since(*s.at.get_or_insert(now))
+                        .as_secs_f32();
+                    sh.request_redraw();
                     return;
                 }
                 if matches!(self.effect, Waiting(_)) {
@@ -732,19 +782,9 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 305.
             }
             Timeline { .. } => {
-                // Advance the old motion before changing its destination on
-                // this frame. Fast pointer movement must not stall the ring.
-                s.tick(now, 128.);
+                s.advance_ring(now);
                 let chosen = self.effect.closest(l, v, c, s);
-                s.origin = v.y - b.y;
-                if let Some((i, y, color)) = chosen {
-                    let offscreen = s.value < s.origin + 12. || s.value > s.origin + v.height - 12.;
-                    s.select(i, y, color, now, self.reduce || offscreen)
-                } else {
-                    s.color = None;
-                    s.index = None;
-                    s.at = None
-                }
+                s.track_row(chosen, v.y - b.y, v.height, now, self.reduce);
                 if s.at.is_some() {
                     sh.request_redraw();
                 }
@@ -758,11 +798,22 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                         0.
                     },
                     now,
-                    self.reduce,
+                    self.reduce || !b.intersects(v),
                 );
                 165.
             }
             _ => {
+                // A scrolled-out photo can settle without scheduling more
+                // frames. Retain the key so scrolling back does not replay it.
+                if let Photo(key) = &self.effect
+                    && !b.intersects(v)
+                {
+                    if s.key.as_ref() != Some(key) {
+                        s.key = Some(key.clone());
+                    }
+                    s.target(1., now, true);
+                    return;
+                }
                 let key = match &self.effect {
                     Panel => "panel",
 
@@ -1272,6 +1323,24 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 }
                 return;
             }
+            Spinner => {
+                use iced::advanced::svg::{Renderer as _, Svg};
+                if let Some(clip) = b.intersection(v) {
+                    let angle = if self.reduce {
+                        0.
+                    } else {
+                        s.phase.fract() * std::f32::consts::TAU
+                    };
+                    r.draw_svg(
+                        Svg::new(super::icons::Icon::Loader.handle())
+                            .color(primary)
+                            .rotation(angle),
+                        b,
+                        clip,
+                    );
+                }
+                return;
+            }
             Waiting(color) => {
                 if !self.reduce && s.phase < 0. {
                     return;
@@ -1416,7 +1485,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             let Some(color) = s.color else { return };
             let x = b.x + x;
             let y = b.y + s.value;
-            if y < v.y + 12. || y > v.y + v.height - 12. {
+            if y < v.y || y > v.y + v.height {
                 return;
             }
             let mut shape = |w: f32, h: f32, cy: f32, col: Color| {
@@ -1434,7 +1503,9 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                     col,
                 )
             };
-            if let Some(source) = s.source.filter(|_| s.at.is_some()) {
+            // On a reversal the previous destination may never have been reached.
+            // Do not draw a line from that unvisited dot across other rows.
+            if let Some(source) = s.source.filter(|_| s.at.is_some() && s.from == s.start) {
                 let d = (s.to - s.start).abs().max(1.);
                 let alpha = ((s.to - s.value).abs() / d).min(1.).sqrt();
                 shape(
@@ -1444,15 +1515,22 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                     source.scale_alpha(alpha),
                 );
             }
-            let tone = if s.at.is_some() {
-                s.source.unwrap_or(color)
-            } else {
-                color
-            };
-            shape(24., 24., y, tone.scale_alpha(0.14));
-            shape(16., 16., y, tone);
-            shape(12., 12., y, theme.palette().background);
-            shape(6., 6., y, tone);
+            // Draw only the outline over the actual marker. Its center and
+            // hover background stay visible, even when repeat colors alternate.
+            shape(24., 24., y, color.scale_alpha(0.14));
+            r.fill_quad(
+                renderer::Quad {
+                    bounds: Rectangle {
+                        x: x - 8.,
+                        y: y - 8.,
+                        width: 16.,
+                        height: 16.,
+                    },
+                    border: iced::border::rounded(8).width(2.).color(color),
+                    ..Default::default()
+                },
+                Color::TRANSPARENT,
+            );
             return;
         }
         if matches!(self.effect, Notice(..)) && s.at.is_none() && s.key.is_some() && s.value == 0. {
@@ -2145,6 +2223,50 @@ mod tests {
         assert_eq!(s.value, 90.);
     }
 
+    #[test]
+    fn timeline_follows_first_row_and_retargets_before_the_next_frame() {
+        let colors = vec![
+            Color::from_rgb8(188, 125, 240),
+            Color::from_rgb8(25, 200, 120),
+        ];
+        let effect = Timeline {
+            base: 0,
+            skip: 0,
+            x: 14.,
+            colors: colors.clone(),
+        };
+        let node = layout::Node::with_children(
+            Size::new(100., 160.),
+            vec![
+                layout::Node::new(Size::new(100., 100.)),
+                layout::Node::new(Size::new(100., 60.)).move_to(iced::Point::new(0., 100.)),
+            ],
+        );
+        let view = Rectangle::with_size(node.size());
+        let now = Instant::now();
+        let mut s = State::default();
+        for (ms, y, index) in [(0, 97., 0), (16, 105., 1), (32, 98., 0)] {
+            let time = now + std::time::Duration::from_millis(ms);
+            s.advance_ring(time);
+            let picked = effect.closest(
+                Layout::new(&node),
+                &view,
+                mouse::Cursor::Available(iced::Point::new(25., y)),
+                &s,
+            );
+            s.track_row(picked, 0., 160., time, false);
+            assert_eq!(s.index, Some(index));
+            assert_eq!(s.color, Some(colors[index]));
+        }
+        assert!(s.value > 50. && s.value < 130.);
+        assert_eq!(s.start, 130.);
+        let previous = s.value;
+        s.advance_ring(now + std::time::Duration::from_millis(40));
+        assert!(s.value < previous);
+        s.advance_ring(now + std::time::Duration::from_millis(106));
+        assert_eq!(s.value, 50.);
+        assert!(s.at.is_none());
+    }
     #[test]
     fn timeline_tracks_virtual_rows_and_scroll_without_restarting_within_a_row() {
         let node = layout::Node::with_children(

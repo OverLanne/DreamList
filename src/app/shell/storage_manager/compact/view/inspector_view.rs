@@ -78,14 +78,14 @@ impl Shell {
             Color::from_rgb8(27, 27, 32)
         };
         let fine = |s: String| text(s).size(12).color(muted);
-        let fixed = p.inv.exclusions.len() + p.plan.skipped;
+        let count = p.plan.exception_count(&p.inv, keep);
         let header = row![
             container(icon(Icon::Shield, accent))
                 .center(40)
                 .style(move |_| badge(accent.scale_alpha(0.11), 12.)),
             column![
                 fine("Компактная копия / Проверка".into()),
-                strong(format!("Исключения · {}", fixed + keep.len())).size(19)
+                strong(format!("Исключения · {count}")).size(19)
             ]
             .width(Fill)
             .spacing(2),
@@ -103,8 +103,7 @@ impl Shell {
             let id = p.ids[index];
             let a = p.inv.asset(id).unwrap();
             let active = Some(id) == p.current;
-            let locked =
-                p.reason(id).is_some() || p.inv.originals.contains(&id) && keep.contains(&id);
+            let locked = p.inv.originals.contains(&id) && keep.contains(&id);
             let focus_ring = self.keyboard_focus && self.focus == Some(focus(Inspect(id)));
             let thumb: El = match p.thumbs.get(&id) {
                 Some(Some(handle)) => crate::ui::poster::Poster {
@@ -129,6 +128,8 @@ impl Shell {
             };
             let mark: El = if locked {
                 icon(Icon::Lock, if active { accent } else { muted })
+            } else if p.reason(id).is_some() {
+                icon(Icon::Info, muted)
             } else if keep.contains(&id) {
                 icon(Icon::Check, accent)
             } else {
@@ -203,9 +204,17 @@ impl Shell {
             ));
             match &p.sample {
                 Some(Ok(sample)) => {
+                    let sizes = sample
+                        .rejected_bytes
+                        .map(|n| comparison_sizes(sample.before.bytes, n));
                     let stats = |pic: &Picture, right: bool| {
                         column![
-                            strong(kb(pic.bytes)).color(if right {
+                            strong(
+                                sizes
+                                    .as_ref()
+                                    .map_or_else(|| kb(pic.bytes), |v| v.0.clone())
+                            )
+                            .color(if right {
                                 accent
                             } else {
                                 self.theme().palette().text
@@ -216,9 +225,16 @@ impl Shell {
                         .align_x(Center)
                     };
                     detail = detail.push(preview(sample.clone(), p.cut));
-                    let right: El = match &sample.after {
-                        Some(after) => stats(after, true).into(),
-                        None => fine("Без перекодирования".into()).into(),
+                    let right: El = match (&sample.after, &sizes) {
+                        (Some(after), _) => stats(after, true).into(),
+                        (_, Some((_, size))) => {
+                            column![strong(size.clone()), fine("После сжатия".into())]
+                                .spacing(2)
+                                .align_x(Center)
+                                .into()
+                        }
+                        _ if p.plan.profiles[a.group] == 0 => fine("Как сейчас".into()).into(),
+                        _ => fine("Без изменений".into()).into(),
                     };
                     detail = detail.push(
                         row![
@@ -258,7 +274,7 @@ impl Shell {
             if let Some(reason) = p.reason(id) {
                 detail = detail.push(
                     container(
-                        row![icon(Icon::Lock, muted), text(reason).size(13).color(muted)]
+                        row![icon(Icon::Info, muted), text(reason).size(13).color(muted)]
                             .spacing(9)
                             .align_y(Center),
                     )
@@ -293,7 +309,9 @@ impl Shell {
                                 }
                             )
                     ),
-                    text(if p.inv.originals.contains(&id) {
+                    text(if p.plan.rejected_size(id).is_some() {
+                        "Защитить оригинал"
+                    } else if p.inv.originals.contains(&id) {
                         "Сохранить оригинал в копии"
                     } else {
                         "Сохранить оригинал"
@@ -301,8 +319,18 @@ impl Shell {
                     .size(13)
                     .width(Fill),
                     crate::ui::tooltip::hint(
-                        fine(format!("+ {}", kb(diff))),
-                        "Дополнительное место на диске с учётом блоков по 4 КБ",
+                        fine(if let Some(bytes) = p.plan.rejected_size(id) {
+                            inspector::size_reason(a.bytes, bytes).into()
+                        } else if p.plan.has(id) {
+                            format!("+ {}", kb(diff))
+                        } else {
+                            "Без сжатия".into()
+                        }),
+                        if p.plan.has(id) {
+                            "Дополнительное место на диске с учётом блоков по 4 КБ"
+                        } else {
+                            "Можно снять защиту для копии. Для сжатия измените профиль."
+                        },
                         iced::widget::tooltip::Position::Top
                     )
                 ]

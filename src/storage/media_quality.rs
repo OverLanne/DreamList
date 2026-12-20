@@ -132,7 +132,17 @@ fn chunks(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
 }
 
 pub(crate) fn compact(bytes: &[u8], preview: bool) -> Result<Option<Encoded>> {
-    encode_profile(bytes, preview, MAX_EDGE, 88., true)
+    Ok(match encode_profile(bytes, preview, MAX_EDGE, 88., true)? {
+        Encoding::Smaller(encoded) => Some(encoded),
+        Encoding::NotSmaller(_) | Encoding::Skipped => None,
+    })
+}
+
+pub(crate) enum Encoding {
+    Smaller(Encoded),
+    // Report the candidate size, but never publish or retain its bytes.
+    NotSmaller(u64),
+    Skipped,
 }
 
 pub(super) fn encode_profile(
@@ -141,27 +151,27 @@ pub(super) fn encode_profile(
     edge: u32,
     quality: f32,
     standard: bool,
-) -> Result<Option<Encoded>> {
+) -> Result<Encoding> {
     if bytes.len() > MAX_BYTES as usize || (standard && bytes.len() < MIN_BYTES) {
-        return Ok(None);
+        return Ok(Encoding::Skipped);
     }
     let format = image::guess_format(bytes)?;
     if !matches!(
         format,
         ImageFormat::Png | ImageFormat::WebP | ImageFormat::Jpeg
     ) {
-        return Ok(None);
+        return Ok(Encoding::Skipped);
     }
     if format == ImageFormat::Jpeg && !super::jpeg_compaction::is_single_image(bytes) {
-        return Ok(None);
+        return Ok(Encoding::Skipped);
     }
     if format == ImageFormat::WebP && chunks(bytes).any(|(tag, _)| tag == b"ANIM") {
-        return Ok(None);
+        return Ok(Encoding::Skipped);
     }
     if format == ImageFormat::Png
         && image::codecs::png::PngDecoder::new(Cursor::new(bytes))?.is_apng()?
     {
-        return Ok(None);
+        return Ok(Encoding::Skipped);
     }
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = image::Limits::default();
@@ -172,7 +182,7 @@ pub(super) fn encode_profile(
     let mut decoder = reader.into_decoder()?;
     let (w, h) = decoder.dimensions();
     if u64::from(w) * u64::from(h) > MAX_PIXELS {
-        return Ok(None);
+        return Ok(Encoding::Skipped);
     }
     let orientation = decoder.orientation()?;
     let icc = decoder.icc_profile()?;
@@ -192,7 +202,7 @@ pub(super) fn encode_profile(
         )
     {
         // A grayscale ICC profile cannot be copied to an RGB WebP.
-        return Ok(None);
+        return Ok(Encoding::Skipped);
     }
     let image = DynamicImage::from_decoder(decoder)?;
     let poster = if preview {
@@ -253,8 +263,11 @@ pub(super) fn encode_profile(
     let size = (result.len() - 8) as u32;
     result[4..8].copy_from_slice(&size.to_le_bytes());
     let saved = bytes.len().saturating_sub(result.len());
-    if saved == 0 || (standard && (saved < 20_000 || saved * 100 < bytes.len() * 15)) {
-        return Ok(None);
+    if saved == 0 {
+        return Ok(Encoding::NotSmaller(result.len() as u64));
+    }
+    if standard && (saved < 20_000 || saved * 100 < bytes.len() * 15) {
+        return Ok(Encoding::Skipped);
     }
     let mut verified =
         ImageReader::with_format(Cursor::new(&result), ImageFormat::WebP).into_decoder()?;
@@ -264,7 +277,7 @@ pub(super) fn encode_profile(
         || verified.exif_metadata()? != exif
         || verified.xmp_metadata()? != xmp
     {
-        return Ok(None);
+        return Ok(Encoding::Skipped);
     }
     DynamicImage::from_decoder(verified)?;
     let dims = |w, h| match orientation {
@@ -275,7 +288,7 @@ pub(super) fn encode_profile(
         _ => (w, h),
     };
     let (width, height) = dims(width, height);
-    Ok(Some(Encoded {
+    Ok(Encoding::Smaller(Encoded {
         bytes: result,
         width,
         height,

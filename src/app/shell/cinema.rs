@@ -528,7 +528,6 @@ pub(super) struct State {
     calendar: Option<(ReleaseDate, NaiveDate)>,
     draft_cover: Option<DraftCover>,
     cover_request: Option<CoverRequest>,
-    cover_spin: f32,
     link_settings: Option<LinkSettings>,
     upgrade_prompt: bool,
     upgrade_error: String,
@@ -974,9 +973,8 @@ impl State {
             })
             && !self.data.needs_link_upgrade()
     }
-    pub(super) fn animating(&self, motion_enabled: bool) -> bool {
-        (motion_enabled && self.loading_cover())
-            || self.episode_motion.active()
+    pub(super) fn animating(&self) -> bool {
+        self.episode_motion.active()
             || self.replay_hint.active()
             || self.rail_motion.active()
             || self.rail_label.active()
@@ -989,10 +987,6 @@ impl State {
     }
 
     pub(super) fn tick(&mut self, seconds: f32) {
-        if self.loading_cover() {
-            self.cover_spin = (self.cover_spin + seconds * std::f32::consts::TAU)
-                .rem_euclid(std::f32::consts::TAU);
-        }
         self.episode_motion.tick(seconds);
         self.replay_hint.tick(seconds);
         self.rail_motion.tick(seconds);
@@ -3227,7 +3221,6 @@ impl Shell {
                         return Task::none();
                     };
                     c.cover_request = Some(CoverRequest::Loading(request));
-                    c.cover_spin = 0.;
                     c.error.clear();
                     return super::super::worker::run(
                         move || DraftCover::read(&path),
@@ -3269,7 +3262,9 @@ impl Shell {
                 c.extra_settings = false;
             }
             Action::ExtraSettings => {
-                c.select_length(c.length_selection.max(1).min(c.length_limit()));
+                if c.length_limit() > 0 {
+                    c.select_length(c.length_selection.clamp(1, c.length_limit()));
+                }
                 c.extra_settings = true;
                 c.detail_ratings = false;
                 return c.reveal_length();
@@ -3333,7 +3328,7 @@ impl Shell {
             Action::RemoveLength(n) => {
                 if c.draft.is_some() && c.lengths.remove(&n).is_some() {
                     c.dirty = true;
-                    c.select_length(n.min(c.length_limit()));
+                    c.select_length(n.min(c.length_limit()).max(1));
                     c.error.clear();
                 }
             }
@@ -3751,6 +3746,13 @@ impl Shell {
                     Ok(v) => v,
                     Err((episode, reason)) => {
                         if let Some(n) = episode {
+                            if t.episodes.is_none() {
+                                c.extra_settings = false;
+                                c.detail_ratings = false;
+                                return self.cinema_form_error(format!(
+                                    "Укажите количество серий, чтобы исправить длительность серии {n}."
+                                ));
+                            }
                             c.select_length(n);
                         }
                         c.extra_settings = true;
@@ -6287,18 +6289,7 @@ impl Shell {
         let cover: Element<'_, Message> = if c.loading_cover() {
             container(
                 column![
-                    Icon::Loader
-                        .view()
-                        .width(28)
-                        .height(28)
-                        .rotation(if self.motion_enabled() {
-                            c.cover_spin
-                        } else {
-                            0.
-                        })
-                        .style(|theme, _| iced::widget::svg::Style {
-                            color: Some(theme.palette().primary),
-                        }),
+                    motion(MotionFx::Spinner, Space::new().width(28).height(28)),
                     text(labels::ZAGRUZHAEM_OBLOZHKU).size(13).color(muted),
                 ]
                 .spacing(10)
@@ -6639,7 +6630,7 @@ mod tests {
             if frame > 24 {
                 assert_eq!(ui.redraw_request(), iced::window::RedrawRequest::Wait);
                 assert!(messages.is_empty());
-                assert!(!state.animating(true));
+                assert!(!state.animating());
             }
             for message in messages {
                 match message {
@@ -7080,11 +7071,11 @@ mod tests {
             c.tick(0.02);
         }
         c.tick(0.3);
-        assert!(!c.animating(true));
+        assert!(!c.animating());
         assert_eq!(c.related_motion.value(), 0.);
         c.related_motion.target(1., 0.26, false);
         c.close();
-        assert!(!c.animating(true));
+        assert!(!c.animating());
     }
 
     #[test]
@@ -8013,10 +8004,8 @@ mod tests {
         let _ = shell.update(msg(Action::Field(Field::Name, "Новая обложка".into())));
         shell.cinema.cover_request = Some(CoverRequest::Loading(request));
 
-        assert!(shell.cinema.animating(true));
-        assert!(!shell.cinema.animating(false));
-        shell.cinema.tick(0.25);
-        assert!(shell.cinema.cover_spin > 0.);
+        // The spinner is local and must not keep the whole view ticking.
+        assert!(!shell.cinema.animating());
         let _ = shell.update(msg(Action::Save));
         assert_eq!(
             shell.cinema.cover_request,

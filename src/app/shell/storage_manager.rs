@@ -2,7 +2,7 @@ use super::*;
 pub mod compact;
 use crate::storage::compatibility::StorageInfo;
 use crate::ui::labels;
-use iced::widget::{Space, column};
+use iced::widget::column;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +48,7 @@ pub struct Refresh {
 #[derive(Default)]
 pub(super) struct State {
     wizard: Option<compact::Wizard>,
+    styles: compact::ReviewStyles,
     info: Option<StorageInfo>,
     confirmation: Option<Control>,
     warning: Option<String>,
@@ -76,7 +77,10 @@ impl Shell {
             Action::Open
                 if self.nav.dialog.is_none() && !self.nav.saving && !self.cinema.saving =>
             {
-                self.storage = State::default();
+                self.storage = State {
+                    styles: std::mem::take(&mut self.storage.styles),
+                    ..Default::default()
+                };
                 self.nav.dialog = Some(Dialog::Storage);
                 self.storage_operation(None)
             }
@@ -313,23 +317,7 @@ impl Shell {
         ]
         .spacing(14);
         let opening = self.storage.info.is_none() && self.nav.saving;
-        if opening {
-            body = body.push(
-                container(
-                    column![
-                        motion(
-                            MotionFx::Waiting(tokens::accent(self.light_theme)),
-                            Space::new().width(54).height(38)
-                        ),
-                        text("Считаем размер библиотеки…").size(14).color(muted)
-                    ]
-                    .spacing(8)
-                    .align_x(iced::Alignment::Center),
-                )
-                .center_x(Fill)
-                .center_y(390),
-            );
-        } else if self.nav.saving && !self.storage.copying() {
+        if !opening && self.nav.saving && !self.storage.copying() {
             let status = match self.storage.running {
                 Some(Control::Optimize) => labels::SZHIMAEM_VLOZHENIYA_I_OBLOZHKI_ETO,
                 Some(Control::Zip(_)) => labels::SOZDAYOM_I_PROVERYAEM_ZIP_ARKHIV,
@@ -341,17 +329,30 @@ impl Shell {
             body = body.push(text(warning).size(13));
         }
 
-        if let Some(info) = &self.storage.info {
+        let pending = StorageInfo {
+            library_bytes: 0,
+            cinema_bytes: 0,
+            preview_bytes: 0,
+            archives: Vec::new(),
+        };
+        let size = |bytes| {
+            if opening {
+                "…".to_owned()
+            } else {
+                size_text(bytes)
+            }
+        };
+        if let Some(info) = self.storage.info.as_ref().or(opening.then_some(&pending)) {
             let working = row![
                 column![
                     text(labels::RABOCHAYA_BIBLIOTEKA).size(14),
-                    text(labels::format_label!(FORMAT_KINOTEKA [], size_text(info.cinema_bytes)))
+                    text(labels::format_label!(FORMAT_KINOTEKA [], size(info.cinema_bytes)))
                         .size(12)
                         .color(muted),
                 ]
                 .width(Fill)
                 .spacing(2),
-                text(size_text(info.library_bytes)).size(14),
+                text(size(info.library_bytes)).size(14),
                 control(labels::OPTIMIZIROVAT, Control::Optimize, false),
             ]
             .spacing(12)
@@ -365,11 +366,11 @@ impl Shell {
                 ]
                 .width(Fill)
                 .spacing(2),
-                text(size_text(info.preview_bytes)).size(14),
+                text(size(info.preview_bytes)).size(14),
             ]
             .spacing(12)
             .align_y(iced::Alignment::Center);
-            if info.preview_bytes > 0 {
+            if opening || info.preview_bytes > 0 {
                 previews = previews.push(control(
                     labels::OCHISTIT_PREV_YU,
                     Control::ClearPreviews,
@@ -408,11 +409,15 @@ impl Shell {
             let mut header = row![
                 column![
                     text(labels::ARKHIVY).font(bold).size(16),
-                    text(format!(
-                        "{} · {}",
-                        archive_count(info.archives.len()),
-                        size_text(archive_bytes)
-                    ))
+                    text(if opening {
+                        "Подсчёт…".into()
+                    } else {
+                        format!(
+                            "{} · {}",
+                            archive_count(info.archives.len()),
+                            size_text(archive_bytes)
+                        )
+                    })
                     .size(12)
                     .color(muted),
                 ]
@@ -426,9 +431,13 @@ impl Shell {
             body = body.push(header);
             if info.archives.is_empty() {
                 body = body.push(
-                    text(labels::ARKHIVY_POYAVYATSYA_PRI_OBNOVLENII_FORMATA)
-                        .size(13)
-                        .color(muted),
+                    text(if opening {
+                        "Проверяем наличие архивов…"
+                    } else {
+                        labels::ARKHIVY_POYAVYATSYA_PRI_OBNOVLENII_FORMATA
+                    })
+                    .size(13)
+                    .color(muted),
                 );
             }
             for archive in &info.archives {
@@ -500,7 +509,7 @@ impl Shell {
                 right: 9.,
                 ..iced::Padding::ZERO
             }))
-            .height((self.size.height - 88.).min(502.)),
+            .height(iced::Length::Shrink),
         )
         .id("storage-panel")
         .width((self.size.width - 48.).clamp(270., 670.))
@@ -568,6 +577,7 @@ mod tests {
         });
         let ready = render(&shell, "storage-loaded");
         assert_eq!(opening.0["storage-panel"], ready.0["storage-panel"]);
+        assert!(ready.0["storage-panel"].height < 420.);
     }
 
     #[test]

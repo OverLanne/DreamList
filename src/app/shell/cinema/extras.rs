@@ -13,7 +13,7 @@ impl State {
         self.length_jump = n.to_string();
     }
     pub(super) fn length_limit(&self) -> u32 {
-        self.total.trim().parse::<u32>().unwrap_or(u32::MAX).max(1)
+        self.total.trim().parse().unwrap_or(0)
     }
     pub(super) fn valid_jump(&self) -> bool {
         self.length_jump
@@ -21,26 +21,8 @@ impl State {
             .parse::<u32>()
             .is_ok_and(|n| n == self.length_selection && n > 0 && n <= self.length_limit())
     }
-    fn strip_count(&self) -> u32 {
-        self.total
-            .trim()
-            .parse::<u32>()
-            .unwrap_or_else(|_| {
-                // Unknown season: include existing overrides and leave room to
-                // select later episodes without creating a u32::MAX-wide strip.
-                self.seen
-                    .trim()
-                    .parse::<u32>()
-                    .unwrap_or(0)
-                    .max(self.lengths.keys().next_back().copied().unwrap_or(0))
-                    .max(self.length_selection)
-                    .saturating_add(15)
-            })
-            .max(1)
-    }
-
     fn length_stride(&self) -> f32 {
-        match self.strip_count() {
+        match self.length_limit() {
             0..=999 => 36.,
             1000..=99999 => 45.,
             _ => 72.,
@@ -49,7 +31,7 @@ impl State {
 
     pub(super) fn reveal_length(&mut self) -> Task<Message> {
         self.length_offset = 0;
-        if self.strip_count() <= FIT || self.draft.as_ref().is_some_and(|t| t.film) {
+        if self.length_limit() <= FIT || self.draft.as_ref().is_some_and(|t| t.film) {
             return Task::none();
         }
         let stride = self.length_stride();
@@ -66,7 +48,7 @@ impl State {
     }
 
     fn length_window(&self) -> (u32, u32) {
-        let count = self.strip_count();
+        let count = self.length_limit();
         if count <= 64 {
             return (1, count);
         }
@@ -77,7 +59,7 @@ impl State {
 }
 
 fn episode_strip(c: &State, light: bool) -> Element<'static, Message> {
-    let count = c.strip_count();
+    let count = c.length_limit();
     let (start, end) = c.length_window();
     let stride = c.length_stride();
     let mut strip = row![].spacing(GAP).align_y(Center);
@@ -242,10 +224,10 @@ pub(super) fn view<'a>(c: &'a State, t: &Title, light: bool, fill: bool) -> Elem
         .align_y(Center)
     ]
     .spacing(9);
-    if !t.film {
+    if !t.film && c.length_limit() > 0 {
         let n = c.length_selection;
         let mut edit = row![].align_y(Center).spacing(8);
-        if c.strip_count() > FIT {
+        if c.length_limit() > FIT {
             let jump = text_input("№", &c.length_jump)
                 .width(101)
                 .size(13)
@@ -260,12 +242,8 @@ pub(super) fn view<'a>(c: &'a State, t: &Title, light: bool, fill: bool) -> Elem
             edit = edit.push(text(format!("Серия {n}")).size(14));
         }
         edit = edit.push(Space::new().width(Fill));
-        if c.strip_count() > FIT && !c.valid_jump() && n <= c.length_limit() {
-            let prompt = if c.total.trim().is_empty() {
-                "Введите номер серии".to_string()
-            } else {
-                format!("Номер от 1 до {}", c.length_limit())
-            };
+        if c.length_limit() > FIT && !c.valid_jump() && n <= c.length_limit() {
+            let prompt = format!("Номер от 1 до {}", c.length_limit());
             edit = edit.push(text(prompt).size(13).color(tokens::muted(light)));
         } else if let Some(value) = c.lengths.get(&n) {
             edit = edit.push(minutes(value, Some(n))).push(link_icon(
@@ -391,20 +369,62 @@ mod tests {
     fn extras_scroll_is_bounded_and_reaches_final_episode() {
         let mut c = State::default();
         for limit in [1, 11, 13, 14, 20, 999, 1000, 100_000, u32::MAX] {
-            c.total = if limit == u32::MAX {
-                String::new()
-            } else {
-                limit.to_string()
-            };
+            c.total = limit.to_string();
             for n in [1, limit / 2 + 1, limit] {
                 c.select_length(n);
                 let _ = c.reveal_length();
                 let (start, end) = c.length_window();
                 assert!((start..=end).contains(&n));
                 assert!(end <= limit && end - start < 48);
-                assert_eq!(c.strip_count() > FIT, limit > 13);
+                assert_eq!(c.length_limit() > FIT, limit > 13);
             }
         }
+    }
+    #[test]
+    fn extras_unknown_count_hides_details_and_keeps_saved_durations() {
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::Cinema;
+        let mut title = Title::new("Сериалы".into());
+        title.name = "Истории".into();
+        title.film = false;
+        title.set_series_progress(1, Some(12));
+        let id = title.id;
+        shell.cinema.data.catalog.ids.push(id);
+        shell.cinema.data.titles.insert(id, title);
+        for action in [
+            Action::Open(id),
+            Action::Edit,
+            Action::ExtraSettings,
+            Action::EditLength(1),
+            Action::Field(Field::EpisodeLength(1), "45".into()),
+            Action::DetailRatings(false),
+            Action::Field(Field::Episodes, String::new()),
+            Action::ExtraSettings,
+            Action::Field(Field::Minutes, "24".into()),
+            Action::JumpLength("15".into()),
+            Action::EditLength(15),
+        ] {
+            let _ = shell.update(msg(action));
+        }
+        assert_eq!(shell.cinema.length_window(), (1, 0));
+        assert!(!shell.cinema.valid_jump());
+        assert_eq!(shell.cinema.length_offset, 0);
+        assert_eq!(shell.cinema.lengths.len(), 1);
+        let _ = shell.update(msg(Action::Save));
+        assert!(shell.cinema.draft.is_none(), "{}", shell.cinema.error);
+        let profile = &shell.cinema.data.journal[&id];
+        assert_eq!(profile.minutes, Some("24".parse().unwrap()));
+        assert_eq!(profile.episode_minutes[&1], "45".parse().unwrap());
+        assert_eq!(shell.cinema.data.titles[&id].episodes, None);
+        for action in [
+            Action::Edit,
+            Action::Field(Field::Episodes, "12".into()),
+            Action::ExtraSettings,
+        ] {
+            let _ = shell.update(msg(action));
+        }
+        assert_eq!(shell.cinema.length_window(), (1, 12));
+        assert_eq!(shell.cinema.lengths[&1], "45");
     }
     #[test]
     fn extras_scroll_keeps_selection_and_reveals_typed_episode() {
@@ -495,18 +515,16 @@ mod tests {
         assert!(shell.cinema.lengths.is_empty());
         act(&mut shell, Action::Field(Field::Episodes, String::new()));
         act(&mut shell, Action::JumpLength("1234".into()));
-        assert!(shell.cinema.valid_jump());
+        assert!(!shell.cinema.valid_jump());
         act(&mut shell, Action::EditLength(1234));
+        assert!(shell.cinema.lengths.is_empty());
         act(
             &mut shell,
             Action::Field(Field::EpisodeLength(1234), "42,5".into()),
         );
         act(&mut shell, Action::Save);
         assert!(shell.cinema.draft.is_none(), "{}", shell.cinema.error);
-        assert_eq!(
-            shell.cinema.data.journal[&id].episode_minutes[&1234].ticks(),
-            425
-        );
+        assert!(shell.cinema.data.journal[&id].episode_minutes.is_empty());
         assert_eq!(shell.cinema.data.titles[&id].episodes, None);
         assert_eq!(shell.cinema.data.titles[&id].seen, 3);
     }

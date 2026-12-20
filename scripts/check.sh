@@ -6,5 +6,5 @@ cargo test --locked --all-targets
 cargo test --locked --doc
 cargo test --locked --lib app::shell::visual_tests::render_ -- --ignored --test-threads=1
 cargo test --locked --lib storage_manager::compact -- --ignored --test-threads=1
-cargo test --locked --lib -- --ignored --test-threads=1 render_priority render_exchange_steps render_storage_opening render_optimization_progress render_cinema_trash_flow render_reused_cover_filename
+cargo test --locked --lib -- --ignored --test-threads=1 render_stats_ring render_clean_audit render_priority render_exchange_steps render_storage_opening render_optimization_progress render_cinema_trash_flow render_reused_cover_filename
 cargo build --locked

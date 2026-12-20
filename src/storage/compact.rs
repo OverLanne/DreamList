@@ -1,4 +1,5 @@
 //! Read-only inventory and explicit publication of an independent, verified library.
+pub(crate) use super::media_quality::Encoding;
 use super::transaction::hash_file_checked;
 use super::{
     cinema::Title,
@@ -29,7 +30,7 @@ pub fn disk(n: u64) -> u64 {
 }
 #[derive(Debug)]
 pub struct Asset {
-    manual: bool,
+    policy: Option<Mode>,
     pub path: PathBuf,
     pub label: String,
     pub bytes: u64,
@@ -98,8 +99,8 @@ impl Inventory {
         self.sizes[asset.group] += disk(*bytes);
         self.sizes[2] -= disk(*bytes);
         let mode = asset.note.and_then(|(c, m)| policies.get(c, m, digest));
+        asset.policy = mode;
         if mode == Some(Mode::Original) && *bytes <= 64 * 1024 * 1024 {
-            asset.manual = true;
             self.exclusions.push((asset, "Оригинал защищён"));
             self.protected[0] += 1
         } else if mode == Some(Mode::Ineligible) || *bytes > 64 * 1024 * 1024 {
@@ -108,7 +109,7 @@ impl Inventory {
                 if *bytes > 64 * 1024 * 1024 {
                     "Более 64 МБ"
                 } else {
-                    "Исключено ранее"
+                    "Автопроверка исключила файл из сжатия"
                 },
             ));
             self.protected[1] += 1
@@ -159,7 +160,7 @@ impl Inventory {
                 {
                     inv.add(
                         Asset {
-                            manual: false,
+                            policy: None,
                             path: dir.join(media.path),
                             label: media.original_name,
                             group: 0,
@@ -189,7 +190,7 @@ impl Inventory {
                 .ok_or("Не найдена обложка")?;
                 inv.add(
                     Asset {
-                        manual: false,
+                        policy: None,
                         path: path.strip_prefix(&inv.root)?.to_owned(),
                         label: title.name,
                         group: 1,
@@ -205,19 +206,22 @@ impl Inventory {
         inv.assets.sort_by_key(|a| std::cmp::Reverse(a.bytes));
         Ok(inv)
     }
-    // Only the interactive wizard can override a user's choice for a copy.
-    // Ordinary scans and technical exclusions stay protected.
+    // A previous automatic decision applies to the standard optimizer only.
+    // The wizard uses different resolutions and thresholds. Keep explicit
+    // protection checked and never re-admit files above the read limit.
     pub(crate) fn for_wizard(mut self) -> Self {
-        if self.protected[0] != 0 {
-            for (asset, reason) in std::mem::take(&mut self.exclusions) {
-                if asset.manual && asset.bytes <= 64 * 1024 * 1024 {
-                    self.originals.insert(self.assets.len());
-                    self.assets.push(asset);
-                    self.protected[0] -= 1;
-                } else {
-                    self.exclusions.push((asset, reason));
-                }
+        for (asset, reason) in std::mem::take(&mut self.exclusions) {
+            if asset.bytes > 64 * 1024 * 1024 {
+                self.exclusions.push((asset, reason));
+                continue;
             }
+            if asset.policy == Some(Mode::Original) {
+                self.originals.insert(self.assets.len());
+                self.protected[0] -= 1;
+            } else {
+                self.protected[1] -= 1;
+            }
+            self.assets.push(asset);
         }
         self
     }
@@ -244,14 +248,10 @@ impl Inventory {
         Ok(bytes)
     }
 }
-pub fn encode(
-    bytes: &[u8],
-    group: usize,
-    profile: usize,
-) -> Result<Option<media_quality::Encoded>> {
+pub fn encode(bytes: &[u8], group: usize, profile: usize) -> Result<Encoding> {
     let (edge, q) = OPTIONS[group][profile];
     if edge == 0 {
-        return Ok(None);
+        return Ok(Encoding::Skipped);
     }
     media_quality::encode_profile(bytes, false, edge, q as f32, false)
 }
@@ -268,10 +268,24 @@ pub struct Plan {
     // One anonymous file avoids deleting hundreds of paths on the UI thread.
     temp: fs::File,
     changes: BTreeMap<usize, Change>,
-    pub skipped: usize,
+    skipped: usize,
+    rejected_sizes: BTreeMap<usize, u64>,
     pub profiles: [usize; 2],
 }
 impl Plan {
+    pub fn exception_count(&self, inv: &Inventory, keep: &HashSet<usize>) -> usize {
+        // Non-beneficial conversions already count once, even if the user
+        // also explicitly protects the file or later removes protection.
+        inv.exclusions.len()
+            + self.skipped
+            + keep
+                .iter()
+                .filter(|&&id| self.has(id) || self.profiles[inv.assets[id].group] == 0)
+                .count()
+    }
+    pub fn rejected_size(&self, id: usize) -> Option<u64> {
+        self.rejected_sizes.get(&id).copied()
+    }
     pub fn has(&self, id: usize) -> bool {
         self.changes.contains_key(&id)
     }
@@ -280,6 +294,7 @@ impl Plan {
             temp: tempfile::tempfile()?,
             changes: BTreeMap::new(),
             skipped: 0,
+            rejected_sizes: BTreeMap::new(),
             profiles,
         };
         let mut offset = 0;
@@ -290,15 +305,22 @@ impl Plan {
             }
             let bytes = inv.read(id)?;
             let result = encode(&bytes, a.group, profiles[a.group]);
-            let Some(out) = (if inv.originals.contains(&id) {
-                result.unwrap_or(None)
+            let outcome = if matches!(a.policy, Some(Mode::Original | Mode::Ineligible)) {
+                // Optional retries cannot block the rest of the copy if the codec
+                // cannot process this file. Reads and digest checks still fail hard.
+                result.unwrap_or(Encoding::Skipped)
             } else {
                 result?
-            }) else {
-                if !inv.originals.contains(&id) {
+            };
+            let out = match outcome {
+                Encoding::Smaller(out) => out,
+                skip => {
+                    if let Encoding::NotSmaller(bytes) = skip {
+                        plan.rejected_sizes.insert(id, bytes);
+                    }
                     plan.skipped += 1;
+                    continue;
                 }
-                continue;
             };
             check(cancel)?;
             plan.temp.write_all(&out.bytes)?;
@@ -371,7 +393,8 @@ impl Plan {
                 && let Some((card, media)) = a.note
                 && let Some(decision) = policies.get_mut(&card).and_then(|e| e.get_mut(&media))
                 && decision.hash == a.digest
-                && decision.mode == Mode::Compact
+                && (decision.mode == Mode::Compact
+                    || decision.mode == Mode::Ineligible && keep.contains(&id))
             {
                 decision.mode = Mode::Original;
                 changed = true;

@@ -13,6 +13,25 @@ pub(super) use operation::pulses;
 const PAGE: usize = 64;
 
 #[derive(Debug, Clone)]
+pub struct ImportData {
+    rows: Arc<Vec<Record>>,
+    separator: String,
+    duplicates: HashSet<usize>,
+}
+
+fn duplicate_indices(section: Section, library: &[Record], input: &[Record]) -> HashSet<usize> {
+    let mut seen: HashSet<_> = library
+        .iter()
+        .map(|row| row.duplicate_key(section))
+        .collect();
+    input
+        .iter()
+        .enumerate()
+        .filter_map(|(i, row)| (!seen.insert(row.duplicate_key(section))).then_some(i))
+        .collect()
+}
+
+#[derive(Debug, Clone)]
 pub enum Action {
     Open(bool),
     Pulse,
@@ -44,7 +63,7 @@ pub enum Action {
     SelectFile,
     Picked(Option<PathBuf>),
     Loaded(uuid::Uuid, Result<Arc<Vec<Record>>, String>),
-    Read(uuid::Uuid, Result<(Arc<Vec<Record>>, String), String>),
+    Read(uuid::Uuid, Result<ImportData, String>),
     Finish,
     Done(Result<Option<Box<Cinema>>, String>),
 }
@@ -64,7 +83,6 @@ pub(super) struct State {
     backup: bool,
     importing: bool,
     step: usize,
-    furthest_step: usize,
     group: String,
     filter: String,
     preview: Preview,
@@ -83,7 +101,6 @@ pub(super) struct State {
     library: Arc<Vec<Record>>,
     input: Arc<Vec<Record>>,
     groups: Vec<String>,
-    known: HashSet<Vec<String>>,
     selected: Vec<usize>,
     included_count: usize,
     media_only: usize,
@@ -115,8 +132,6 @@ impl State {
     fn refresh(&mut self) {
         let mut selected = Vec::new();
 
-        let mut duplicates = HashSet::new();
-        let mut file_keys = HashSet::new();
         for (i, r) in self.rows().iter().enumerate() {
             if !self.importing
                 && (if self.limit_current {
@@ -141,16 +156,9 @@ impl State {
             {
                 continue;
             }
-            if self.importing {
-                let key = r.duplicate_key(self.section);
-                if self.known.contains(&key) || !file_keys.insert(key) {
-                    duplicates.insert(i);
-                }
-            }
-
             selected.push(i)
         }
-        self.exceptions.retain(|i| duplicates.contains(i));
+        self.exceptions.retain(|i| self.duplicates.contains(i));
         // Manual exclusions belong to the open file, even if a filter hides them.
         self.review = false;
         self.preview = Preview::Closed;
@@ -158,7 +166,6 @@ impl State {
         self.collapsed_folders.clear();
         self.selected = selected;
 
-        self.duplicates = duplicates;
         self.recheck();
         self.page = 0;
         self.inspect = None;
@@ -259,14 +266,18 @@ impl State {
             .map(move |(n, i)| (before + n, i))
     }
     fn can_visit(&self, step: usize) -> bool {
-        step <= 2 && (step < self.step || self.can_advance() && (step < 2 || self.format_valid()))
+        !self.busy
+            && step <= 2
+            && step != self.step
+            && (step < self.step
+                || self.can_advance() && (step < 2 || self.format_valid() && self.count() > 0))
     }
     fn can_advance(&self) -> bool {
         !self.busy
             && !self.load_failed
             && (self.step == 0 || self.format_valid())
             && (!self.importing || self.file.is_some())
-            && self.count() > 0
+            && (self.count() > 0 || self.step == 0 && self.importing && !self.input.is_empty())
     }
 }
 fn collision_details(r: &Record, separator: &str) -> String {
@@ -471,7 +482,6 @@ impl Shell {
                 backup,
                 importing: false,
                 step: 0,
-                furthest_step: 0,
                 screen_group: group.clone(),
                 screen_filter: if conditions.is_empty() {
                     "Без фильтров".into()
@@ -494,7 +504,6 @@ impl Shell {
                 library: Arc::default(),
                 input: Arc::default(),
                 groups,
-                known: HashSet::new(),
                 selected: vec![],
                 included_count: 0,
                 media_only: 0,
@@ -568,9 +577,8 @@ impl Shell {
                 s.busy = false;
                 match r {
                     Ok(data) => {
-                        s.known = data.iter().map(|r| r.duplicate_key(s.section)).collect();
                         s.library = data;
-                        s.refresh()
+                        s.refresh();
                     }
                     Err(e) => {
                         s.load_failed = true;
@@ -589,13 +597,13 @@ impl Shell {
                 s.skipped.clear();
                 s.importing = importing;
                 s.step = 0;
-                s.furthest_step = 0;
                 s.format = "TXT".into();
                 s.file = None;
                 s.input = Arc::default();
+                s.duplicates.clear();
                 s.error.clear();
                 s.review = false;
-                s.refresh()
+                s.refresh();
             }
             Action::Group(g) => {
                 if s.limit_current {
@@ -636,14 +644,13 @@ impl Shell {
                     return Task::none();
                 }
                 s.limit_current = current;
-                s.refresh()
+                s.refresh();
             }
             Action::Step(i) => {
                 if s.can_visit(i) {
                     s.preview = Preview::Closed;
                     s.archive_motion = Transition::default();
                     s.step = i;
-                    s.furthest_step = s.furthest_step.max(i);
                     s.review = false;
                     s.page = 0;
                     s.inspect = None;
@@ -768,12 +775,17 @@ impl Shell {
                         .unwrap_or_default()
                         .to_string_lossy()
                         .to_uppercase();
+                    let library = s.library.clone();
                     s.file = Some(path.clone());
                     let generation = s.generation;
                     return super::super::worker::run(
                         move || {
                             files::read(section, &path)
-                                .map(|(r, d)| (Arc::new(r), d))
+                                .map(|(rows, separator)| ImportData {
+                                    duplicates: duplicate_indices(section, &library, &rows),
+                                    rows: Arc::new(rows),
+                                    separator,
+                                })
                                 .map_err(|e| e.to_string())
                         },
                         move |r| msg(Action::Read(generation, r)),
@@ -810,18 +822,25 @@ impl Shell {
             Action::Read(_, r) => {
                 s.busy = false;
                 match r {
-                    Ok((data, sep)) => {
+                    Ok(data) => {
                         s.skipped.clear();
-                        s.input = data;
+                        s.input = data.rows;
+                        s.duplicates = data.duplicates;
                         s.copy = false;
                         s.exceptions.clear();
-                        s.sep = sep;
+                        s.sep = data.separator;
                         s.refresh();
-                        s.furthest_step = 1;
                         s.step = 1
                     }
                     Err(e) => {
+                        s.step = 0;
                         s.file = None;
+                        s.format = "TXT".into();
+                        s.sep = "---".into();
+                        s.copy = false;
+                        s.custom = false;
+                        s.skipped.clear();
+                        s.duplicates.clear();
                         s.input = Arc::default();
                         s.refresh();
                         s.error = e
@@ -1065,9 +1084,11 @@ impl State {
         ]
         .spacing(8)
         .align_y(iced::Alignment::Center);
+        let caption = |message: &'static str| text(message).size(12).color(muted);
         let mut hint = None;
         let mut main = column![].spacing(12);
         let mut top = column![].spacing(16);
+        let mut steps = column![].width(176);
         if self.backup {
             main=main.push(text("В архив войдут заметки, кинотека, вложения, обложки, связи и корзина. Место сохранения вы выберете на следующем шаге.").size(15));
         } else {
@@ -1125,7 +1146,7 @@ impl State {
             ]
             .spacing(5)
             .align_x(iced::Alignment::Center);
-            let mut strip = row![].spacing(10).align_y(iced::Alignment::Center);
+
             let icons: [&[u8]; 3] = [
                 include_bytes!("../../../assets/icons/lucide/list-filter.svg"),
                 include_bytes!("../../../assets/icons/lucide/file-cog.svg"),
@@ -1146,12 +1167,14 @@ impl State {
                 let current = i == self.step;
                 let color = if i <= self.step { accent } else { muted };
                 if i > 0 {
-                    strip =
-                        strip.push(container(Space::new()).width(74).height(2).style(move |_| {
+                    steps = steps.push(
+                        container(container(Space::new()).width(2).height(30).style(move |_| {
                             container::Style::default().background(
                                 color.scale_alpha(if i <= self.step { 1. } else { 0.28 }),
                             )
-                        }));
+                        }))
+                        .center_x(26),
+                    );
                 }
                 let num = container(text((i + 1).to_string()).size(13).color(if current {
                     shell.theme().extended_palette().primary.base.text
@@ -1170,30 +1193,58 @@ impl State {
                     .width(16)
                     .height(16)
                     .style(move |_, _| iced::widget::svg::Style { color: Some(color) });
+                let detail = match i {
+                    0 if self.importing && self.file.is_none() => "Выберите файл".into(),
+                    0 => format!("Выбрано: {}", self.count()),
+                    1 if self.importing && self.file.is_none() => "По файлу".into(),
+                    1 => self.format.clone(),
+                    _ if self.importing => "К добавлению".into(),
+                    _ => "Состав файла".into(),
+                };
                 let line = row![
                     num,
-                    glyph,
-                    text(label).size(14).color(if current {
-                        accent
-                    } else {
-                        shell.theme().palette().text
-                    })
+                    column![
+                        text(label).size(14).color(if current {
+                            accent
+                        } else {
+                            shell.theme().palette().text
+                        }),
+                        text(detail).size(12).color(muted)
+                    ]
+                    .spacing(2)
+                    .width(Fill),
+                    glyph
                 ]
-                .spacing(8)
+                .spacing(12)
                 .align_y(iced::Alignment::Center);
-                strip = strip.push(
-                    button(line)
-                        .padding([2, 6])
-                        .style(button::text)
-                        .on_press_maybe(
-                            (!current && i <= self.furthest_step && self.can_visit(i))
-                                .then(|| msg(Action::Step(i))),
-                        ),
+                steps = steps.push(
+                    container(
+                        button(line)
+                            .width(Fill)
+                            .padding(iced::Padding::from([4, 0]).right(8))
+                            .style(move |_, status| {
+                                let alpha = match status {
+                                    button::Status::Hovered => 0.09,
+                                    button::Status::Pressed => 0.16,
+                                    _ => 0.,
+                                };
+                                button::Style {
+                                    background: Some(accent.scale_alpha(alpha).into()),
+                                    border: iced::border::rounded(8),
+                                    ..Default::default()
+                                }
+                            })
+                            .on_press_maybe(self.can_visit(i).then(|| msg(Action::Step(i)))),
+                    )
+                    .id([
+                        "exchange-step-0",
+                        "exchange-step-1",
+                        "exchange-step-2",
+                    ][i]),
                 );
             }
             top = top
                 .push(container(hero).center_x(Fill))
-                .push(container(strip).center_x(Fill))
                 .push(iced::widget::rule::horizontal(1));
             match self.step {
                 0 if self.importing => {
@@ -1287,11 +1338,11 @@ impl State {
                         .push(source)
                         .push(column![group_label, group].spacing(6))
                         .push(column![filter_label, filter].spacing(6));
-                    hint = Some(if self.limit_current {
+                    main = main.push(container(caption(if self.limit_current {
                         "Используются текущие поиск и фильтры. Снимите галочки у лишних записей."
                     } else {
                         "Снимите галочки у записей, которые не нужно экспортировать."
-                    });
+                    })).id("exchange-tip"));
                 }
                 1 if self.importing => {
                     hint = Some("На следующем шаге можно проверить состав перед импортом.");
@@ -1376,17 +1427,22 @@ impl State {
                             ))
                         }
                         opts = opts.push(control("Свой", Action::Custom, self.custom));
+                        main = main
+                            .push(
+                                container(text("Разделитель записей").size(14).font(bold))
+                                    .padding(iced::Padding::ZERO.top(10)),
+                            )
+                            .push(opts);
                         if self.custom {
-                            opts = opts.push(
+                            main = main.push(
                                 text_input("Разделитель", &self.sep)
-                                    .width(100)
+                                    .width(Fill)
                                     .on_input(|s| msg(Action::Delimiter(s)))
                                     .style(tokens::input),
                             )
                         }
-                        main = main.push(text("Разделитель записей").size(13)).push(opts);
-                        hint = Some(
-                            "Отдельная строка между записями. В описании такая строка сохраняется с отступом.",
+                        main = main.push(
+                            caption("Отдельная строка между записями. В описании такая строка сохраняется с отступом."),
                         );
                         let warning = if self.media_only > 0 {
                             Some(format!(
@@ -1900,32 +1956,34 @@ impl State {
                 pagebar
             ]
             .spacing(9)
-            .width(346);
+            .width(248);
             let left = motion(
                 MotionFx::Switch(
                     self.step,
                     format!("exchange-{}-{}", self.importing, self.step),
                 ),
-                body,
+                column![body, hint.map(caption)].spacing(8).height(Fill),
             );
             body = row![
-                container(left).width(Fill).height(Fill),
+                steps,
+                iced::widget::rule::vertical(1),
+                container(left)
+                    .id("exchange-options")
+                    .width(Fill)
+                    .height(Fill),
                 iced::widget::rule::vertical(1),
                 records
             ]
-            .spacing(20)
+            .spacing(18)
             .into();
         }
         let mut panel = column![
             container(heading).padding([10, 18]),
             iced::widget::rule::horizontal(1),
-            container(
-                top.push(container(body).height(Fill))
-                    .push(hint.map(|label| text(label).size(12).color(muted)))
-            )
-            .padding([12, 18])
-            .width(Fill)
-            .height(Fill)
+            container(top.push(container(body).height(Fill)))
+                .padding([12, 18])
+                .width(Fill)
+                .height(Fill)
         ]
         .spacing(0);
         if !self.error.is_empty() {
@@ -2119,12 +2177,50 @@ mod selection_tests {
         let _ = shell.exchange_update(Action::Mode(true));
         let s = shell.exchange.as_mut().unwrap();
         s.input = s.library.clone();
+        s.duplicates = duplicate_indices(s.section, &s.library, &s.input);
         s.refresh();
         assert_eq!(s.count(), 0);
         let _ = shell.exchange_update(Action::ToggleRecord(0));
         assert_eq!(shell.exchange.as_ref().unwrap().count(), 1);
         let _ = shell.exchange_update(Action::Copy);
         assert_eq!(shell.exchange.as_ref().unwrap().count(), 7);
+    }
+    #[test]
+    fn failed_replacement_clears_import_state() {
+        let (_profile, mut shell) = setup();
+        let _ = shell.exchange_update(Action::Mode(true));
+        let s = shell.exchange.as_mut().unwrap();
+        let generation = s.generation;
+        s.step = 1;
+        s.sep = "+++ ".into();
+        s.file = Some("bad.txt".into());
+        s.duplicates.insert(0);
+        s.busy = true;
+        let _ = shell.exchange_update(Action::Read(generation, Err("Ошибка".into())));
+        let s = shell.exchange.as_ref().unwrap();
+        assert_eq!((s.step, s.sep.as_str()), (0, "---"));
+        assert!(s.file.is_none() && s.duplicates.is_empty() && !s.can_visit(1));
+        assert_eq!(s.error, "Ошибка");
+    }
+    #[test]
+    fn steps_preserve_selection_and_require_import_source() {
+        let (_profile, mut shell) = setup();
+        let _ = shell.exchange_update(Action::ToggleRecord(0));
+        for i in [2, 0, 1, 2, 0] {
+            let _ = shell.exchange_update(Action::Step(i));
+            let s = shell.exchange.as_ref().unwrap();
+            assert_eq!(s.step, i);
+            assert!(!s.keep(0));
+        }
+        let _ = shell.exchange_update(Action::Mode(true));
+        let s = shell.exchange.as_mut().unwrap();
+        assert!(!s.can_visit(1) && !s.can_visit(2));
+        s.input = s.library.clone();
+        s.duplicates = duplicate_indices(s.section, &s.library, &s.input);
+        s.file = Some("test.txt".into());
+        s.refresh();
+        assert_eq!(s.count(), 0);
+        assert!(s.can_visit(1) && !s.can_visit(2));
     }
     #[test]
     #[ignore]
@@ -2142,5 +2238,24 @@ mod selection_tests {
                 );
             }
         }
+        s.size = Size::new(900., 640.);
+        s.light_theme = true;
+        let _ = s.exchange_update(Action::Step(1));
+        let _ = s.exchange_update(Action::Custom);
+        super::super::visual_tests::render(&s, "transfer-custom");
+        let _ = s.exchange_update(Action::Mode(true));
+        super::super::visual_tests::render(&s, "transfer-import");
+        let _ = s.exchange_update(Action::Close);
+        let _ = s.update(Message::Navigate(Intent::Page(Page::List)));
+        let _ = s.exchange_update(Action::Open(false));
+        let generation = s.exchange.as_ref().unwrap().generation;
+        let LoadState::Ready(session) = &s.loader.state else {
+            panic!()
+        };
+        let notes = files::load(&session.library.lock().unwrap(), Section::Notes).unwrap();
+        let _ = s.exchange_update(Action::Loaded(generation, Ok(Arc::new(notes))));
+        let _ = s.exchange_update(Action::Step(1));
+        let _ = s.exchange_update(Action::Format("ZIP".into()));
+        super::super::visual_tests::render(&s, "transfer-zip");
     }
 }

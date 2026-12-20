@@ -18,6 +18,28 @@ pub(super) struct Activity {
     pub animate: bool,
     pub color: Color,
 }
+impl Kind {
+    // Rotate long waits in the renderer, without rebuilding the wizard or
+    // scheduling extra ticks. Keep the initial style for reduced motion.
+    pub(super) fn phase(self, t: f32) -> (Self, f32) {
+        let Self::Review(initial) = self else {
+            return (self, 1.);
+        };
+        const PERIOD: f32 = 5.;
+        let cycle = (t / PERIOD) as usize;
+        let offset = STYLES.iter().position(|s| *s == initial).unwrap();
+        let elapsed = t % PERIOD;
+        let fade = if cycle == 0 {
+            PERIOD - elapsed
+        } else {
+            elapsed.min(PERIOD - elapsed)
+        };
+        (
+            Self::Review(STYLES[(offset + cycle) % STYLES.len()]),
+            (fade / 0.18).min(1.),
+        )
+    }
+}
 impl Activity {
     pub fn element(self) -> Element<'static, Message> {
         Element::new(self)
@@ -77,7 +99,8 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Activity {
         } else {
             0.75
         };
-        let c = self.color;
+        let (kind, opacity) = self.kind.phase(t);
+        let c = self.color.scale_alpha(opacity);
         let pulse = |x: f32| 0.5 - 0.5 * (TAU * x).cos();
         r.with_layer(clip, |r| {
             let mut tile = |x: f32, y: f32, w: f32, h: f32, a: f32| {
@@ -95,7 +118,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Activity {
                     c.scale_alpha(a.clamp(0., 1.)),
                 );
             };
-            match self.kind {
+            match kind {
                 Kind::Ring => {
                     for i in 0..32 {
                         let k = i as f32 / 32.;

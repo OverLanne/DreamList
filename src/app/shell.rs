@@ -947,7 +947,7 @@ impl Shell {
         )
     }
     fn animating(&self) -> bool {
-        self.cinema.animating(self.motion_enabled())
+        self.cinema.animating()
             || self
                 .exchange
                 .as_deref()
@@ -2747,7 +2747,7 @@ impl Shell {
                 }
                 task = self.cinema_update(action);
                 if !opens_media {
-                    if !was_animating && self.cinema.animating(self.motion_enabled()) {
+                    if !was_animating && self.cinema.animating() {
                         self.last = None;
                     }
                     return task;

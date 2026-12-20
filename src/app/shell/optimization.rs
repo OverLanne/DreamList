@@ -135,19 +135,10 @@ impl Run {
 }
 
 pub(super) fn pulses() -> impl iced::futures::Stream<Item = Message> {
-    let (sender, receiver) = iced::futures::channel::mpsc::unbounded();
-    std::thread::spawn(move || {
-        loop {
-            std::thread::sleep(Duration::from_secs(1));
-            if sender
-                .unbounded_send(Message::Optimization(Event::Pulse))
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-    receiver
+    iced::futures::stream::unfold((), |()| async {
+        async_io::Timer::after(Duration::from_secs(1)).await;
+        Some((Message::Optimization(Event::Pulse), ()))
+    })
 }
 
 pub(super) fn progress_ring(progress: f32, light: bool, paused: bool) -> Element<'static, Message> {
