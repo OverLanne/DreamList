@@ -679,6 +679,12 @@ fn render_notes_sort_menu() {
                 "filter-options"
             };
             assert_eq!(layout.0[key].height, layout.0["filter-menu"].height);
+            if section == NotesSection::Tags {
+                shell.light_theme = true;
+                let light = render(&shell, "notes-tags-light");
+                assert_eq!(light.0[key], layout.0[key]);
+                shell.light_theme = false;
+            }
         }
     }
 }

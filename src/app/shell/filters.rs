@@ -127,7 +127,7 @@ pub(super) fn tile(
 }
 enum TileKind {
     Normal,
-    Tag,
+    Tag(TagId),
     Media(String),
 }
 fn detail_tile(
@@ -138,11 +138,12 @@ fn detail_tile(
     action: Option<Message>,
     kind: TileKind,
 ) -> Element<'static, Message> {
-    let compact = matches!(kind, TileKind::Tag);
-    let detail = match kind {
-        TileKind::Media(value) => Some(value),
-        _ => None,
+    let (tag_id, detail) = match kind {
+        TileKind::Tag(id) => (Some(id), None),
+        TileKind::Media(value) => (None, Some(value)),
+        TileKind::Normal => (None, None),
     };
+    let compact = tag_id.is_some();
     let size = if compact { 16 } else { 20 };
     let content = column![
         glyph
@@ -150,10 +151,10 @@ fn detail_tile(
             .width(size)
             .height(size)
             .style(move |theme, _| iced::widget::svg::Style {
-                color: Some(if active {
-                    theme.palette().primary
-                } else {
-                    theme.palette().text.scale_alpha(0.68)
+                color: Some(match tag_id {
+                    Some(id) => tokens::tag_color(theme, id),
+                    None if active => theme.palette().primary,
+                    None => theme.palette().text.scale_alpha(0.68),
                 })
             }),
         container(text(label).size(12).wrapping(text::Wrapping::None)).clip(true)
@@ -587,7 +588,7 @@ impl Shell {
                     active,
                     self.keyboard_focus && self.focus.as_ref() == Some(&focus),
                     (!self.nav.saving).then_some(action.clone()),
-                    TileKind::Tag,
+                    TileKind::Tag(tag.id),
                 );
                 line = line.push(self.accessible_control(
                     format!("tag:{focus:?}"),
