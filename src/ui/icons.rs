@@ -67,6 +67,39 @@ pub enum Icon {
     ChevronDown,
     ChevronRight,
     ZoomIn,
+    SortAscending,
+    SortDescending,
+    Flag,
+    Hash,
+    CalendarPlus,
+    StackLayers,
+    CirclePlay,
+    CirclePause,
+    CircleCheck,
+    CircleMinus,
+    CircleStop,
+    ScoreBars,
+    CalendarDays,
+    CalendarCheck,
+    Type,
+    Picture,
+    Film,
+    Download,
+    Heart,
+    Bookmark,
+    Diamond,
+    Leaf,
+    Spark,
+    Mountain,
+    HistoryClock,
+    Pennant,
+    TextLines,
+    PlusPage,
+    VideoCamera,
+    SaveDown,
+    Pages,
+    MatchAll,
+    AnyTag,
     ZoomOut,
 }
 impl Icon {
@@ -188,6 +221,66 @@ impl Icon {
             Self::ZoomIn => {
                 r#"<circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M10 6v8M6 10h8"/>"#
             }
+            Self::SortAscending => {
+                return svg::Handle::from_memory(
+                    include_bytes!("../../assets/icons/lucide/arrow-up-narrow-wide.svg").as_slice(),
+                );
+            }
+            Self::SortDescending => {
+                return svg::Handle::from_memory(
+                    include_bytes!("../../assets/icons/lucide/arrow-down-wide-narrow.svg")
+                        .as_slice(),
+                );
+            }
+            Self::Flag => r#"<path d="M5 22V4c5-5 9 4 15-1v11c-6 5-10-4-15 1"/>"#,
+            Self::Hash => r#"<path d="M10 3 6 21M18 3l-4 18M3 8h18M2 16h18"/>"#,
+            Self::StackLayers => {
+                r#"<path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/>"#
+            }
+            Self::CirclePlay => {
+                r#"<circle cx="12" cy="12" r="9"/><path d="M10 8.5 15 12l-5 3.5z"/>"#
+            }
+            Self::CirclePause => r#"<circle cx="12" cy="12" r="9"/><path d="M10 9v6m4-6v6"/>"#,
+            Self::CircleCheck => r#"<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>"#,
+            Self::CircleMinus => r#"<circle cx="12" cy="12" r="9"/><path d="M8 12h8"/>"#,
+            Self::CircleStop => r#"<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m0-6-6 6"/>"#,
+            Self::ScoreBars => r#"<path d="M4 3v17h17M9 15v-3m5 3V5m5 10V9"/>"#,
+            Self::CalendarDays => {
+                r#"<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18M8 14h.2m3.8 0h.2m3.8 0h.2M8 17h.2m3.8 0h.2"/>"#
+            }
+            Self::CalendarCheck => {
+                r#"<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18M9 15l2 2 4-4"/>"#
+            }
+            Self::CalendarPlus => {
+                r#"<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18m-9 3v5m-2.5-2.5h5"/>"#
+            }
+            Self::Type => r#"<path d="M4 7V4h16v3M12 4v16m-4 0h8"/>"#,
+            Self::Picture => {
+                r#"<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m5 21 10-10 6 6"/>"#
+            }
+            Self::Film => {
+                r#"<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 4v16M18 4v16M2 9h4m-4 6h4m12-6h4m-4 6h4M6 12h12"/>"#
+            }
+            Self::Download => r#"<path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>"#,
+            Self::Heart => r#"<path d="M12 21 4 13C-2 6 7 0 12 6c5-6 14 0 8 7Z"/>"#,
+            Self::Bookmark => r#"<path d="M6 3h12v18l-6-4-6 4z"/>"#,
+            Self::Diamond => r#"<path d="M12 2 22 12 12 22 2 12Z"/>"#,
+            Self::Leaf => {
+                r#"<path d="M20 3C19 7 3 3 4 14a6 6 0 0 0 6 6C21 21 21 9 20 3ZM3 21l11-11"/>"#
+            }
+            Self::Spark => {
+                r#"<path d="M12 2c1 7 3 9 10 10-7 1-9 3-10 10-1-7-3-9-10-10 7-1 9-3 10-10Z"/>"#
+            }
+            Self::Mountain => r#"<path d="m2 20 7-15 5 9 3-6 5 12H2ZM7 10l2 2 2-2"/>"#,
+            Self::HistoryClock => r#"<path d="M4 4v5h5M4 9a9 9 0 1 1 0 7m8-9v5l4 2"/>"#,
+            Self::Pennant => r#"<path d="M5 21V3l15 6-15 6"/>"#,
+            Self::TextLines => r#"<path d="M4 5h16M4 10h16M4 15h11M4 20h7"/>"#,
+            Self::PlusPage => r#"<path d="M14 2H5v20h14V7Zm0 0v5h5M9 14h6m-3-3v6"/>"#,
+            Self::VideoCamera => r#"<path d="M3 6h12v12H3zM15 10l6-4v12l-6-4"/>"#,
+            Self::SaveDown => r#"<path d="M3 4h18v16H3zM12 7v9m-4-4 4 4 4-4"/>"#,
+            Self::Pages => r#"<path d="M7 3h13v14H7ZM4 7v14h12"/>"#,
+            Self::MatchAll => r#"<path d="m2 12 5 5L17 7m-6 8 2 2L23 7"/>"#,
+            Self::AnyTag => r#"<path d="M4 6h16M4 12h9M4 18h6m4-2 2 2 5-6"/>"#,
             Self::ZoomOut => r#"<circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M6 10h8"/>"#,
             Self::Up => r#"<path d="M12 20V4m-6 6 6-6 6 6"/>"#,
             Self::Down => r#"<path d="M12 4v16m-6-6 6 6 6-6"/>"#,

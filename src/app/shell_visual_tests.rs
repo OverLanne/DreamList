@@ -68,6 +68,8 @@ impl iced::advanced::widget::Operation for Bounds {
             "home-content",
             "home-cinema-summary",
             "home-recommendations",
+            "home-watching-progress",
+            "home-planned-date",
             "search-filter-panel",
             "description",
             "description-frame",
@@ -90,6 +92,8 @@ impl iced::advanced::widget::Operation for Bounds {
             "cinema-tile-preview",
             "cinema-filter-options",
             "cinema-filter-statuses",
+            "cinema-status-0",
+            "cinema-status-4",
             "photo-content",
             "cinema-rail-toggle",
             "cinema-downloaded",
@@ -97,7 +101,9 @@ impl iced::advanced::widget::Operation for Bounds {
             "filter-menu",
             "filter-tags",
             "episode-help",
-            "notes-sort",
+            "notes-sort-Title",
+            "filter-priority",
+            "filter-direction",
             "catalog-editor",
             "catalog-tabs",
             "links-title",
@@ -289,9 +295,9 @@ pub(super) fn render_with_scroll_offset(
     let style = iced::advanced::renderer::Style {
         text_color: theme.palette().text,
     };
-    let sort = (name == "notes-sort-menu").then(|| measured.0["notes-sort"]);
+    let sort = (name == "notes-sort-menu").then(|| measured.0["notes-sort-Title"]);
     let picker = (name == "priority-menu").then(|| measured.0["priority-picker"]);
-    let menu_trigger = sort.or(picker);
+    let menu_trigger = picker;
     let mut messages = Vec::new();
     let mut clipboard = iced::advanced::clipboard::Null;
     let press = iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left));
@@ -464,39 +470,39 @@ pub(super) fn render_with_scroll_offset(
                     .is_none(),
                 "priority menu still open"
             );
-        } else if let Some(sort) = sort {
-            let option = iced::Point::new(sort.center_x(), sort.y + sort.height * 5.5);
-            for event in [
-                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: option }),
-                press,
-            ] {
-                overlay.update(
-                    &event,
-                    Layout::new(&menu),
-                    iced::mouse::Cursor::Available(option),
-                    &renderer,
-                    &mut clipboard,
-                    &mut iced::advanced::Shell::new(&mut messages),
-                );
-            }
-            if shell.motion_enabled() {
-                assert!(messages.is_empty());
-                overlay.update(
-                    &iced::Event::Window(iced::window::Event::RedrawRequested(
-                        Instant::now() + std::time::Duration::from_millis(149),
-                    )),
-                    Layout::new(&menu),
-                    iced::mouse::Cursor::Available(option),
-                    &renderer,
-                    &mut clipboard,
-                    &mut iced::advanced::Shell::new(&mut messages),
-                );
-            }
-            assert!(
-                matches!(messages.as_slice(), [Message::Sort(SortBy::Title)]),
-                "clicking «Название» should select it directly"
+        }
+    }
+    if let Some(tile) = sort {
+        for event in [
+            press,
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                iced::mouse::Button::Left,
+            )),
+        ] {
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                iced::mouse::Cursor::Available(tile.center()),
+                &renderer,
+                &mut clipboard,
+                &mut iced::advanced::Shell::new(&mut messages),
+                &bounds,
             );
         }
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| matches!(
+                    match m {
+                        Message::PressResponse(_, inner) => inner.as_ref(),
+                        other => other,
+                    },
+                    Message::Sort(SortBy::Title)
+                ))
+                .count(),
+            1
+        );
     }
     let mut pixmap =
         tiny_skia::Pixmap::new(shell.size.width as u32, shell.size.height as u32).unwrap();
@@ -628,7 +634,7 @@ fn resize(shell: &mut Shell, width: f32, height: f32) {
 }
 
 #[test]
-#[ignore = "render and select an option in the Notes sort menu"]
+#[ignore = "render and select a Notes sort tile"]
 fn render_notes_sort_menu() {
     let mut shell = Shell::with_demo(true);
     shell.tags = ["Идеи", "Лунный берег", "Сценарий"]
@@ -642,14 +648,37 @@ fn render_notes_sort_menu() {
         .collect();
     let _ = shell.update(Message::Navigate(Intent::Page(Page::List)));
     let _ = shell.update(Message::Filters);
-    let _ = shell.update(Message::NoteSection(NotesSection::Sort));
+    assert_eq!(shell.notes_section, NotesSection::Sort);
     for (width, height) in [(900., 640.), (1280., 850.)] {
         resize(&mut shell, width, height);
         let layout = render(&shell, "notes-sort-menu");
         let options = layout.0["filter-options"];
-        let sort = layout.0["notes-sort"];
+        assert_eq!(layout.0["filter-direction"].width, 88.);
+        let sort = layout.0["notes-sort-Title"];
         assert!(sort.x > options.x && sort.x + sort.width < options.x + options.width);
         assert_eq!(options.height, layout.0["filter-menu"].height);
+    }
+    let days = shell.filter_days();
+    let _ = shell.update(Message::FilterDay(days[5]));
+    let _ = shell.update(Message::FilterDay(days[2]));
+    let _ = shell.update(Message::FilterTag(shell.tags[0].id));
+    let _ = shell.update(Message::FilterPhoto);
+    for (section, name) in [
+        (NotesSection::Dates, "notes-dates"),
+        (NotesSection::Tags, "notes-tags"),
+        (NotesSection::Media, "notes-media"),
+    ] {
+        shell.notes_section = section;
+        for (w, h) in [(900., 640.), (1280., 850.)] {
+            resize(&mut shell, w, h);
+            let layout = render(&shell, name);
+            let key = if section == NotesSection::Tags {
+                "filter-tags"
+            } else {
+                "filter-options"
+            };
+            assert_eq!(layout.0[key].height, layout.0["filter-menu"].height);
+        }
     }
 }
 
@@ -768,6 +797,7 @@ fn render_visual_fixtures() {
     render(&shell, "search-focus");
     shell.focus = None;
     shell.filters_open = true;
+    shell.notes_section = NotesSection::Tags;
     let filters = render(&shell, "filters");
     let options_height = filters.0["filter-menu"].height;
     assert_eq!(options_height, filters.0["filter-tags"].height);
@@ -1137,7 +1167,7 @@ fn render_cinema_fixtures() {
     ] {
         let _ = shell.update(Message::Cinema(a));
     }
-    render(&shell, "cinema-announcements");
+    render(&shell, "cinema-announced-projects");
     let _ = shell.update(Message::Cinema(Action::ResetFilters));
     let _ = shell.update(Message::Cinema(Action::Open(uuid::Uuid::from_u128(100))));
     render(&shell, "cinema-view");
@@ -1154,6 +1184,9 @@ fn render_cinema_status_exclusions() {
     let mut shell = Shell::with_demo(true);
     let _ = shell.update(Message::Navigate(Intent::Page(Page::Cinema)));
     let _ = shell.update(Message::Cinema(Action::ToggleFilters));
+    let _ = shell.update(Message::Cinema(Action::Section(
+        cinema::FilterSection::Status,
+    )));
     let _ = shell.update(Message::Cinema(Action::StatusExclusion(true)));
     let _ = shell.update(Message::Cinema(Action::Filter(Some(WATCHED))));
     let _ = shell.update(Message::Cinema(Action::Filter(Some(PLANNED))));
@@ -1170,9 +1203,54 @@ fn render_cinema_status_exclusions() {
         assert!((options.height - statuses.height).abs() < 0.1);
         assert!(statuses.width > options.width);
         assert!(statuses.x + statuses.width < width);
+        let first = layout.0["cinema-status-0"];
+        let last = layout.0["cinema-status-4"];
+        assert!(first.y >= statuses.y && last.y + last.height <= statuses.y + statuses.height);
+        assert_eq!(first.height, last.height);
+        assert!(last.height >= 28.);
     }
     let _ = shell.update(Message::Cinema(Action::ToggleFilters));
     render(&shell, "cinema-exclude-chips");
+    let _ = shell.update(Message::Cinema(Action::ToggleFilters));
+    let _ = shell.update(Message::Cinema(Action::StatusExclusion(false)));
+    let _ = shell.update(Message::Cinema(Action::Filter(Some(PLANNED))));
+    render(&shell, "cinema-filter-show");
+    for (section, name, actions) in [
+        (
+            cinema::FilterSection::Announcements,
+            "cinema-announcements",
+            vec![
+                Action::Announcement(0, Some(true)),
+                Action::Announcement(1, Some(false)),
+            ],
+        ),
+        (
+            cinema::FilterSection::Rating,
+            "cinema-rating",
+            vec![
+                Action::FilterFavorite(true),
+                Action::RatingQuery("8,5".into()),
+            ],
+        ),
+        (
+            cinema::FilterSection::Rating,
+            "cinema-rating-invalid",
+            vec![Action::RatingQuery("12".into())],
+        ),
+    ] {
+        let _ = shell.update(Message::Cinema(Action::Section(section)));
+        for action in actions {
+            let _ = shell.update(Message::Cinema(action));
+        }
+        for (w, h) in [(900., 640.), (1280., 850.)] {
+            resize(&mut shell, w, h);
+            let layout = render(&shell, name);
+            assert_eq!(
+                layout.0["cinema-filter-options"].height,
+                layout.0["cinema-filter-statuses"].height
+            );
+        }
+    }
 }
 
 #[test]
@@ -1650,6 +1728,15 @@ fn motion_redraw_requests_stop_after_settling() {
     assert_eq!(frame(MotionFx::Item(2), 13200, false), At(at(13312)));
     assert_eq!(frame(MotionFx::Item(2), 13312, false), NextFrame);
     assert_eq!(frame(MotionFx::Item(2), 13582, false), Wait);
+    let cascade = || MotionFx::FilterRow(Some(at(13600)), 90);
+    assert_eq!(frame(cascade(), 13600, false), At(at(13690)));
+    assert_eq!(frame(cascade(), 13690, false), NextFrame);
+    assert_eq!(frame(cascade(), 13909, false), NextFrame);
+    assert_eq!(frame(cascade(), 13910, false), Wait);
+    assert_eq!(
+        frame(MotionFx::FilterRow(Some(at(13920)), 0), 13920, true),
+        Wait
+    );
     let button: fn() -> MotionFx = || MotionFx::Press(true, Default::default());
     for effect in [
         button,

@@ -155,6 +155,7 @@ pub enum Action {
     Category(Option<String>),
     Filter(Option<usize>),
     StatusExclusion(bool),
+    MultiStatus(bool),
     Section(FilterSection),
     Announcement(usize, Option<bool>),
     Year(Option<i32>),
@@ -357,10 +358,10 @@ fn rating_threshold(value: &str) -> Option<u16> {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum FilterSection {
     #[default]
+    Sort,
     Status,
     Announcements,
     Rating,
-    Sort,
 }
 
 const ANNOUNCEMENT_LABELS: [&str; 2] = ["Анонс тайтла", "Есть анонс в проекте"];
@@ -377,30 +378,66 @@ impl std::fmt::Display for Year {
 }
 
 #[derive(Default, Debug)]
+struct StatusSelection {
+    // In click order, so switching back to single selection keeps the latest choice.
+    items: Vec<usize>,
+    multi: bool,
+}
+
+#[derive(Debug)]
 struct StatusFilter {
     premiere: journal::Premiere,
-    only: Option<usize>,
-    excluded: [bool; STATUSES.len()],
+    shown: StatusSelection,
+    hidden: StatusSelection,
     announcements: [Option<bool>; 2],
     year: Option<i32>,
     excluding: bool,
 }
 
-impl StatusFilter {
-    fn selected(&self, status: usize) -> bool {
-        if self.excluding {
-            self.excluded[status]
-        } else {
-            self.only == Some(status)
+impl Default for StatusFilter {
+    fn default() -> Self {
+        Self {
+            premiere: Default::default(),
+            shown: Default::default(),
+            hidden: StatusSelection {
+                multi: true,
+                ..Default::default()
+            },
+            announcements: [None; 2],
+            year: None,
+            excluding: false,
         }
     }
-
-    fn matches(&self, title: &Title, project: bool) -> bool {
-        let status_ok = if self.excluding {
-            !self.selected(title.status)
+}
+impl StatusFilter {
+    fn selection(&self) -> &StatusSelection {
+        if self.excluding {
+            &self.hidden
         } else {
-            self.only.is_none_or(|s| s == title.status)
-        };
+            &self.shown
+        }
+    }
+    fn selection_mut(&mut self) -> &mut StatusSelection {
+        if self.excluding {
+            &mut self.hidden
+        } else {
+            &mut self.shown
+        }
+    }
+    fn selected(&self, status: usize) -> bool {
+        self.selection().items.contains(&status)
+    }
+    fn set_multi(&mut self, enabled: bool) {
+        let selection = self.selection_mut();
+        selection.multi = enabled;
+        if !enabled && selection.items.len() > 1 {
+            let last = selection.items.len() - 1;
+            selection.items.drain(..last);
+        }
+    }
+    fn matches(&self, title: &Title, project: bool) -> bool {
+        let status_ok =
+            self.selection().items.is_empty() || (self.selected(title.status) != self.excluding);
         status_ok
             && self.premiere.matches(title)
             && self.announcements[0].is_none_or(|v| title.upcoming == v)
@@ -432,10 +469,21 @@ impl StatusFilter {
     }
 
     fn select(&mut self, status: Option<usize>) {
-        match (self.excluding, status) {
-            (true, Some(i)) => self.excluded[i] = !self.excluded[i],
-            (true, None) => self.excluded.fill(false),
-            (false, status) => self.only = status.filter(|s| self.only != Some(*s)),
+        let selection = self.selection_mut();
+        let Some(i) = status else {
+            selection.items.clear();
+            return;
+        };
+        if i >= STATUSES.len() {
+            return;
+        }
+        if let Some(pos) = selection.items.iter().position(|v| *v == i) {
+            selection.items.remove(pos);
+        } else {
+            if !selection.multi {
+                selection.items.clear();
+            }
+            selection.items.push(i);
         }
     }
 
@@ -443,7 +491,7 @@ impl StatusFilter {
         self.premiere != journal::Premiere::All
             || self.year.is_some()
             || self.announcements.iter().any(Option::is_some)
-            || (0..STATUSES.len()).any(|status| self.selected(status))
+            || !self.selection().items.is_empty()
     }
 }
 
@@ -477,6 +525,7 @@ pub(super) struct State {
     hide_unranked: bool,
     filters_open: bool,
     section: FilterSection,
+    filter_reveal: Option<Instant>,
     years: std::cell::OnceCell<Vec<Year>>,
     episode_offset: f32,
     episode_panel: bool,
@@ -491,6 +540,7 @@ pub(super) struct State {
     list_header_height: f32,
     suggestion_seed: u128,
     home_counts: std::cell::OnceCell<[usize; 5]>,
+    home_captions: [std::cell::RefCell<NoteCaption>; 2],
     home_choices: std::cell::OnceCell<[Option<Uuid>; 2]>,
     #[cfg(test)]
     pub(super) header_save_preview: bool,
@@ -602,6 +652,31 @@ impl State {
         out
     }
 
+    // Only conditions that affect the result should animate the grid.
+    fn grid_transition_key(&self) -> String {
+        let f = &self.filter;
+        let statuses = f.selection().items.as_slice();
+        format!(
+            "{:?}",
+            (
+                (!self.rating_query.trim().is_empty()).then_some(self.rating_operator),
+                &self.category,
+                (
+                    statuses,
+                    f.excluding && !statuses.is_empty(),
+                    f.premiere,
+                    f.announcements,
+                    f.year
+                ),
+                self.downloaded_only,
+                self.favorites_only,
+                self.sort,
+                self.hide_unranked,
+                self.sort_direction
+            )
+        )
+    }
+
     fn filtered_titles(&self) -> impl Iterator<Item = &Title> {
         let needle = crate::domain::model::name_key(&self.query);
         let rating = rating_threshold(&self.rating_query);
@@ -680,52 +755,159 @@ impl State {
         });
     }
     fn status_mode(&self) -> Element<'static, Message> {
+        let choice = |label: &'static str, exclude: bool| {
+            let active = self.filter.excluding == exclude;
+            button(container(text(label).size(13)).center_x(Fill))
+                .width(Fill)
+                .padding([7, 4])
+                .style(move |t, s| filters::style(t, s, active, false))
+                .on_press(if active {
+                    Message::Noop
+                } else {
+                    msg(Action::StatusExclusion(exclude))
+                })
+        };
         container(
             row![
-                btn(
-                    labels::POKAZAT,
-                    Action::StatusExclusion(false),
-                    !self.filter.excluding
-                ),
-                btn(
-                    labels::ISKLYUCHIT,
-                    Action::StatusExclusion(true),
-                    self.filter.excluding
-                ),
+                choice(labels::POKAZAT, false),
+                choice(labels::ISKLYUCHIT, true)
             ]
-            .spacing(2),
+            .spacing(3),
         )
         .padding(3)
+        .width(Fill)
         .style(tokens::card_frame)
         .into()
     }
 
     fn status_choices(&self) -> Element<'static, Message> {
-        STATUSES
+        let excluding = self.filter.excluding;
+        let selection = self.filter.selection();
+        let count = selection.items.len();
+        let summary = match count {
+            0 => "Все статусы".to_owned(),
+            _ if excluding => format!("Исключено · {count}"),
+            _ => format!("Выбрано · {count}"),
+        };
+        let mode = column![
+            row![
+                filters::heading(Icon::Eye, "Режим"),
+                Space::new().width(Fill),
+                text(summary).size(12).style(|t: &iced::Theme| text::Style {
+                    color: Some(tokens::muted(t.palette().background.r >= 0.5))
+                })
+            ]
+            .align_y(iced::Alignment::Center),
+            self.status_mode(),
+            crate::ui::tooltip::hint(
+                iced::widget::toggler(selection.multi)
+                    .label("Мультивыбор")
+                    .text_size(13)
+                    .style(tokens::switch)
+                    .on_toggle(|v| msg(Action::MultiStatus(v))),
+                "При выключении останется последний выбранный статус",
+                tooltip::Position::Bottom
+            )
+        ]
+        .spacing(14)
+        .width(iced::Length::FillPortion(5));
+        let mut choices = column![].spacing(2).width(iced::Length::FillPortion(6));
+        for (i, (label, glyph)) in STATUSES
             .into_iter()
+            .zip([
+                Icon::CalendarDays,
+                Icon::CirclePlay,
+                Icon::CircleCheck,
+                Icon::CirclePause,
+                Icon::CircleStop,
+            ])
             .enumerate()
-            .fold(row![].spacing(8), |choices, (i, label)| {
-                choices.push(btn(label, Action::Filter(Some(i)), self.filter.selected(i)))
-            })
-            .wrap()
-            .into()
+        {
+            let active = self.filter.selected(i);
+            let excluded = active && excluding;
+            let mark = if excluding {
+                Icon::CircleMinus
+            } else {
+                Icon::Check
+            };
+            let tint = move |t: &iced::Theme| {
+                if excluded {
+                    confirm::accent(t.palette().background.r >= 0.5, Tone::Danger)
+                } else if active {
+                    t.palette().primary
+                } else {
+                    t.palette().text.scale_alpha(0.72)
+                }
+            };
+            let icon = move |g: Icon| {
+                g.view()
+                    .width(16)
+                    .height(16)
+                    .style(move |t, _| iced::widget::svg::Style {
+                        color: Some(tint(t)),
+                    })
+            };
+            let mut line = row![icon(glyph), text(label).size(13).width(Fill)]
+                .spacing(9)
+                .align_y(iced::Alignment::Center);
+            if active {
+                line = line.push(icon(mark));
+            }
+            let choice = button(line)
+                .width(Fill)
+                .height(28)
+                .padding([6, 10])
+                .style(move |t, s| {
+                    let mut style = filters::style(t, s, active, false);
+                    if !active {
+                        style.border.width = 0.;
+                    }
+                    if excluded {
+                        let color = tint(t);
+                        style.text_color = color;
+                        style.border.color = color.scale_alpha(0.32);
+                        style.background = Some(
+                            color
+                                .scale_alpha(if s == button::Status::Hovered {
+                                    0.18
+                                } else {
+                                    0.11
+                                })
+                                .into(),
+                        );
+                    }
+                    style
+                })
+                .on_press(msg(Action::Filter(Some(i))));
+            choices = choices.push(container(choice).id(format!("cinema-status-{i}")));
+        }
+        row![
+            filters::reveal(self.filter_reveal, 0, mode),
+            iced::widget::rule::vertical(1),
+            filters::reveal(self.filter_reveal, 90, choices)
+        ]
+        .align_y(iced::Alignment::Center)
+        .spacing(16)
+        .into()
     }
-
     fn flag_controls(&self) -> Element<'static, Message> {
         row![
-            btn(
+            filters::tile(
                 labels::SKACHANO,
-                Action::FilterDownloaded(!self.downloaded_only),
-                self.downloaded_only
+                Icon::Download,
+                self.downloaded_only,
+                false,
+                Some(msg(Action::FilterDownloaded(!self.downloaded_only)))
             ),
-            btn(
+            filters::tile(
                 "Избранное",
-                Action::FilterFavorite(!self.favorites_only),
-                self.favorites_only
+                Icon::Star,
+                self.favorites_only,
+                false,
+                Some(msg(Action::FilterFavorite(!self.favorites_only)))
             ),
         ]
         .spacing(8)
-        .wrap()
         .into()
     }
 
@@ -735,106 +917,151 @@ impl State {
             "cinema-filter-options",
             self.section,
             [
+                (Sort, Icon::Sort, "Сортировка", 0),
                 (
                     Status,
+                    Icon::CirclePlay,
                     "Статусы",
-                    (0..STATUSES.len())
-                        .filter(|&s| self.filter.selected(s))
-                        .count(),
+                    self.filter.selection().items.len(),
                 ),
                 (
                     Announcements,
+                    Icon::CalendarDays,
                     "Анонсы",
                     self.filter.announcements.iter().flatten().count()
                         + usize::from(self.filter.premiere != journal::Premiere::All),
                 ),
                 (
                     Rating,
+                    Icon::Star,
                     "Оценка и отметки",
                     self.downloaded_only as usize
                         + self.favorites_only as usize
                         + usize::from(!self.rating_query.trim().is_empty()),
                 ),
-                (Sort, "Сортировка", 0),
             ],
             |section| msg(Action::Section(section)),
             |_| false,
         );
         let invalid_rating =
             !self.rating_query.trim().is_empty() && rating_threshold(&self.rating_query).is_none();
+        let reveal = self.filter_reveal;
         let options = match self.section {
-            Status => column![
-                filter_line(labels::STATUSY, self.status_mode()),
-                self.status_choices()
-            ],
+            Status => column![self.status_choices()],
             Announcements => {
-                let mut lines = column![];
+                let mut lines = row![].spacing(12);
                 for (i, name) in ANNOUNCEMENT_LABELS.into_iter().enumerate() {
-                    let mut choices = row![].spacing(2);
-                    for (label, value) in
-                        [("Все", None), ("Вкл.", Some(true)), ("Искл.", Some(false))]
-                    {
-                        choices = choices.push(btn(
+                    let mut choices = row![].spacing(8);
+                    for (label, glyph, value) in [
+                        ("Все", Icon::StackLayers, None),
+                        ("Только", Icon::CircleCheck, Some(true)),
+                        ("Искл.", Icon::CircleMinus, Some(false)),
+                    ] {
+                        choices = choices.push(filters::tile(
                             label,
-                            Action::Announcement(i, value),
+                            glyph,
                             self.filter.announcements[i] == value,
+                            false,
+                            Some(msg(Action::Announcement(i, value))),
                         ));
                     }
-                    lines = lines.push(filter_line(
-                        name,
-                        container(choices)
-                            .padding(2)
-                            .style(tokens::card_frame)
-                            .into(),
+                    lines = lines.push(filters::reveal(
+                        reveal,
+                        i as u64 * 45,
+                        column![
+                            filters::heading(
+                                if i == 0 {
+                                    Icon::CalendarDays
+                                } else {
+                                    Icon::StackLayers
+                                },
+                                name
+                            ),
+                            choices
+                        ]
+                        .spacing(9)
+                        .width(Fill),
                     ));
                 }
-                lines.push(filter_line(
-                    "Премьера анонса",
-                    motion(
-                        MotionFx::Menu,
-                        pick_list(journal::Premiere::ALL, Some(self.filter.premiere), |v| {
-                            msg(Action::Premiere(v))
-                        })
-                        .style(tokens::dropdown)
-                        .menu_style(tokens::dropdown_menu)
-                        .text_size(13)
-                        .padding([8, 12]),
-                    ),
-                ))
-            }
-            Rating => column![
-                filter_line(labels::OTMETKI, self.flag_controls()),
-                filter_line(
-                    labels::CINEMA_RATING_FILTER,
-                    row![
-                        motion(
-                            MotionFx::Menu,
-                            pick_list(
-                                RatingOperator::ALL,
-                                Some(self.rating_operator),
-                                |value| msg(Action::RatingOperator(value))
+                column![
+                    lines,
+                    filters::reveal(
+                        reveal,
+                        90,
+                        filter_line(
+                            Icon::Clock,
+                            "Премьера анонса",
+                            motion(
+                                MotionFx::Menu,
+                                pick_list(
+                                    journal::Premiere::ALL,
+                                    Some(self.filter.premiere),
+                                    |v| msg(Action::Premiere(v))
+                                )
+                                .style(tokens::dropdown)
+                                .menu_style(tokens::dropdown_menu)
+                                .text_size(13)
+                                .padding([8, 12])
                             )
-                            .style(tokens::dropdown)
-                            .menu_style(tokens::dropdown_menu)
-                        ),
-                        motion(
-                            MotionFx::Invalid(invalid_rating),
-                            text_input(labels::CINEMA_RATING_PLACEHOLDER, &self.rating_query)
-                                .on_input(|value| msg(Action::RatingQuery(value)))
-                                .style(tokens::input)
-                                .width(100)
-                        ),
-                    ]
-                    .spacing(8)
-                    .align_y(iced::Alignment::Center)
-                    .into()
-                ),
-                shell.validation_slot(if invalid_rating {
-                    labels::CINEMA_RATING_INVALID
-                } else {
-                    ""
-                }),
-            ],
+                        )
+                    )
+                ]
+            }
+            Rating => {
+                let mut operators = row![].spacing(3);
+                for op in RatingOperator::ALL {
+                    let active = self.rating_operator == op;
+                    operators = operators.push(
+                        button(container(text(op.to_string()).size(15)).center(32))
+                            .padding(0)
+                            .on_press(msg(Action::RatingOperator(op)))
+                            .style(move |t, s| filters::style(t, s, active, false)),
+                    );
+                }
+                column![
+                    filters::reveal(reveal, 0, self.flag_controls()),
+                    filters::reveal(
+                        reveal,
+                        90,
+                        filter_line(
+                            Icon::ScoreBars,
+                            labels::CINEMA_RATING_FILTER,
+                            row![
+                                operators,
+                                motion(
+                                    MotionFx::Invalid(invalid_rating),
+                                    text_input(
+                                        labels::CINEMA_RATING_PLACEHOLDER,
+                                        &self.rating_query
+                                    )
+                                    .on_input(|value| msg(Action::RatingQuery(value)))
+                                    .style(tokens::input)
+                                    .width(100)
+                                    .size(14)
+                                    .padding(7)
+                                ),
+                                crate::ui::tooltip::hint(
+                                    button(Icon::Close.view().width(15).height(15))
+                                        .padding(8)
+                                        .style(|t, s| filters::style(t, s, false, false))
+                                        .on_press_maybe(
+                                            (!self.rating_query.is_empty())
+                                                .then(|| msg(Action::RatingQuery(String::new())))
+                                        ),
+                                    "Очистить оценку",
+                                    tooltip::Position::Bottom
+                                )
+                            ]
+                            .align_y(iced::Alignment::Center)
+                            .spacing(10)
+                            .into()
+                        )
+                    ),
+                ]
+                .extend(
+                    invalid_rating.then(|| shell.validation_slot(labels::CINEMA_RATING_INVALID)),
+                )
+            }
             Sort => {
                 let years = self.years.get_or_init(|| {
                     let mut unique = std::collections::BTreeSet::new();
@@ -872,7 +1099,7 @@ impl State {
             ))
             .id("cinema-filter-statuses")
             .width(Fill)
-            .height(FILTER_HEIGHT)
+            .center_y(FILTER_HEIGHT)
             .padding(12)
             .style(tokens::panel),
         ]
@@ -1419,13 +1646,18 @@ fn framed_input(
 }
 
 fn filter_line(
+    glyph: Icon,
     label: &'static str,
     controls: Element<'static, Message>,
 ) -> Element<'static, Message> {
-    row![text(label).size(13), Space::new().width(Fill), controls]
-        .spacing(8)
-        .align_y(iced::Alignment::Center)
-        .into()
+    row![
+        filters::heading(glyph, label),
+        iced::widget::rule::horizontal(1),
+        controls
+    ]
+    .spacing(8)
+    .align_y(iced::Alignment::Center)
+    .into()
 }
 
 fn icon(label: &'static str, glyph: Icon, a: Action) -> Element<'static, Message> {
@@ -2406,6 +2638,7 @@ impl Shell {
         self.cinema.prepare_change(&mut next, cover.is_some());
         if !matches!(self.loader.state, LoadState::Ready(_)) {
             if self.demo {
+                next.sync_plans(&self.cinema.data);
                 self.cinema.save_notice = Some(notice);
                 return self.cinema_update(Action::Saved(Ok(Box::new(next))));
             }
@@ -2580,49 +2813,37 @@ impl Shell {
         if matches!(&a, Action::Sort(sort) if *sort == c.sort) {
             return Task::none();
         }
-        let reset_scroll = matches!(
-            a,
+        let changed_status_set =
+            matches!(a, Action::MultiStatus(false)) && c.filter.selection().items.len() > 1;
+        let reset_scroll = match &a {
+            Action::MultiStatus(_) => changed_status_set,
+            Action::StatusExclusion(next) => {
+                *next != c.filter.excluding
+                    && (!c.filter.shown.items.is_empty() || !c.filter.hidden.items.is_empty())
+            }
+            Action::RatingOperator(op) => {
+                !c.rating_query.trim().is_empty() && *op != c.rating_operator
+            }
+            Action::Announcement(i, value) => c.filter.announcements.get(*i) != Some(value),
+            Action::Premiere(value) => *value != c.filter.premiere,
+            Action::Year(year) => *year != c.filter.year,
             Action::Query(_)
-                | Action::RatingQuery(_)
-                | Action::RatingOperator(_)
-                | Action::Category(_)
-                | Action::Filter(_)
-                | Action::StatusExclusion(_)
-                | Action::Premiere(_)
-                | Action::Year(_)
-                | Action::Announcement(..)
-                | Action::FilterDownloaded(_)
-                | Action::FilterFavorite(_)
-                | Action::HideUnranked(_)
-                | Action::Sort(_)
-                | Action::ReverseSort
-                | Action::ResetFilters
-        );
+            | Action::RatingQuery(_)
+            | Action::Category(_)
+            | Action::Filter(_)
+            | Action::FilterDownloaded(_)
+            | Action::FilterFavorite(_)
+            | Action::HideUnranked(_)
+            | Action::Sort(_)
+            | Action::ReverseSort
+            | Action::ResetFilters => true,
+            _ => false,
+        };
         if reset_scroll {
             c.ordered_ids.take();
             c.list_offset = 0.;
         }
-        if matches!(
-            a,
-            Action::New
-                | Action::Open(_)
-                | Action::Query(_)
-                | Action::RatingQuery(_)
-                | Action::RatingOperator(_)
-                | Action::Category(_)
-                | Action::Filter(_)
-                | Action::StatusExclusion(_)
-                | Action::Premiere(_)
-                | Action::Year(_)
-                | Action::Announcement(..)
-                | Action::FilterDownloaded(_)
-                | Action::FilterFavorite(_)
-                | Action::HideUnranked(_)
-                | Action::Sort(_)
-                | Action::ReverseSort
-                | Action::ToggleFilters
-                | Action::ResetFilters
-        ) {
+        if reset_scroll || matches!(a, Action::New | Action::Open(_) | Action::ToggleFilters) {
             c.clear_tile_hover();
         }
         match a {
@@ -3585,7 +3806,12 @@ impl Shell {
                 c.filter.select(status);
                 c.sync_priority_filter();
             }
-            Action::Section(section) => c.section = section,
+            Action::Section(section) => {
+                if c.section != section {
+                    c.filter_reveal = motion_enabled.then(Instant::now);
+                    c.section = section;
+                }
+            }
             Action::Premiere(v) => {
                 c.filter.premiere = v;
                 if v != journal::Premiere::All && c.filter.announcements[0] == Some(false) {
@@ -3597,6 +3823,12 @@ impl Shell {
                 c.filter.announcements[i] = v;
                 if i == 0 && v == Some(false) {
                     c.filter.premiere = journal::Premiere::All;
+                }
+            }
+            Action::MultiStatus(enabled) => {
+                c.filter.set_multi(enabled);
+                if changed_status_set {
+                    c.sync_priority_filter();
                 }
             }
             Action::StatusExclusion(excluding) => {
@@ -3626,7 +3858,10 @@ impl Shell {
                     Direction::Descending => Direction::Ascending,
                 };
             }
-            Action::ToggleFilters => c.filters_open = !c.filters_open,
+            Action::ToggleFilters => {
+                c.filters_open = !c.filters_open;
+                c.filter_reveal = None;
+            }
             Action::ResetFilters => {
                 c.query.clear();
                 c.rating_query.clear();
@@ -4025,6 +4260,11 @@ impl Shell {
         } else {
             display_date(&title.premiere)
         };
+        let meta_line = text::LineHeight::Absolute(15.into());
+        let slot = usize::from(title.status != WATCHING);
+        let caption = self.cinema.home_captions[slot]
+            .borrow_mut()
+            .suggestion(&title.name, width - 16.);
         let action = msg(Action::Open(title.id));
         self.accessible_control(
             format!("home-cinema:{}", title.id),
@@ -4033,12 +4273,27 @@ impl Shell {
             action.clone(),
             button(
                 column![
-                    self.poster(title, width - 16., 128., 8.),
-                    text(label).size(12).color(tokens::accent(self.light_theme)),
-                    container(text(&title.name).size(15)).height(34).clip(true),
-                    text(detail).size(12).color(tokens::muted(self.light_theme)),
+                    // Let the poster absorb the shorter row at minimum window height.
+                    container(self.poster(title, width - 16., 128., 8.)).height(Fill),
+                    text(label)
+                        .size(12)
+                        .line_height(meta_line)
+                        .color(tokens::accent(self.light_theme)),
+                    container(caption).height(54).width(Fill).clip(true),
+                    container(
+                        text(detail)
+                            .size(12)
+                            .line_height(meta_line)
+                            .color(tokens::muted(self.light_theme))
+                    )
+                    .id(if slot == 0 {
+                        "home-watching-progress"
+                    } else {
+                        "home-planned-date"
+                    }),
                 ]
                 .spacing(4)
+                .height(Fill)
                 .width(Fill),
             )
             .padding(8)
@@ -4287,7 +4542,7 @@ impl Shell {
                         Action::Filter(Some(i)),
                     )
                 } else {
-                    (format!("{label}  ×"), Action::Filter(None))
+                    (format!("{label}  ×"), Action::Filter(Some(i)))
                 };
                 chips = chips.push(btn(label, action, true));
             }
@@ -4416,19 +4671,7 @@ impl Shell {
             page = page.push(crate::ui::effects::switch(
                 false,
                 collection_index,
-                format!(
-                    "{:?}",
-                    (
-                        &c.rating_operator,
-                        &c.category,
-                        &c.filter,
-                        c.downloaded_only,
-                        c.favorites_only,
-                        &c.sort,
-                        c.hide_unranked,
-                        &c.sort_direction
-                    )
-                ),
+                c.grid_transition_key(),
                 grid,
             ));
         }
@@ -5454,6 +5697,7 @@ impl Shell {
                     30.,
                     Default::default(),
                     iced::font::Weight::Bold,
+                    Default::default(),
                 );
                 let description = paragraph_height(
                     &t.description,
@@ -5461,6 +5705,7 @@ impl Shell {
                     15.,
                     1.55.into(),
                     iced::font::Weight::Normal,
+                    Default::default(),
                 );
                 (360. + title + description).clamp(490., 580.)
             })
@@ -6483,6 +6728,7 @@ fn paragraph_height(
     size: f32,
     line_height: iced::widget::text::LineHeight,
     weight: iced::font::Weight,
+    wrapping: text::Wrapping,
 ) -> f32 {
     use iced::advanced::text::{Paragraph, Renderer, Text};
     <iced::Renderer as Renderer>::Paragraph::with_text(Text {
@@ -6497,7 +6743,7 @@ fn paragraph_height(
         align_x: Default::default(),
         align_y: iced::alignment::Vertical::Top,
         shaping: Default::default(),
-        wrapping: Default::default(),
+        wrapping,
     })
     .min_height()
 }
@@ -6510,6 +6756,40 @@ pub(super) struct NoteCaption {
     shortened: Option<String>,
 }
 impl NoteCaption {
+    pub(super) fn filter_tag(&mut self, name: &str, width: f32) -> String {
+        if self.width != width || self.text != name {
+            self.text = name.to_owned();
+            self.width = width;
+            self.shortened = shorten_at(name, width, 12.);
+        }
+        self.shortened.as_ref().unwrap_or(&self.text).clone()
+    }
+
+    fn suggestion<'a>(&mut self, title: &'a str, width: f32) -> Element<'a, Message> {
+        // Reserve three full lines even when the home row shrinks.
+        let line = text::LineHeight::Absolute(18.into());
+        let wrap = text::Wrapping::WordOrGlyph;
+        if self.width != width || self.text != title {
+            self.text = title.to_owned();
+            self.width = width;
+            self.shortened = shorten_to_fit(title, |value| {
+                paragraph_height(value, width, 15., line, iced::font::Weight::Normal, wrap) <= 54.
+            });
+        }
+        let label = self
+            .shortened
+            .clone()
+            .map_or_else(|| text(title), text)
+            .size(15)
+            .line_height(line)
+            .wrapping(wrap);
+        if self.shortened.is_some() {
+            crate::ui::tooltip::hint(label, title, tooltip::Position::Top).into()
+        } else {
+            label.into()
+        }
+    }
+
     // Hover, focus and density ticks do not change the title's glyph advances.
     pub(super) fn label<'a>(&mut self, title: &'a str, width: f32) -> Element<'a, Message> {
         if self.width != width || self.text != title {
@@ -6526,8 +6806,11 @@ fn shortened_title(title: &str, width: f32) -> Option<String> {
 }
 
 fn shorten_at(title: &str, width: f32, size: f32) -> Option<String> {
+    shorten_to_fit(title, |value| measured_width(value, size) <= width)
+}
+
+fn shorten_to_fit(title: &str, fits: impl Fn(&str) -> bool) -> Option<String> {
     use unicode_segmentation::UnicodeSegmentation;
-    let fits = |value: &str| measured_width(value, size) <= width;
     if fits(title) {
         return None;
     }
@@ -7566,6 +7849,45 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "render recommendation titles and both bottom labels"]
+    fn render_home_suggestion_titles() {
+        let mut shell = Shell::with_demo(true);
+        shell.size = Shell::MIN_WINDOW_SIZE;
+        let ids: Vec<_> = shell.cinema_suggestions().map(|(t, _)| t.id).collect();
+        assert_eq!(ids.len(), 2);
+        for (id, name) in ids.iter().zip([
+            "Волшебник ледяного клинка правит миром 2",
+            "Разгадывание тайн после ужина",
+        ]) {
+            shell.cinema.data.titles.get_mut(id).unwrap().name = name.into();
+        }
+        for long in [false, true] {
+            if long {
+                shell.cinema.data.titles.get_mut(&ids[0]).unwrap().name =
+                    "Очень длинное название ".repeat(8);
+            }
+            let bounds = super::super::visual_tests::render(
+                &shell,
+                if long {
+                    "home-title-long"
+                } else {
+                    "home-titles"
+                },
+            )
+            .0;
+            let progress = bounds["home-watching-progress"];
+            let date = bounds["home-planned-date"];
+            assert_eq!(progress.y, date.y);
+            let group = bounds["home-recommendations"];
+            assert!((group.y + group.height - progress.y - progress.height - 8.).abs() < 1.);
+            assert_eq!(
+                shell.cinema.home_captions[0].borrow().shortened.is_some(),
+                long
+            );
+        }
+    }
+
+    #[test]
     fn home_metrics_follow_replaced_catalog_and_reuse_selection() {
         let mut shell = Shell::with_demo(true);
         drop(shell.cinema_summary());
@@ -7762,6 +8084,57 @@ mod tests {
         assert!(!shell.cinema.filter.has_selection());
     }
 
+    #[test]
+    fn inactive_filter_options_preserve_grid_and_scroll() {
+        let mut shell = Shell::with_demo(true);
+        shell.cinema.list_offset = 123.;
+        let before = shell.cinema.grid_transition_key();
+        let _ = shell.cinema.sorted_ids();
+        for a in [
+            Action::MultiStatus(true),
+            Action::StatusExclusion(true),
+            Action::RatingOperator(RatingOperator::Greater),
+        ] {
+            let _ = shell.update(msg(a));
+            assert_eq!(shell.cinema.grid_transition_key(), before);
+            assert_eq!(shell.cinema.list_offset, 123.);
+            assert!(shell.cinema.ordered_ids.get().is_some());
+        }
+        let _ = shell.update(msg(Action::Filter(Some(WATCHED))));
+        assert_ne!(shell.cinema.grid_transition_key(), before);
+        assert_eq!(shell.cinema.list_offset, 0.);
+    }
+    #[test]
+    fn status_modes_keep_independent_selections_and_latest_choice() {
+        let mut shell = Shell::with_demo(true);
+        let mut apply = |a| {
+            let _ = shell.update(msg(a));
+        };
+        apply(Action::Filter(Some(PLANNED)));
+        apply(Action::Sort(CinemaSort::Priority));
+        apply(Action::MultiStatus(true));
+        apply(Action::Filter(Some(WATCHED)));
+        assert_eq!(shell.cinema.filtered_titles().count(), 4);
+        assert_eq!(shell.cinema.sort, CinemaSort::Updated);
+        let _ = shell.update(msg(Action::Filter(Some(WATCHED))));
+        assert!(shell.cinema.planned_only());
+        let _ = shell.update(msg(Action::Filter(Some(WATCHING))));
+        let _ = shell.update(msg(Action::StatusExclusion(true)));
+        assert!(shell.cinema.filter.selection().multi);
+        for i in [WATCHED, PLANNED] {
+            let _ = shell.update(msg(Action::Filter(Some(i))));
+        }
+        let _ = shell.update(msg(Action::MultiStatus(false)));
+        assert_eq!(shell.cinema.filter.selection().items, [PLANNED]);
+        let _ = shell.update(msg(Action::Filter(Some(WATCHED))));
+        assert_eq!(shell.cinema.filter.selection().items, [WATCHED]);
+        let _ = shell.update(msg(Action::StatusExclusion(false)));
+        assert_eq!(shell.cinema.filter.selection().items, [PLANNED, WATCHING]);
+        let _ = shell.update(msg(Action::MultiStatus(false)));
+        assert_eq!(shell.cinema.filter.selection().items, [WATCHING]);
+        let _ = shell.update(msg(Action::Filter(Some(WATCHING))));
+        assert_eq!(shell.cinema.filtered_titles().count(), 7);
+    }
     #[test]
     fn cinema_excludes_multiple_statuses_and_combines_with_the_other_filters() {
         let mut shell = Shell::with_demo(true);

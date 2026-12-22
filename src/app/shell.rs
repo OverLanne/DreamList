@@ -3,6 +3,7 @@ use crate::ui::labels;
 pub mod cinema;
 mod confirm;
 pub mod exchange;
+mod filters;
 mod library_upgrade;
 mod note_sections;
 mod optimization;
@@ -108,7 +109,7 @@ fn rail_style(
 fn filter_sections<T: Copy + PartialEq>(
     id: &'static str,
     current: T,
-    sections: [(T, &str, usize); 4],
+    sections: [(T, Icon, &str, usize); 4],
     action: impl Fn(T) -> Message,
     focused: impl Fn(T) -> bool,
 ) -> Element<'static, Message> {
@@ -117,18 +118,40 @@ fn filter_sections<T: Copy + PartialEq>(
         .position(|(value, ..)| *value == current)
         .unwrap_or(0);
     let mut menu = column![].spacing(4);
-    for (section, name, count) in sections {
+    for (section, glyph, name, count) in sections {
         let active = current == section;
         let focus = focused(section);
-        let label = if count > 0 {
-            format!("{name} · {count}")
-        } else {
-            name.to_owned()
-        };
+        let mut title = row![
+            glyph
+                .view()
+                .width(16)
+                .height(16)
+                .style(move |t, _| iced::widget::svg::Style {
+                    color: Some(if active {
+                        t.palette().primary
+                    } else {
+                        tokens::muted(t.palette().background.r >= 0.5)
+                    })
+                }),
+            text(name.to_owned()).size(13).width(Fill)
+        ]
+        .spacing(7)
+        .align_y(iced::Alignment::Center);
+        if count > 0 {
+            title =
+                title.push(
+                    text(count.to_string())
+                        .size(11)
+                        .style(|t: &iced::Theme| text::Style {
+                            color: Some(t.palette().primary),
+                        }),
+                );
+        }
         menu = menu.push(
-            button(text(label).size(14))
+            button(title)
                 .width(Fill)
-                .padding([8, 10])
+                .height(34)
+                .padding([8, 9])
                 .on_press(action(section))
                 .style(move |t, s| rail_style(t, s, active, focus)),
         );
@@ -204,11 +227,11 @@ pub enum CatalogItem {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum NotesSection {
-    Dates,
     #[default]
+    Sort,
+    Dates,
     Tags,
     Media,
-    Sort,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,7 +243,7 @@ enum Focus {
     New,
     Search,
     Filters,
-    Sort,
+    Sort(SortBy),
     Direction,
     Group,
     FilterTag(TagId),
@@ -229,6 +252,12 @@ enum Focus {
     FilterVideo,
     NoMedia,
     NoteSection(NotesSection),
+    FilterMode,
+    FilterDay(usize),
+    ClearDate(bool),
+    AllDates,
+    DatePreset(filters::Period),
+    DateWeek(bool),
     FilterFrom,
     FilterThrough,
     FilterReset,
@@ -417,6 +446,10 @@ pub enum Message {
     NoteSection(NotesSection),
     FilterWithoutTabs,
     FilterDate(bool, String),
+    FilterDay(chrono::NaiveDate),
+    AllDates,
+    DatePreset(filters::Period),
+    DateWeek(bool),
     FilterReset,
     Finder,
     FinderResult(Result<(), String>),
@@ -535,7 +568,9 @@ pub struct Shell {
     search_query: String,
     filters_open: bool,
     notes_section: NotesSection,
+    notes_reveal: Option<Instant>,
     filter_tag_search: String,
+    filter_tag_captions: RefCell<HashMap<TagId, cinema::NoteCaption>>,
     light_theme: bool,
     notes: Option<crate::storage::notes::Notes>,
     note_editor: Option<(Option<uuid::Uuid>, Document)>,
@@ -551,6 +586,8 @@ pub struct Shell {
     filter_from: String,
     filter_through: String,
     filter_date_error: String,
+    date_anchor: Option<chrono::NaiveDate>,
+    week_end: Option<chrono::NaiveDate>,
     search_deadline: Option<Instant>,
     note_captions: RefCell<HashMap<CardId, cinema::NoteCaption>>,
     cover_generation: u64,
@@ -677,7 +714,9 @@ impl Shell {
             search_query: String::new(),
             filters_open: false,
             notes_section: NotesSection::default(),
+            notes_reveal: None,
             filter_tag_search: String::new(),
+            filter_tag_captions: Default::default(),
             light_theme: false,
             notes: None,
             note_editor: None,
@@ -693,6 +732,8 @@ impl Shell {
             filter_from: String::new(),
             filter_through: String::new(),
             filter_date_error: String::new(),
+            date_anchor: None,
+            week_end: None,
             search_deadline: None,
             cards,
             featured: None,
@@ -924,6 +965,16 @@ impl Shell {
             },
             Message::ThemeLoaded,
         )
+    }
+    fn reset_filter_inputs(&mut self) {
+        self.search_query.clear();
+        self.search_deadline = None;
+        self.filter_tag_search.clear();
+        self.week_end = None;
+        self.date_anchor = None;
+        self.filter_from.clear();
+        self.filter_through.clear();
+        self.filter_date_error.clear();
     }
     fn matching_filter_tags(&self) -> impl Iterator<Item = &Tag> {
         let query = crate::domain::model::name_key(&self.filter_tag_search);
@@ -1433,18 +1484,36 @@ impl Shell {
             targets.extend([Focus::Search, Focus::Filters, Focus::FilterReset]);
             if self.filters_open {
                 use NotesSection::*;
-                targets.extend([Dates, Tags, Media, Sort].map(Focus::NoteSection));
+                targets.extend([Sort, Dates, Tags, Media].map(Focus::NoteSection));
                 match self.notes_section {
-                    Dates => targets.extend([Focus::FilterFrom, Focus::FilterThrough]),
+                    Dates => {
+                        targets.extend(filters::Period::ALL.map(Focus::DatePreset));
+                        targets.push(Focus::AllDates);
+                        targets.push(Focus::DateWeek(false));
+                        targets.extend((0..7).map(Focus::FilterDay));
+                        targets.push(Focus::DateWeek(true));
+                        targets.push(Focus::FilterFrom);
+                        if !self.filter_from.is_empty() {
+                            targets.push(Focus::ClearDate(false));
+                        }
+                        targets.push(Focus::FilterThrough);
+                        if !self.filter_through.is_empty() {
+                            targets.push(Focus::ClearDate(true));
+                        }
+                    }
                     Media => {
                         targets.extend([Focus::FilterPhoto, Focus::FilterVideo, Focus::NoMedia])
                     }
-                    Sort => targets.extend([Focus::Sort, Focus::Direction, Focus::Group]),
+                    Sort => {
+                        targets.extend(SortBy::ALL.map(Focus::Sort));
+                        targets.extend([Focus::Direction, Focus::Group]);
+                    }
                     Tags => {
                         targets.push(Focus::FilterTagSearch);
                         if !self.filter_tag_search.is_empty() {
                             targets.push(Focus::ClearTagSearch);
                         }
+                        targets.push(Focus::FilterMode);
                         targets.extend(
                             self.matching_filter_tags()
                                 .map(|tag| Focus::FilterTag(tag.id)),
@@ -1474,6 +1543,16 @@ impl Shell {
         }
         targets
     }
+    fn scroll_tags(row: usize) -> Task<Message> {
+        // Two rows fit. Each tile is 16 + 4 + 12*1.3 + 14 px, plus the gap.
+        iced::widget::operation::scroll_to(
+            "filter-tag-results",
+            iced::widget::operation::AbsoluteOffset {
+                x: None,
+                y: Some((row / 2 * 2) as f32 * 55.6),
+            },
+        )
+    }
     fn focus_task(&self) -> Task<Message> {
         let native = if self.native_ready {
             let generation = self.native_generation;
@@ -1485,7 +1564,16 @@ impl Shell {
         } else {
             Task::none()
         };
-        let reveal = if let Some(Focus::Card(id) | Focus::TrashRequest(id, TrashAction::Trash)) =
+        let reveal = if let Some(Focus::FilterTag(id)) = self.focus
+            && self.filters_open
+            && self.notes_section == NotesSection::Tags
+        {
+            self.matching_filter_tags()
+                .position(|t| t.id == id)
+                .map_or_else(Task::none, |index| {
+                    Self::scroll_tags(index / self.tag_columns())
+                })
+        } else if let Some(Focus::Card(id) | Focus::TrashRequest(id, TrashAction::Trash)) =
             self.focus
         {
             if self.nav.page == Page::List && self.nav.overlay.is_none() {
@@ -1619,9 +1707,15 @@ impl Shell {
             }
             Some(Focus::Tab(tab)) => Message::Tab(tab),
             Some(Focus::Filters) => Message::Filters,
-            Some(Focus::Sort) => Message::Sort(self.nav.list.sort.next()),
+            Some(Focus::Sort(sort)) => Message::Sort(sort),
             Some(Focus::Direction) => Message::Direction,
             Some(Focus::Group) => Message::Group,
+            Some(Focus::FilterMode) => Message::FilterMode,
+            Some(Focus::FilterDay(i)) => Message::FilterDay(self.filter_days()[i]),
+            Some(Focus::DatePreset(p)) => Message::DatePreset(p),
+            Some(Focus::DateWeek(next)) => Message::DateWeek(next),
+            Some(Focus::AllDates) => Message::AllDates,
+            Some(Focus::ClearDate(end)) => Message::FilterDate(end, String::new()),
             Some(Focus::FilterTag(id)) => Message::FilterTag(id),
             Some(Focus::ClearTagSearch) => Message::ClearTagSearch,
             Some(Focus::GroupLetter(letter)) => self
@@ -3220,11 +3314,7 @@ impl Shell {
                         let token = self.loader.switch_library();
                         self.loader.complete(token, Ok(Some(session)));
                         self.nav.list = Default::default();
-                        self.search_query.clear();
-                        self.search_deadline = None;
-                        self.filter_from.clear();
-                        self.filter_through.clear();
-                        self.filter_date_error.clear();
+                        self.reset_filter_inputs();
                         self.media.load(vec![], None);
                         self.media_generation += 1;
                         self.media_previews = None;
@@ -4280,7 +4370,11 @@ impl Shell {
                     Err(error) => self.fail_catalog_change(error),
                 }
             }
-            Message::FilterTagSearch(query) => self.filter_tag_search = query,
+            Message::FilterTagSearch(query) => {
+                self.filter_tag_search = query;
+                self.focus = Some(Focus::FilterTagSearch);
+                task = Self::scroll_tags(0);
+            }
             Message::ThemeSaved(result) => {
                 self.theme_pending = false;
                 match result {
@@ -4345,7 +4439,11 @@ impl Shell {
                 self.nav.list.scroll_y = offset;
                 task = Self::scroll_list(offset);
             }
-            Message::ClearTagSearch => self.filter_tag_search.clear(),
+            Message::ClearTagSearch => {
+                self.filter_tag_search.clear();
+                self.focus = Some(Focus::FilterTagSearch);
+                task = Task::batch([Self::scroll_tags(0), self.focus_task()]);
+            }
             Message::CardTimestampHover(hovered) => {
                 self.card_timestamp_hover = hovered;
             }
@@ -4509,12 +4607,16 @@ impl Shell {
                 }
             }
             Message::NoteSection(v) => {
+                if self.notes_section != v {
+                    self.notes_reveal = self.motion_enabled().then(Instant::now);
+                }
                 self.notes_section = v;
                 self.focus = Some(Focus::NoteSection(v));
-                task = self.measure_positions(false);
             }
             Message::Filters => {
+                self.focus = Some(Focus::Filters);
                 self.filters_open = !self.filters_open;
+                self.notes_reveal = None;
                 task = self.measure_positions(false);
             }
             Message::Group => {
@@ -4523,6 +4625,9 @@ impl Shell {
                 task = Self::scroll_list(0.);
             }
             Message::Sort(sort) => {
+                if self.nav.list.sort == sort {
+                    return Task::none();
+                }
                 self.nav.list.sort = sort;
                 self.nav.list.reset_scroll();
                 task = Self::scroll_list(0.);
@@ -4551,8 +4656,10 @@ impl Shell {
                     TagMatch::Any => TagMatch::All,
                     TagMatch::All => TagMatch::Any,
                 };
-                self.nav.list.reset_scroll();
-                task = Self::scroll_list(0.);
+                if self.nav.list.filter.tags.len() > 1 {
+                    self.nav.list.reset_scroll();
+                    task = Self::scroll_list(0.);
+                }
             }
             Message::FilterPhoto
             | Message::FilterVideo
@@ -4568,7 +4675,46 @@ impl Shell {
                 self.nav.list.reset_scroll();
                 task = Self::scroll_list(0.);
             }
+            Message::DateWeek(next) => {
+                if let Some(date) = filters::shift_week(self.filter_days()[6], next) {
+                    self.week_end = Some(date);
+                }
+            }
+            Message::FilterDay(_) | Message::DatePreset(_) | Message::AllDates => {
+                let anchor = self.date_anchor.take();
+                let (start, end) = match message {
+                    Message::FilterDay(day) => match anchor {
+                        Some(first) => (Some(day.min(first)), Some(day.max(first))),
+                        None => {
+                            self.date_anchor = Some(day);
+                            (Some(day), Some(day))
+                        }
+                    },
+                    Message::DatePreset(p) => {
+                        self.week_end = None;
+                        let (a, b) = p.bounds(chrono::Local::now().date_naive());
+                        (Some(a), Some(b))
+                    }
+                    _ => {
+                        self.week_end = None;
+                        (None, None)
+                    }
+                };
+                let filter = &mut self.nav.list.filter;
+                filter.from = start;
+                filter.through = end;
+                let format = |d: Option<chrono::NaiveDate>| {
+                    d.map(|date| date.format("%d.%m.%Y").to_string())
+                        .unwrap_or_default()
+                };
+                self.filter_from = format(start);
+                self.filter_through = format(end);
+                self.filter_date_error.clear();
+                self.nav.list.reset_scroll();
+                task = Self::scroll_list(0.);
+            }
             Message::FilterDate(through, value) => {
+                self.date_anchor = None;
                 if through {
                     self.filter_through = value;
                     self.focus = Some(Focus::FilterThrough);
@@ -4580,9 +4726,9 @@ impl Shell {
                     if value.trim().is_empty() {
                         Ok(None)
                     } else {
-                        chrono::NaiveDate::parse_from_str(value.trim(), "%d.%m.%Y")
+                        filters::parse_day(value)
                             .map(Some)
-                            .map_err(|_| labels::DATA_DD_MM_GGGG.to_string())
+                            .ok_or_else(|| labels::DATA_DD_MM_GGGG.to_string())
                     }
                 };
                 let result = parse(&self.filter_from)
@@ -4596,6 +4742,14 @@ impl Shell {
                     });
                 match result {
                     Ok((from, through)) => {
+                        if let Some(date) = if self.focus == Some(Focus::FilterThrough) {
+                            through.or(from)
+                        } else {
+                            from.or(through)
+                        } && !self.filter_days().contains(&date)
+                        {
+                            self.week_end = Some(date);
+                        }
                         self.nav.list.filter.from = from;
                         self.nav.list.filter.through = through;
                         self.filter_date_error.clear();
@@ -4606,16 +4760,12 @@ impl Shell {
                 }
             }
             Message::FilterReset => {
+                self.focus = Some(Focus::FilterReset);
                 self.nav.list.filter = Default::default();
                 self.nav.list.tab = None;
                 self.tab = 0;
                 self.nav.list.search.clear();
-                self.search_query.clear();
-                self.search_deadline = None;
-                self.filter_tag_search.clear();
-                self.filter_from.clear();
-                self.filter_through.clear();
-                self.filter_date_error.clear();
+                self.reset_filter_inputs();
                 self.nav.list.reset_scroll();
                 task = Self::scroll_list(0.);
             }
@@ -4807,8 +4957,7 @@ impl Shell {
                     self.nav.list.tab = None;
                     self.tab = 0;
                     self.nav.list.search.clear();
-                    self.search_query.clear();
-                    self.search_deadline = None;
+                    self.reset_filter_inputs();
                     self.nav.list.reset_scroll();
                     let effect = self.nav.request(Intent::Page(Page::List));
                     task = self.effect(effect);
@@ -6931,8 +7080,27 @@ impl Shell {
             widget,
         )
     }
+    fn note_grid_key(&self) -> String {
+        let list = &self.nav.list;
+        let f = &list.filter;
+        format!(
+            "{:?}",
+            (
+                list.tab,
+                &f.tags,
+                (f.tags.len() > 1).then_some(f.tag_match),
+                f.from,
+                f.through,
+                (f.photos, f.videos, f.no_media),
+                f.without_tabs,
+                f.tab,
+                list.sort,
+                list.direction
+            )
+        )
+    }
     fn catalog_controls(&self, results: usize) -> Element<'_, Message> {
-        use crate::domain::query::{Direction, TagMatch};
+        use crate::domain::query::TagMatch;
         let filter = &self.nav.list.filter;
         let mut panel = column![
             row![
@@ -7022,209 +7190,34 @@ impl Shell {
             );
         }
         if self.filters_open {
-            let sort = self.nav.list.sort;
-            let sort_focused = self.focus == Some(Focus::Sort);
-            let enabled = !self.nav.saving;
-            let (direction, direction_icon) = match self.nav.list.direction {
-                Direction::Ascending => (labels::PO_VOZRASTANIYU, Icon::DirectionReverse),
-                Direction::Descending => (labels::PO_UBYVANIYU, Icon::Direction),
-            };
-            let ordering = row![
-                self.accessible_control(
-                    "notes-sort".into(),
-                    &labels::format_label!(FORMAT_SORTIROVKA_SLEDUYUSHCHIY_KRITERIY[sort]),
-                    enabled,
-                    Message::Sort(sort.next()),
-                    motion(
-                        MotionFx::Menu,
-                        pick_list(SortBy::ALL, Some(sort), move |sort| {
-                            if enabled {
-                                Message::Sort(sort)
-                            } else {
-                                Message::Noop
-                            }
-                        })
-                        .style(move |theme, status| {
-                            let mut style = tokens::dropdown(theme, status);
-                            if sort_focused {
-                                style.border.color = theme.palette().primary;
-                                style.border.width = 2.;
-                            }
-                            style
-                        })
-                        .menu_style(tokens::dropdown_menu)
-                        .text_size(13)
-                        .padding([6, 10])
-                    )
-                ),
-                self.accessible_control(
-                    "notes-sort-direction".into(),
-                    direction,
-                    enabled,
-                    Message::Direction,
-                    framed_icon(
-                        direction,
-                        direction_icon,
-                        enabled.then_some(Message::Direction),
-                        self.focus == Some(Focus::Direction),
-                    )
-                ),
-            ]
-            .spacing(8)
-            .align_y(iced::Alignment::Center);
-            let grouping = self.accessible_control(
-                "group-by-tags".into(),
-                labels::GRUPPIROVAT_PO_TEGAM,
-                true,
-                Message::Group,
-                iced::widget::toggler(self.grouped)
-                    .style(tokens::switch)
-                    .on_toggle(|_| Message::Group),
-            );
-            let types = row![
-                self.action(
-                    labels::FOTO,
-                    Focus::FilterPhoto,
-                    Message::FilterPhoto,
-                    filter.photos
-                ),
-                self.action(
-                    labels::VIDEO,
-                    Focus::FilterVideo,
-                    Message::FilterVideo,
-                    filter.videos
-                ),
-                self.action(
-                    "Без медиа",
-                    Focus::NoMedia,
-                    Message::NoMedia,
-                    filter.no_media
-                ),
-            ]
-            .spacing(6);
-            let invalid_date = |input: &str| {
-                !self.filter_date_error.is_empty()
-                    && (self.filter_date_error == labels::NACHALO_DIAPAZONA_POZZHE_KONTSA
-                        || (!input.trim().is_empty()
-                            && chrono::NaiveDate::parse_from_str(input.trim(), "%d.%m.%Y")
-                                .is_err()))
-            };
-            let dates = row![
-                motion(
-                    MotionFx::Invalid(invalid_date(&self.filter_from)),
-                    text_input(labels::S_DD_MM_GGGG, &self.filter_from)
-                        .id("filter-from")
-                        .style(tokens::input)
-                        .on_input(|value| Message::FilterDate(false, value))
-                        .width(142)
-                        .padding(8)
-                ),
-                motion(
-                    MotionFx::Invalid(invalid_date(&self.filter_through)),
-                    text_input(labels::PO_DD_MM_GGGG, &self.filter_through)
-                        .id("filter-through")
-                        .style(tokens::input)
-                        .on_input(|value| Message::FilterDate(true, value))
-                        .width(142)
-                        .padding(8)
-                ),
-            ]
-            .spacing(6);
-            let sorting = column![
-                row![
-                    text(labels::SORTIROVKA).size(13),
-                    iced::widget::Space::new().width(Fill),
-                    ordering
-                ]
-                .spacing(8)
-                .align_y(iced::Alignment::Center),
-                row![
-                    text(labels::GRUPPIROVAT_PO_TEGAM).size(13),
-                    iced::widget::Space::new().width(Fill),
-                    grouping
-                ]
-                .spacing(8)
-                .align_y(iced::Alignment::Center),
-            ]
-            .spacing(12);
-            let date_panel = column![
-                text(labels::DATA_ZAPISI).size(14),
-                dates,
-                self.validation_slot(&self.filter_date_error)
-            ]
-            .spacing(9);
-            let mut tags = row![].spacing(6).width(Fill);
-            if self.notes_section == NotesSection::Tags {
-                for tag in self.matching_filter_tags() {
-                    tags = tags.push(self.tag_chip(
-                        &tag.name,
-                        Focus::FilterTag(tag.id),
-                        Message::FilterTag(tag.id),
-                        filter.tags.contains(&tag.id),
-                        true,
-                    ));
-                }
-            }
-            let tag_picker = column![
-                stack![
-                    text_input(labels::NAYTI_TEG, &self.filter_tag_search)
-                        .id("filter-tag-search")
-                        .style(tokens::input)
-                        .on_input(Message::FilterTagSearch)
-                        .padding(iced::Padding {
-                            top: 8.,
-                            right: 38.,
-                            bottom: 8.,
-                            left: 10.
-                        })
-                        .width(Fill),
-                    container(if self.filter_tag_search.is_empty() {
-                        Element::from(iced::widget::Space::new())
-                    } else {
-                        self.action(
-                            labels::OCHISTIT_POISK_TEGOV,
-                            Focus::ClearTagSearch,
-                            Message::ClearTagSearch,
-                            false,
-                        )
-                    })
-                    .align_right(Fill),
-                ],
-                scrollable(tags.wrap().vertical_spacing(6))
-                    .id("filter-tag-results")
-                    .height(Fill)
-                    .width(Fill),
-            ]
-            .spacing(16)
-            .width(Fill);
             use NotesSection::*;
             let menu = filter_sections(
                 "filter-menu",
                 self.notes_section,
                 [
+                    (Sort, Icon::Sort, labels::SORTIROVKA, self.grouped as usize),
                     (
                         Dates,
+                        Icon::CalendarDays,
                         labels::DATA_ZAPISI,
                         usize::from(filter.from.is_some()) + usize::from(filter.through.is_some()),
                     ),
-                    (Tags, "Теги", filter.tags.len()),
+                    (Tags, Icon::Tag, "Теги", filter.tags.len()),
                     (
                         Media,
+                        Icon::Picture,
                         labels::MEDIA,
                         filter.photos as usize + filter.videos as usize + filter.no_media as usize,
                     ),
-                    (Sort, labels::SORTIROVKA, self.grouped as usize),
                 ],
                 Message::NoteSection,
                 |v| self.keyboard_focus && self.focus == Some(Focus::NoteSection(v)),
             );
             let content: Element<'_, Message> = match self.notes_section {
-                Dates => date_panel.into(),
-                Tags => tag_picker.into(),
-                Media => column![text(labels::MEDIA).size(14), types]
-                    .spacing(9)
-                    .into(),
-                Sort => sorting.into(),
+                Dates => self.note_dates_panel(),
+                Tags => self.note_tags_panel(),
+                Media => self.note_media_panel(),
+                Sort => self.note_sort_panel(),
             };
             panel = panel.push(
                 row![
@@ -7242,7 +7235,7 @@ impl Shell {
                     })
                     .padding(12)
                     .width(Fill)
-                    .height(FILTER_HEIGHT)
+                    .center_y(FILTER_HEIGHT)
                     .style(tokens::panel)
                 ]
                 .spacing(10),
@@ -7938,13 +7931,7 @@ impl Shell {
                     container(crate::ui::effects::switch(
                         false,
                         collection_index,
-                        format!(
-                            "{:?}|{:?}|{:?}|{:?}",
-                            self.nav.list.tab,
-                            self.nav.list.filter,
-                            self.nav.list.sort,
-                            self.nav.list.direction
-                        ),
+                        self.note_grid_key(),
                         grid,
                     ))
                     .id("catalog-grid"),
@@ -10209,6 +10196,83 @@ mod tests {
         assert!(shell.filter_tag_search.is_empty());
     }
     #[test]
+    fn tag_mode_only_moves_grid_with_multiple_tags() {
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::List;
+        shell.nav.list.scroll_y = 77.;
+        for count in 0..=2 {
+            let before = shell.note_grid_key();
+            let _ = shell.update(Message::FilterMode);
+            assert_eq!(before == shell.note_grid_key(), count < 2);
+            assert_eq!(shell.nav.list.scroll_y, if count < 2 { 77. } else { 0. });
+            shell.nav.list.filter.tags.push(TagId::new());
+        }
+    }
+    #[test]
+    fn calendar_edges_match_manual_input() {
+        let mut shell = Shell::with_demo(true);
+        for (value, next) in [("01.01.0001", false), ("31.12.9999", true)] {
+            let _ = shell.update(Message::FilterDate(false, value.into()));
+            let days = shell.filter_days();
+            assert!(days.contains(&filters::parse_day(value).unwrap()));
+            let _ = shell.update(Message::DateWeek(next));
+            assert_eq!(days, shell.filter_days());
+            for day in days {
+                assert_eq!(
+                    filters::parse_day(&day.format("%d.%m.%Y").to_string()),
+                    Some(day)
+                );
+            }
+        }
+    }
+    #[test]
+    fn date_tiles_cross_weeks_and_reset_safely() {
+        use filters::Period;
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::List;
+        let today = shell.filter_days()[6];
+        let _ = shell.update(Message::FilterDay(today));
+        let _ = shell.update(Message::DateWeek(false));
+        let earlier = shell.filter_days()[2];
+        let _ = shell.update(Message::FilterDay(earlier));
+        assert_eq!(shell.nav.list.filter.from, Some(earlier));
+        assert_eq!(shell.nav.list.filter.through, Some(today));
+        for p in Period::ALL {
+            let _ = shell.update(Message::DatePreset(p));
+            let (a, b) = p.bounds(today);
+            assert_eq!(
+                (shell.nav.list.filter.from, shell.nav.list.filter.through),
+                (Some(a), Some(b))
+            );
+            assert!(shell.date_anchor.is_none() && shell.week_end.is_none());
+        }
+        let _ = shell.update(Message::FilterDate(false, "01.01.-262143".into()));
+        assert!(!shell.filter_date_error.is_empty());
+        let _ = shell.update(Message::FilterReset);
+        assert!(shell.filter_date_error.is_empty());
+    }
+    #[test]
+    fn quick_dates_allow_reverse_selection_and_independent_reset() {
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::List;
+        let days = shell.filter_days();
+        let _ = shell.update(Message::FilterPhoto);
+        let _ = shell.update(Message::FilterDay(days[6]));
+        assert_eq!(shell.nav.list.filter.from, Some(days[6]));
+        assert_eq!(shell.nav.list.filter.through, Some(days[6]));
+        let _ = shell.update(Message::FilterDay(days[0]));
+        assert_eq!(shell.nav.list.filter.from, Some(days[0]));
+        assert_eq!(shell.nav.list.filter.through, Some(days[6]));
+        assert_eq!(shell.filter_from, days[0].format("%d.%m.%Y").to_string());
+        let _ = shell.update(Message::FilterDate(false, String::new()));
+        assert_eq!(shell.nav.list.filter.from, None);
+        assert_eq!(shell.nav.list.filter.through, Some(days[6]));
+        let _ = shell.update(Message::FilterDate(true, "31.02.2026".into()));
+        let _ = shell.update(Message::AllDates);
+        assert!(shell.filter_date_error.is_empty() && shell.filter_through.is_empty());
+        assert!(shell.nav.list.filter.through.is_none() && shell.nav.list.filter.photos);
+    }
+    #[test]
     fn delayed_search_applies_latest_query_and_filter_reset_clears_all_conditions() {
         let mut shell = Shell::with_demo(true);
         shell.nav.page = Page::List;
@@ -10409,7 +10473,13 @@ mod tests {
         let id = shell.cards[0].manifest.id;
         let tag = TagId::new();
         let _ = shell.update(Message::Navigate(Intent::Open(Overlay::Card(id))));
+        shell.date_anchor = Some(shell.filter_days()[0]);
+        shell.week_end = shell.date_anchor;
+        shell.filter_from = "01.12.2026".into();
+        shell.filter_tag_search = "a".into();
         let _ = shell.update(Message::TagFilter(tag));
+        assert!(shell.date_anchor.is_none() && shell.week_end.is_none());
+        assert!(shell.filter_from.is_empty() && shell.filter_tag_search.is_empty());
         assert_eq!(shell.nav.page, Page::List);
         assert_eq!(shell.nav.overlay, None);
         assert_eq!(shell.nav.list.filter.tags, vec![tag]);

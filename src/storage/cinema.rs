@@ -409,6 +409,33 @@ pub struct Cinema {
     legacy_preview: Links,
 }
 impl Cinema {
+    fn retain_planned(&mut self) {
+        self.plans
+            .retain(|id, _| self.titles.get(id).is_some_and(|t| t.status == PLANNED));
+    }
+
+    pub(crate) fn sync_plans(&mut self, old: &Self) {
+        self.retain_planned();
+        let now = chrono::Utc::now();
+        for t in self.titles.values() {
+            if t.status == PLANNED
+                && old
+                    .titles
+                    .get(&t.id)
+                    .is_none_or(|prev| prev.status != PLANNED)
+            {
+                // An earlier planning period must not supply a priority on re-entry.
+                self.plans.insert(
+                    t.id,
+                    PlanEntry {
+                        priority: None,
+                        added: now,
+                    },
+                );
+            }
+        }
+    }
+
     pub fn priority(&self, id: Uuid) -> Option<Priority> {
         self.plans.get(&id).and_then(|p| p.priority)
     }
@@ -759,7 +786,7 @@ impl Library {
         if plans.try_exists()? {
             let bytes = fs::read(plans)?;
             data.plans = serde_json::from_slice(&bytes)?;
-            data.plans.retain(|id, _| data.titles.contains_key(id));
+            data.retain_planned();
             data.hashes
                 .insert(PRIORITIES.into(), Some(transaction::hash(&bytes)));
         }
@@ -947,24 +974,7 @@ impl Library {
         } else {
             None
         };
-        next.plans.retain(|id, _| next.titles.contains_key(id));
-        let now = chrono::Utc::now();
-        for t in next.titles.values() {
-            if t.status == PLANNED
-                && old
-                    .titles
-                    .get(&t.id)
-                    .is_none_or(|prev| prev.status != PLANNED)
-            {
-                next.plans
-                    .entry(t.id)
-                    .or_insert(PlanEntry {
-                        priority: None,
-                        added: now,
-                    })
-                    .added = now;
-            }
-        }
+        next.sync_plans(old);
         next.journal.retain(|id, _| next.titles.contains_key(id));
         next.season_numbers
             .retain(|id, _| next.titles.get(id).is_some_and(|t| !t.film));

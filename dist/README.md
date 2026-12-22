@@ -73,6 +73,10 @@ cargo test --locked --lib cinema_episode_panel
 cargo test --locked --lib rail_hover
 cargo test --locked --test cinema unknown_total
 cargo test --locked --lib cinema_filters_overlap_year
+cargo test --locked --lib status_modes_keep_independent
+cargo test --locked --lib date_tiles_cross_weeks
+cargo test --locked --lib cascade_hit_test
+cargo test --locked --lib -- --ignored --test-threads=1 render_cinema_status_exclusions render_notes_sort_menu render_priority
 cargo test --locked --lib note_sections
 cargo test --locked --lib render_cinema_fixtures -- --ignored
 env -u DREAMLIST_EPISODE_PREVIEW cargo test --locked --lib render_episode_preview -- --ignored
@@ -83,7 +87,10 @@ env -u DREAMLIST_EPISODE_PREVIEW cargo test --locked --lib render_episode_previe
 - В `episodes-counter` счётчик находится внизу обложки. В `episodes-view` шкала перекрывает часть карточки, размеры окна и положение текста сохраняются. В строке «Далее» виден спецвыпуск 10.2, под шкалой — пояснение и счётчик 1/3.
 - В `episodes-long-view` видны стрелки прокрутки. В `episodes-hidden` скрыта правая панель связей, доступны переходы по хронологии. В `episodes-wide` раскрытая шкала закрывает кнопки переходов целиком.
 - Сравните `episodes-hidden` и `episodes-hover`. Значок остаётся на месте, надпись «Показать связи» раскрывается вправо. При уходе указателя надпись исчезает. Проверьте и обратное действие «Скрыть связи».
-- В `cinema-announcements` слева выбраны анонсы, справа видны два независимых переключателя и фильтр премьеры. Год выпуска находится только в разделе «Сортировка». В заметках проверьте переключение разделов с сохранением выбранных тегов и условия «Без медиа».
+- Сравните `cinema-filter-two-columns` и `cinema-filter-show`. У исключённых статусов справа виден минус, у выбранного для показа — галочка. В каждом режиме выберите два статуса и отключите «Мультивыбор». Должен остаться последний выбранный статус.
+- В `cinema-announcements` проверьте два независимых набора плиток и выбор премьеры. В `cinema-rating-invalid` поле и сообщение об ошибке должны полностью помещаться в панели.
+- В `notes-dates` выделены обе границы периода, в `filters-scroll` полоса прокрутки не перекрывает теги. В `notes-media` у «Фото» видна картинка, у «Без медиа» — лист. Часть иконок выбирается при запуске и сохраняется до закрытия приложения.
+- В `quick-sort` и `notes-sort-menu` проверьте обе стрелки направления. В режиме «Показать» выберите только «Запланировано», включите сортировку по приоритету и добавьте второй статус. Сортировка должна вернуться к дате изменения.
 - В `episodes-edit` шкала остаётся в редакторе. В `episodes-folded` виден счётчик связей, в `episodes-list` — отдельные связи.
 
 Проверьте обновлённые элементы кинотеки в окне 1100 × 740 и при меньшей ширине.

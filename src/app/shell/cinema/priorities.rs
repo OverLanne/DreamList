@@ -1,7 +1,7 @@
 use super::*;
 use iced::{
     Color,
-    widget::{checkbox, column, rule},
+    widget::{checkbox, column},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -97,7 +97,7 @@ pub(super) fn picker(id: Uuid, level: Option<Priority>) -> Element<'static, Mess
 
 impl State {
     pub(super) fn planned_only(&self) -> bool {
-        !self.filter.excluding && self.filter.only == Some(PLANNED)
+        !self.filter.excluding && self.filter.shown.items == [PLANNED]
     }
     pub(super) fn sync_priority_filter(&mut self) {
         if !self.planned_only() {
@@ -117,77 +117,42 @@ impl State {
         use CinemaSort::*;
         let ac = tokens::accent(light);
         let grey = tokens::muted(light);
-        let center = iced::Alignment::Center;
-        let small = width < 1090.;
-        let mut choices = row![].spacing(5);
+        let mut choices = row![].spacing(8);
         for (sort, glyph, label) in [
             (Updated, Icon::Clock, "Изменение"),
-            (Title, Icon::Paragraph, "Название"),
+            (Title, Icon::Type, "Название"),
             (Premiere, Icon::Calendar, "Премьера"),
-            (Rating, Icon::Star, "Оценка"),
-            (Priority, Icon::Sort, "Приоритет"),
+            (Rating, Icon::ScoreBars, "Оценка"),
+            (Priority, Icon::Flag, "Приоритет"),
         ] {
             if sort == Priority && !self.planned_only() {
                 continue;
             }
-            let active = self.sort == sort;
-            let mut line = row![].spacing(6).align_y(center);
-            if !small {
-                line = line.push(glyph.view().width(16).height(16).style(move |_, _| {
-                    iced::widget::svg::Style {
-                        color: Some(if active { ac } else { grey }),
-                    }
-                }));
-            }
-            choices = choices.push(
-                button(container(line.push(text(label).size(13))).center_x(Fill))
-                    .width(Fill)
-                    .padding([9, 1])
-                    .on_press(msg(Action::Sort(sort)))
-                    .style(move |t, s| tokens::control(t, s, active, false)),
+            let tile = filters::tile(
+                label,
+                glyph,
+                self.sort == sort,
+                false,
+                Some(msg(Action::Sort(sort))),
             );
+            choices = choices.push(if sort == Priority {
+                Element::from(container(tile).id("filter-priority").width(Fill))
+            } else {
+                tile
+            });
         }
         let ascending = matches!(self.sort_direction, Direction::Ascending);
-        let dir = |up: bool, label: &'static str| {
-            let on = up == ascending;
-            let glyph = if up {
-                Icon::DirectionReverse
-            } else {
-                Icon::Direction
-            };
-            button(
-                container(
-                    row![
-                        glyph.view().width(16).height(16).style(move |_, _| {
-                            iced::widget::svg::Style {
-                                color: Some(if on { ac } else { grey }),
-                            }
-                        }),
-                        text(label).size(13)
-                    ]
-                    .align_y(center)
-                    .spacing(6),
-                )
-                .center_x(Fill),
-            )
-            .width(Fill)
-            .on_press(msg(if on {
-                Action::Sort(self.sort)
-            } else {
-                Action::ReverseSort
-            }))
-            .style(move |t, s| tokens::control(t, s, on, false))
-            .padding([8, 4])
+        let order = match self.sort {
+            Title => filters::Order::Name,
+            Priority => filters::Order::Priority,
+            Rating => filters::Order::Number,
+            _ => filters::Order::Date,
         };
-        let arrows = row![dir(false, "По убыванию"), dir(true, "По возрастанию")]
-            .spacing(4)
-            .width(312);
-        let mut options = row![year, rule::vertical(1), arrows]
-            .height(38)
-            .align_y(center)
-            .spacing(14);
-        let mut layout =
-            column![container(choices).padding(4).style(tokens::card_frame)].padding(4);
+        let arrows = filters::direction(ascending, order, None, Some(msg(Action::ReverseSort)));
+        let mut options = row![arrows, Space::new().width(Fill), year]
+            .spacing(10)
+            .align_y(iced::Alignment::Center);
+        let layout = column![filters::reveal(self.filter_reveal, 0, choices)];
         if self.sort == Priority {
             let checked = self.hide_unranked;
             let hide = checkbox(checked)
@@ -211,13 +176,14 @@ impl State {
                     text_color: None,
                 });
             let hide = motion(MotionFx::Check(checked), hide);
-            if small {
-                return layout.push(options).push(hide);
+            if width < 1090. {
+                return layout
+                    .push(filters::reveal(self.filter_reveal, 45, options))
+                    .push(filters::reveal(self.filter_reveal, 90, hide));
             }
-            options = options.push(Space::new().width(Fill)).push(hide);
+            options = options.push(hide);
         }
-        layout = layout.push(options);
-        layout
+        layout.push(filters::reveal(self.filter_reveal, 90, options))
     }
 }
 
@@ -227,6 +193,7 @@ mod tests {
     #[test]
     fn priority_requires_planned_view_and_filter() {
         let mut s = Shell::with_demo(true);
+        assert_eq!(s.cinema.section, FilterSection::Sort);
         let _ = s.update(Message::Navigate(Intent::Page(Page::Cinema)));
         let id = Uuid::from_u128(103);
         let other = Uuid::from_u128(106);
@@ -265,6 +232,28 @@ mod tests {
         assert!(!s.cinema.hide_unranked);
     }
     #[test]
+    fn priority_is_cleared_on_every_exit_from_planned() {
+        let mut s = Shell::with_demo(true);
+        let id = Uuid::from_u128(103);
+        let _ = s.update(Message::Navigate(Intent::Page(Page::Cinema)));
+        let _ = s.cinema_update(Action::Open(id));
+        for status in 0..STATUSES.len() {
+            if status == PLANNED {
+                continue;
+            }
+            let _ = s.cinema_update(Action::SetPriority(id, Some(Priority::Medium)));
+            let _ = s.cinema_update(Action::Status(PLANNED));
+            assert_eq!(s.cinema.data.priority(id), Some(Priority::Medium));
+            let _ = s.cinema_update(Action::Status(status));
+            assert_eq!(s.cinema.data.titles[&id].status, status);
+            assert!(!s.cinema.data.plans.contains_key(&id));
+            let _ = s.cinema_update(Action::Status(PLANNED));
+            assert_eq!(s.cinema.data.titles[&id].status, PLANNED);
+            assert_eq!(s.cinema.data.priority(id), None);
+        }
+    }
+
+    #[test]
     fn priority_roundtrip() {
         let profile = Shell::create_demo_profile().unwrap();
         let session = Session::from_settings(&profile.path().join("settings"))
@@ -289,7 +278,28 @@ mod tests {
         let mut next = saved.clone();
         next.plans.get_mut(&id).unwrap().priority = None;
         lib.save_cinema(&saved, next, None).unwrap();
-        assert_eq!(lib.cinema().unwrap().priority(id), None);
+        let cleared = lib.cinema().unwrap();
+        assert_eq!(cleared.priority(id), None);
+        let mut ranked = cleared.clone();
+        ranked.plans.get_mut(&id).unwrap().priority = Some(Priority::High);
+        lib.save_cinema(&cleared, ranked, None).unwrap();
+        let ranked = lib.cinema().unwrap();
+        assert_eq!(ranked.priority(id), Some(Priority::High));
+        let mut watching = ranked.clone();
+        assert!(watching.titles.get_mut(&id).unwrap().toggle_episode(1));
+        assert_ne!(watching.titles[&id].status, PLANNED);
+        lib.save_cinema(&ranked, watching, None).unwrap();
+        let watching = lib.cinema().unwrap();
+        assert!(!watching.plans.contains_key(&id));
+        let mut planned = watching.clone();
+        planned
+            .titles
+            .get_mut(&id)
+            .unwrap()
+            .set_viewing_status(PLANNED);
+        lib.save_cinema(&watching, planned, None).unwrap();
+        let reopened = lib.cinema().unwrap();
+        assert_eq!(reopened.plans[&id].priority, None);
     }
     #[test]
     #[ignore]
@@ -315,7 +325,11 @@ mod tests {
             s.reduce = w == 900.;
             s.system_reduce = false;
             s.size = Size::new(w, h);
-            super::super::super::visual_tests::render(&s, "quick-sort");
+            let layout = super::super::super::visual_tests::render(&s, "quick-sort").0;
+            assert_eq!(layout["filter-direction"].width, 88.);
+            let priority = layout["filter-priority"];
+            let panel = layout["cinema-filter-statuses"];
+            assert!(priority.width > 90. && priority.x + priority.width <= panel.x + panel.width);
             let hover = |kind, on| Action::HoverTileTicket(id, kind, on);
             let _ = s.cinema_update(hover(TileTicket::Announcement, true));
             s.cinema.tick(0.4);

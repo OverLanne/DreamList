@@ -51,7 +51,11 @@ pub fn switch<'a, M: 'a>(
         .get()
         .filter(|p| p.0 == vertical)
         .map(|(_, i, t)| (i, t));
-    motion(Outgoing(index, target), motion(Switch(index, key), child))
+    if vertical {
+        motion(Outgoing(index, target), child)
+    } else {
+        motion(Outgoing(index, target), motion(Switch(index, key), child))
+    }
 }
 pub fn depth(closing: Option<Instant>) -> Effect {
     DEPTH.with_borrow(|count| {
@@ -127,6 +131,7 @@ pub enum Effect {
     WizardLine(bool, Color),
     Review(ReviewStyle),
     Cascade(f32, usize),
+    FilterRow(Option<Instant>, u64),
     SectionMarker(f32, f32, u8, u8),
     Hover,
     Episode(bool, bool),
@@ -354,6 +359,26 @@ impl Effect {
         chosen
     }
 }
+impl<M> Motion<'_, M> {
+    // Hit testing follows the last painted position, including the stagger delay.
+    fn row_cursor(&self, state: &State, cursor: mouse::Cursor) -> mouse::Cursor {
+        if let FilterRow(Some(start), delay) = self.effect
+            && !self.reduce
+        {
+            let at = start + std::time::Duration::from_millis(delay);
+            if state.at == Some(at) {
+                if state.value <= 0. {
+                    return mouse::Cursor::Unavailable;
+                }
+                return cursor - Vector::new((1. - state.value) * 12., 0.);
+            }
+            if Instant::now() <= at {
+                return mouse::Cursor::Unavailable;
+            }
+        }
+        cursor
+    }
+}
 impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
@@ -460,6 +485,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             sh.request_redraw();
             return;
         }
+        let c = self.row_cursor(s, c);
         let was_captured = sh.is_event_captured();
         let previous_press = PRESSED.get();
         self.content
@@ -754,6 +780,27 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 return;
             }
 
+            FilterRow(start, delay) => {
+                s.at = None;
+                s.value = 1.;
+                if let Some(start) = start
+                    && !self.reduce
+                    && b.intersects(v)
+                {
+                    let at = *start + std::time::Duration::from_millis(*delay);
+                    let t = now.saturating_duration_since(at).as_secs_f32() / 0.220;
+                    if t < 1. {
+                        s.at = Some(at);
+                        s.value = ease_motion(t, 0.2, 0.74, 0.24);
+                        if now < at {
+                            sh.request_redraw_at(at)
+                        } else {
+                            sh.request_redraw()
+                        }
+                    }
+                }
+                return;
+            }
             WizardRow(start, row) => {
                 // Use one frame timestamp for every group, even when drawing
                 // the large image between rows takes a few milliseconds.
@@ -933,6 +980,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         v: &Rectangle,
         r: &Renderer,
     ) -> mouse::Interaction {
+        let c = self.row_cursor(t.state.downcast_ref::<State>(), c);
         self.content
             .as_widget()
             .mouse_interaction(&t.children[0], l, c, v, r)
@@ -984,6 +1032,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
     ) {
         let b = l.bounds();
         let s = t.state.downcast_ref::<State>();
+        let c = self.row_cursor(s, c);
         let draw = |r: &mut Renderer| {
             self.content
                 .as_widget()
@@ -1448,6 +1497,28 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                     },
                     color,
                 )
+            }
+            return;
+        }
+        if let FilterRow(Some(_), _) = self.effect
+            && s.at.is_some()
+            && !self.reduce
+            && s.value < 1.
+        {
+            if s.value > 0. {
+                let q = 1. - s.value;
+                let dx = q * 12.;
+                // Reveal within the panel padding without clipping the moving corners.
+                r.with_translation(Vector::new(dx, 0.), |r| {
+                    draw(r);
+                    quad(
+                        r,
+                        b,
+                        0.,
+                        crate::ui::theme::surface(theme).scale_alpha(q),
+                        Default::default(),
+                    );
+                });
             }
             return;
         }
@@ -1989,6 +2060,28 @@ fn check_scale(t: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cascade_hit_test_tracks_visible_row() {
+        let start = Instant::now() - std::time::Duration::from_millis(120);
+        let mut row: Motion<'_, ()> = Motion {
+            effect: FilterRow(Some(start), 90),
+            content: iced::widget::Space::new().into(),
+            reduce: false,
+        };
+        let cursor = mouse::Cursor::Available(iced::Point::new(18., 5.));
+        let mut state = State {
+            at: Some(start + std::time::Duration::from_millis(90)),
+            ..State::default()
+        };
+        assert_eq!(row.row_cursor(&state, cursor).position(), None);
+        state.value = 0.5;
+        assert_eq!(
+            row.row_cursor(&state, cursor).position(),
+            Some(iced::Point::new(12., 5.))
+        );
+        row.reduce = true;
+        assert_eq!(row.row_cursor(&state, cursor).position(), cursor.position());
+    }
     #[test]
     fn closing_panel_finishes_before_removal_and_stops_requesting_frames() {
         use iced::window::RedrawRequest::{NextFrame, Wait};
