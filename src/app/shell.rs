@@ -107,6 +107,7 @@ fn rail_style(
 }
 
 fn filter_sections<T: Copy + PartialEq>(
+    shell: &Shell,
     id: &'static str,
     current: T,
     sections: [(T, Icon, &str, usize); 4],
@@ -118,7 +119,7 @@ fn filter_sections<T: Copy + PartialEq>(
         .position(|(value, ..)| *value == current)
         .unwrap_or(0);
     let mut menu = column![].spacing(4);
-    for (section, glyph, name, count) in sections {
+    for (menu_index, (section, glyph, name, count)) in sections.into_iter().enumerate() {
         let active = current == section;
         let focus = focused(section);
         let mut title = row![
@@ -148,12 +149,18 @@ fn filter_sections<T: Copy + PartialEq>(
                 );
         }
         menu = menu.push(
-            button(title)
-                .width(Fill)
-                .height(34)
-                .padding([8, 9])
-                .on_press(action(section))
-                .style(move |t, s| rail_style(t, s, active, focus)),
+            shell.accessible_control(
+                format!("{id}-{menu_index}"),
+                name,
+                true,
+                action(section),
+                button(title)
+                    .width(Fill)
+                    .height(34)
+                    .padding([8, 9])
+                    .on_press(action(section))
+                    .style(move |t, s| rail_style(t, s, active, focus)),
+            ),
         );
     }
     container(motion(
@@ -251,6 +258,12 @@ enum Focus {
     FilterPhoto,
     FilterVideo,
     NoMedia,
+    CinemaSection(cinema::FilterSection),
+    StatusMode,
+    StatusMulti,
+    StatusChoice(usize),
+    CinemaRating(cinema::RatingOperator),
+    RatingInput,
     NoteSection(NotesSection),
     FilterMode,
     FilterDay(usize),
@@ -1469,6 +1482,7 @@ impl Shell {
         if self.nav.page == Page::Cinema {
             targets.extend((0..=self.cinema_categories().len()).map(Focus::Tab));
             targets.extend([Focus::Filters, Focus::Search, Focus::FilterReset]);
+            self.cinema.filter_targets(&mut targets);
         }
         if self.nav.page == Page::Home
             && let Some(id) = self.featured
@@ -1622,6 +1636,7 @@ impl Shell {
                 Some(Focus::CatalogName) => "catalog-name",
                 Some(Focus::LinkSearch) => "link-search",
                 Some(Focus::Search) => "search",
+                Some(Focus::RatingInput) => "cinema-rating-input",
                 Some(Focus::FilterFrom) => "filter-from",
                 Some(Focus::FilterTagSearch) => "filter-tag-search",
                 Some(Focus::FilterThrough) => "filter-through",
@@ -1771,6 +1786,9 @@ impl Shell {
             Some(Focus::ConfirmSave) => Message::Choice(LeaveChoice::Save),
             Some(Focus::Discard) => Message::Choice(LeaveChoice::Discard),
             Some(Focus::Cancel) => Message::Choice(LeaveChoice::Cancel),
+            Some(ref focus) if self.nav.page == Page::Cinema => {
+                self.cinema.filter_action(focus).unwrap_or(Message::Noop)
+            }
             _ => Message::Noop,
         };
         self.update(message)
@@ -2833,6 +2851,15 @@ impl Shell {
         match message {
             Message::Exchange(action) => return self.exchange_update(action),
             Message::Cinema(action) => {
+                use cinema::Action as CinemaAction;
+                let refresh_filters = matches!(
+                    &action,
+                    CinemaAction::ToggleFilters
+                        | CinemaAction::Section(_)
+                        | CinemaAction::StatusExclusion(_)
+                        | CinemaAction::MultiStatus(_)
+                        | CinemaAction::ResetFilters
+                );
                 let opens_media = matches!(action, cinema::Action::Cover);
                 if matches!(action, cinema::Action::Filter(_) | cinema::Action::Open(_))
                     && self.nav.page == Page::Home
@@ -2843,6 +2870,9 @@ impl Shell {
                 if !opens_media {
                     if !was_animating && self.cinema.animating() {
                         self.last = None;
+                    }
+                    if refresh_filters {
+                        return Task::batch([task, Task::done(Message::AxRefresh)]);
                     }
                     return task;
                 }
@@ -3685,6 +3715,7 @@ impl Shell {
                             self.focus,
                             Some(
                                 Focus::Search
+                                    | Focus::RatingInput
                                     | Focus::Title
                                     | Focus::Note
                                     | Focus::Date
@@ -7192,6 +7223,7 @@ impl Shell {
         if self.filters_open {
             use NotesSection::*;
             let menu = filter_sections(
+                self,
                 "filter-menu",
                 self.notes_section,
                 [

@@ -92,6 +92,7 @@ impl iced::advanced::widget::Operation for Bounds {
             "cinema-tile-preview",
             "cinema-filter-options",
             "cinema-filter-statuses",
+            "status-selection-mode",
             "cinema-status-0",
             "cinema-status-4",
             "photo-content",
@@ -1203,6 +1204,8 @@ fn render_cinema_status_exclusions() {
         assert!((options.height - statuses.height).abs() < 0.1);
         assert!(statuses.width > options.width);
         assert!(statuses.x + statuses.width < width);
+        let mode = layout.0["status-selection-mode"];
+        assert_eq!((mode.width, mode.height), (88., 41.));
         let first = layout.0["cinema-status-0"];
         let last = layout.0["cinema-status-4"];
         assert!(first.y >= statuses.y && last.y + last.height <= statuses.y + statuses.height);
@@ -1229,6 +1232,7 @@ fn render_cinema_status_exclusions() {
             "cinema-rating",
             vec![
                 Action::FilterFavorite(true),
+                Action::RatingOperator(cinema::RatingOperator::GreaterOrEqual),
                 Action::RatingQuery("8,5".into()),
             ],
         ),

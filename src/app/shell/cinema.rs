@@ -314,18 +314,28 @@ fn sort_titles_by<K: Ord>(
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum RatingOperator {
     Less,
+    LessOrEqual,
     #[default]
     Equal,
+    GreaterOrEqual,
     Greater,
 }
 
 impl RatingOperator {
-    const ALL: [Self; 3] = [Self::Less, Self::Equal, Self::Greater];
+    const ALL: [Self; 5] = [
+        Self::Less,
+        Self::LessOrEqual,
+        Self::Equal,
+        Self::GreaterOrEqual,
+        Self::Greater,
+    ];
 
     fn matches(self, score: u16, threshold: u16) -> bool {
         match self {
             Self::Less => score < threshold,
+            Self::LessOrEqual => score <= threshold,
             Self::Equal => score == threshold,
+            Self::GreaterOrEqual => score >= threshold,
             Self::Greater => score > threshold,
         }
     }
@@ -335,7 +345,9 @@ impl std::fmt::Display for RatingOperator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Less => "<",
+            Self::LessOrEqual => "≤",
             Self::Equal => "=",
+            Self::GreaterOrEqual => "≥",
             Self::Greater => ">",
         })
     }
@@ -754,18 +766,64 @@ impl State {
             })
         });
     }
-    fn status_mode(&self) -> Element<'static, Message> {
+    pub(super) fn filter_targets(&self, targets: &mut Vec<Focus>) {
+        if !self.filters_open {
+            return;
+        }
+        use FilterSection::*;
+        targets.extend([Sort, Status, Announcements, Rating].map(Focus::CinemaSection));
+        match self.section {
+            Status => {
+                targets.extend([Focus::StatusMode, Focus::StatusMulti]);
+                targets.extend((0..STATUSES.len()).map(Focus::StatusChoice));
+            }
+            Rating => {
+                targets.extend(RatingOperator::ALL.map(Focus::CinemaRating));
+                targets.push(Focus::RatingInput);
+            }
+            _ => {}
+        }
+    }
+    pub(super) fn filter_action(&self, focus: &Focus) -> Option<Message> {
+        if !self.filters_open {
+            return None;
+        }
+        Some(msg(match *focus {
+            Focus::CinemaSection(v) => Action::Section(v),
+            Focus::CinemaRating(v) if self.section == FilterSection::Rating => {
+                Action::RatingOperator(v)
+            }
+            Focus::StatusMode if self.section == FilterSection::Status => {
+                Action::StatusExclusion(!self.filter.excluding)
+            }
+            Focus::StatusMulti if self.section == FilterSection::Status => {
+                Action::MultiStatus(!self.filter.selection().multi)
+            }
+            Focus::StatusChoice(i) if self.section == FilterSection::Status => {
+                Action::Filter(Some(i))
+            }
+            _ => return None,
+        }))
+    }
+    fn status_mode(&self, shell: &Shell) -> Element<'static, Message> {
         let choice = |label: &'static str, exclude: bool| {
             let active = self.filter.excluding == exclude;
-            button(container(text(label).size(13)).center_x(Fill))
-                .width(Fill)
-                .padding([7, 4])
-                .style(move |t, s| filters::style(t, s, active, false))
-                .on_press(if active {
-                    Message::Noop
-                } else {
-                    msg(Action::StatusExclusion(exclude))
-                })
+            let focused = !active && shell.keyboard_focus && shell.focus == Some(Focus::StatusMode);
+            shell.accessible_control(
+                format!("cinema-mode-{exclude}"),
+                label,
+                true,
+                msg(Action::StatusExclusion(exclude)),
+                button(container(text(label).size(13)).center_x(Fill))
+                    .width(Fill)
+                    .padding([7, 4])
+                    .style(move |t, s| filters::segment_style(t, s, active, focused))
+                    .on_press(if active {
+                        Message::Noop
+                    } else {
+                        msg(Action::StatusExclusion(exclude))
+                    }),
+            )
         };
         container(
             row![
@@ -780,7 +838,7 @@ impl State {
         .into()
     }
 
-    fn status_choices(&self) -> Element<'static, Message> {
+    fn status_choices(&self, shell: &Shell) -> Element<'static, Message> {
         let excluding = self.filter.excluding;
         let selection = self.filter.selection();
         let count = selection.items.len();
@@ -798,15 +856,35 @@ impl State {
                 })
             ]
             .align_y(iced::Alignment::Center),
-            self.status_mode(),
-            crate::ui::tooltip::hint(
-                iced::widget::toggler(selection.multi)
-                    .label("Мультивыбор")
-                    .text_size(13)
-                    .style(tokens::switch)
-                    .on_toggle(|v| msg(Action::MultiStatus(v))),
-                "При выключении останется последний выбранный статус",
-                tooltip::Position::Bottom
+            self.status_mode(shell),
+            shell.accessible_control(
+                "cinema-status-multi".into(),
+                if selection.multi {
+                    "Мультивыбор включён. Перейти к одному статусу"
+                } else {
+                    "Один статус. Включить мультивыбор"
+                },
+                true,
+                msg(Action::MultiStatus(!selection.multi)),
+                filters::paired_choice(
+                    "status-selection-mode",
+                    selection.multi,
+                    (shell.keyboard_focus && shell.focus == Some(Focus::StatusMulti))
+                        .then_some(!selection.multi),
+                    Some(msg(Action::MultiStatus(!selection.multi))),
+                    [
+                        (
+                            Icon::Check,
+                            if count > 1 {
+                                "Оставить последний выбранный статус"
+                            } else {
+                                "Выбирать один статус"
+                            }
+                        ),
+                        (Icon::MatchAll, "Выбирать несколько статусов"),
+                    ],
+                    ["Один статус", "Мультивыбор"],
+                )
             )
         ]
         .spacing(14)
@@ -853,19 +931,22 @@ impl State {
             if active {
                 line = line.push(icon(mark));
             }
+            let focused = shell.keyboard_focus && shell.focus == Some(Focus::StatusChoice(i));
             let choice = button(line)
                 .width(Fill)
                 .height(28)
                 .padding([6, 10])
                 .style(move |t, s| {
-                    let mut style = filters::style(t, s, active, false);
-                    if !active {
+                    let mut style = filters::style(t, s, active, focused);
+                    if !active && !focused {
                         style.border.width = 0.;
                     }
                     if excluded {
                         let color = tint(t);
                         style.text_color = color;
-                        style.border.color = color.scale_alpha(0.32);
+                        if !focused {
+                            style.border.color = color.scale_alpha(0.32);
+                        }
                         style.background = Some(
                             color
                                 .scale_alpha(if s == button::Status::Hovered {
@@ -879,7 +960,13 @@ impl State {
                     style
                 })
                 .on_press(msg(Action::Filter(Some(i))));
-            choices = choices.push(container(choice).id(format!("cinema-status-{i}")));
+            choices = choices.push(shell.accessible_control(
+                format!("cinema-status-{i}"),
+                label,
+                true,
+                msg(Action::Filter(Some(i))),
+                choice,
+            ));
         }
         row![
             filters::reveal(self.filter_reveal, 0, mode),
@@ -914,6 +1001,7 @@ impl State {
     fn filter_panel(&self, shell: &Shell) -> Element<'_, Message> {
         use FilterSection::*;
         let menu = filter_sections(
+            shell,
             "cinema-filter-options",
             self.section,
             [
@@ -941,13 +1029,13 @@ impl State {
                 ),
             ],
             |section| msg(Action::Section(section)),
-            |_| false,
+            |section| shell.keyboard_focus && shell.focus == Some(Focus::CinemaSection(section)),
         );
         let invalid_rating =
             !self.rating_query.trim().is_empty() && rating_threshold(&self.rating_query).is_none();
         let reveal = self.filter_reveal;
         let options = match self.section {
-            Status => column![self.status_choices()],
+            Status => column![self.status_choices(shell)],
             Announcements => {
                 let mut lines = row![].spacing(12);
                 for (i, name) in ANNOUNCEMENT_LABELS.into_iter().enumerate() {
@@ -1011,11 +1099,26 @@ impl State {
                 let mut operators = row![].spacing(3);
                 for op in RatingOperator::ALL {
                     let active = self.rating_operator == op;
+                    let focused =
+                        shell.keyboard_focus && shell.focus == Some(Focus::CinemaRating(op));
+                    let label = match op {
+                        RatingOperator::Less => "Рейтинг меньше",
+                        RatingOperator::LessOrEqual => "Рейтинг меньше или равен",
+                        RatingOperator::Equal => "Рейтинг равен",
+                        RatingOperator::GreaterOrEqual => "Рейтинг больше или равен",
+                        RatingOperator::Greater => "Рейтинг больше",
+                    };
                     operators = operators.push(
-                        button(container(text(op.to_string()).size(15)).center(32))
-                            .padding(0)
-                            .on_press(msg(Action::RatingOperator(op)))
-                            .style(move |t, s| filters::style(t, s, active, false)),
+                        shell.accessible_control(
+                            format!("cinema-rating-{op:?}"),
+                            label,
+                            true,
+                            msg(Action::RatingOperator(op)),
+                            button(container(text(op.to_string()).size(15)).center(32))
+                                .padding(0)
+                                .on_press(msg(Action::RatingOperator(op)))
+                                .style(move |t, s| filters::style(t, s, active, focused)),
+                        ),
                     );
                 }
                 column![
@@ -1034,6 +1137,7 @@ impl State {
                                         labels::CINEMA_RATING_PLACEHOLDER,
                                         &self.rating_query
                                     )
+                                    .id("cinema-rating-input")
                                     .on_input(|value| msg(Action::RatingQuery(value)))
                                     .style(tokens::input)
                                     .width(100)
@@ -1652,7 +1756,7 @@ fn filter_line(
 ) -> Element<'static, Message> {
     row![
         filters::heading(glyph, label),
-        iced::widget::rule::horizontal(1),
+        Space::new().width(Fill),
         controls
     ]
     .spacing(8)
@@ -3798,15 +3902,33 @@ impl Shell {
                     }
                 }
             }
-            Action::Query(q) => c.query = q,
-            Action::RatingOperator(operator) => c.rating_operator = operator,
-            Action::RatingQuery(value) => c.rating_query = value,
+            Action::Query(q) => {
+                self.focus = Some(Focus::Search);
+                c.query = q;
+            }
+            Action::RatingOperator(operator) => {
+                self.focus = Some(Focus::CinemaRating(operator));
+                c.rating_operator = operator;
+            }
+            Action::RatingQuery(value) => {
+                if c.filters_open && c.section == FilterSection::Rating {
+                    self.focus = Some(Focus::RatingInput);
+                }
+                c.rating_query = value;
+            }
             Action::Category(cat) => c.category = cat,
             Action::Filter(status) => {
+                if c.filters_open
+                    && c.section == FilterSection::Status
+                    && let Some(i) = status
+                {
+                    self.focus = Some(Focus::StatusChoice(i));
+                }
                 c.filter.select(status);
                 c.sync_priority_filter();
             }
             Action::Section(section) => {
+                self.focus = Some(Focus::CinemaSection(section));
                 if c.section != section {
                     c.filter_reveal = motion_enabled.then(Instant::now);
                     c.section = section;
@@ -3826,12 +3948,14 @@ impl Shell {
                 }
             }
             Action::MultiStatus(enabled) => {
+                self.focus = Some(Focus::StatusMulti);
                 c.filter.set_multi(enabled);
                 if changed_status_set {
                     c.sync_priority_filter();
                 }
             }
             Action::StatusExclusion(excluding) => {
+                self.focus = Some(Focus::StatusMode);
                 c.filter.excluding = excluding;
                 c.sync_priority_filter();
             }
@@ -3859,10 +3983,12 @@ impl Shell {
                 };
             }
             Action::ToggleFilters => {
+                self.focus = Some(Focus::Filters);
                 c.filters_open = !c.filters_open;
                 c.filter_reveal = None;
             }
             Action::ResetFilters => {
+                self.focus = Some(Focus::FilterReset);
                 c.query.clear();
                 c.rating_query.clear();
                 c.rating_operator = RatingOperator::default();
@@ -7840,10 +7966,24 @@ mod tests {
         assert_eq!(shell.cinema.sorted_ids(), &[first]);
         let _ = shell.update(msg(Action::RatingOperator(RatingOperator::Less)));
         assert_eq!(shell.cinema.sorted_ids(), &[second]);
+        let _ = shell.update(msg(Action::RatingOperator(RatingOperator::LessOrEqual)));
+        assert_eq!(shell.cinema.sorted_ids(), &[first, second]);
+        assert!(
+            shell
+                .cinema
+                .exchange_conditions()
+                .contains(&"Оценка ≤ 8,5".to_owned())
+        );
+        let _ = shell.update(msg(Action::RatingOperator(RatingOperator::GreaterOrEqual)));
+        assert_eq!(shell.cinema.sorted_ids(), &[first]);
         let _ = shell.update(msg(Action::RatingOperator(RatingOperator::Greater)));
         assert!(shell.cinema.sorted_ids().is_empty());
         let _ = shell.update(msg(Action::RatingQuery("7".into())));
         assert_eq!(shell.cinema.sorted_ids(), &[first]);
+        let _ = shell.update(msg(Action::RatingOperator(RatingOperator::GreaterOrEqual)));
+        assert_eq!(shell.cinema.sorted_ids(), &[first, second]);
+        let _ = shell.update(msg(Action::RatingOperator(RatingOperator::LessOrEqual)));
+        assert_eq!(shell.cinema.sorted_ids(), &[second]);
         let _ = shell.update(msg(Action::ResetFilters));
         assert!(shell.cinema.sorted_ids().len() > 2);
     }
@@ -8104,6 +8244,49 @@ mod tests {
         assert_ne!(shell.cinema.grid_transition_key(), before);
         assert_eq!(shell.cinema.list_offset, 0.);
     }
+    #[test]
+    fn keyboard_filter_targets_follow_visible_controls() {
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::Cinema;
+        let status = Focus::CinemaSection(FilterSection::Status);
+        assert!(!shell.targets().contains(&status));
+        let _ = shell.update(msg(Action::ToggleFilters));
+        let activate = |shell: &mut Shell, target| {
+            assert!(shell.targets().contains(&target), "{target:?}");
+            shell.focus = Some(target);
+            let _ = shell.activate();
+        };
+        activate(&mut shell, status);
+        activate(&mut shell, Focus::StatusMulti);
+        assert!(shell.cinema.filter.selection().multi);
+        activate(&mut shell, Focus::StatusChoice(PLANNED));
+        assert!(shell.cinema.filter.selected(PLANNED));
+        activate(&mut shell, Focus::StatusMode);
+        assert!(shell.cinema.filter.excluding);
+        let _ = shell.update(msg(Action::Section(FilterSection::Rating)));
+        assert_eq!(
+            shell.focus,
+            Some(Focus::CinemaSection(FilterSection::Rating))
+        );
+        let _ = shell.activate();
+        assert_eq!(shell.cinema.section, FilterSection::Rating);
+        assert!(!shell.targets().contains(&Focus::StatusMulti));
+        for op in RatingOperator::ALL {
+            activate(&mut shell, Focus::CinemaRating(op));
+            assert_eq!(shell.cinema.rating_operator, op);
+        }
+        assert!(shell.targets().contains(&Focus::RatingInput));
+        let _ = shell.update(msg(Action::RatingQuery("8,5".into())));
+        assert_eq!(shell.focus, Some(Focus::RatingInput));
+        let _ = shell.update(msg(Action::ToggleFilters));
+        assert!(!shell.targets().contains(&Focus::RatingInput));
+        assert_eq!(shell.focus, Some(Focus::Filters));
+        let _ = shell.activate();
+        assert!(shell.cinema.filters_open);
+        let _ = shell.update(msg(Action::ResetFilters));
+        assert_eq!(shell.focus, Some(Focus::FilterReset));
+    }
+
     #[test]
     fn status_modes_keep_independent_selections_and_latest_choice() {
         let mut shell = Shell::with_demo(true);

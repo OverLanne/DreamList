@@ -41,6 +41,19 @@ pub(super) fn style(
     style
 }
 
+pub(super) fn segment_style(
+    theme: &iced::Theme,
+    state: button::Status,
+    active: bool,
+    focused: bool,
+) -> button::Style {
+    let mut segment = style(theme, state, active, focused);
+    if !active && !focused {
+        segment.border.width = 0.;
+    }
+    segment
+}
+
 // One random seed per launch. Sorting, filtering and redraws preserve the icon.
 fn pick(key: impl std::hash::Hash, pool: &[Icon]) -> Icon {
     use std::hash::{BuildHasher, RandomState};
@@ -174,18 +187,36 @@ pub(super) fn direction(
     focus: Option<bool>,
     reverse: Option<Message>,
 ) -> Element<'static, Message> {
-    let arrow = |up: bool| {
-        let active = up == asc;
-        let icon = if up {
-            Icon::SortAscending
-        } else {
-            Icon::SortDescending
-        };
-        let label = if up {
-            labels::PO_VOZRASTANIYU
-        } else {
-            labels::PO_UBYVANIYU
-        };
+    let words = match order {
+        Order::Date => ["Сначала новые", "Сначала старые"],
+        Order::Name => ["От Я до А", "От А до Я"],
+        Order::Number => [labels::PO_UBYVANIYU, labels::PO_VOZRASTANIYU],
+        Order::Priority => ["Сначала высокий", "Сначала низкий"],
+    };
+    paired_choice(
+        "filter-direction",
+        asc,
+        focus,
+        reverse,
+        [
+            (Icon::SortDescending, labels::PO_UBYVANIYU),
+            (Icon::SortAscending, labels::PO_VOZRASTANIYU),
+        ],
+        words,
+    )
+}
+
+pub(super) fn paired_choice(
+    id: &'static str,
+    selected: bool,
+    focus: Option<bool>,
+    toggle: Option<Message>,
+    choices: [(Icon, &'static str); 2],
+    words: [&'static str; 2],
+) -> Element<'static, Message> {
+    let choice = |second: bool| {
+        let active = second == selected;
+        let (icon, label) = choices[second as usize];
         crate::ui::tooltip::hint(
             button(
                 container(icon.view().width(16).height(16).style(move |theme, _| {
@@ -201,15 +232,9 @@ pub(super) fn direction(
                 .center_y(33),
             )
             .padding(0)
-            .style(move |t, s| {
-                let mut st = style(t, s, active, focus == Some(up));
-                if !active && focus != Some(up) {
-                    st.border.width = 0.;
-                }
-                st
-            })
+            .style(move |t, s| segment_style(t, s, active, focus == Some(second)))
             .on_press_maybe(
-                reverse
+                toggle
                     .clone()
                     .map(|m| if active { Message::Noop } else { m }),
             ),
@@ -217,21 +242,15 @@ pub(super) fn direction(
             iced::widget::tooltip::Position::Bottom,
         )
     };
-    let words = match order {
-        Order::Date => ["Сначала новые", "Сначала старые"],
-        Order::Name => ["От Я до А", "От А до Я"],
-        Order::Number => [labels::PO_UBYVANIYU, labels::PO_VOZRASTANIYU],
-        Order::Priority => ["Сначала высокий", "Сначала низкий"],
-    };
     row![
-        container(row![arrow(false), arrow(true)].spacing(3))
+        container(row![choice(false), choice(true)].spacing(3))
             .padding(4)
             .style(|t| container::Style {
                 border: tokens::panel(t).border.rounded(11),
                 ..tokens::panel(t)
             })
-            .id("filter-direction"),
-        text(words[asc as usize])
+            .id(id),
+        text(words[selected as usize])
             .size(12)
             .style(|t: &iced::Theme| text::Style {
                 color: Some(t.palette().text.scale_alpha(0.66))
@@ -515,13 +534,7 @@ impl Shell {
                         .center_x(100),
                     )
                     .padding([6, 4])
-                    .style(move |t, s| {
-                        let mut st = style(t, s, active, focused);
-                        if !focused && !active {
-                            st.border.width = 0.;
-                        }
-                        st
-                    })
+                    .style(move |t, s| segment_style(t, s, active, focused))
                     .on_press(action),
                 ),
                 hint,
