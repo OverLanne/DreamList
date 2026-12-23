@@ -122,6 +122,10 @@ pub enum Effect {
     Item(usize),
     Fill(f32, Color),
     Ring(f32, Color, Color),
+    // Collapsing a live notification remounts its ring at the current progress.
+    LiveRing(f32, Color, Color),
+    Stamp(Instant, Color),
+    StampExit(Instant),
     Toast(&'static str),
     Waiting(Color),
     Spinner,
@@ -755,9 +759,36 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 s.target(if *on { 1. } else { 0. }, now, self.reduce);
                 150.
             }
-            Fill(p, _) | Ring(p, _, _) => {
-                let p = p.clamp(0., 1.);
+            StampExit(start) => {
+                let exit = *start + std::time::Duration::from_millis(1080);
                 if self.reduce || !b.intersects(v) {
+                    s.phase = 0.;
+                } else if now < exit {
+                    s.phase = 0.;
+                    sh.request_redraw_at(exit);
+                } else {
+                    s.phase = (now.saturating_duration_since(exit).as_secs_f32() / 0.24).min(1.);
+                    if s.phase < 1. {
+                        sh.request_redraw()
+                    }
+                }
+                return;
+            }
+            Stamp(start, _) => {
+                s.phase = if self.reduce {
+                    1.
+                } else {
+                    (now.saturating_duration_since(*start).as_secs_f32() / 0.47).min(1.)
+                };
+                if s.phase < 1. && b.intersects(v) {
+                    sh.request_redraw()
+                }
+                return;
+            }
+            Fill(p, _) | Ring(p, _, _) | LiveRing(p, _, _) => {
+                let p = p.clamp(0., 1.);
+                let mounted = matches!(self.effect, LiveRing(..)) && s.index.replace(0).is_none();
+                if mounted || self.reduce || !b.intersects(v) {
                     s.target(p, now, true);
                     return;
                 }
@@ -878,7 +909,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                         s.index.replace(number as usize) != Some(number as usize)
                             || !b.intersects(v)
                     }
-                    Photo(_) => !b.intersects(v),
+                    Photo(_) | Toast(_) => !b.intersects(v),
                     _ => false,
                 };
                 if settle {
@@ -1348,7 +1379,45 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 }
                 return;
             }
-            Fill(p, color) | Ring(p, color, _) => {
+            StampExit(_) => {
+                let t = if self.reduce { 0. } else { s.phase };
+                let k = 1. - t * t * t;
+                if k > 0.01 {
+                    zoom(r, b, k, draw)
+                }
+                return;
+            }
+            Stamp(_, color) => {
+                let t = if self.reduce { 1. } else { s.phase };
+                draw_ring(r, b, color, 100);
+                if t < 1. {
+                    let d = b.width * 0.25 * t;
+                    let halo = Rectangle {
+                        x: b.x - d,
+                        y: b.y - d,
+                        width: b.width + d * 2.,
+                        height: b.height + d * 2.,
+                    };
+                    r.fill_quad(
+                        renderer::Quad {
+                            bounds: halo,
+                            border: iced::border::rounded(halo.width / 2.)
+                                .width(2.)
+                                .color(color.scale_alpha(0.68 * (1. - t))),
+                            ..Default::default()
+                        },
+                        Color::TRANSPARENT,
+                    );
+                }
+                let k = if t < 0.48 {
+                    1.55 - 0.7 * (t / 0.48)
+                } else {
+                    0.85 + 0.15 * ((t - 0.48) / 0.28).min(1.)
+                };
+                zoom(r, b, k, draw);
+                return;
+            }
+            Fill(p, color) | Ring(p, color, _) | LiveRing(p, color, _) => {
                 let f = if s.at.is_some() {
                     s.value
                 } else {
@@ -1365,7 +1434,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                     (color.b * brightness).min(1.),
                     color.a,
                 );
-                if let Ring(_, _, track) = self.effect {
+                if let Ring(_, _, track) | LiveRing(_, _, track) = self.effect {
                     draw_ring(r, b, track.scale_alpha(0.24), 100);
                     draw_ring(r, b, bright, (100. * f).round() as usize);
                     draw(r);

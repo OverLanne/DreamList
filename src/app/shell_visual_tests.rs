@@ -1600,6 +1600,9 @@ fn render_media_quality_flow() {
     shell.show_quality_forecast();
     shell.quality.files = shell.media.candidates[..3].to_vec();
     render(&shell, "quality-startup-forecast");
+    shell.light_theme = true;
+    render(&shell, "quality-forecast-light");
+    shell.light_theme = false;
 
     let _ = shell.update(Message::Quality(quality::Action::ConfigureRun));
     assert_eq!(shell.quality.mode_for(first), Mode::Compact);
@@ -1613,11 +1616,16 @@ fn render_media_quality_flow() {
         candidate.media.id = MediaId::new();
         shell.quality.files.push(candidate);
     }
+    shell.light_theme = true;
+    shell.quality.files[0].media.original_name =
+        "Длинное название изображения с далёкой орбиты и кольцами Сатурна.png".into();
+    render(&shell, "quality-review-light");
+    shell.light_theme = false;
     let bounds = render(&shell, "quality-scrollbar-gap").0;
     let rail = bounds["attachment-quality-rail"];
     let thumbs = bounds["attachment-quality-rail-content"];
-    assert!(thumbs.width > rail.width);
-    assert_eq!(rail.height - thumbs.height, 12.0);
+    assert!(thumbs.height > rail.height);
+    assert_eq!(rail.width - thumbs.width, 12.0);
 }
 
 #[test]
@@ -1719,6 +1727,15 @@ fn motion_redraw_requests_stop_after_settling() {
     let ring = || MotionFx::Ring(0.7, color, color);
     assert_eq!(frame(ring(), 10800, false), NextFrame);
     assert_eq!(frame(ring(), 11050, false), Wait);
+    let stamp = || MotionFx::Stamp(at(11050), color);
+    assert_eq!(frame(stamp(), 11060, false), NextFrame);
+    assert_eq!(frame(stamp(), 11070, true), Wait);
+    assert_eq!(frame(stamp(), 11521, false), Wait);
+    let exit = || MotionFx::StampExit(at(11050));
+    assert_eq!(frame(exit(), 11522, false), At(at(12130)));
+    assert_eq!(frame(exit(), 12130, false), NextFrame);
+    assert_eq!(frame(exit(), 12131, true), Wait);
+    assert_eq!(frame(exit(), 12371, false), Wait);
     let toast = || MotionFx::Toast("quality");
     assert_eq!(frame(toast(), 11100, false), NextFrame);
     assert_eq!(frame(toast(), 11335, false), Wait);
@@ -1782,6 +1799,14 @@ fn motion_redraw_requests_stop_after_settling() {
         assert_eq!(frame(effect(), 14060, false), expected);
         assert_eq!(frame(effect(), 14500, false), Wait);
     }
+    let live_ring = |progress| MotionFx::LiveRing(progress, color, color);
+    assert_eq!(frame(live_ring(0.72), 14600, false), Wait);
+    assert_eq!(frame(live_ring(0.8), 14610, false), NextFrame);
+    assert_eq!(frame(live_ring(0.8), 14860, false), Wait);
+    viewport.set(iced::Rectangle { y: 150., ..bounds });
+    assert_eq!(frame(MotionFx::Toast("optimization"), 14900, false), Wait);
+    assert_eq!(frame(MotionFx::Stamp(at(14900), color), 14930, false), Wait);
+    assert_eq!(frame(MotionFx::StampExit(at(14900)), 14950, false), Wait);
     let mut out = Vec::<()>::new();
     let mut sh = iced::advanced::Shell::new(&mut out);
     let event = iced::Event::Window(iced::window::Event::RedrawRequested(now));

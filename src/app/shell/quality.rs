@@ -10,6 +10,7 @@ pub enum Action {
     ConfigureRun,
     Start,
     Apply,
+    Preview,
     Back,
     Select(usize),
     Choose(Mode),
@@ -25,6 +26,8 @@ pub(super) struct State {
     pub(super) choices: HashMap<MediaId, Mode>,
     pub(super) in_run: bool,
     reviewed: HashSet<MediaId>,
+    pub(super) opening: bool,
+    copies: Arc<std::sync::OnceLock<tempfile::TempDir>>,
 }
 
 impl State {
@@ -50,7 +53,7 @@ impl State {
     }
 }
 const RAIL: &str = "attachment-quality-rail";
-const THUMB: f32 = 108.;
+const THUMB: f32 = 62.;
 const GAP: f32 = 7.;
 
 impl Shell {
@@ -66,9 +69,12 @@ impl Shell {
 
     pub(super) fn quality_targets(&self) -> Vec<Focus> {
         let controls = if self.nav.dialog == Some(Dialog::QualityForecast) {
-            vec![Action::ConfigureRun, Action::Start]
+            vec![Action::ConfigureRun, Action::Start, Action::Back]
         } else {
             let mut targets: Vec<_> = (0..self.quality.files.len()).map(Action::Select).collect();
+            if !self.quality.opening {
+                targets.push(Action::Preview);
+            }
             targets.extend([
                 Action::Choose(Mode::Compact),
                 Action::Choose(Mode::Original),
@@ -86,6 +92,52 @@ impl Shell {
         }
         let dialog = self.nav.dialog;
         match action {
+            Action::Preview if dialog == Some(Dialog::QualityReview) && !self.quality.opening => {
+                let Some(file) = self.quality.files.get(self.quality.index).cloned() else {
+                    return Task::none();
+                };
+                let LoadState::Ready(session) = &self.loader.state else {
+                    return Task::none();
+                };
+                let root = session.path.clone();
+                let staged = match self.media.payloads.get(&file.media.id) {
+                    Some(crate::storage::card::MediaPayload::File { source, .. }) => {
+                        Some(source.clone())
+                    }
+                    _ => None,
+                };
+                // Closing or saving the editor releases its import jobs. Hold the
+                // selected staging directory until the worker has read the snapshot.
+                let import = staged.as_ref().and_then(|source| {
+                    self.media
+                        .jobs
+                        .iter()
+                        .find(|job| job.prepared().iter().any(|item| &item.path == source))
+                        .cloned()
+                });
+                self.quality.opening = true;
+                let copies = self.quality.copies.clone();
+                return super::super::worker::run(
+                    move || {
+                        if copies.get().is_none() {
+                            let dir = tempfile::Builder::new()
+                                .prefix("DreamList-Preview-")
+                                .tempdir()
+                                .map_err(|e| e.to_string())?;
+                            let _ = copies.set(dir);
+                        }
+                        let dir = copies.get().ok_or("Не удалось создать папку просмотра")?;
+                        let path = file
+                            .preview_copy(&root, staged.as_deref(), dir.path())
+                            .map_err(|e| format!("Не удалось открыть изображение. {e}"))?;
+                        drop(import);
+                        let mut command = std::process::Command::new("/usr/bin/open");
+                        command.args(["-b", "com.apple.Preview"]).arg(path);
+                        launch_preview(&mut command, std::time::Duration::from_secs(20))
+                    },
+                    Message::QualityOpened,
+                );
+            }
             Action::HideImport => self.quality.upload_notice = false,
             Action::ConfigureImport
                 if dialog.is_none() && self.editing && !self.media.candidates.is_empty() =>
@@ -104,12 +156,10 @@ impl Shell {
                     .clone_from(&self.media.quality_reviewed);
                 self.quality.index = 0;
                 self.nav.dialog = Some(Dialog::QualityReview);
-                return self.quality_scroll();
             }
             Action::ConfigureRun if dialog == Some(Dialog::QualityForecast) => {
                 self.quality.index = 0;
                 self.nav.dialog = Some(Dialog::QualityReview);
-                return self.quality_scroll();
             }
             Action::Start if dialog == Some(Dialog::QualityForecast) => {
                 let choices = self
@@ -127,7 +177,7 @@ impl Shell {
             {
                 self.quality.index = index;
                 self.focus = Some(Focus::Quality(Action::Select(index)));
-                return self.quality_scroll();
+                return self.quality_scroll_to(index);
             }
             Action::Choose(mode @ (Mode::Compact | Mode::Original))
                 if dialog == Some(Dialog::QualityReview) =>
@@ -198,20 +248,21 @@ impl Shell {
         Task::none()
     }
 
-    fn quality_scroll(&self) -> Task<Message> {
-        let width = self.quality_width() - 40.;
-        let center = self.quality.index as f32 * (THUMB + GAP) + THUMB / 2.;
+    pub(super) fn quality_scroll_to(&self, index: usize) -> Task<Message> {
+        let center = index as f32 * (THUMB + GAP) + THUMB / 2.;
         iced::widget::operation::scroll_to(
             RAIL,
             scrollable::AbsoluteOffset {
-                x: (center - width / 2.).max(0.),
-                y: 0.,
+                x: 0.,
+                y: (center - self.quality_height() / 2.).max(0.),
             },
         )
     }
-
+    fn quality_height(&self) -> f32 {
+        (self.size.height - 204.).clamp(272., 348.)
+    }
     fn quality_width(&self) -> f32 {
-        (self.size.width - 48.).min(604.)
+        (self.size.width - 48.).min(720.)
     }
 
     pub(super) fn quality_shield(&self, id: MediaId) -> Option<Element<'_, Message>> {
@@ -281,7 +332,7 @@ impl Shell {
         let mut names = eligible
             .iter()
             .take(2)
-            .map(|file| file.media.original_name.as_str())
+            .map(|file| quality_filename(&file.media.original_name, 16))
             .collect::<Vec<_>>()
             .join(", ");
         if eligible.len() > 2 {
@@ -334,272 +385,331 @@ impl Shell {
     }
 
     pub(super) fn quality_dialog(&self) -> Element<'_, Message> {
-        let body: Element<'_, Message> = if self.nav.dialog == Some(Dialog::QualityForecast) {
-            let before: u64 = self.quality.files.iter().map(|file| file.before).sum();
-            let after: u64 = self.quality.files.iter().map(|file| file.after).sum();
-            let size_column = |label: &'static str, amount: String, color: Option<iced::Color>| {
-                let mut volume = text(amount).size(22);
-                if let Some(color) = color {
-                    volume = volume.color(color);
-                }
-                column![text(label).size(12), volume]
-                    .align_x(iced::Alignment::Center)
-                    .width(Fill)
-            };
-            let sizes = row![
-                size_column(
-                    labels::QUALITY_BEFORE,
-                    storage_manager::size_text(before),
-                    None
-                ),
-                Icon::Next.view().width(17).height(17),
-                size_column(
-                    labels::QUALITY_AFTER,
-                    format!("≈ {}", storage_manager::size_text(after)),
-                    Some(tokens::accent(self.light_theme))
-                ),
-            ]
-            .spacing(9)
-            .align_y(iced::Alignment::Center);
-            let warning = confirm::accent(self.light_theme, Tone::Warning);
-            let forecast_action = |label: &'static str, action, primary| {
-                let enabled = !self.nav.saving && !self.cinema.saving;
-                let focused = self.keyboard_focus && self.focus == Some(Focus::Quality(action));
-                let message = Message::Quality(action);
-                let control = button(text(label).size(14))
-                    .padding([7, 10])
-                    .on_press_maybe(enabled.then_some(message.clone()))
-                    .style(move |theme, status| {
-                        if primary {
-                            quality_button(theme, status, true, focused)
-                        } else {
-                            let mut style = tokens::neutral_control(theme, status, focused);
-                            if matches!(status, button::Status::Active | button::Status::Disabled)
-                                && !focused
-                            {
-                                style.border.color = tokens::panel(theme).border.color;
-                            }
-                            style
-                        }
-                    });
-                self.accessible_control(
-                    format!("quality-forecast:{action:?}"),
-                    label,
-                    enabled,
-                    message,
-                    control,
+        let forecast = self.nav.dialog == Some(Dialog::QualityForecast);
+        let muted = tokens::muted(self.light_theme);
+        let accent = tokens::accent(self.light_theme);
+        let heading = row![
+            text(if forecast {
+                "Проверка завершена"
+            } else {
+                "Настройка изображений"
+            })
+            .size(19)
+            .width(Fill),
+            self.accessible_control(
+                "quality-action:Back".into(),
+                labels::ZAKRYT,
+                true,
+                Message::Quality(Action::Back),
+                framed_icon(
+                    labels::ZAKRYT,
+                    Icon::Close,
+                    Some(Message::Quality(Action::Back)),
+                    self.keyboard_focus && self.focus == Some(Focus::Quality(Action::Back))
                 )
+            )
+        ]
+        .align_y(iced::Alignment::Center);
+        let control = |action: Action,
+                       label: &'static str,
+                       content: Element<'static, Message>,
+                       primary: bool| {
+            let enabled = !self.nav.saving
+                && !self.cinema.saving
+                && (action != Action::Preview || !self.quality.opening);
+            let focused = self.keyboard_focus && self.focus == Some(Focus::Quality(action));
+            let message = Message::Quality(action);
+            let button = button(content)
+                .padding([8, 12])
+                .on_press_maybe(enabled.then_some(message.clone()))
+                .style(move |t: &iced::Theme, s| {
+                    let mut style = tokens::neutral_control(t, s, focused);
+                    if primary {
+                        style.background = Some(tokens::action_fill(t, s).into());
+                        style.text_color = tokens::on_action(t);
+                        if focused {
+                            style.border.color = style.text_color;
+                        }
+                    } else if !focused {
+                        style.border = tokens::panel(t).border;
+                    }
+                    style
+                });
+            self.accessible_control(
+                format!("quality-action:{action:?}"),
+                label,
+                enabled,
+                message,
+                button,
+            )
+        };
+        let body: Element<'_, Message> = if forecast {
+            let before: u64 = self.quality.files.iter().map(|f| f.before).sum();
+            let after: u64 = self.quality.files.iter().map(|f| f.after).sum();
+            let saved = before.saturating_sub(after);
+            let fraction = saved as f32 / before.max(1) as f32;
+            let ring = motion(
+                MotionFx::Ring(fraction, accent, muted),
+                container(
+                    text(format!("{}%", (fraction * 100.).round() as u32))
+                        .color(accent)
+                        .size(19),
+                )
+                .center(84),
+            );
+            let warning = confirm::accent(self.light_theme, Tone::Warning);
+            let size_row = |title: &'static str, value: String| {
+                row![
+                    text(title).size(14).color(muted).width(Fill),
+                    text(value).size(15)
+                ]
+                .align_y(iced::Alignment::Center)
             };
             column![
-                self.confirm_heading(
-                    Icon::Warning,
-                    labels::QUALITY_FORECAST_TITLE,
-                    "",
-                    Tone::Warning
+                heading,
+                container(
+                    row![
+                        ring,
+                        column![
+                            text("Можно освободить").size(13).color(muted),
+                            text(format!("≈ {}", storage_manager::size_text(saved)))
+                                .size(25)
+                                .color(accent),
+                            text(quality_found(self.quality.files.len())).size(13)
+                        ]
+                        .spacing(4)
+                    ]
+                    .spacing(20)
+                    .align_y(iced::Alignment::Center)
+                )
+                .padding(14)
+                .width(Fill)
+                .style(tokens::card_frame),
+                size_row(labels::QUALITY_BEFORE, storage_manager::size_text(before)),
+                size_row(
+                    labels::QUALITY_AFTER,
+                    format!("≈ {}", storage_manager::size_text(after))
                 ),
-                text(quality_found(self.quality.files.len())).size(14),
-                container(sizes)
-                    .padding([10, 12])
-                    .width(Fill)
-                    .style(tokens::card_frame),
-                container(text(labels::QUALITY_LOSS_WARNING).size(13).color(warning))
-                    .width(Fill)
-                    .padding([8, 10])
-                    .style(move |_| container::Style {
-                        background: Some(warning.scale_alpha(0.12).into()),
-                        border: iced::Border {
-                            color: warning.scale_alpha(0.32),
-                            width: 1.,
-                            radius: 8.into()
-                        },
-                        ..Default::default()
-                    }),
-                rule::horizontal(1),
+                container(
+                    row![
+                        Icon::Warning
+                            .view()
+                            .width(17)
+                            .height(17)
+                            .style(move |_, _| iced::widget::svg::Style {
+                                color: Some(warning)
+                            }),
+                        text(labels::QUALITY_LOSS_WARNING).size(13).color(warning)
+                    ]
+                    .spacing(9)
+                )
+                .padding([10, 12])
+                .width(Fill)
+                .style(move |_| container::Style {
+                    background: Some(warning.scale_alpha(0.11).into()),
+                    border: iced::border::rounded(8),
+                    ..Default::default()
+                }),
                 row![
                     iced::widget::Space::new().width(Fill),
-                    forecast_action(labels::QUALITY_CONFIGURE, Action::ConfigureRun, false),
-                    forecast_action(labels::QUALITY_COMPRESS, Action::Start, true),
+                    control(
+                        Action::ConfigureRun,
+                        labels::QUALITY_CONFIGURE,
+                        row![
+                            Icon::Settings.view().width(16).height(16),
+                            text(labels::QUALITY_CONFIGURE).size(14)
+                        ]
+                        .spacing(7)
+                        .align_y(iced::Alignment::Center)
+                        .into(),
+                        false
+                    ),
+                    control(
+                        Action::Start,
+                        labels::QUALITY_COMPRESS,
+                        text(labels::QUALITY_COMPRESS).size(14).into(),
+                        true
+                    )
                 ]
                 .spacing(8)
             ]
-            .spacing(11)
+            .spacing(14)
             .into()
         } else if let Some(file) = self.quality.files.get(self.quality.index) {
             let index = self.quality.index;
             let selection = self.quality.mode_for(file.media.id);
-            let count = self.quality.files.len();
-            let mut thumbs = row![].spacing(GAP);
+            let mut thumbs = column![].spacing(GAP);
             for (i, candidate) in self.quality.files.iter().enumerate() {
                 let action = Action::Select(i);
-                let active = index == i;
+                let active = i == index;
                 let focused = self.keyboard_focus && self.focus == Some(Focus::Quality(action));
-                let status = if self.quality.mode_for(candidate.media.id) == Mode::Original {
-                    labels::QUALITY_MODE_ORIGINAL
+                let original = self.quality.mode_for(candidate.media.id) == Mode::Original;
+                let status = if original {
+                    "Без потерь"
                 } else {
                     labels::QUALITY_MODE_COMPACT
                 };
-                let caption = container(
-                    text(&candidate.media.original_name)
-                        .size(11)
-                        .wrapping(iced::widget::text::Wrapping::None),
-                )
-                .height(16)
-                .clip(true);
                 let tile = button(
-                    column![
-                        self.quality_image(candidate, THUMB - 10., 44.),
-                        caption,
-                        text(status).color(tokens::muted(self.light_theme)).size(11),
+                    row![
+                        self.quality_image(candidate, 54., 44., iced::ContentFit::Cover),
+                        column![
+                            container(
+                                text(quality_filename(&candidate.media.original_name, 22))
+                                    .size(13)
+                                    .wrapping(iced::widget::text::Wrapping::None)
+                            )
+                            .height(19)
+                            .width(Fill)
+                            .clip(true),
+                            text(status).size(12).color(muted)
+                        ]
+                        .width(Fill)
+                        .spacing(3),
+                        (original || active).then(|| if original {
+                            Icon::Shield
+                        } else {
+                            Icon::Next
+                        }
+                        .view()
+                        .width(16)
+                        .height(16))
                     ]
-                    .spacing(3),
+                    .spacing(10)
+                    .align_y(iced::Alignment::Center),
                 )
-                .padding(5)
-                .width(THUMB)
+                .width(Fill)
+                .height(THUMB)
+                .padding(8)
                 .on_press(Message::Quality(action))
-                .style(move |theme, status| quality_button(theme, status, active, focused));
+                .style(move |t, s| quality_button(t, s, active, focused));
                 thumbs = thumbs.push(self.accessible_control(
                     format!("quality-item:{i}"),
-                    &candidate.media.original_name,
+                    &format!("{} · {status}", candidate.media.original_name),
                     true,
                     Message::Quality(action),
                     tile,
                 ));
             }
+            let height = self.quality_height();
             let rail = super::scrollable(thumbs)
                 .id(RAIL)
                 .width(Fill)
-                .direction(scrollable::Direction::Horizontal(scrollbar().spacing(6)));
-            let selected = row![
-                self.quality_image(file, 65., 47.),
-                column![
-                    text(labels::QUALITY_CURRENT)
-                        .size(11)
-                        .color(tokens::muted(self.light_theme)),
-                    text(&file.media.original_name).size(15),
-                    text(format!(
-                        "{} × {} · {}",
-                        file.media.width,
-                        file.media.height,
-                        storage_manager::size_text(file.before)
-                    ))
-                    .size(12)
-                ]
-                .spacing(3)
-            ]
-            .spacing(9)
-            .align_y(iced::Alignment::Center);
+                .height(height)
+                .direction(scrollable::Direction::Vertical(scrollbar().spacing(6)));
             let choice = |mode, title: &'static str, detail: String| {
                 let action = Action::Choose(mode);
-                let active = selection == mode;
+                let active = mode == selection;
                 let focused = self.keyboard_focus && self.focus == Some(Focus::Quality(action));
-                let mark = if active { "◉" } else { "○" };
-                let button = button(
+                let b = button(
                     row![
-                        text(mark).size(17),
-                        column![text(title).size(14), text(detail).size(12)].spacing(3)
+                        text(if active { "◉" } else { "○" }).size(17),
+                        column![text(title).size(14), text(detail).size(12).color(muted)]
+                            .spacing(2)
                     ]
                     .spacing(9)
                     .align_y(iced::Alignment::Center),
                 )
+                .padding([7, 10])
                 .width(Fill)
-                .height(62)
-                .padding([8, 10])
+                .height(58)
                 .on_press(Message::Quality(action))
-                .style(move |theme, status| quality_button(theme, status, active, focused));
+                .style(move |t, s| quality_button(t, s, active, focused));
                 self.accessible_control(
                     format!("quality-mode:{mode:?}"),
                     title,
                     true,
                     Message::Quality(action),
-                    button,
+                    b,
                 )
             };
-            let navigate = |label: &'static str, index: Option<usize>| {
-                let action = index.map(Action::Select);
-                button(text(label).size(13))
-                    .padding([7, 9])
-                    .on_press_maybe(action.map(Message::Quality))
-                    .style(move |theme, status| {
-                        let mut style = tokens::control(theme, status, false, false);
-                        if action.is_none() {
-                            style.text_color = style.text_color.scale_alpha(0.55);
-                        }
-                        style
-                    })
+            let view = "Открыть в «Просмотре»";
+            let preview = button(self.quality_image(
+                file,
+                (self.quality_width() - 52.) / 2.,
+                height - 198.,
+                iced::ContentFit::Contain,
+            ))
+            .padding(0)
+            .on_press_maybe((!self.quality.opening).then_some(Message::Quality(Action::Preview)))
+            .style(|t, s| tokens::control(t, s, false, false));
+            let panel = column![
+                crate::ui::tooltip::hint(preview, view, iced::widget::tooltip::Position::Top),
+                crate::ui::tooltip::hint(
+                    container(
+                        text(quality_filename(&file.media.original_name, 34))
+                            .size(14)
+                            .wrapping(iced::widget::text::Wrapping::None)
+                    )
+                    .height(19)
+                    .width(Fill)
+                    .clip(true),
+                    &file.media.original_name,
+                    iced::widget::tooltip::Position::Top
+                ),
+                text(format!(
+                    "{} × {} · {}",
+                    file.media.width,
+                    file.media.height,
+                    storage_manager::size_text(file.before)
+                ))
+                .size(12)
+                .color(muted),
+                choice(
+                    Mode::Compact,
+                    labels::QUALITY_COMPRESS,
+                    format!(
+                        "{} × {} · ≈ {}",
+                        file.dimensions.0,
+                        file.dimensions.1,
+                        storage_manager::size_text(file.after)
+                    )
+                ),
+                choice(
+                    Mode::Original,
+                    "Без потерь",
+                    "Исходное разрешение и качество".to_owned()
+                )
+            ]
+            .spacing(8)
+            .width(Fill);
+            let apply = if self.quality.in_run {
+                labels::QUALITY_APPLY_AND_START
+            } else {
+                labels::PRIMENIT
             };
             column![
-                row![
-                    text(labels::QUALITY_REVIEW_TITLE).size(19).width(Fill),
-                    framed_icon(
-                        labels::ZAKRYT,
-                        Icon::Close,
-                        Some(Message::Quality(Action::Back)),
-                        false
-                    )
-                ]
-                .align_y(iced::Alignment::Center)
-                .spacing(10),
-                rule::horizontal(1),
-                rail,
-                container(selected)
-                    .padding([7, 9])
-                    .width(Fill)
-                    .style(move |theme| {
-                        let mut style = tokens::card_frame(theme);
-                        style.border.color = theme.palette().primary;
-                        style.background = Some(theme.palette().primary.scale_alpha(0.10).into());
-                        style
-                    }),
-                row![
-                    choice(
-                        Mode::Compact,
-                        labels::QUALITY_COMPRESS,
-                        format!(
-                            "{} × {} · ≈ {}",
-                            file.dimensions.0,
-                            file.dimensions.1,
-                            storage_manager::size_text(file.after)
-                        )
-                    ),
-                    choice(
-                        Mode::Original,
-                        labels::QUALITY_ORIGINAL,
-                        labels::QUALITY_LOSSLESS.to_owned()
-                    ),
-                ]
-                .spacing(8),
+                heading,
+                row![rail, panel].spacing(16),
                 rule::horizontal(1),
                 row![
                     text(self.quality.summary())
+                        .width(Fill)
                         .size(12)
-                        .color(tokens::muted(self.light_theme))
-                        .width(Fill),
-                    navigate(labels::NAZAD, index.checked_sub(1)),
-                    navigate(
-                        labels::QUALITY_NEXT,
-                        (index + 1 < count).then_some(index + 1)
+                        .color(muted),
+                    control(
+                        Action::Preview,
+                        view,
+                        row![
+                            Icon::Eye.view().width(16).height(16),
+                            text("Просмотр").size(13)
+                        ]
+                        .spacing(6)
+                        .align_y(iced::Alignment::Center)
+                        .into(),
+                        false
                     ),
-                    self.action(
-                        if self.quality.in_run {
-                            labels::QUALITY_APPLY_AND_START
-                        } else {
-                            labels::PRIMENIT
-                        },
-                        Focus::Quality(Action::Apply),
-                        Message::Quality(Action::Apply),
-                        true
-                    )
+                    control(Action::Apply, apply, text(apply).size(14).into(), true)
                 ]
-                .spacing(7)
+                .spacing(9)
                 .align_y(iced::Alignment::Center)
             ]
-            .spacing(9)
+            .spacing(13)
             .into()
         } else {
             iced::widget::Space::new().into()
         };
-        let width = if self.nav.dialog == Some(Dialog::QualityForecast) {
-            self.quality_width().min(540.)
+        let width = if forecast {
+            self.quality_width().min(454.)
         } else {
             self.quality_width()
         };
@@ -613,12 +723,18 @@ impl Shell {
         )
     }
 
-    fn quality_image(&self, file: &Candidate, w: f32, h: f32) -> Element<'static, Message> {
+    fn quality_image(
+        &self,
+        file: &Candidate,
+        w: f32,
+        h: f32,
+        fit: iced::ContentFit,
+    ) -> Element<'static, Message> {
         if let Some(preview) = &file.preview {
             crate::ui::poster::Poster {
                 handle: preview.clone(),
                 size: Size::new(w, h),
-                fit: iced::ContentFit::Cover,
+                fit,
                 radius: 5.,
             }
             .into()
@@ -632,6 +748,58 @@ impl Shell {
     }
 }
 
+// The worker waits for the launcher, not the Preview application. A stalled
+// launcher must not leave the review's Preview action permanently disabled.
+fn launch_preview(
+    command: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    let mut child = command.spawn().map_err(|e| e.to_string())?;
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err("Не удалось открыть файл в «Просмотре»".into())
+            };
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("«Просмотр» не ответил. Попробуйте открыть изображение ещё раз.".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn stalled_preview_launcher_releases_review_controls() {
+    let mut command = std::process::Command::new("/bin/sleep");
+    command.arg("5");
+    let error = launch_preview(&mut command, std::time::Duration::ZERO).unwrap_err();
+    assert!(error.contains("не ответил"));
+    let mut shell = Shell::with_demo(true);
+    shell.nav.dialog = Some(Dialog::QualityReview);
+    shell.quality.opening = true;
+    let preview = Focus::Quality(Action::Preview);
+    assert!(!shell.quality_targets().contains(&preview));
+    let _ = shell.update(Message::QualityOpened(Err(error)));
+    assert!(shell.quality_targets().contains(&preview));
+}
+
+// Retain the distinguishing suffix and extension without splitting emoji or accents.
+fn quality_filename(name: &str, limit: usize) -> std::borrow::Cow<'_, str> {
+    use unicode_segmentation::UnicodeSegmentation;
+    if limit < 3 || name.len() <= limit || name.graphemes(true).nth(limit).is_none() {
+        return name.into();
+    }
+    let tail = limit / 2;
+    let start = name.grapheme_indices(true).nth(limit - tail - 1).unwrap().0;
+    let end = name.grapheme_indices(true).nth_back(tail - 1).unwrap().0;
+    format!("{}…{}", &name[..start], &name[end..]).into()
+}
+
 fn quality_button(
     theme: &iced::Theme,
     status: button::Status,
@@ -640,9 +808,11 @@ fn quality_button(
 ) -> button::Style {
     let mut style = tokens::control(theme, status, active, focused);
     if active {
-        let accent = theme.palette().primary;
+        let accent = tokens::accent(tokens::light(theme));
         style.border.color = accent;
-        style.background = Some(accent.scale_alpha(0.13).into());
+        style.background = Some(
+            tokens::selected_fill(theme, matches!(status, button::Status::Hovered), 0.13).into(),
+        );
         style.text_color = accent;
     }
     style
@@ -655,9 +825,14 @@ fn quality_found(count: usize) -> String {
         (2..=4, _) => labels::QUALITY_IMAGES_FEW,
         _ => labels::QUALITY_IMAGES_MANY,
     };
-    format!(
-        "{} {count} {form}. {}",
-        labels::QUALITY_FOUND,
-        labels::QUALITY_CHOOSE_MODE
-    )
+    format!("{count} {form}")
+}
+
+#[test]
+fn long_quality_filenames_keep_the_extension_and_graphemes() {
+    assert_eq!(quality_filename("Фото.png", 16), "Фото.png");
+    assert_eq!(
+        quality_filename("👩‍💻-длинное-название-001.jpeg", 16),
+        "👩‍💻-длинн…001.jpeg"
+    );
 }

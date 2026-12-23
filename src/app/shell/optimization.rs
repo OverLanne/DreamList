@@ -28,6 +28,7 @@ pub enum Event {
     Pulse,
     Cancel,
     ToggleCollapsed,
+    StampDone(Uuid, bool),
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +68,10 @@ pub(super) struct Run {
     first_error: Option<String>,
     refresh_covers: bool,
     collapsed: bool,
+    fold: Option<(Instant, f32)>,
+    stamp: Option<(bool, Instant)>,
+    checked: bool,
+    completed_stamp: bool,
 }
 
 impl Run {
@@ -87,7 +92,38 @@ impl Run {
             first_error: None,
             refresh_covers: false,
             collapsed: false,
+            fold: None,
+            stamp: None,
+            checked: false,
+            completed_stamp: false,
         }
+    }
+
+    fn fold_value(&self, now: Instant) -> f32 {
+        let target = if self.collapsed { 1. } else { 0. };
+        let Some((start, from)) = self.fold else {
+            return target;
+        };
+        let t = (now.saturating_duration_since(start).as_secs_f32() / 0.43).min(1.);
+        target + (from - target) * (1. - t).powi(3)
+    }
+
+    fn show_stamp(&mut self, check: bool) -> Task<Message> {
+        let id = self.id;
+        self.stamp = Some((check, Instant::now()));
+        self.fold = None;
+        if check {
+            self.checked = true;
+        }
+        // A preflight stamp before quality selection isn't a terminal notice.
+        // An empty, already planned queue needs only the check stamp.
+        self.completed_stamp = !check || (matches!(self.phase, Phase::Idle) && self.total == 0);
+        Task::perform(
+            async {
+                async_io::Timer::after(Duration::from_millis(1320)).await;
+            },
+            move |_| Message::Optimization(Event::StampDone(id, check)),
+        )
     }
 
     fn checking(&self) -> bool {
@@ -156,6 +192,57 @@ pub(super) fn progress_ring(progress: f32, light: bool, paused: bool) -> Element
 }
 
 impl Shell {
+    pub(super) fn folding_optimization(&self) -> bool {
+        self.optimization
+            .as_ref()
+            .is_some_and(|run| run.fold.is_some())
+            && self.startup_optimization_running()
+    }
+    pub(super) fn tick_optimization(&mut self, now: Instant) {
+        let enabled = self.motion_enabled();
+        if let Some(run) = &mut self.optimization
+            && let Some((start, _)) = run.fold
+            && (!enabled || now.saturating_duration_since(start) >= Duration::from_millis(430))
+        {
+            run.fold = None;
+        }
+    }
+    fn can_show_quality_forecast(&self) -> bool {
+        !self.editing
+            && !self.nav.saving
+            && !self.cinema.saving
+            && !self.cinema_present()
+            && !self.cinema_upgrade_prompt()
+            && self.migration.is_none()
+            && self.compatibility_restore.is_none()
+            && self.pending_motion.is_none()
+            && !self.storage.confirming_deletion()
+            && !self.storage.copying()
+            && !self
+                .exchange
+                .as_deref()
+                .is_some_and(|s| s.visible() || s.confirming())
+            && matches!(self.nav.dialog, None | Some(Dialog::Storage))
+    }
+
+    pub(super) fn needs_optimization_pulse(&self) -> bool {
+        self.startup_optimization_running()
+            && self.optimization.as_ref().is_some_and(|run| {
+                if run.stamp.is_some() || run.cancelled.load(Ordering::Relaxed) {
+                    return false;
+                }
+                // Iced recomputes subscriptions after every update. A blocked
+                // phase resumes when its blocker closes, without polling it.
+                match run.phase {
+                    Phase::AwaitingQuality(_) => self.can_show_quality_forecast(),
+                    Phase::Idle | Phase::Ready(..) => !self.nav.saving && !self.cinema.saving,
+                    Phase::Finished => false,
+                    // Workers publish their own results. Poll only for visible progress.
+                    _ => self.window_focused,
+                }
+            })
+    }
+
     pub(super) fn startup_optimization_running(&self) -> bool {
         self.optimization.as_ref().is_some_and(|run| {
             !matches!(run.phase, Phase::Finished)
@@ -168,6 +255,9 @@ impl Shell {
             && run.path != path
         {
             run.cancelled.store(true, Ordering::Relaxed);
+            // A partial or disabled startup may not install a replacement run.
+            // Detach it now so returning to this path can start a fresh check.
+            self.optimization = None;
         }
     }
 
@@ -294,7 +384,9 @@ impl Shell {
             );
             return false;
         }
-        run.excluded.insert(item);
+        if !run.excluded.insert(item) {
+            return true;
+        }
         let before = run.queue.len();
         run.queue.retain(|queued| *queued != item);
         run.skipped += before - run.queue.len();
@@ -302,14 +394,32 @@ impl Shell {
     }
 
     pub(super) fn update_optimization(&mut self, event: Event) -> Task<Message> {
+        let animate = self.motion_enabled();
         let gallery_visible = self.media_section_open();
         let Some(run) = &mut self.optimization else {
             return Task::none();
         };
+        if matches!(run.phase, Phase::Finished) {
+            return Task::none();
+        }
         let mut reload_gallery = false;
         match event {
-            Event::Cancel => run.cancelled.store(true, Ordering::Relaxed),
+            Event::Cancel => {
+                run.stamp = None;
+                run.fold = None;
+                run.cancelled.store(true, Ordering::Relaxed);
+            }
+            Event::StampDone(id, check)
+                if id == run.id && run.stamp.is_some_and(|(stage, _)| stage == check) =>
+            {
+                run.stamp = None;
+            }
             Event::ToggleCollapsed => {
+                if run.stamp.is_some() || matches!(run.phase, Phase::Finished) {
+                    return Task::none();
+                }
+                let now = Instant::now();
+                run.fold = animate.then(|| (now, run.fold_value(now)));
                 run.collapsed = !run.collapsed;
                 return Task::none();
             }
@@ -496,6 +606,7 @@ impl Shell {
     }
 
     fn advance_optimization(&mut self) -> Task<Message> {
+        let animate = self.motion_enabled();
         let Some(run) = &mut self.optimization else {
             return Task::none();
         };
@@ -515,7 +626,23 @@ impl Shell {
             _ => None,
         };
         let cancelled = run.cancelled.load(Ordering::Relaxed) || session.is_none();
+        if !cancelled && run.stamp.is_some() {
+            return Task::none();
+        }
+        if !cancelled && run.first_error.is_none() && matches!(run.phase, Phase::Idle) {
+            if !run.checked && run.cache.is_some() {
+                if animate {
+                    return run.show_stamp(true);
+                }
+                run.checked = true;
+            }
+            if run.queue.is_empty() && run.total > 0 && !run.completed_stamp && animate {
+                return run.show_stamp(false);
+            }
+        }
         if cancelled || (matches!(run.phase, Phase::Idle) && run.queue.is_empty()) {
+            run.fold = None;
+            run.stamp = None;
             run.phase = Phase::Finished;
             run.cache = None;
             if session.is_none() {
@@ -531,9 +658,9 @@ impl Shell {
                     labels::format_label!(FORMAT_OPTIMIZATSIYA_ZAVERSHILAS_S_OSHIBKOY[error]),
                     true,
                 );
-            } else if empty {
+            } else if empty && !run.completed_stamp {
                 self.activity_toast(labels::OPTIMIZATSIYA_ZAVERSHENA_FAYLY_UZHE_PROVERENY, false);
-            } else {
+            } else if !empty && !run.completed_stamp {
                 self.activity_toast(labels::FONOVAYA_OPTIMIZATSIYA_ZAVERSHENA, false);
             }
             let covers = if refresh_covers {
@@ -554,21 +681,25 @@ impl Shell {
             };
             return Task::batch([covers, storage, next]);
         }
-        if matches!(run.phase, Phase::AwaitingQuality(_)) {
-            if self
-                .pending_quality_files()
-                .is_none_or(|files| files.is_empty())
-            {
+        if let Phase::AwaitingQuality(scan) = &run.phase {
+            if matches!(
+                self.nav.dialog,
+                Some(Dialog::QualityForecast | Dialog::QualityReview)
+            ) {
+                return Task::none();
+            }
+            if !scan.candidates.iter().any(|f| {
+                f.card
+                    .is_some_and(|id| !run.excluded.contains(&Item::Note(id)))
+            }) {
                 return self.confirm_optimization_quality(HashMap::new());
             }
-            if !self.editing
-                && !self.nav.saving
-                && !self.cinema.saving
-                && !self.cinema_present()
-                && !self.cinema_upgrade_prompt()
-                && self.migration.is_none()
-                && matches!(self.nav.dialog, None | Some(Dialog::Storage))
-            {
+            if self.can_show_quality_forecast() {
+                let run = self.optimization.as_mut().unwrap();
+                if !run.checked && animate {
+                    return run.show_stamp(true);
+                }
+                run.checked = true;
                 self.show_quality_forecast();
             }
             return Task::none();
@@ -588,11 +719,17 @@ impl Shell {
                 self.cinema.saving = true;
             }
             let library = session.library.clone();
+            let cancelled = run.cancelled.clone();
             return super::super::worker::run(
                 move || {
                     let library = library
                         .lock()
                         .map_err(|_| labels::BIBLIOTEKA_NEDOSTUPNA.to_owned())?;
+                    // Cancellation may have arrived while waiting for the library.
+                    // Once publication starts, allow the transaction to finish.
+                    if cancelled.load(Ordering::Relaxed) {
+                        return Err(labels::FONOVAYA_OPTIMIZATSIYA_OSTANOVLENA.to_owned());
+                    }
                     let result = library.apply_queued_optimization(&prepared);
                     // Refresh the attachment paths even if cleanup after commit was deferred.
                     let manifest = match item {
@@ -641,42 +778,136 @@ impl Shell {
     }
 
     pub(super) fn optimization_toast(&self) -> Option<Element<'_, Message>> {
+        // The notification sits above clickable cards, including while it folds.
+        self.optimization_content().map(opaque)
+    }
+
+    fn optimization_content(&self) -> Option<Element<'_, Message>> {
         let run = self
             .optimization
             .as_ref()
             .filter(|_| self.startup_optimization_running())?;
         let processed = run.completed + run.skipped;
         let cancelled = run.cancelled.load(Ordering::Relaxed);
+        let accent = tokens::accent(self.light_theme);
+        let muted = tokens::muted(self.light_theme);
+        if let Some((check, started)) = run.stamp {
+            let stamp = motion(
+                MotionFx::Stamp(started, accent),
+                container(Icon::Check.view().width(32).height(32).style(move |_, _| {
+                    iced::widget::svg::Style {
+                        color: Some(accent),
+                    }
+                }))
+                .center(56),
+            );
+            if run.collapsed {
+                return Some(motion(
+                    MotionFx::StampExit(started),
+                    container(stamp).padding(4).style(|theme| {
+                        let mut style = tokens::panel(theme);
+                        style.border.radius = 32.into();
+                        style
+                    }),
+                ));
+            }
+            let (title, detail) = if check {
+                let found = if let Phase::AwaitingQuality(scan) = &run.phase {
+                    scan.candidates
+                        .iter()
+                        .filter(|f| {
+                            f.card
+                                .is_some_and(|id| !run.excluded.contains(&Item::Note(id)))
+                        })
+                        .count()
+                } else {
+                    0
+                };
+                (
+                    "Проверка завершена",
+                    if found > 0 {
+                        format!("Найдено изображений — {found}")
+                    } else if run.total > 0 {
+                        format!("К обработке — {}", run.total)
+                    } else {
+                        "Все файлы проверены".into()
+                    },
+                )
+            } else {
+                (
+                    "Оптимизация завершена",
+                    format!(
+                        "Обработано — {} · Пропущено — {}",
+                        run.completed, run.skipped
+                    ),
+                )
+            };
+            return Some(motion(
+                MotionFx::StampExit(started),
+                container(
+                    row![
+                        stamp,
+                        iced::widget::column![
+                            text(title).size(15),
+                            text(detail).size(12).color(muted)
+                        ]
+                        .spacing(3)
+                    ]
+                    .spacing(12)
+                    .align_y(iced::Alignment::Center),
+                )
+                .width(380)
+                .padding([14, 16])
+                .style(tokens::panel),
+            ));
+        }
         if matches!(run.phase, Phase::AwaitingQuality(_)) {
             return None;
         }
-        let checking = run.checking();
-        let progress = run.progress_percent();
+        let checking = run.checking() && !run.checked;
+        let progress = if run.checked && run.checking() {
+            0.
+        } else {
+            run.progress_percent()
+        };
         let stage = if checking {
             labels::OPTIMIZATION_CHECK_STAGE
         } else {
             labels::OPTIMIZATION_APPLY_STAGE
         };
         let toggle = Message::Optimization(Event::ToggleCollapsed);
-        if run.collapsed {
-            let open = button(progress_ring(progress, self.light_theme, false))
-                .padding(2)
-                .style(|t, _| button::Style {
+        let fold = run.fold_value(Instant::now());
+        let size = 56. - 7. * fold;
+        let ring = motion(
+            MotionFx::LiveRing(progress / 100., accent, muted),
+            container(text(format!("{}%", progress as u32)).size(14).color(accent)).center(size),
+        );
+        if run.collapsed && run.fold.is_none() {
+            let open = button(ring)
+                .padding(6)
+                .style(|t, s| button::Style {
                     background: Some(tokens::surface(t).into()),
-                    border: iced::Border::default().rounded(32),
+                    border: iced::Border::default().rounded(32).width(1).color(
+                        if matches!(s, button::Status::Hovered | button::Status::Pressed) {
+                            tokens::highlight(t)
+                        } else {
+                            tokens::panel(t).border.color
+                        },
+                    ),
                     ..Default::default()
                 })
                 .on_press(toggle.clone());
+            let label = "Развернуть оптимизацию";
             return Some(
                 crate::ui::tooltip::hint(
                     self.accessible_control(
                         "optimization-expand".into(),
-                        "Развернуть оптимизацию",
+                        label,
                         true,
                         toggle,
                         open,
                     ),
-                    "Развернуть оптимизацию",
+                    label,
                     iced::widget::tooltip::Position::Left,
                 )
                 .into(),
@@ -701,53 +932,162 @@ impl Shell {
         } else {
             "Обработка файлов"
         };
-        let detail = if checking {
-            format!("Этап {stage}")
+        let detail = if checking || cancelled {
+            None
+        } else if run.checking() {
+            Some("Подготовка очереди".into())
         } else {
             let count = format!("{processed} из {}", run.total);
-            match eta {
+            Some(match eta {
                 Some(eta) => format!("{count} · {eta}"),
                 None => count,
-            }
+            })
         };
-        let header = if checking {
-            labels::OPTIMIZATSIYA_V_FONE.to_owned()
-        } else {
-            format!("{} · {stage}", labels::OPTIMIZATSIYA_V_FONE)
-        };
-        let controls = row![
-            self.progress_icon(
-                "cancel-optimization",
-                Icon::Stop,
-                labels::OTMENIT_OPTIMIZATSIYU,
-                Message::Optimization(Event::Cancel),
-                !cancelled
-            ),
-            self.progress_icon(
-                "optimization-collapse",
-                Icon::ChevronDown,
-                "Свернуть в кружок",
-                toggle,
-                true
-            )
+        let alpha = (1. - fold * 1.6).max(0.);
+        let width = 380. - 319. * fold;
+        let lines = iced::widget::column![
+            text(format!("Этап {stage}"))
+                .wrapping(iced::widget::text::Wrapping::None)
+                .size(12)
+                .color(muted.scale_alpha(alpha)),
+            text(title)
+                .size(15)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .color(
+                    if self.light_theme {
+                        iced::Color::from_rgb8(26, 39, 46)
+                    } else {
+                        tokens::TEXT
+                    }
+                    .scale_alpha(alpha)
+                ),
+            detail.map(|d| text(d)
+                .size(12)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .color(muted.scale_alpha(alpha)))
         ]
-        .spacing(1);
-        Some(self.progress_card(
-            progress::Card {
-                header: header.into(),
-                title,
-                detail,
-                percent: Some(progress),
-                attention: cancelled,
-            },
-            controls.into(),
-        ))
+        .spacing(2)
+        .width(Fill);
+        let controls = (fold < 0.12).then(|| {
+            row![
+                self.progress_icon(
+                    "cancel-optimization",
+                    Icon::Stop,
+                    labels::OTMENIT_OPTIMIZATSIYU,
+                    Message::Optimization(Event::Cancel),
+                    !cancelled
+                ),
+                self.progress_icon(
+                    "optimization-collapse",
+                    Icon::ChevronDown,
+                    "Свернуть в кружок",
+                    toggle,
+                    true
+                )
+            ]
+            .spacing(1)
+        });
+        let inner = row![
+            ring,
+            (alpha > 0.).then(|| container(lines).clip(true).width(Fill)),
+            controls
+        ]
+        .spacing(10)
+        .align_y(iced::Alignment::Center);
+        Some(
+            container(inner)
+                .width(width)
+                .center_y(84. - 23. * fold)
+                .padding(iced::Padding::from([14. - 8. * fold, 16. - 10. * fold]))
+                .style(move |theme| {
+                    let mut style = tokens::panel(theme);
+                    style.border.radius = (12. + 20. * fold).into();
+                    style
+                })
+                .into(),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folding_and_stamp_release_frames_and_wait_for_the_correct_dialog() {
+        let settings = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::connect(settings.path(), root.path(), true, false).unwrap();
+        let mut shell = Shell::with_demo(false);
+        let run = Run::new(session.path.clone());
+        let id = run.id;
+        shell.loader.state = LoadState::Ready(session);
+        shell.optimization = Some(run);
+        shell.window_focused = true;
+        shell.system_reduce = false;
+        shell.reduce = false;
+        let _ = shell.update_optimization(Event::ToggleCollapsed);
+        assert!(shell.folding_optimization());
+        let run = shell.optimization.as_ref().unwrap();
+        let start = run.fold.unwrap().0;
+        assert_eq!(run.fold_value(start), 0.);
+        assert!((0.0..1.0).contains(&run.fold_value(start + Duration::from_millis(150))));
+        shell.tick_optimization(start + Duration::from_millis(431));
+        assert!(!shell.folding_optimization());
+        shell.reduce = true;
+        let _ = shell.update_optimization(Event::ToggleCollapsed);
+        assert!(!shell.folding_optimization());
+        assert!(!shell.optimization.as_ref().unwrap().collapsed);
+        shell.reduce = false;
+        let mut scan = Scan::default();
+        let media = MediaId::new();
+        scan.candidates.push(media_quality::Candidate::from_encoded(
+            Some(CardId::new()),
+            crate::domain::model::Media {
+                id: media,
+                path: format!("media/{media}.png"),
+                original_name: "test.png".into(),
+                kind: crate::domain::model::MediaKind::Photo,
+                width: 100,
+                height: 100,
+                duration_ms: None,
+            },
+            "test".into(),
+            100,
+            media_quality::Encoded {
+                bytes: vec![1; 25],
+                width: 50,
+                height: 50,
+                source_size: (100, 100),
+                preview: None,
+            },
+            None,
+        ));
+        let _ = shell.update_optimization(Event::Scanned(id, Ok(Arc::new(scan))));
+        assert!(shell.optimization.as_ref().unwrap().stamp.is_some());
+        assert!(shell.nav.dialog.is_none());
+        // The exchange panel can open during the check stamp. It lives above
+        // navigation dialogs, so a forecast underneath would steal keyboard focus.
+        let _ = shell.exchange_update(exchange::Action::Open(false));
+        assert!(shell.exchange.is_some());
+        let _ = shell.update_optimization(Event::StampDone(id, true));
+        let _ = shell.update_optimization(Event::Pulse);
+        assert!(shell.nav.dialog.is_none());
+        assert!(!shell.needs_optimization_pulse());
+        shell.exchange = None;
+        assert!(shell.needs_optimization_pulse());
+        let _ = shell.update_optimization(Event::Pulse);
+        assert_eq!(shell.nav.dialog, Some(Dialog::QualityForecast));
+        assert!(!shell.needs_optimization_pulse());
+        let _ = shell.update_quality(quality::Action::ConfigureRun);
+        let _ = shell.update_quality(quality::Action::Choose(Mode::Original));
+        let _ = shell.update_optimization(Event::Pulse);
+        assert_eq!(shell.nav.dialog, Some(Dialog::QualityReview));
+        assert_eq!(shell.quality.mode_for(media), Mode::Original);
+        let _ = shell.update_quality(quality::Action::Back);
+        let _ = shell.update_quality(quality::Action::Back);
+        assert!(!shell.startup_optimization_running());
+    }
 
     #[test]
     fn edits_skip_queued_cards_and_wait_only_for_the_active_card() {
@@ -776,10 +1116,79 @@ mod tests {
         assert_eq!(run.skipped, 1);
         assert!(run.excluded.contains(&newly_created));
         let _ = shell.update_optimization(Event::Cancel);
+        assert!(shell.startup_optimization_running());
+        assert!(!shell.needs_optimization_pulse());
         let id = shell.optimization.as_ref().unwrap().id;
         let _ = shell.update_optimization(Event::Prepared(id, Ok(Arc::new(Prepared::Unchanged))));
         assert!(!shell.startup_optimization_running());
         assert_eq!(shell.optimization.as_ref().unwrap().queue, [third]);
+    }
+
+    #[test]
+    fn empty_queue_reports_completion_once_with_or_without_motion() {
+        let settings = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::connect(settings.path(), root.path(), true, false).unwrap();
+        let path = session.path.clone();
+        let mut shell = Shell::with_demo(false);
+        shell.loader.state = LoadState::Ready(session);
+        shell.window_focused = true;
+        shell.system_reduce = false;
+        for (reduce, reviewed) in [(true, false), (false, false), (false, true)] {
+            shell.reduce = reduce;
+            shell.activity_notice = None;
+            let mut run = Run::new(path.clone());
+            run.phase = Phase::Planning;
+            run.checked = reviewed;
+            let id = run.id;
+            let plan =
+                queued_optimization::plan(&path, Vec::new(), &Cinema::default(), &run.cancelled)
+                    .unwrap();
+            shell.optimization = Some(run);
+            let _ = shell.update_optimization(Event::Planned(id, Ok(Arc::new(plan))));
+            if !reduce && !reviewed {
+                assert!(shell.optimization.as_ref().unwrap().stamp.is_some());
+                let _ = shell.update_optimization(Event::StampDone(Uuid::new_v4(), true));
+                let _ = shell.update_optimization(Event::StampDone(id, false));
+                let _ = shell.update_optimization(Event::Pulse);
+                assert!(shell.startup_optimization_running());
+                let _ = shell.update_optimization(Event::StampDone(id, true));
+                assert!(shell.activity_notice.is_none());
+            } else {
+                assert_eq!(
+                    shell.activity_notice.as_ref().map(|n| n.0.as_str()),
+                    Some(labels::OPTIMIZATSIYA_ZAVERSHENA_FAYLY_UZHE_PROVERENY)
+                );
+            }
+            assert!(!shell.startup_optimization_running());
+            shell.activity_notice = None;
+            let _ = shell.update_optimization(Event::StampDone(id, true));
+            let _ = shell.update_optimization(Event::Pulse);
+            assert!(shell.activity_notice.is_none());
+        }
+    }
+
+    #[test]
+    fn switching_libraries_detaches_cancelled_run_and_ignores_late_result() {
+        let settings = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::connect(settings.path(), root.path(), true, false).unwrap();
+        let run = Run::new(session.path.clone());
+        let id = run.id;
+        let cancelled = run.cancelled.clone();
+        let mut shell = Shell::with_demo(false);
+        shell.loader.state = LoadState::Ready(session);
+        shell.optimization = Some(run);
+        shell.stop_old_optimization(settings.path());
+        assert!(cancelled.load(Ordering::Relaxed));
+        assert!(shell.optimization.is_none());
+        let _ = shell.run_optimization();
+        assert!(shell.startup_optimization_running());
+        let _ = shell.update_optimization(Event::Scanned(id, Err("old".into())));
+        let run = shell.optimization.as_ref().unwrap();
+        assert_ne!(run.id, id);
+        assert!(matches!(run.phase, Phase::Checking));
+        assert!(run.first_error.is_none());
     }
 
     #[test]
@@ -846,5 +1255,15 @@ mod tests {
 
         shell.light_theme = true;
         super::super::visual_tests::render(&shell, "optimization-apply-light");
+        shell.optimization.as_mut().unwrap().stamp =
+            Some((false, Instant::now() - Duration::from_millis(480)));
+        super::super::visual_tests::render(&shell, "optimization-stamp-light");
+        shell.light_theme = false;
+        let run = shell.optimization.as_mut().unwrap();
+        run.stamp = None;
+        run.collapsed = true;
+        super::super::visual_tests::render(&shell, "optimization-folded");
+        shell.optimization.as_mut().unwrap().stamp = Some((true, Instant::now()));
+        super::super::visual_tests::render(&shell, "optimization-stamp-folded");
     }
 }

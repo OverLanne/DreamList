@@ -367,6 +367,7 @@ pub enum Message {
     CinemaPurgeConfirm,
     Optimization(optimization::Event),
     Quality(quality::Action),
+    QualityOpened(Result<(), String>),
     AxRefresh,
     AxLayout(Vec<crate::platform::accessible::Node>),
     AxPress(String),
@@ -1012,7 +1013,8 @@ impl Shell {
         )
     }
     fn animating(&self) -> bool {
-        self.cinema.animating()
+        self.folding_optimization()
+            || self.cinema.animating()
             || self
                 .exchange
                 .as_deref()
@@ -1080,7 +1082,7 @@ impl Shell {
             }),
             iced::window::resize_events().map(|(_, s)| Message::Resize(s)),
             iced::window::close_requests().map(|_| Message::Navigate(Intent::Quit)),
-            if self.startup_optimization_running() {
+            if self.needs_optimization_pulse() {
                 Subscription::run(optimization::pulses)
             } else {
                 Subscription::none()
@@ -1583,7 +1585,11 @@ impl Shell {
         } else {
             Task::none()
         };
-        let reveal = if let Some(Focus::FilterTag(id)) = self.focus
+        let reveal = if let Some(Focus::Quality(quality::Action::Select(index))) = self.focus
+            && self.nav.dialog == Some(Dialog::QualityReview)
+        {
+            self.quality_scroll_to(index)
+        } else if let Some(Focus::FilterTag(id)) = self.focus
             && self.filters_open
             && self.notes_section == NotesSection::Tags
         {
@@ -3620,6 +3626,12 @@ impl Shell {
 
             Message::Optimization(event) => task = self.update_optimization(event),
             Message::Quality(action) => task = self.update_quality(action),
+            Message::QualityOpened(result) => {
+                self.quality.opening = false;
+                if let Err(error) = result {
+                    self.activity_toast(error, true);
+                }
+            }
             Message::Loaded(token, result, reduce) => {
                 if self.loader.complete(token, result) {
                     if let Some(reduce) = reduce {
@@ -5298,6 +5310,7 @@ impl Shell {
                 }
             }
             Message::Tick(now) => {
+                self.tick_optimization(now);
                 if self
                     .native_snapshot_at
                     .is_some_and(|deadline| now >= deadline)

@@ -298,6 +298,76 @@ pub(super) fn encode_profile(
 }
 
 impl Candidate {
+    /// Preview a snapshot, never a writable library file or an import staging file.
+    pub(crate) fn preview_copy(
+        &self,
+        root: &Path,
+        staged: Option<&Path>,
+        dir: &Path,
+    ) -> Result<PathBuf> {
+        let source = if let Some(card) = self.card {
+            let relative = if let Some(external) = &self.external {
+                let name = external
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or("Нет имени файла")?;
+                format!("{card}/media/{name}")
+            } else {
+                format!("{card}/{}", self.media.path)
+            };
+            checked_path(root, &relative)?
+        } else {
+            staged.ok_or("Исходный файл недоступен")?.to_owned()
+        };
+        let meta = fs::symlink_metadata(&source)?;
+        if !meta.is_file() || meta.len() != self.before || meta.len() > MAX_BYTES {
+            return Err("Файл изменился после проверки".into());
+        }
+        // Bound the read even if the source grows after the metadata check.
+        use std::io::Read;
+        let mut bytes = Vec::with_capacity(self.before as usize + 1);
+        fs::File::open(source)?
+            .take(self.before + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != self.before || transaction::hash(&bytes) != self.hash {
+            return Err("Файл изменился после проверки".into());
+        }
+        let ext = match image::guess_format(&bytes)? {
+            ImageFormat::Png => "png",
+            ImageFormat::Jpeg => "jpg",
+            ImageFormat::WebP => "webp",
+            _ => return Err("Неподдерживаемое изображение".into()),
+        };
+        // Preview can modify a snapshot. Never return edited bytes or overwrite
+        // a copy that is still open. A new revision can also retain its media ID.
+        // If a snapshot was edited, cache its replacement too. Otherwise every
+        // subsequent click leaves another full-size temporary copy behind.
+        let stem = format!("{}-{}", self.media.id, self.hash);
+        let mut path = dir.join(format!("{stem}.{ext}"));
+        let mut revision = 0usize;
+        loop {
+            match fs::symlink_metadata(&path) {
+                Ok(cached)
+                    if cached.is_file()
+                        && cached.len() == self.before
+                        && transaction::hash_file(&path)? == self.hash =>
+                {
+                    return Ok(path);
+                }
+                Ok(_) => {
+                    revision += 1;
+                    path = dir.join(format!("{stem}-{revision}.{ext}"));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        std::io::Write::write_all(&mut tmp, &bytes)?;
+        tmp.persist_noclobber(&path)?;
+        Ok(path)
+    }
+
     pub(crate) fn from_encoded(
         card: Option<CardId>,
         media: Media,
@@ -647,6 +717,78 @@ mod tests {
         .write_image(&pixels, 2800, 650, image::ExtendedColorType::Rgb8)
         .unwrap();
         png
+    }
+
+    #[test]
+    fn preview_copies_preserve_staging_and_library_sources() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::create_for_ui(root.path()).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let card = CardId::new();
+        let id = MediaId::new();
+        let folder = checked_path(library.root(), &format!("{card}/media")).unwrap();
+        fs::create_dir_all(&folder).unwrap();
+        let staged = root.path().join("staged-without-extension");
+        let mut data = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(3, 2)
+            .write_to(&mut data, ImageFormat::Png)
+            .unwrap();
+        let bytes = data.into_inner();
+        fs::write(&staged, &bytes).unwrap();
+        let mut file = Candidate {
+            card: None,
+            media: Media {
+                id,
+                path: format!("media/{id}.png"),
+                original_name: "фото.png".into(),
+                kind: MediaKind::Photo,
+                width: 3,
+                height: 2,
+                duration_ms: None,
+            },
+            hash: transaction::hash(&bytes),
+            before: bytes.len() as u64,
+            after: 0,
+            dimensions: (3, 2),
+            preview: None,
+            external: None,
+        };
+        let copy = |file: &Candidate, source: Option<&Path>| {
+            file.preview_copy(library.root(), source, temp.path())
+        };
+        assert!(copy(&file, None).is_err());
+        let snapshot = copy(&file, Some(&staged)).unwrap();
+        assert_eq!(snapshot.parent(), Some(temp.path()));
+        assert_eq!(snapshot.extension().unwrap(), "png");
+        assert_eq!(fs::read(&snapshot).unwrap(), bytes);
+        assert_eq!(copy(&file, Some(&staged)).unwrap(), snapshot);
+        let mut edited = bytes.clone();
+        *edited.last_mut().unwrap() ^= 1;
+        fs::write(&snapshot, &edited).unwrap();
+        assert_eq!(fs::read(&staged).unwrap(), bytes);
+        let fresh = copy(&file, Some(&staged)).unwrap();
+        assert_eq!(fs::read(&fresh).unwrap(), bytes);
+        assert_eq!(copy(&file, Some(&staged)).unwrap(), fresh);
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+        assert_eq!(fs::read(&snapshot).unwrap(), edited);
+        fs::write(&staged, &edited).unwrap();
+        assert!(copy(&file, Some(&staged)).is_err());
+
+        file.card = Some(card);
+        let registered = folder.join(format!("{id}.png"));
+        fs::write(&registered, &bytes).unwrap();
+        let registered_copy = copy(&file, None).unwrap();
+        assert_eq!(fs::read(&registered_copy).unwrap(), bytes);
+        let external = folder.join("из Finder.png");
+        fs::rename(&registered, &external).unwrap();
+        assert!(copy(&file, None).is_err());
+        file.external = Some(external.clone());
+        let external_copy = copy(&file, None).unwrap();
+        assert_eq!(fs::read(&external_copy).unwrap(), bytes);
+        temp.close().unwrap();
+        assert!(!fresh.exists() && !registered_copy.exists() && !external_copy.exists());
+        assert_eq!(fs::read(&external).unwrap(), bytes);
+        assert_eq!(fs::read(&staged).unwrap(), edited);
     }
 
     #[test]
