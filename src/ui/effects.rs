@@ -134,7 +134,7 @@ pub enum Effect {
     FilterRow(Option<Instant>, u64),
     SectionMarker(f32, f32, u8, u8),
     Hover,
-    Episode(bool, bool),
+    Episode(u32, bool, bool),
     Timeline {
         base: usize,
         skip: usize,
@@ -850,17 +850,6 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 165.
             }
             _ => {
-                // A scrolled-out photo can settle without scheduling more
-                // frames. Retain the key so scrolling back does not replay it.
-                if let Photo(key) = &self.effect
-                    && !b.intersects(v)
-                {
-                    if s.key.as_ref() != Some(key) {
-                        s.key = Some(key.clone());
-                    }
-                    s.target(1., now, true);
-                    return;
-                }
                 let key = match &self.effect {
                     Panel => "panel",
 
@@ -874,7 +863,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                         ReviewStyle::Scan => "scan",
                         ReviewStyle::Assemble => "assemble",
                     },
-                    Episode(a, b) => match (a, b) {
+                    Episode(_, a, b) => match (a, b) {
                         (true, true) => "repeat",
                         (true, false) => "done",
                         (false, true) => "partial",
@@ -882,6 +871,23 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                     },
                     _ => unreachable!(),
                 };
+                // Settle offscreen content and recycled virtual episode slots.
+                // Keep the mark so scrolling it back into view does not animate it.
+                let settle = match self.effect {
+                    Episode(number, ..) => {
+                        s.index.replace(number as usize) != Some(number as usize)
+                            || !b.intersects(v)
+                    }
+                    Photo(_) => !b.intersects(v),
+                    _ => false,
+                };
+                if settle {
+                    if s.key.as_deref() != Some(key) {
+                        s.key = Some(key.to_owned());
+                    }
+                    s.target(1., now, true);
+                    return;
+                }
                 let end = match self.effect {
                     Notice(end, _) => Some(end),
                     _ => None,
@@ -891,8 +897,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                     s.target(1., now, self.reduce);
                 } else if s.key.as_deref() != Some(key) || s.notice_end != end {
                     s.notice_end = end;
-                    let skip = s.key.is_none()
-                        && matches!(self.effect, Slide(_) | Switch(..) | Episode(..));
+                    let skip = s.key.is_none() && matches!(self.effect, Slide(_) | Switch(..));
                     if let Switch(i, _) = self.effect {
                         s.origin = if s.index.replace(i).is_some_and(|old| old > i) {
                             -1.
@@ -1038,7 +1043,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 .as_widget()
                 .draw(&t.children[0], r, theme, style, l, c, v)
         };
-        let primary = theme.palette().primary;
+        let primary = crate::ui::theme::highlight(theme);
         let dark = theme.palette().background.r < 0.5;
         let quad = |r: &mut Renderer,
                     bounds: Rectangle,
@@ -1170,7 +1175,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                     if dark {
                         Color::BLACK.scale_alpha(0.32)
                     } else {
-                        Color::BLACK.scale_alpha(0.06)
+                        crate::ui::theme::RAIL
                     },
                     Default::default(),
                 );
@@ -1195,7 +1200,11 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                         11.,
                         pill,
                         iced::Shadow {
-                            color: Color::BLACK.scale_alpha(0.25),
+                            color: if dark {
+                                Color::BLACK.scale_alpha(0.25)
+                            } else {
+                                theme.palette().text.scale_alpha(0.14)
+                            },
                             offset: Vector::new(0., 2.),
                             blur_radius: 6.,
                         },
@@ -1272,7 +1281,12 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                     r,
                     b,
                     0.,
-                    Color::BLACK.scale_alpha(opacity * alpha),
+                    if dark {
+                        Color::BLACK
+                    } else {
+                        theme.palette().text.scale_alpha(0.42)
+                    }
+                    .scale_alpha(opacity * alpha),
                     Default::default(),
                 );
                 draw(r);
@@ -1470,7 +1484,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                         border: iced::Border::default().rounded(2),
                         ..Default::default()
                     },
-                    theme.palette().primary,
+                    crate::ui::theme::highlight(theme),
                 );
             }
             return;

@@ -13,8 +13,8 @@ mod seasons;
 use super::*;
 use crate::domain::query::Direction;
 use crate::storage::cinema::{
-    CRITERIA, Cinema, DEFAULT_CATEGORIES, Links, PLANNED, ProjectStyle, STATUSES, Title, WATCHED,
-    WATCHING, neighbor,
+    CRITERIA, Cinema, DEFAULT_CATEGORIES, Links, PLANNED, ProjectStyle, REWATCHING, STATUSES,
+    Title, WATCHED, WATCHING, neighbor,
 };
 use crate::ui::icons::Icon;
 use crate::ui::labels;
@@ -542,6 +542,8 @@ pub(super) struct State {
     episode_offset: f32,
     episode_panel: bool,
     replay_marks: std::cell::OnceCell<std::collections::BTreeSet<u32>>,
+    replay_next: std::cell::OnceCell<Option<u32>>,
+    replay_counts: std::cell::RefCell<HashMap<Uuid, usize>>,
     episode_extras: std::cell::OnceCell<episodes::Extras>,
     view_height: std::cell::OnceCell<f32>,
     neighbors: std::cell::OnceCell<Option<seasons::Neighbors>>,
@@ -742,16 +744,45 @@ impl State {
         })
     }
 
+    fn viewing_progress(&self, t: &Title) -> String {
+        if t.status == REWATCHING
+            && let Some(profile) = self.data.journal.get(&t.id)
+        {
+            // Tile and home previews may render on every frame of an animation.
+            let count = *self
+                .replay_counts
+                .borrow_mut()
+                .entry(t.id)
+                .or_insert_with(|| profile.replay_marks_through(t.seen).len());
+            return format!("{count} / {}", t.seen);
+        }
+        progress(t)
+    }
+
     pub(super) fn replace_data(&mut self, data: Cinema) {
         self.home_counts.take();
         self.home_choices.take();
         self.blocked.take();
         self.undo = None;
+        self.replay_counts.get_mut().clear();
+        // Apply on successful save, including Undo. Failed writes leave the strip intact.
+        if let Some(id) = self.current
+            && self
+                .data
+                .titles
+                .get(&id)
+                .is_some_and(|t| t.status == REWATCHING)
+                != data.titles.get(&id).is_some_and(|t| t.status == REWATCHING)
+        {
+            self.episode_offset = 0.;
+            self.replay_hint = Transition::default();
+        }
         self.data = data;
         for panel in self.panel.iter_mut().chain(&mut self.return_panel) {
             panel.invalidate_views();
         }
         self.replay_marks.take();
+        self.replay_next.take();
         self.episode_extras.take();
         self.view_height.take();
         self.neighbors.take();
@@ -898,6 +929,7 @@ impl State {
                 Icon::CircleCheck,
                 Icon::CirclePause,
                 Icon::CircleStop,
+                Icon::Repeat,
             ])
             .enumerate()
         {
@@ -1000,9 +1032,12 @@ impl State {
 
     fn filter_panel(&self, shell: &Shell) -> Element<'_, Message> {
         use FilterSection::*;
+        // Each status needs a 28px row and a 2px gap, plus panel padding.
+        let height = FILTER_HEIGHT.max(30. * STATUSES.len() as f32 + 24.);
         let menu = filter_sections(
             shell,
             "cinema-filter-options",
+            height,
             self.section,
             [
                 (Sort, Icon::Sort, "Сортировка", 0),
@@ -1203,7 +1238,7 @@ impl State {
             ))
             .id("cinema-filter-statuses")
             .width(Fill)
-            .center_y(FILTER_HEIGHT)
+            .center_y(height)
             .padding(12)
             .style(tokens::panel),
         ]
@@ -1461,6 +1496,7 @@ impl State {
     }
     fn reset_episode_panel(&mut self) {
         self.replay_marks.take();
+        self.replay_next.take();
         self.episode_extras.take();
         self.view_height.take();
         self.neighbors.take();
@@ -1521,7 +1557,7 @@ impl State {
         self.current = Some(t.id);
         self.format_motion
             .target(if t.film { 0. } else { 1. }, 0., true);
-        self.film_watched = t.status == WATCHED;
+        self.film_watched = matches!(t.status, WATCHED | REWATCHING);
         self.seen = if t.film { 0 } else { t.seen }.to_string();
         self.total = t
             .episodes
@@ -1814,8 +1850,8 @@ fn part_button(position: seasons::Label, id: Uuid, current: Uuid) -> Element<'st
             tokens::MUTED
         };
         if selected {
-            style.background = Some(theme.palette().primary.into());
-            style.text_color = tokens::surface(theme);
+            style.background = Some(tokens::action_fill(theme, status).into());
+            style.text_color = tokens::on_action(theme);
         }
         style
     })
@@ -1997,7 +2033,7 @@ fn chronology_row<'a>(
         style.border = tokens::panel(theme).border.rounded(8);
         if active {
             style.border.color = theme.palette().primary.scale_alpha(0.5);
-            style.background = Some(theme.palette().primary.scale_alpha(0.16).into());
+            style.background = Some(tokens::selected_fill(theme, false, 0.16).into());
             style.text_color = theme.palette().primary;
         }
         style
@@ -2161,7 +2197,7 @@ fn link_heading<'a>(
 
 fn chronology_icon(light: bool) -> iced::widget::Svg<'static> {
     let link_color = if light {
-        iced::Color::from_rgb8(23, 101, 79)
+        tokens::accent(true)
     } else {
         iced::Color::from_rgb8(144, 219, 196)
     };
@@ -2294,6 +2330,10 @@ fn category_badge(category: &str) -> Element<'_, Message> {
 fn status_colors(i: usize) -> (iced::Color, iced::Color) {
     use iced::Color;
     match i {
+        REWATCHING => (
+            Color::from_rgb8(216, 192, 255),
+            Color::from_rgb8(57, 39, 83),
+        ),
         1 => (
             Color::from_rgb8(143, 229, 198),
             Color::from_rgb8(21, 56, 46),
@@ -2469,6 +2509,7 @@ fn status_icon(i: usize, color: iced::Color) -> iced::widget::Svg<'static> {
         Icon::Check,
         Icon::Pause,
         Icon::Close,
+        Icon::Repeat,
     ];
     icons[i]
         .view()
@@ -2562,12 +2603,17 @@ fn downloaded_badge() -> Element<'static, Message> {
     )
     .into()
 }
-fn status_picker(i: usize) -> Element<'static, Message> {
+fn status_picker(i: usize, replay_ready: bool) -> Element<'static, Message> {
+    let options = if replay_ready {
+        &STATUSES[..]
+    } else {
+        &STATUSES[..REWATCHING]
+    };
     const INSET: f32 = 10.;
     let (fg, bg) = status_colors(i);
     let picker = motion(
         MotionFx::Menu,
-        pick_list(STATUSES, Some(STATUSES[i]), |label| {
+        pick_list(options, Some(STATUSES[i]), |label| {
             STATUSES
                 .iter()
                 .position(|status| *status == label)
@@ -2742,6 +2788,7 @@ impl Shell {
         self.cinema.prepare_change(&mut next, cover.is_some());
         if !matches!(self.loader.state, LoadState::Ready(_)) {
             if self.demo {
+                next.sync_replays();
                 next.sync_plans(&self.cinema.data);
                 self.cinema.save_notice = Some(notice);
                 return self.cinema_update(Action::Saved(Ok(Box::new(next))));
@@ -3006,31 +3053,14 @@ impl Shell {
             }
             Action::HoverReplay(hover) => {
                 c.replay_hover = hover && c.episode_panel;
+                if c.current.is_some_and(|id| c.replay(id).is_some()) {
+                    return Task::none();
+                }
                 c.replay_hint.target_symmetric(
                     if c.replay_hover { 1. } else { 0. },
                     0.14,
                     self.reduce || self.system_reduce,
                 );
-            }
-            Action::ToggleReplay => {
-                if c.draft.is_none()
-                    && c.episode_panel
-                    && let Some(id) = c.current
-                    && let Some(t) = c.data.titles.get(&id)
-                    && t.replay_ready()
-                {
-                    let mut next = c.data.clone();
-                    let p = next.journal.entry(id).or_default();
-                    if p.switch_replay(t) {
-                        let label = if p.replay_active {
-                            "Пересмотр включён"
-                        } else {
-                            "Пересмотр выключен"
-                        };
-                        c.episode_offset = 0.;
-                        return self.persist_cinema(next, None, label);
-                    }
-                }
             }
             Action::ToggleEpisode(id, n) => {
                 if let Some(main) = c.current
@@ -3051,6 +3081,8 @@ impl Shell {
                 }
                 if c.draft.is_none()
                     && !c.data.catalog.trash.contains(&id)
+                    // A linked episode cannot remove a first-watch mark in a different title's replay.
+                    && c.data.titles.get(&id).is_some_and(|t| t.status != REWATCHING)
                     && c.current.is_some_and(|season| {
                         season == id
                             || c.data
@@ -3874,15 +3906,34 @@ impl Shell {
                     }
                 }
             }
-            Action::Status(v) => {
+            Action::Status(_) | Action::ToggleReplay => {
                 if c.draft.is_none()
                     && let Some(id) = c.current
                 {
                     let mut next = c.data.clone();
                     if let Some(t) = next.titles.get_mut(&id) {
+                        let previous = t.status;
+                        let v = match a {
+                            Action::Status(v) => v,
+                            _ if !c.episode_panel || !t.replay_ready() => return Task::none(),
+                            _ if previous == REWATCHING => WATCHED,
+                            _ => REWATCHING,
+                        };
                         t.set_viewing_status(v);
+                        if t.status != v || t == &c.data.titles[&id] {
+                            return Task::none();
+                        }
+                        let notice = if v == REWATCHING || previous == REWATCHING {
+                            if v == REWATCHING {
+                                "Пересмотр включён"
+                            } else {
+                                "Пересмотр выключен"
+                            }
+                        } else {
+                            labels::STATUS_PROSMOTRA_OBNOVLYON
+                        };
                         t.updated = chrono::Utc::now();
-                        return self.persist_cinema(next, None, labels::STATUS_PROSMOTRA_OBNOVLYON);
+                        return self.persist_cinema(next, None, notice);
                     }
                 }
             }
@@ -4041,7 +4092,7 @@ impl Shell {
                 if t.film {
                     t.set_viewing_status(if c.film_watched {
                         WATCHED
-                    } else if t.status == WATCHED {
+                    } else if matches!(t.status, WATCHED | REWATCHING) {
                         PLANNED
                     } else {
                         t.status
@@ -4349,7 +4400,7 @@ impl Shell {
             let mut watching = Vec::new();
             let mut planned = Vec::new();
             for title in c.data.active_titles() {
-                if title.status == WATCHING {
+                if matches!(title.status, WATCHING | REWATCHING) {
                     watching.push(title.id)
                 }
                 if title.can_start_watching()
@@ -4381,13 +4432,13 @@ impl Shell {
         label: &'static str,
         width: f32,
     ) -> Element<'a, Message> {
-        let detail = if title.status == WATCHING {
-            progress(title)
+        let detail = if matches!(title.status, WATCHING | REWATCHING) {
+            self.cinema.viewing_progress(title)
         } else {
             display_date(&title.premiere)
         };
         let meta_line = text::LineHeight::Absolute(15.into());
-        let slot = usize::from(title.status != WATCHING);
+        let slot = usize::from(!matches!(title.status, WATCHING | REWATCHING));
         let caption = self.cinema.home_captions[slot]
             .borrow_mut()
             .suggestion(&title.name, width - 16.);
@@ -4439,7 +4490,11 @@ impl Shell {
                 for title in self.cinema.data.active_titles() {
                     total += 1;
                     upcoming += usize::from(title.upcoming);
-                    if let Some(count) = counts.get_mut(title.status) {
+                    if let Some(count) = counts.get_mut(if title.status == REWATCHING {
+                        WATCHING
+                    } else {
+                        title.status
+                    }) {
                         *count += 1;
                     }
                 }
@@ -4863,7 +4918,7 @@ impl Shell {
             text(format!(
                 "{}   ·   {}",
                 display_date(&t.premiere),
-                progress(t)
+                self.cinema.viewing_progress(t)
             ))
             .size(13)
             .into(),
@@ -5422,10 +5477,10 @@ impl Shell {
                 .padding(0)
                 .on_press(msg(action))
                 .style(move |theme, status| {
-                    let mut style = tokens::control(theme, status, true, false);
+                    let mut style = tokens::neutral_control(theme, status, false);
                     style.border.color = tokens::panel(theme).border.color;
                     if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-                        confirm::tint_action(&mut style, status, color, false);
+                        confirm::tint_action(theme, &mut style, status, color, false);
                     }
                     style
                 }),
@@ -5488,7 +5543,7 @@ impl Shell {
                         let mut style = button::text(theme, status);
                         if matches!(status, button::Status::Hovered | button::Status::Pressed) {
                             style = tokens::control(theme, status, true, false);
-                            confirm::tint_action(&mut style, status, color, false);
+                            confirm::tint_action(theme, &mut style, status, color, false);
                         }
                         style
                     }),
@@ -6205,7 +6260,7 @@ impl Shell {
                     .push(if read_only {
                         status_badge(t.status)
                     } else {
-                        status_picker(t.status)
+                        status_picker(t.status, t.replay_ready())
                     })
                     .spacing(10)
                     .align_y(iced::Alignment::Center),
@@ -6219,7 +6274,7 @@ impl Shell {
             };
             let count = format!(
                 "{} {}",
-                progress(t),
+                c.viewing_progress(t),
                 if t.film {
                     labels::FIL_M_2
                 } else {
@@ -8384,7 +8439,7 @@ mod tests {
                 "{status}"
             );
 
-            let mut picker = status_picker(i);
+            let mut picker = status_picker(i, true);
             let mut tree = Tree::new(picker.as_widget());
             let node = picker.as_widget_mut().layout(&mut tree, &renderer, &limits);
             let picker_layout = Layout::new(&node);
@@ -8840,6 +8895,106 @@ mod tests {
     }
 
     #[test]
+    fn replay_status_and_episode_toggle_share_one_round() {
+        let mut shell = Shell::with_demo(true);
+        let id = Uuid::from_u128(105);
+        let _ = shell.update(msg(Action::Open(id)));
+        let _ = shell.update(msg(Action::Status(REWATCHING)));
+        assert!(shell.cinema.replay(id).unwrap().is_empty());
+        let _ = shell.update(msg(Action::EpisodePanel(true)));
+        let _ = shell.update(msg(Action::ToggleEpisode(id, 2)));
+        let c = &shell.cinema;
+        assert_eq!(c.data.titles[&id].seen, 12);
+        assert_eq!(c.viewing_progress(&c.data.titles[&id]), "1 / 12");
+        let round = c.data.journal[&id].replay;
+        let _ = shell.update(msg(Action::ToggleReplay));
+        assert_eq!(shell.cinema.data.titles[&id].status, WATCHED);
+        assert!(shell.cinema.replay(id).is_none());
+        let _ = shell.update(msg(Action::ToggleReplay));
+        assert_eq!(shell.cinema.data.titles[&id].status, REWATCHING);
+        assert!(shell.cinema.replay(id).unwrap().contains(&2));
+        let _ = shell.update(msg(Action::Status(3)));
+        assert!(shell.cinema.replay(id).is_none());
+        let _ = shell.update(msg(Action::Status(REWATCHING)));
+        assert_eq!(shell.cinema.data.journal[&id].replay, round);
+        assert!(shell.cinema.replay(id).unwrap().contains(&2));
+        let _ = shell.update(msg(Action::Close));
+        let _ = shell.update(msg(Action::Close));
+        let _ = shell.update(msg(Action::Filter(Some(REWATCHING))));
+        assert_eq!(shell.cinema.sorted_ids(), &[id]);
+    }
+
+    #[test]
+    fn replay_undo_restores_round_and_invalidates_preview() {
+        let mut shell = Shell::with_demo(true);
+        let id = Uuid::from_u128(105);
+        for action in [
+            Action::Open(id),
+            Action::Status(REWATCHING),
+            Action::EpisodePanel(true),
+            Action::HoverReplay(true),
+        ] {
+            let _ = shell.update(msg(action));
+        }
+        assert!(!shell.cinema.replay_hint.active());
+        let count = |c: &State| c.viewing_progress(&c.data.titles[&id]);
+        assert_eq!(count(&shell.cinema), "0 / 12");
+        let _ = shell.update(msg(Action::ToggleEpisode(id, 3)));
+        assert_eq!(count(&shell.cinema), "1 / 12");
+        let _ = shell.update(msg(Action::ToggleReplay));
+        assert_eq!(count(&shell.cinema), "12 / 12");
+        shell.cinema.episode_offset = 200.;
+        let _ = shell.update(msg(Action::Journal(journal::Command::Undo)));
+        assert_eq!(shell.cinema.episode_offset, 0.);
+        assert!(shell.cinema.replay(id).unwrap().contains(&3));
+        assert_eq!(count(&shell.cinema), "1 / 12");
+    }
+
+    #[test]
+    fn linked_episode_cannot_cancel_another_titles_replay() {
+        let mut shell = Shell::with_demo(true);
+        let season = Uuid::from_u128(100);
+        let source = Uuid::from_u128(105);
+        shell
+            .cinema
+            .data
+            .catalog
+            .links
+            .episodes
+            .push(crate::storage::cinema::EpisodeLink {
+                season,
+                source,
+                anchor: 1,
+                episode: 2,
+            });
+        for action in [
+            Action::Open(source),
+            Action::Status(REWATCHING),
+            Action::Open(season),
+            Action::ToggleEpisode(source, 2),
+        ] {
+            let _ = shell.update(msg(action));
+        }
+        assert_eq!(shell.cinema.current, Some(season));
+        assert_eq!(shell.cinema.data.titles[&source].status, REWATCHING);
+        assert_eq!(shell.cinema.data.titles[&source].seen, 12);
+        assert!(shell.cinema.data.journal[&source].replay_active);
+    }
+
+    #[test]
+    fn replay_does_not_complete_unwatched_episodes_or_films() {
+        let mut shell = Shell::with_demo(true);
+        for id in [Uuid::from_u128(100), Uuid::from_u128(101)] {
+            let before = shell.cinema.data.titles[&id].clone();
+            let _ = shell.update(msg(Action::Open(id)));
+            let _ = shell.update(msg(Action::Status(REWATCHING)));
+            assert_eq!(shell.cinema.data.titles[&id], before);
+            assert!(shell.cinema.replay(id).is_none());
+            let _ = shell.update(msg(Action::Close));
+        }
+    }
+
+    #[test]
     fn watched_series_syncs_both_ways_and_downloads_change_in_view() {
         let mut shell = Shell::with_demo(true);
         let id = Uuid::from_u128(100);
@@ -8854,7 +9009,14 @@ mod tests {
             let _ = shell.update(msg(Action::Edit));
             let _ = shell.update(msg(Action::Field(Field::Seen, "12".into())));
             let _ = shell.update(msg(Action::Save));
-            assert_eq!(shell.cinema.data.titles[&id].status, WATCHED);
+            assert_eq!(
+                shell.cinema.data.titles[&id].status,
+                if initial == REWATCHING {
+                    REWATCHING
+                } else {
+                    WATCHED
+                }
+            );
         }
         for count in ["10", "0"] {
             let _ = shell.update(msg(Action::Status(WATCHED)));

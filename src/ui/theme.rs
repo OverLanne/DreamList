@@ -9,6 +9,17 @@ pub const TEXT: Color = Color::from_rgb(242. / 255., 242. / 255., 242. / 255.);
 pub const MUTED: Color = Color::from_rgb(135. / 255., 135. / 255., 146. / 255.);
 pub const PRIMARY: Color = Color::from_rgb8(52, 211, 153);
 pub const BORDER: Color = Color::from_rgb(43. / 255., 43. / 255., 49. / 255.);
+// Opaque light surfaces keep the same tone on the canvas and inside white panels.
+const CANVAS: Color = Color::from_rgb8(241, 245, 247);
+const INK: Color = Color::from_rgb8(26, 39, 46);
+pub const FIELD: Color = Color::from_rgb8(247, 249, 250);
+pub const RAIL: Color = Color::from_rgb8(229, 236, 239);
+const LINE: Color = Color::from_rgb8(213, 224, 228);
+const MINT: Color = Color::from_rgb8(220, 248, 237);
+const MINT_HOVER: Color = Color::from_rgb8(202, 244, 226);
+const GREEN: Color = Color::from_rgb8(0, 164, 111);
+const GREEN_INK: Color = Color::from_rgb8(0, 119, 78);
+pub const ON_GREEN: Color = Color::from_rgb8(5, 44, 33);
 pub const HEADER_HEIGHT: f32 = 64.;
 pub const PAGE_PADDING: f32 = 24.;
 pub const COMPACT_PADDING: f32 = 16.;
@@ -28,45 +39,75 @@ pub fn theme() -> Theme {
     palette(false)
 }
 pub fn palette(light: bool) -> Theme {
+    if light {
+        return Theme::custom(
+            "DreamList Light",
+            iced::theme::Palette {
+                background: CANVAS,
+                text: INK,
+                primary: GREEN_INK,
+                success: GREEN_INK,
+                warning: Color::from_rgb8(151, 89, 13),
+                danger: Color::from_rgb8(190, 49, 71),
+            },
+        );
+    }
     Theme::custom(
-        if light {
-            "DreamList Light"
-        } else {
-            "DreamList"
-        },
+        "DreamList",
         iced::theme::Palette {
-            background: if light {
-                Color::from_rgb8(244, 244, 245)
-            } else {
-                BACKGROUND
-            },
-            text: if light {
-                Color::from_rgb8(24, 24, 27)
-            } else {
-                TEXT
-            },
-            primary: accent(light),
+            background: BACKGROUND,
+            text: TEXT,
+            primary: PRIMARY,
             success: Color::from_rgb8(90, 150, 110),
             warning: Color::from_rgb8(180, 145, 70),
             danger: Color::from_rgb8(230, 65, 65),
         },
     )
 }
-pub fn accent(light: bool) -> Color {
-    if light {
-        Color::from_rgb8(4, 120, 87)
+
+// Keep small labels readable independently of the brighter marks and fills.
+pub fn highlight(theme: &Theme) -> Color {
+    if light(theme) {
+        GREEN
     } else {
-        PRIMARY
+        theme.palette().primary
     }
+}
+pub fn on_action(theme: &Theme) -> Color {
+    if light(theme) {
+        ON_GREEN
+    } else {
+        surface(theme)
+    }
+}
+pub fn action_fill(theme: &Theme, status: button::Status) -> Color {
+    if !light(theme) {
+        return theme.palette().primary;
+    }
+    match status {
+        button::Status::Hovered => Color::from_rgb8(54, 216, 158),
+        button::Status::Pressed => Color::from_rgb8(21, 185, 132),
+        _ => Color::from_rgb8(38, 204, 148),
+    }
+}
+pub fn selected_fill(theme: &Theme, hover: bool, dark_alpha: f32) -> Color {
+    if light(theme) {
+        if hover { MINT_HOVER } else { MINT }
+    } else {
+        theme.palette().primary.scale_alpha(dark_alpha)
+    }
+}
+pub fn accent(light: bool) -> Color {
+    if light { GREEN_INK } else { PRIMARY }
 }
 pub fn muted(light: bool) -> Color {
     if light {
-        Color::from_rgb8(98, 98, 109)
+        Color::from_rgb8(85, 102, 113)
     } else {
         MUTED
     }
 }
-fn light(theme: &Theme) -> bool {
+pub fn light(theme: &Theme) -> bool {
     theme.palette().background.r > 0.5
 }
 pub fn surface(theme: &Theme) -> Color {
@@ -74,17 +115,13 @@ pub fn surface(theme: &Theme) -> Color {
 }
 fn soft(theme: &Theme) -> Color {
     if light(theme) {
-        Color::from_rgb8(237, 237, 240)
+        FIELD
     } else {
         Color::from_rgb8(28, 28, 32)
     }
 }
 fn border(theme: &Theme) -> Color {
-    if light(theme) {
-        Color::from_rgb8(213, 213, 220)
-    } else {
-        BORDER
-    }
+    if light(theme) { LINE } else { BORDER }
 }
 pub fn panel(theme: &Theme) -> container::Style {
     container::Style {
@@ -117,16 +154,16 @@ pub fn empty_card_gradient(theme: &Theme, hover: f32) -> container::Style {
             blend(surface.b, color.b),
         )
     };
-    let bottom = if light(theme) {
-        tint(theme.palette().text, 0.07)
+    let top = if light(theme) {
+        tint(GREEN, 0.10 + 0.07 * hover)
     } else {
-        surface
+        tint(theme.palette().primary, 0.14 + 0.09 * hover)
     };
     container::Style {
         background: Some(Background::Gradient(
             iced::gradient::Linear::new(2.55)
-                .add_stop(0., tint(theme.palette().primary, 0.14 + 0.09 * hover))
-                .add_stop(1., bottom)
+                .add_stop(0., top)
+                .add_stop(1., surface)
                 .into(),
         )),
         border: Border::default().rounded(RADIUS - CARD_COVER_INSET),
@@ -150,7 +187,18 @@ pub fn switch(theme: &Theme, status: toggler::Status) -> toggler::Style {
         toggler::Status::Active { is_toggled: true }
             | toggler::Status::Hovered { is_toggled: true }
     );
-    if enabled {
+    if light(theme) {
+        style.background = match status {
+            toggler::Status::Disabled { is_toggled: true } => GREEN.scale_alpha(0.55),
+            toggler::Status::Disabled { .. } => LINE,
+            toggler::Status::Hovered { is_toggled: true } => GREEN_INK,
+            _ if enabled => GREEN,
+            toggler::Status::Hovered { is_toggled: false } => muted(true),
+            _ => Color::from_rgb8(123, 142, 152),
+        }
+        .into();
+        style.foreground = Color::WHITE.into();
+    } else if enabled {
         style.background = theme.palette().primary.into();
         style.foreground = surface(theme).into();
     }
@@ -169,19 +217,27 @@ pub fn note_card(theme: &Theme, status: button::Status) -> button::Style {
 pub fn control(theme: &Theme, status: button::Status, active: bool, focus: bool) -> button::Style {
     let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
     button::Style {
-        background: Some(Background::Color(if active || hover {
+        background: Some(Background::Color(if light(theme) && active {
+            selected_fill(theme, hover, 0.)
+        } else if light(theme) && hover {
+            RAIL
+        } else if active || hover {
             soft(theme)
         } else {
             surface(theme)
         })),
-        text_color: if active || hover || focus {
+        text_color: if light(theme) && active {
+            GREEN_INK
+        } else if active || hover || focus {
             theme.palette().text
         } else {
             muted(light(theme))
         },
         border: Border {
             color: if focus {
-                theme.palette().primary
+                highlight(theme)
+            } else if hover && light(theme) {
+                LINE
             } else if hover {
                 Color::from_rgba(1., 1., 1., 0.2)
             } else {
@@ -192,6 +248,18 @@ pub fn control(theme: &Theme, status: button::Status, active: bool, focus: bool)
         },
         ..Default::default()
     }
+}
+
+/// A secondary action has no selected state. Keep the dark toolbar's raised fill.
+pub fn neutral_control(theme: &Theme, status: button::Status, focus: bool) -> button::Style {
+    let mut style = control(theme, status, !light(theme), focus);
+    if light(theme) {
+        style.text_color = theme.palette().text;
+        if status == button::Status::Active {
+            style.background = Some(FIELD.into());
+        }
+    }
+    style
 }
 
 pub fn dropdown(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
@@ -206,7 +274,7 @@ pub fn dropdown_menu(theme: &Theme) -> menu::Style {
     menu::Style {
         border: panel(theme).border.rounded(10),
         background: surface(theme).into(),
-        selected_background: theme.palette().primary.scale_alpha(0.18).into(),
+        selected_background: selected_fill(theme, false, 0.18).into(),
         selected_text_color: theme.palette().text,
         ..menu::default(theme)
     }
@@ -220,10 +288,15 @@ pub fn input(
     let focused = matches!(status, Status::Focused { .. });
     let disabled = matches!(status, Status::Disabled);
     iced::widget::text_input::Style {
-        background: soft(theme).into(),
+        background: if focused && light(theme) {
+            surface(theme)
+        } else {
+            soft(theme)
+        }
+        .into(),
         border: Border {
             color: if focused || matches!(status, Status::Hovered) {
-                theme.palette().primary
+                highlight(theme)
             } else {
                 border(theme)
             },
@@ -238,8 +311,8 @@ pub fn input(
             theme.palette().text
         },
         selection: Color {
-            a: 0.4,
-            ..theme.palette().primary
+            a: if light(theme) { 0.22 } else { 0.4 },
+            ..highlight(theme)
         },
     }
 }
@@ -268,10 +341,7 @@ pub fn chip(theme: &Theme, status: button::Status, selected: bool, focus: bool) 
     button::Style {
         background: Some(
             if selected {
-                Color {
-                    a: 0.2,
-                    ..theme.palette().primary
-                }
+                selected_fill(theme, hover, 0.2)
             } else if hover {
                 surface(theme)
             } else {
@@ -286,7 +356,7 @@ pub fn chip(theme: &Theme, status: button::Status, selected: bool, focus: bool) 
         },
         border: Border {
             color: if focus || selected || hover {
-                theme.palette().primary
+                highlight(theme)
             } else {
                 border(theme)
             },
@@ -312,7 +382,7 @@ pub fn chip_surface(theme: &Theme) -> container::Style {
 pub fn cinema_category_chip(theme: &Theme) -> container::Style {
     container::Style {
         text_color: Some(if light(theme) {
-            Color::from_rgb8(5, 94, 70)
+            GREEN_INK
         } else {
             theme.palette().primary
         }),
@@ -324,7 +394,7 @@ pub fn cinema_category_chip(theme: &Theme) -> container::Style {
 pub fn tag_color(theme: &Theme, id: crate::domain::ids::TagId) -> Color {
     let palette = if light(theme) {
         [
-            (4, 120, 87),
+            (0, 119, 78),
             (29, 78, 216),
             (126, 34, 206),
             (157, 23, 77),
@@ -344,4 +414,43 @@ pub fn tag_color(theme: &Theme, id: crate::domain::ids::TagId) -> Color {
     let hash = id.color_seed();
     let (r, g, b) = palette[usize::from(hash) % palette.len()];
     Color::from_rgb8(r, g, b)
+}
+
+#[test]
+fn light_labels_keep_contrast_on_their_surfaces() {
+    let theme = palette(true);
+    for background in [surface(&theme), CANVAS, FIELD, RAIL, MINT, MINT_HOVER] {
+        for label in [theme.palette().text, muted(true), accent(true)] {
+            assert!(
+                label.relative_contrast(background) >= 4.5,
+                "{label:?} on {background:?}"
+            );
+        }
+    }
+    for status in [
+        button::Status::Active,
+        button::Status::Hovered,
+        button::Status::Pressed,
+    ] {
+        assert!(on_action(&theme).relative_contrast(action_fill(&theme, status)) >= 4.5);
+    }
+}
+
+#[test]
+fn light_switch_thumb_contrasts_with_both_tracks() {
+    let theme = palette(true);
+    for is_toggled in [false, true] {
+        for status in [
+            toggler::Status::Active { is_toggled },
+            toggler::Status::Hovered { is_toggled },
+        ] {
+            let style = switch(&theme, status);
+            let (Background::Color(thumb), Background::Color(track)) =
+                (style.foreground, style.background)
+            else {
+                panic!("Expected solid toggle colors")
+            };
+            assert!(thumb.relative_contrast(track) >= 3.);
+        }
+    }
 }

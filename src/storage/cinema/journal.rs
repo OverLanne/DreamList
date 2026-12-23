@@ -137,9 +137,15 @@ impl Profile {
     }
 
     pub fn replay_marks(&self) -> BTreeSet<u32> {
+        self.replay_marks_through(u32::MAX)
+    }
+    pub(crate) fn replay_marks_through(&self, last: u32) -> BTreeSet<u32> {
+        let Some(round) = self.replay else {
+            return BTreeSet::new();
+        };
         self.history
             .iter()
-            .filter(|v| v.replay.is_some() && v.replay == self.replay)
+            .filter(|v| v.replay == Some(round) && v.first <= last)
             .map(|v| v.first)
             .collect()
     }
@@ -147,11 +153,10 @@ impl Profile {
         if !t.replay_ready() {
             return false;
         }
-        if !self.replay_active {
-            let marks = self.replay_marks();
-            if self.replay.is_none() || marks.range(..=t.seen).count() == t.seen as usize {
-                self.replay = Some(Uuid::new_v4());
-            }
+        if !self.replay_active
+            && (self.replay.is_none() || self.replay_marks_through(t.seen).len() == t.seen as usize)
+        {
+            self.replay = Some(Uuid::new_v4());
         }
         self.replay_active = !self.replay_active;
         true
@@ -354,7 +359,7 @@ impl Cinema {
                     if pending {
                         blocked.insert(id);
                     }
-                    pending |= t.status != WATCHED;
+                    pending |= !matches!(t.status, WATCHED | REWATCHING);
                 }
             }
         }
@@ -387,7 +392,7 @@ impl Cinema {
             }
             if !t.film
                 && t.episodes
-                    .is_some_and(|n| (t.status == WATCHED) != (n == t.seen))
+                    .is_some_and(|n| matches!(t.status, WATCHED | REWATCHING) != (n == t.seen))
             {
                 warn(
                     Progress,
@@ -620,10 +625,65 @@ fn journal_replay_keeps_first_watch_and_completed_rounds() {
     for n in 2..=3 {
         assert!(p.mark_replay(&t, n));
     }
+    assert_eq!(p.replay_marks_through(2), BTreeSet::from([1, 2]));
     assert!(p.switch_replay(&t));
     assert!(p.switch_replay(&t));
     assert!(p.replay_marks().is_empty());
     assert!(p.mark_replay(&t, 1));
     assert_eq!(p.history.len(), 4);
     assert_eq!(original, t);
+}
+
+#[test]
+fn replay_status_survives_reopening_and_legacy_journals() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::create_for_ui(&dir.path().join("library")).unwrap();
+    let old = lib.cinema().unwrap();
+    let mut data = old.clone();
+    let mut t = Title::new("Сериалы".into());
+    t.film = false;
+    t.name = "Сезон".into();
+    t.set_series_progress(3, Some(3));
+    let id = t.id;
+    data.catalog.ids.push(id);
+    data.titles.insert(id, t.clone());
+    lib.save_cinema(&old, data, None).unwrap();
+
+    // The old button wrote only the journal, leaving the manifest at WATCHED.
+    let mut profile = Profile::default();
+    assert!(profile.switch_replay(&t));
+    assert!(profile.mark_replay(&t, 2));
+    let round = profile.replay;
+    fs::write(
+        lib.root().join(JOURNAL),
+        serde_json::to_vec(&BTreeMap::from([(id, profile)])).unwrap(),
+    )
+    .unwrap();
+    // A legacy replay must not silently repair an unrecognized future status.
+    let path = lib.root().join(manifest_path(id, false));
+    let original = fs::read(&path).unwrap();
+    let mut invalid = t.clone();
+    invalid.status = STATUSES.len();
+    fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+    assert!(lib.cinema().is_err());
+    fs::write(&path, original).unwrap();
+    let legacy = lib.cinema().unwrap();
+    assert_eq!(legacy.titles[&id].status, REWATCHING);
+    let mut off = legacy.clone();
+    off.titles.get_mut(&id).unwrap().set_viewing_status(WATCHED);
+    lib.save_cinema(&legacy, off, None).unwrap();
+    let paused = lib.cinema().unwrap();
+    assert!(!paused.journal[&id].replay_active);
+    let mut on = paused.clone();
+    on.titles
+        .get_mut(&id)
+        .unwrap()
+        .set_viewing_status(REWATCHING);
+    lib.save_cinema(&paused, on, None).unwrap();
+    let reopened = lib.cinema().unwrap();
+    assert_eq!(reopened.titles[&id].status, REWATCHING);
+    assert_eq!(reopened.titles[&id].seen, 3);
+    assert!(reopened.journal[&id].replay_active);
+    assert_eq!(reopened.journal[&id].replay, round);
+    assert_eq!(reopened.journal[&id].replay_marks(), BTreeSet::from([2]));
 }

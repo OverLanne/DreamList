@@ -512,6 +512,7 @@ pub const SELECT_ALL: &str = "Выделить всё";
 pub const STATUS_DROPPED: &str = "Брошено";
 pub const STATUS_PLANNED: &str = "Запланировано";
 pub const STATUS_POSTPONED: &str = "Отложено";
+pub const STATUS_REWATCHING: &str = "Пересматриваю";
 pub const STATUS_WATCHING: &str = "Смотрю";
 pub const UNDO: &str = "Отменить";
 pub const WORK: &str = "Произведение";

@@ -54,7 +54,7 @@ fn framed_icon(
             .padding(0)
             .on_press_maybe(message)
             .style(move |theme, status| {
-                let mut style = tokens::control(theme, status, true, focused);
+                let mut style = tokens::neutral_control(theme, status, focused);
                 if !focused {
                     style.border.color = tokens::panel(theme).border.color;
                 }
@@ -109,6 +109,7 @@ fn rail_style(
 fn filter_sections<T: Copy + PartialEq>(
     shell: &Shell,
     id: &'static str,
+    height: f32,
     current: T,
     sections: [(T, Icon, &str, usize); 4],
     action: impl Fn(T) -> Message,
@@ -170,7 +171,7 @@ fn filter_sections<T: Copy + PartialEq>(
     .id(id)
     .padding(8)
     .width(194)
-    .height(FILTER_HEIGHT)
+    .height(height)
     .style(tokens::card_frame)
     .into()
 }
@@ -394,7 +395,7 @@ pub enum Message {
     SettingsBackdrop(u64, Option<iced::widget::image::Handle>),
     NativeSnapshot(u64, Option<Box<Message>>, Result<Document, String>),
     NativeResult(u64, Result<(), String>),
-    NativeFormatting(u64, Option<[Option<bool>; 8]>),
+    NativeFormatting(u64, Option<[Option<bool>; 9]>),
     MediaOpen(MediaId),
     MediaSelect(MediaId),
     MediaStep(bool),
@@ -628,7 +629,7 @@ pub struct Shell {
     settings_backdrop: Option<iced::widget::image::Handle>,
     settings_capture: u64,
     native_ready: bool,
-    formatting: [Option<bool>; 8],
+    formatting: [Option<bool>; 9],
     title: String,
     note: String,
     note_content: iced::widget::text_editor::Content,
@@ -790,7 +791,7 @@ impl Shell {
             settings_backdrop: None,
             settings_capture: 0,
             native_ready: false,
-            formatting: [Some(false); 8],
+            formatting: [Some(false); 9],
             title: String::new(),
             note: String::new(),
             note_content: iced::widget::text_editor::Content::new(),
@@ -1093,7 +1094,11 @@ impl Shell {
             } else {
                 Subscription::none()
             },
-            if self.motion_enabled() && self.cinema.pulse_replay() {
+            if self.motion_enabled()
+                && self.nav.overlay.is_none()
+                && self.nav.dialog.is_none()
+                && self.cinema.pulse_replay()
+            {
                 Subscription::run(cinema::replay_pulses)
             } else {
                 Subscription::none()
@@ -1342,7 +1347,7 @@ impl Shell {
         }
         if self.note_editor.is_some() {
             return std::iter::once(Focus::Description)
-                .chain((0..8).map(Focus::Format))
+                .chain(self.format_actions().map(Focus::Format))
                 .chain([Focus::NoteCommit])
                 .collect();
         }
@@ -1373,7 +1378,7 @@ impl Shell {
                     targets.push(Focus::Close);
                     if self.description_visible() {
                         targets.push(Focus::Title);
-                        targets.extend((0..8).map(Focus::Format));
+                        targets.extend(self.format_actions().map(Focus::Format));
                         targets.push(Focus::Description);
                     }
                     if self.card_section == 4 {
@@ -2154,7 +2159,7 @@ impl Shell {
         } else {
             !self.title.trim().is_empty()
                 || !self.note.trim().is_empty()
-                || !self.description.plain().trim().is_empty()
+                || !self.description.is_blank()
                 || !self.outgoing.is_empty()
                 || !self.incoming_edits.is_empty()
                 || self.date_input != super::card_fields::display_date(self.original_date)
@@ -2268,7 +2273,7 @@ impl Shell {
         } else if self.nav.overlay == Some(Overlay::NewCard)
             && self.title.trim().is_empty()
             && self.note.trim().is_empty()
-            && self.description.plain().trim().is_empty()
+            && self.description.is_blank()
         {
             self.error = labels::DOBAV_TE_OPISANIE_NAZVANIE_ILI_ZAMECHANIE.into();
             return false;
@@ -3390,7 +3395,16 @@ impl Shell {
                             Some(Instant::now() + std::time::Duration::from_millis(100));
                         return Task::none();
                     }
-                    Kind::Selection => return self.read_formatting(),
+                    Kind::Selection => {
+                        // Read-only and hidden editors have no formatting toolbar.
+                        if self.native_ready
+                            && self.native_visible()
+                            && (self.editing || self.note_editor.is_some())
+                        {
+                            return self.read_formatting();
+                        }
+                        return Task::none();
+                    }
                     Kind::Focused => self.focus = Some(Focus::Description),
                     Kind::Blurred => {}
                     Kind::Escape => {
@@ -3506,9 +3520,21 @@ impl Shell {
             Message::NativeFormatting(generation, state) => {
                 if generation == self.native_generation
                     && let Some(state) = state
+                    && self.formatting != state
                 {
+                    let actions_changed = self.formatting[8] != state[8];
                     self.formatting = state;
+                    if actions_changed && self.native_visible() && self.nav.dialog.is_none() {
+                        // The table button stays visible when the adjacent commands change.
+                        if let Some(Focus::Format(index)) = self.focus
+                            && !self.format_actions().any(|i| i == index)
+                        {
+                            self.focus = Some(Focus::Format(8));
+                        }
+                        return Task::done(Message::AxRefresh);
+                    }
                 }
+                return Task::none();
             }
             Message::NativeResult(generation, result) => {
                 if generation == self.native_generation
@@ -3528,7 +3554,8 @@ impl Shell {
                 }
             }
             Message::Format(index) => {
-                if !self.native_ready
+                if !self.format_actions().any(|i| i == index)
+                    || !self.native_ready
                     || !self.native_visible()
                     || (!self.editing && self.note_editor.is_none())
                     || self.nav.saving
@@ -3546,6 +3573,9 @@ impl Shell {
                     5 => Command::Clear,
                     6 => Command::Bullet,
                     7 => Command::Numbered,
+                    8 => Command::Table,
+                    9 => Command::AddRow,
+                    10 => Command::AddColumn,
                     _ => return Task::none(),
                 };
                 let generation = self.native_generation;
@@ -4582,7 +4612,7 @@ impl Shell {
                     && let Some(Overlay::Card(id)) = self.nav.overlay
                     && let LoadState::Ready(session) = &self.loader.state
                 {
-                    if existing.is_none() && draft.plain().trim().is_empty() {
+                    if existing.is_none() && draft.is_blank() {
                         self.note_editor = None;
                     } else if let Some(note) = notes
                         .items
@@ -5571,6 +5601,7 @@ impl Shell {
             self.card_timestamp_hover = false;
             self.card_timestamp_motion = Transition::default();
             self.native_generation += 1;
+            self.formatting = [Some(false); 9];
             self.dropped_paths.clear();
             self.drop_deadline = None;
             self.native_snapshot_at = None;
@@ -6009,6 +6040,9 @@ impl Shell {
                 Icon::Clear,
                 Icon::Bullet,
                 Icon::Numbered,
+                Icon::Table,
+                Icon::AddRow,
+                Icon::AddColumn,
             ]
             .get(index)
             .copied(),
@@ -6047,7 +6081,7 @@ impl Shell {
                 .height(16)
                 .style(move |theme: &iced::Theme, _| {
                     let color = if card_primary {
-                        tokens::surface(theme)
+                        tokens::on_action(theme)
                     } else if (section_tab || rail) && active {
                         theme.palette().primary
                     } else if rail {
@@ -6113,17 +6147,25 @@ impl Shell {
                         | Focus::AttachmentLayout(_)
                         | Focus::CardSection(_)
                         | Focus::AddTag
+                        | Focus::Format(9 | 10)
                 ) || (matches!(self.nav.overlay, Some(Overlay::NewCard | Overlay::Card(_)))
                     && matches!(focus, Focus::Save | Focus::CancelEdit | Focus::Edit))
                     || (self.media_section_open() && matches!(focus, Focus::MediaOpen(_))) =>
             {
                 row![
                     labeled_icon(icon),
-                    text(label.to_owned())
-                        .size(13)
-                        .height(20)
-                        .line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(16.)))
-                        .align_y(iced::Alignment::Center),
+                    text(
+                        match focus {
+                            Focus::Format(9) => "Строка",
+                            Focus::Format(10) => "Столбец",
+                            _ => label,
+                        }
+                        .to_owned()
+                    )
+                    .size(13)
+                    .height(20)
+                    .line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(16.)))
+                    .align_y(iced::Alignment::Center),
                 ]
                 .spacing(6)
                 .align_y(iced::Alignment::Center)
@@ -6216,18 +6258,14 @@ impl Shell {
                     style.text_color = theme.palette().text;
                 }
                 if section_tab {
+                    let hovered = matches!(status, button::Status::Hovered);
                     style.background = Some(
-                        theme
-                            .palette()
-                            .primary
-                            .scale_alpha(if active {
-                                0.12
-                            } else if matches!(status, button::Status::Hovered) {
-                                0.06
-                            } else {
-                                0.
-                            })
-                            .into(),
+                        if active {
+                            tokens::selected_fill(theme, hovered, 0.12)
+                        } else {
+                            tokens::highlight(theme).scale_alpha(if hovered { 0.06 } else { 0. })
+                        }
+                        .into(),
                     );
                     style.text_color = if active {
                         theme.palette().primary
@@ -6239,9 +6277,10 @@ impl Shell {
                     }
                 }
                 if card_primary {
-                    let primary = theme.palette().primary;
+                    let primary = tokens::action_fill(theme, status);
                     let alpha = match status {
                         _ if !enabled => 0.55,
+                        _ if tokens::light(theme) => 1.,
                         button::Status::Hovered => 0.92,
                         button::Status::Pressed => 0.82,
                         _ => 1.,
@@ -6250,7 +6289,7 @@ impl Shell {
                     if focused {
                         style.border.color = theme.palette().text;
                     }
-                    style.text_color = tokens::surface(theme);
+                    style.text_color = tokens::on_action(theme);
                 }
                 if storage_button {
                     let dark = theme.palette().background.r < 0.5;
@@ -6261,8 +6300,13 @@ impl Shell {
                             } else {
                                 iced::Color::from_rgb8(29, 29, 32)
                             }
+                        } else if matches!(
+                            status,
+                            button::Status::Hovered | button::Status::Pressed
+                        ) {
+                            tokens::RAIL
                         } else {
-                            theme.extended_palette().background.weak.color
+                            tokens::FIELD
                         }
                         .into(),
                     );
@@ -7095,8 +7139,15 @@ impl Shell {
                 let mut style = tokens::chip(theme, status, selected, focused);
                 if let Some(id) = tag_id {
                     let mut color = tokens::tag_color(theme, id);
-                    style.border.color = color;
-                    color.a = if selected { 0.24 } else { 0.1 };
+                    if tokens::light(theme) {
+                        style.border.color =
+                            color.scale_alpha(if focused || selected { 1. } else { 0.35 });
+                        style.text_color = theme.palette().text;
+                        color.a = if selected { 0.15 } else { 0.07 };
+                    } else {
+                        style.border.color = color;
+                        color.a = if selected { 0.24 } else { 0.1 };
+                    }
                     style.background = Some(color.into());
                 }
                 style
@@ -7225,6 +7276,7 @@ impl Shell {
             let menu = filter_sections(
                 self,
                 "filter-menu",
+                FILTER_HEIGHT,
                 self.notes_section,
                 [
                     (Sort, Icon::Sort, labels::SORTIROVKA, self.grouped as usize),
@@ -8883,9 +8935,17 @@ impl Shell {
         }
     }
 
+    fn format_actions(&self) -> impl Iterator<Item = usize> {
+        let in_table = self.formatting[8] == Some(true);
+        (0..11).filter(move |i| match i {
+            0..=2 | 6..=7 => !in_table,
+            9 | 10 => in_table,
+            _ => true,
+        })
+    }
     fn format_toolbar(&self) -> Element<'_, Message> {
         let mut toolbar = row![].spacing(tokens::COMPACT_ACTION_GAP);
-        for (index, label) in [
+        let labels = [
             labels::ABZATS,
             "H1",
             "H2",
@@ -8894,12 +8954,17 @@ impl Shell {
             labels::OCHISTIT_STILI_ABZATSA,
             labels::MARKIROVANNYY_SPISOK,
             labels::NUMEROVANNYY_SPISOK,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+            if self.formatting[8] == Some(true) {
+                "Выделить таблицу"
+            } else {
+                "Вставить таблицу 2 × 2"
+            },
+            "Добавить строку снизу",
+            "Добавить столбец справа",
+        ];
+        for index in self.format_actions() {
             toolbar = toolbar.push(self.action(
-                label,
+                labels[index],
                 Focus::Format(index),
                 Message::Format(index),
                 false,
@@ -9228,7 +9293,7 @@ impl Shell {
             .height(height + 24.)
             .style(move |theme: &iced::Theme| {
                 let (base, strength) = if light {
-                    (theme.palette().text, 0.12)
+                    (tokens::surface(theme), 0.85)
                 } else {
                     (tokens::surface(theme), 1.)
                 };
@@ -9265,7 +9330,7 @@ impl Shell {
             .height(Fill)
             .style(move |theme: &iced::Theme| container::Style {
                 border: iced::Border::default()
-                    .color(theme.palette().primary.scale_alpha(opacity))
+                    .color(tokens::highlight(theme).scale_alpha(opacity))
                     .width(frame_width)
                     .rounded(tokens::RADIUS),
                 ..Default::default()
@@ -10091,6 +10156,52 @@ mod tests {
             0
         );
         assert!(!shell.native_ready);
+    }
+
+    #[test]
+    fn table_toolbar_tracks_selection_without_relayout_or_stale_commands() {
+        let mut shell = Shell::with_demo(true);
+        let id = shell.cards[0].manifest.id;
+        let _ = shell.update(Message::Navigate(Intent::Open(Overlay::Card(id))));
+        shell.native_ready = true;
+        let selection = crate::platform::editor_events::Event {
+            generation: shell.native_generation,
+            kind: crate::platform::editor_events::Kind::Selection,
+        };
+        assert_eq!(shell.update(Message::NativeEvent(selection)).units(), 0);
+        let _ = shell.update(Message::Edit);
+        shell.native_ready = true;
+        let generation = shell.native_generation;
+        let revision = shell
+            .native_layout
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let mut state = shell.formatting;
+        state[8] = Some(true);
+        shell.focus = Some(Focus::Format(0));
+        let selection = || Message::NativeFormatting(generation, Some(state));
+        assert_eq!(shell.update(selection()).units(), 1);
+        assert_eq!(shell.focus, Some(Focus::Format(8)));
+        assert_eq!(
+            shell.format_actions().collect::<Vec<_>>(),
+            [3, 4, 5, 8, 9, 10]
+        );
+        assert_eq!(shell.update(selection()).units(), 0);
+        assert_eq!(shell.update(Message::Format(0)).units(), 0);
+        assert_eq!(
+            shell
+                .native_layout
+                .load(std::sync::atomic::Ordering::Relaxed),
+            revision
+        );
+        shell.native_ready = false;
+        let _ = shell.update(Message::CancelEdit);
+        let _ = shell.update(Message::Edit);
+        assert_eq!(shell.update(selection()).units(), 0);
+        assert_eq!(shell.formatting[8], Some(false));
+        assert_eq!(
+            shell.format_actions().collect::<Vec<_>>(),
+            (0..=8).collect::<Vec<_>>()
+        );
     }
 
     #[test]

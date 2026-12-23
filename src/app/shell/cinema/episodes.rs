@@ -557,12 +557,10 @@ impl State {
         if !p.replay_active || !t.replay_ready() {
             return None;
         }
-        Some(self.replay_marks.get_or_init(|| {
-            p.replay_marks()
-                .into_iter()
-                .filter(|n| *n <= t.seen)
-                .collect()
-        }))
+        Some(
+            self.replay_marks
+                .get_or_init(|| p.replay_marks_through(t.seen)),
+        )
     }
 }
 pub(super) fn purple(light: bool) -> iced::Color {
@@ -669,7 +667,7 @@ fn segment(
         )
     };
     container(motion(
-        MotionFx::Episode(watched, repeated.is_some()),
+        MotionFx::Episode(n, watched, repeated.is_some()),
         link_hint(button, hint),
     ))
     .width(width)
@@ -752,7 +750,7 @@ pub(super) fn panel(
                 .style(move |_, _| iced::widget::svg::Style {
                     color: Some(purple(light))
                 })),
-            text("Перепросмотр").size(13).color(ink)
+            text(labels::STATUS_REWATCHING).size(13).color(ink)
         ]
         .spacing(4)
         .align_y(iced::Alignment::Center);
@@ -910,7 +908,11 @@ pub(super) fn strip(
     let mut gap = 0.;
     let replay = if edit.is_none() { c.replay(t.id) } else { None };
     let pending = if let Some(marks) = replay {
-        (1..=total).find(|n| !marks.contains(n))
+        // The marks and their first gap are stable until the next journal change.
+        *c.replay_next.get_or_init(|| {
+            let mut marked = marks.iter().copied();
+            (1..=total).find(|&n| marked.next() != Some(n))
+        })
     } else {
         t.next_episode()
     };
@@ -1007,7 +1009,7 @@ pub(super) fn strip(
                     },
                     None,
                     None,
-                    readonly || replay.is_some(),
+                    readonly || replay.is_some() || c.data.titles[&source].status == REWATCHING,
                 ));
             } else {
                 gap += width

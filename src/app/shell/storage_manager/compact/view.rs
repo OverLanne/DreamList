@@ -218,7 +218,7 @@ impl Shell {
             WHITE
         } else if primary {
             if light {
-                WHITE
+                tokens::ON_GREEN
             } else {
                 Color::from_rgb8(7, 28, 23)
             }
@@ -253,6 +253,8 @@ impl Shell {
                 if primary || glass {
                     let bg = if glass {
                         Color::from_rgb8(18, 18, 24)
+                    } else if light {
+                        tokens::action_fill(theme, status)
                     } else {
                         green(light)
                     };
@@ -300,7 +302,7 @@ impl Shell {
         };
         let muted = tokens::muted(light);
         let soft = if light {
-            Color::from_rgb8(245, 246, 248)
+            tokens::FIELD
         } else {
             Color::from_rgb8(27, 27, 32)
         };
@@ -1272,7 +1274,7 @@ impl Shell {
 }
 fn green(light: bool) -> Color {
     if light {
-        Color::from_rgb8(0, 115, 88)
+        tokens::accent(true)
     } else {
         Color::from_rgb8(58, 215, 166)
     }

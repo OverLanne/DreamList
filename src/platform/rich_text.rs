@@ -1,4 +1,5 @@
 //! Main-thread owned TextKit editor. Persistence remains a Rust Document.
+mod table;
 use crate::{
     domain::rich_text::Document,
     editor::{
@@ -43,7 +44,8 @@ define_class!(
             // TextKit normally invalidates glyph rectangles only; markers occupy the gutter.
             unsafe {
                 let view: *mut AnyObject = msg_send![notification, object];
-                let _: () = msg_send![view, setNeedsDisplay: true];
+                let visible: NSRect = msg_send![view, visibleRect];
+                let _: () = msg_send![view, setNeedsDisplayInRect: visible];
             }
             let pending = self.ivars().pending_list.borrow_mut().take();
             if let Some(style) = pending {
@@ -83,8 +85,17 @@ define_class!(
         fn ended(&self, _notification: &AnyObject) {
             emit(self.ivars().generation.get(), EventKind::Blurred);
         }
+        #[unsafe(method(textView:shouldChangeTextInRange:replacementString:))]
+        fn allow_edit(&self, view: &AnyObject, range: NSRange, replacement: Option<&NSString>) -> bool {
+            replacement.is_none_or(|text| table::allow_edit(view, range, text))
+        }
         #[unsafe(method(textView:doCommandBySelector:))]
         fn command(&self, view: &AnyObject, command: objc2::runtime::Sel) -> bool {
+            if command == sel!(insertTab:) || command == sel!(insertBacktab:) || command == sel!(insertNewline:) {
+                // SAFETY: never interrupt an active input-method composition.
+                let marked: bool = unsafe { msg_send![view, hasMarkedText] };
+                if !marked && table::navigate(view, command == sel!(insertBacktab:)) { return true.into(); }
+            }
             if command == sel!(insertNewline:) || command == sel!(deleteBackward:) {
                 // SAFETY: TextKit invokes the delegate on the editor's main thread.
                 unsafe {
@@ -150,6 +161,9 @@ pub enum Command {
     Bullet,
     Numbered,
     Clear,
+    Table,
+    AddRow,
+    AddColumn,
 }
 pub struct RichTextView {
     scroll: Retained<AnyObject>,
@@ -370,8 +384,8 @@ impl RichTextView {
         paste_into(&self.editor, pasteboard)
     }
     /// Toolbar states: Some(true/false) means uniform, None means mixed.
-    pub fn formatting_state(&self) -> [Option<bool>; 8] {
-        let mut result = [Some(false); 8];
+    pub fn formatting_state(&self) -> [Option<bool>; 9] {
+        let mut result = [Some(false); 9];
         let mut first = true;
         // SAFETY: all attribute reads use valid UTF-16 indices from the native selection.
         unsafe {
@@ -381,6 +395,7 @@ impl RichTextView {
             let manager: *mut AnyObject = msg_send![class!(NSFontManager), sharedFontManager];
             let font_key = NSString::from_str("NSFont");
             let paragraph_key = NSString::from_str("NSParagraphStyle");
+            result[8] = Some(table::contains_cell(&self.editor, selected));
             let mut index = selected.location;
             let end = selected.location + selected.length;
             loop {
@@ -539,7 +554,25 @@ impl RichTextView {
         let editor = &*self.editor;
         // SAFETY: main-thread retained NSTextView; ranges come from its selection.
         unsafe {
+            let selected: NSRange = msg_send![editor, selectedRange];
+            let inside = table::contains_cell(editor, selected);
+            if inside
+                && matches!(
+                    command,
+                    Command::Heading(_) | Command::Bullet | Command::Numbered
+                )
+            {
+                return Ok(());
+            }
             match command {
+                Command::Table | Command::AddRow | Command::AddColumn => {
+                    if self.has_composition() {
+                        return Ok(());
+                    }
+                    self.observer.ivars().pending_list.borrow_mut().take();
+                    table::edit(editor, command)?;
+                    self.focus();
+                }
                 Command::Clear => {
                     self.observer.ivars().pending_list.borrow_mut().take();
                     let selection: NSRange = msg_send![editor, selectedRange];
@@ -560,12 +593,16 @@ impl RichTextView {
                             msg_send![value, paragraphRangeForRange: selection];
                         let storage: *mut AnyObject = msg_send![editor, textStorage];
                         let _: () = msg_send![storage, addAttribute: &*font_key, value: font, range: paragraph];
-                        let _: () = msg_send![storage, addAttribute: &*paragraph_key, value: style, range: paragraph];
+                        if !inside {
+                            let _: () = msg_send![storage, addAttribute: &*paragraph_key, value: style, range: paragraph];
+                        }
                     }
                     let attributes: *mut AnyObject = msg_send![editor, typingAttributes];
                     let mutable: *mut AnyObject = msg_send![attributes, mutableCopy];
                     let _: () = msg_send![mutable, setObject: font, forKey: &*font_key];
-                    let _: () = msg_send![mutable, setObject: style, forKey: &*paragraph_key];
+                    if !inside {
+                        let _: () = msg_send![mutable, setObject: style, forKey: &*paragraph_key];
+                    }
                     let _: () = msg_send![editor, setTypingAttributes: mutable];
                     let _: () = msg_send![mutable, release];
                     let _: () = msg_send![editor, didChangeText];
@@ -767,11 +804,29 @@ impl RichTextView {
     }
     pub fn load(&mut self, document: &Document) -> Result<(), String> {
         self.observer.ivars().pending_list.borrow_mut().take();
-        let document = document.to_editor()?;
+        let mut document = document.to_editor()?;
+        if document
+            .blocks
+            .iter()
+            .any(|b| matches!(b.kind, Kind::Cell { .. }))
+        {
+            table::enable_layout(&self.editor);
+        }
+        // A final newline belongs to the last cell. Keep an insertion point outside it.
+        if document
+            .blocks
+            .last()
+            .is_some_and(|b| matches!(b.kind, Kind::Cell { .. }))
+        {
+            document.blocks.push(crate::editor::blocks::Block {
+                kind: Kind::Paragraph,
+                spans: vec![],
+            });
+        }
         let editor = &*self.editor;
         // SAFETY: validated document; all ranges count UTF-16 units as required by AppKit.
         unsafe {
-            let value = NSString::from_str(&document.plain());
+            let value = NSString::from_str(&document.paragraph_text());
             let _: () = msg_send![editor,setString:&*value];
             let storage: *mut AnyObject = msg_send![editor, textStorage];
             let manager: *mut AnyObject = msg_send![class!(NSFontManager), sharedFontManager];
@@ -784,6 +839,8 @@ impl RichTextView {
                 msg_send![storage,setAttributes:empty_attributes,range:NSRange::new(0,total)];
             let count = document.blocks.len();
             let mut active_list: Option<(Kind, Retained<AnyObject>)> = None;
+            let mut active_table = None;
+            let _: () = msg_send![storage, beginEditing];
             for (block_index, block) in document.blocks.into_iter().enumerate() {
                 let start = offset;
                 let size = match block.kind {
@@ -798,17 +855,29 @@ impl RichTextView {
                     .sum::<usize>();
                 let attributed_length = block_length + usize::from(block_index + 1 < count);
                 let base_font: *mut AnyObject = msg_send![class!(NSFont),systemFontOfSize:size];
-                let paragraph_style: *mut AnyObject =
-                    msg_send![class!(NSMutableParagraphStyle), new];
+                let paragraph_style = if let Kind::Cell {
+                    row,
+                    column,
+                    columns,
+                } = block.kind
+                {
+                    if row == 0 && column == 0 {
+                        active_table = Some(table::new_table(columns));
+                    }
+                    table::style(active_table.as_ref().expect("validated table"), row, column)
+                } else {
+                    Retained::from_raw(msg_send![class!(NSMutableParagraphStyle), new])
+                        .expect("paragraph style")
+                };
                 let attributes: *mut AnyObject = msg_send![class!(NSMutableDictionary), new];
                 let _: () = msg_send![attributes,setObject:base_font,forKey:&*font_key];
-                let _: () = msg_send![attributes,setObject:paragraph_style,forKey:&*paragraph_key];
+                let _: () =
+                    msg_send![attributes,setObject:&*paragraph_style,forKey:&*paragraph_key];
                 let _: () = msg_send![storage,setAttributes:attributes,range:NSRange::new(start,attributed_length)];
                 if block_index + 1 == count {
                     let _: () = msg_send![editor,setTypingAttributes:attributes];
                 }
                 let _: () = msg_send![attributes, release];
-                let _: () = msg_send![paragraph_style, release];
                 for span in block.spans {
                     let length = span.text.encode_utf16().count();
                     let mut font: *mut AnyObject = msg_send![class!(NSFont),systemFontOfSize:size];
@@ -857,8 +926,9 @@ impl RichTextView {
                 }
                 offset += 1;
             }
-            let foreground: *mut AnyObject =
-                msg_send![class!(NSColor), colorWithCalibratedWhite: 0.95f64, alpha: 1.0f64];
+            let _: () = msg_send![storage, endEditing];
+            // The caret keeps the theme's foreground even after replacing all text.
+            let foreground: *mut AnyObject = msg_send![editor, insertionPointColor];
             let _: () = msg_send![editor, setTextColor: foreground];
             let undo: *mut AnyObject = msg_send![editor, undoManager];
             if !undo.is_null() {
@@ -938,7 +1008,11 @@ impl RichTextView {
                     } else {
                         msg_send![typing,objectForKey:&*paragraph_key]
                     };
-                    if !style.is_null() {
+                    if offset < length
+                        && let Some(kind) = style.as_ref().and_then(table::cell_kind)
+                    {
+                        block.kind = kind;
+                    } else if !style.is_null() {
                         let lists: *mut AnyObject = msg_send![style, textLists];
                         let count: usize = msg_send![lists, count];
                         if count > 0 {
@@ -1048,7 +1122,9 @@ fn paste_into(editor: &AnyObject, pasteboard: &AnyObject) -> Result<(), String> 
         for block in &mut document.blocks {
             let paragraphs: Vec<_> = match block {
                 Block::Paragraph { spans } | Block::Heading { spans, .. } => vec![spans],
-                Block::List { items, .. } => items.iter_mut().collect(),
+                Block::List { items, .. } | Block::Table { cells: items, .. } => {
+                    items.iter_mut().collect()
+                }
             };
             for spans in paragraphs {
                 for span in spans {
@@ -1057,19 +1133,58 @@ fn paste_into(editor: &AnyObject, pasteboard: &AnyObject) -> Result<(), String> 
             }
         }
         document.validate()?;
-        // Rebuild from the allowlisted Rust model; links, colors, attachments,
-        // tables and arbitrary font families are never inserted into the target.
-        temporary.load(&document)?;
-        let storage: *mut AnyObject = msg_send![&*temporary.editor, textStorage];
-        let sanitized: *mut AnyObject = msg_send![storage, copy];
-        let sanitized = Retained::from_raw(sanitized).ok_or("Не удалось подготовить вставку")?;
-        drop(temporary);
+        // Paste into a cell as text, keeping its structural paragraph attributes.
+        let selected: NSRange = msg_send![editor, selectedRange];
+        let value: *mut NSString = msg_send![editor, string];
+        let para: NSRange =
+            msg_send![value, paragraphRangeForRange: NSRange::new(selected.location, 0)];
+        if selected.location + selected.length < para.location + para.length
+            && table::contains_cell(editor, selected)
+        {
+            let text = NSString::from_str(&document.plain().replace(['\r', '\n', '\u{2029}'], " "));
+            let _: () = msg_send![editor, insertText: &*text, replacementRange: selected];
+            return Ok(());
+        }
+        // Rebuild from the allowlisted Rust model; links, colors, attachments
+        // and arbitrary font families are never inserted into the target.
+        if document
+            .blocks
+            .iter()
+            .any(|b| matches!(b, Block::Table { .. }))
+        {
+            table::enable_layout(editor);
+        }
         let marked: bool = msg_send![editor, hasMarkedText];
         let range: NSRange = if marked {
             msg_send![editor, markedRange]
         } else {
             msg_send![editor, selectedRange]
         };
+        // A pasted first cell must start a new paragraph. Otherwise TextKit
+        // merges its style with the text before the caret and loses the grid.
+        let prefix =
+            matches!(document.blocks.first(), Some(Block::Table { .. })) && range.location > 0 && {
+                let text: *mut NSString = msg_send![editor, string];
+                let previous: u16 = msg_send![text, characterAtIndex: range.location - 1];
+                previous != 10
+            };
+        if prefix {
+            document
+                .blocks
+                .insert(0, Block::Paragraph { spans: Vec::new() });
+        }
+        temporary.load(&document)?;
+        let foreground: *mut AnyObject = msg_send![editor, insertionPointColor];
+        let _: () = msg_send![&*temporary.editor, setTextColor: foreground];
+        let storage: *mut AnyObject = msg_send![&*temporary.editor, textStorage];
+        if prefix {
+            let target: *mut AnyObject = msg_send![editor, textStorage];
+            let attrs: *mut AnyObject = msg_send![target, attributesAtIndex: range.location - 1, effectiveRange: std::ptr::null_mut::<NSRange>()];
+            let _: () = msg_send![storage, setAttributes: attrs, range: NSRange::new(0, 1)];
+        }
+        let sanitized: *mut AnyObject = msg_send![storage, copy];
+        let sanitized = Retained::from_raw(sanitized).ok_or("Не удалось подготовить вставку")?;
+        drop(temporary);
         let plain: *mut NSString = msg_send![&*sanitized, string];
         let allowed: bool =
             msg_send![editor, shouldChangeTextInRange: range, replacementString: plain];
@@ -1108,8 +1223,8 @@ unsafe fn draw_list_markers(editor: &AnyObject) {
         let last: usize = msg_send![editor, characterIndexForInsertionAtPoint: NSPoint::new(x, visible.origin.y + visible.size.height - 2.)];
         let key = NSString::from_str("NSParagraphStyle");
         let attributes: *mut AnyObject = msg_send![class!(NSMutableDictionary), new];
-        let color: *mut AnyObject =
-            msg_send![class!(NSColor), colorWithCalibratedWhite: 0.8f64, alpha: 1.0f64];
+        let foreground: *mut AnyObject = msg_send![editor, insertionPointColor];
+        let color: *mut AnyObject = msg_send![foreground, colorWithAlphaComponent: 0.84f64];
         let font: *mut AnyObject = msg_send![class!(NSFont), systemFontOfSize: 20.0f64];
         let _: () =
             msg_send![attributes, setObject: color, forKey: &*NSString::from_str("NSColor")];

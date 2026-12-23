@@ -20,20 +20,14 @@ pub(super) fn style(
     let mut style = tokens::control(theme, state, false, focus);
     let accent = theme.palette().primary;
     if active {
-        style.background = Some(
-            accent
-                .scale_alpha(if state == button::Status::Hovered {
-                    0.17
-                } else {
-                    0.11
-                })
-                .into(),
-        );
+        let hover = state == button::Status::Hovered;
+        style.background =
+            Some(tokens::selected_fill(theme, hover, if hover { 0.17 } else { 0.11 }).into());
         style.text_color = accent;
     }
     if !focus {
         style.border.color = if active {
-            accent.scale_alpha(0.32)
+            tokens::highlight(theme).scale_alpha(0.32)
         } else {
             tokens::panel(theme).border.color
         };
@@ -757,8 +751,8 @@ impl Shell {
                         .style(move |t, s| {
                             let mut st = style(t, s, active, focus);
                             if endpoint {
-                                st.border.color = t.palette().primary;
-                                st.background = Some(t.palette().primary.scale_alpha(0.21).into());
+                                st.border.color = tokens::highlight(t);
+                                st.background = Some(tokens::selected_fill(t, false, 0.21).into());
                             }
                             st
                         })

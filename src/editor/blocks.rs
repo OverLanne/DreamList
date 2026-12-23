@@ -16,6 +16,11 @@ pub enum Kind {
     Heading2,
     Bullet,
     Numbered,
+    Cell {
+        row: usize,
+        column: usize,
+        columns: usize,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,11 +67,28 @@ impl BlockDocument {
         Ok(())
     }
     pub fn plain(&self) -> String {
-        self.blocks
-            .iter()
-            .map(|b| b.spans.iter().map(|s| s.text.as_str()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n")
+        self.join_blocks('\t')
+    }
+
+    /// TextKit attaches a paragraph style to each cell, including its terminator.
+    pub fn paragraph_text(&self) -> String {
+        self.join_blocks('\n')
+    }
+
+    fn join_blocks(&self, cell_separator: char) -> String {
+        let mut text = String::new();
+        for (index, block) in self.blocks.iter().enumerate() {
+            if index > 0 {
+                text.push(match block.kind {
+                    Kind::Cell { column: 1.., .. } => cell_separator,
+                    _ => '\n',
+                });
+            }
+            for span in &block.spans {
+                text.push_str(&span.text);
+            }
+        }
+        text
     }
     /// Maps flat prototype spans to paragraphs without losing empty lines or marks.
     pub fn from_spans(spans: impl IntoIterator<Item = Span>) -> Self {

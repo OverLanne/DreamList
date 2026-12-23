@@ -373,7 +373,7 @@ impl Shell {
                         if primary {
                             quality_button(theme, status, true, focused)
                         } else {
-                            let mut style = tokens::control(theme, status, true, focused);
+                            let mut style = tokens::neutral_control(theme, status, focused);
                             if matches!(status, button::Status::Active | button::Status::Disabled)
                                 && !focused
                             {

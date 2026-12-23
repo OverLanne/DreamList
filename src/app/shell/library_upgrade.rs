@@ -43,8 +43,17 @@ impl Shell {
         let ink = color((22, 24, 30), (245, 245, 246));
         let secondary = color((86, 92, 104), (173, 174, 185));
         let line = color((222, 223, 229), (48, 48, 55));
-        let mint = color((0, 110, 84), (54, 214, 163));
-        let foreground = color((255, 255, 255), (7, 24, 18));
+        let light = self.light_theme;
+        let mint = if light {
+            tokens::accent(true)
+        } else {
+            Color::from_rgb8(54, 214, 163)
+        };
+        let foreground = if light {
+            tokens::ON_GREEN
+        } else {
+            Color::from_rgb8(7, 24, 18)
+        };
         let amber = color((134, 81, 16), (242, 191, 117));
         let enabled = !self.nav.saving && !self.cinema.saving;
         let full = path.display().to_string();
@@ -243,9 +252,14 @@ impl Shell {
         )
         .padding([10, 17])
         .on_press_maybe(enabled.then_some(Message::ContinueUpgrade))
-        .style(move |_, status| button::Style {
+        .style(move |theme, status| button::Style {
             background: Some(
-                mint.scale_alpha(match status {
+                (if light {
+                    tokens::action_fill(theme, status)
+                } else {
+                    mint
+                })
+                .scale_alpha(match status {
                     _ if !enabled => 0.55,
                     button::Status::Hovered | button::Status::Pressed => 0.94,
                     _ => 1.,

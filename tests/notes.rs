@@ -41,3 +41,36 @@ fn appearance_persists_without_changing_existing_preferences() {
     assert!(store.light_theme().unwrap());
     assert_eq!(store.load().unwrap(), before);
 }
+
+#[test]
+fn tables_survive_reopening_both_note_editors() {
+    use dreamlist::domain::rich_text::{Block, plain_span};
+    let directory = tempfile::tempdir().unwrap();
+    let mut library = Library::create(directory.path()).unwrap();
+    let mut editor = CardSession::new("2026-11-18T12:00:00+03:00".parse().unwrap(), None);
+    let mut doc = Document::default();
+    doc.blocks.insert(
+        0,
+        Block::Table {
+            columns: 2,
+            cells: vec![vec![]; 6],
+        },
+    );
+    editor.draft_mut().unwrap().description = doc.clone();
+    editor.save(&mut library, &Default::default()).unwrap();
+    let card = editor.saved().unwrap().manifest.id;
+    let mut notes = library.read_notes(card).unwrap();
+    let mut filled = doc.clone();
+    if let Block::Table { cells, .. } = &mut filled.blocks[0] {
+        cells[5].push(plain_span("Ячейка 🌙"));
+    }
+    notes.items.push(Note {
+        id: uuid::Uuid::new_v4(),
+        document: filled.clone(),
+    });
+    library.save_notes(card, notes).unwrap();
+    drop(library);
+    let reopened = Library::open(directory.path()).unwrap();
+    assert_eq!(reopened.read_card(card).unwrap().card().description, doc);
+    assert_eq!(reopened.read_notes(card).unwrap().items[0].document, filled);
+}

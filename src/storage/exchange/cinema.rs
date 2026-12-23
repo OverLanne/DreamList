@@ -263,6 +263,33 @@ mod status_tests {
     use crate::storage::cinema::PLANNED;
 
     #[test]
+    fn imported_replay_starts_a_private_round_only_after_a_complete_first_watch() {
+        use crate::storage::{cinema::REWATCHING, library::Library};
+        let mut row = Record::default();
+        row.put("ID", 1);
+        row.put("Название", "Сезон");
+        row.put("Формат", "Сериал");
+        row.put("Статус", "Пересматриваю");
+        row.put("Всего серий", 12);
+        row.put("Просмотрено серий", 11);
+        assert!(title(&row).is_err());
+        row.put("Просмотрено серий", 12);
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::create_for_ui(&dir.path().join("library")).unwrap();
+        let old = lib.cinema().unwrap();
+        let data = merge(&old, &[row]).unwrap();
+        lib.save_cinema(&old, data, None).unwrap();
+        let loaded = lib.cinema().unwrap();
+        let t = loaded.active_titles().next().unwrap();
+        assert_eq!(t.status, REWATCHING);
+        assert_eq!(t.seen, 12);
+        let profile = &loaded.journal[&t.id];
+        assert!(profile.replay_active);
+        assert!(profile.replay_marks().is_empty());
+        assert_eq!(records(&loaded).unwrap()[0].get("Статус"), "Пересматриваю");
+    }
+
+    #[test]
     fn announcement_bookmark_import_keeps_separate_status() {
         let mut row = Record::default();
         row.put("Название", "Премьера");

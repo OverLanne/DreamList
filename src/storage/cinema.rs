@@ -18,16 +18,19 @@ pub(super) const JOURNAL: &str = ".dreamlist/viewing.json";
 pub mod review;
 pub use links::{Chronology, EpisodeLink, Links, Work, neighbor};
 
-pub const STATUSES: [&str; 5] = [
+// Indices are stored in title manifests. Append new statuses at the end.
+pub const STATUSES: [&str; 6] = [
     labels::STATUS_PLANNED,
     labels::STATUS_WATCHING,
     labels::PROSMOTRENO,
     labels::STATUS_POSTPONED,
     labels::STATUS_DROPPED,
+    labels::STATUS_REWATCHING,
 ];
 pub const PLANNED: usize = 0;
 pub const WATCHING: usize = 1;
 pub const WATCHED: usize = 2;
+pub const REWATCHING: usize = 5;
 pub const DEFAULT_CATEGORIES: [&str; 3] = ["Фильмы", "Сериалы", "Аниме"];
 pub const CRITERIA: [&str; 4] = [
     labels::RATING_STORY,
@@ -255,13 +258,16 @@ impl Title {
         };
         if self.episodes == Some(self.seen) {
             self.status = WATCHED;
-        } else if self.status == WATCHED || self.status == PLANNED {
+        } else if matches!(self.status, WATCHED | REWATCHING | PLANNED) {
             self.status = WATCHING;
         }
         true
     }
     pub fn set_viewing_status(&mut self, status: usize) {
-        if matches!(status, WATCHING | WATCHED) {
+        if status >= STATUSES.len() || (status == REWATCHING && !self.replay_ready()) {
+            return;
+        }
+        if matches!(status, WATCHING | WATCHED | REWATCHING) {
             self.upcoming = false;
         }
         self.status = status;
@@ -290,6 +296,12 @@ impl Title {
         }
         self.seen = seen;
         self.episodes = total;
+        if self.status == REWATCHING {
+            if !self.replay_ready() {
+                self.status = WATCHING;
+            }
+            return;
+        }
         if let Some(total) = total {
             if total > 0 && self.seen == total {
                 self.upcoming = false;
@@ -331,6 +343,7 @@ impl Title {
                 .as_ref()
                 .is_some_and(|d| d.len() != 64 || !d.bytes().all(|c| c.is_ascii_hexdigit()))
             || self.status >= STATUSES.len()
+            || (self.status == REWATCHING && !self.replay_ready())
             || self.ratings[0] > 10
             || self.ratings[1..].iter().any(|v| *v > 5)
             || self.episodes.is_some_and(|n| n == 0 || n < self.seen)
@@ -412,6 +425,19 @@ impl Cinema {
     fn retain_planned(&mut self) {
         self.plans
             .retain(|id, _| self.titles.get(id).is_some_and(|t| t.status == PLANNED));
+    }
+
+    pub(crate) fn sync_replays(&mut self) {
+        for (&id, title) in &self.titles {
+            if title.status == REWATCHING {
+                let profile = self.journal.entry(id).or_default();
+                if !profile.replay_active {
+                    profile.switch_replay(title);
+                }
+            } else if let Some(profile) = self.journal.get_mut(&id) {
+                profile.replay_active = false;
+            }
+        }
     }
 
     pub(crate) fn sync_plans(&mut self, old: &Self) {
@@ -786,7 +812,6 @@ impl Library {
         if plans.try_exists()? {
             let bytes = fs::read(plans)?;
             data.plans = serde_json::from_slice(&bytes)?;
-            data.retain_planned();
             data.hashes
                 .insert(PRIORITIES.into(), Some(transaction::hash(&bytes)));
         }
@@ -799,7 +824,20 @@ impl Library {
             data.hashes
                 .insert(SEASONS.into(), Some(transaction::hash(&bytes)));
         }
+        // Validate the files before reconciliation so an active replay cannot
+        // hide an invalid manifest status or a malformed journal entry.
         data.validate()?;
+        // Earlier versions stored the active round only in the viewing journal.
+        for (id, profile) in &data.journal {
+            if profile.replay_active
+                && let Some(title) = data.titles.get_mut(id)
+                && title.replay_ready()
+            {
+                title.status = REWATCHING;
+            }
+        }
+        data.sync_replays();
+        data.retain_planned();
         if data.catalog.version == 1 {
             if data.catalog.legacy_groups.is_empty() {
                 data.catalog.version = 2;
@@ -974,6 +1012,7 @@ impl Library {
         } else {
             None
         };
+        next.sync_replays();
         next.sync_plans(old);
         next.journal.retain(|id, _| next.titles.contains_key(id));
         next.season_numbers

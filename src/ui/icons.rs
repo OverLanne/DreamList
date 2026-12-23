@@ -51,6 +51,9 @@ pub enum Icon {
     Clear,
     Bullet,
     Numbered,
+    Table,
+    AddRow,
+    AddColumn,
     Attach,
     Cover,
     Undo,
@@ -288,6 +291,15 @@ impl Icon {
             Self::Earlier => r#"<path d="m14 5-7 7 7 7M7 12h14"/>"#,
             Self::Bullet => {
                 r#"<path d="M9 6h12M9 12h12M9 18h12"/><circle cx="3" cy="6" r="1"/><circle cx="3" cy="12" r="1"/><circle cx="3" cy="18" r="1"/>"#
+            }
+            Self::Table => {
+                r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 12h18M12 4v16"/>"#
+            }
+            Self::AddRow => {
+                r#"<rect x="3" y="3" width="18" height="10" rx="2"/><path d="M12 3v10m0 3v6m-3-3h6"/>"#
+            }
+            Self::AddColumn => {
+                r#"<rect x="3" y="3" width="10" height="18" rx="2"/><path d="M3 12h10m3 0h6m-3-3v6"/>"#
             }
             Self::Numbered => {
                 r#"<path d="M10 6h11M10 12h11M10 18h11M3 3h1v6M2 13c0-3 4-3 4 0 0 2-4 3-4 6h4"/>"#

@@ -293,7 +293,12 @@ fn activity_schedules_only_visible_motion_and_emits_no_app_messages() {
                 &mut shell,
                 &viewport,
             );
-            assert_eq!(shell.redraw_request() != idle, animate && visible);
+            let expected = if animate && visible {
+                iced::window::RedrawRequest::At(now + crate::ui::effects::FRAME_INTERVAL)
+            } else {
+                idle
+            };
+            assert_eq!(shell.redraw_request(), expected);
             assert!(messages.is_empty());
         }
     }

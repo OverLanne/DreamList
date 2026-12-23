@@ -214,6 +214,97 @@ fn main() {
             4,
             "Redo caret uses UTF-16 units"
         );
+        mixed_view.load(&Document::default()).unwrap();
+        mixed_view.insert_plain_text("До 🌙").unwrap();
+        mixed_view.command(Command::Table).unwrap();
+        assert_eq!(mixed_view.formatting_state()[8], Some(true));
+        assert_eq!(mixed_view.document().unwrap().plain(), "До 🌙\n\t\n\t\n");
+        mixed_view.command(Command::Bold).unwrap();
+        mixed_view.insert_plain_text("Имя 🌙").unwrap();
+        mixed_view.insert_newline().unwrap();
+        mixed_view.insert_plain_text("Цена").unwrap();
+        let grid = mixed_view.document().unwrap();
+        assert_eq!(grid.plain(), "До 🌙\nИмя 🌙\tЦена\n\t\n");
+        // Without a running event loop, explicitly end the preceding typing event.
+        let undo: *mut AnyObject = msg_send![window, undoManager];
+        let _: () = msg_send![undo, endUndoGrouping];
+        let _: () = msg_send![undo, beginUndoGrouping];
+        mixed_view.command(Command::AddColumn).unwrap();
+        let wider = mixed_view.document().unwrap();
+        assert_eq!(wider.plain(), "До 🌙\nИмя 🌙\tЦена\t\n\t\t\n");
+        mixed_view.command(Command::Undo).unwrap();
+        assert_eq!(mixed_view.document().unwrap(), grid);
+        mixed_view.command(Command::Redo).unwrap();
+        assert_eq!(mixed_view.document().unwrap(), wider);
+        mixed_view.load(&wider).unwrap();
+        mixed_view.move_to_start();
+        mixed_view.command(Command::Table).unwrap();
+        mixed_view.command(Command::AddRow).unwrap();
+        mixed_view.insert_plain_text("Третий ряд").unwrap();
+        let two = mixed_view.document().unwrap();
+        assert_eq!(
+            two.plain(),
+            "\t\n\t\nТретий ряд\t\nДо 🌙\nИмя 🌙\tЦена\t\n\t\t\n"
+        );
+        mixed_view.load(&two).unwrap();
+        assert_eq!(mixed_view.document().unwrap(), two);
+        mixed_view.move_to_start();
+        mixed_view.command(Command::Table).unwrap();
+        assert!(mixed_view.selection().length > 0);
+        mixed_view.delete_backward().unwrap();
+        assert_eq!(mixed_view.document().unwrap(), wider);
+        mixed_view.load(&Document::default()).unwrap();
+        mixed_view.command(Command::Table).unwrap();
+        let native: *mut AnyObject = msg_send![window, firstResponder];
+        let rect = |index| -> NSRect {
+            msg_send![native, firstRectForCharacterRange: objc2_foundation::NSRange::new(index, 0), actualRange: std::ptr::null_mut::<objc2_foundation::NSRange>()]
+        };
+        assert!(
+            rect(1).origin.x > rect(0).origin.x + 50.,
+            "Cells must render side by side"
+        );
+        let _: () = msg_send![native, doCommandBySelector: objc2::sel!(insertTab:)];
+        assert_eq!(mixed_view.selection().location, 1);
+        let _: () = msg_send![native, doCommandBySelector: objc2::sel!(insertBacktab:)];
+        assert_eq!(mixed_view.selection().location, 0);
+        for _ in 0..4 {
+            mixed_view.insert_newline().unwrap();
+        }
+        assert_eq!(mixed_view.formatting_state()[8], Some(false));
+        mixed_view.insert_plain_text("После").unwrap();
+        assert_eq!(mixed_view.document().unwrap().plain(), "\t\n\t\nПосле");
+        // Loading a grid again must not reset light text contrast. Clipboard
+        // content in a cell cannot replace structural paragraph boundaries.
+        mixed_view.set_light_theme(true);
+        mixed_view.load(&grid).unwrap();
+        let storage: *mut AnyObject = msg_send![native, textStorage];
+        let color_key = objc2_foundation::NSString::from_str("NSColor");
+        let color: *mut AnyObject = msg_send![storage, attribute: &*color_key, atIndex: 0usize, effectiveRange: std::ptr::null_mut::<objc2_foundation::NSRange>()];
+        let caret_color: *mut AnyObject = msg_send![native, insertionPointColor];
+        let matching: bool = msg_send![color, isEqual: caret_color];
+        assert!(matching, "Reload must preserve the active theme");
+        mixed_view.load(&Document::default()).unwrap();
+        mixed_view.command(Command::Table).unwrap();
+        mixed_view.insert_newline().unwrap();
+        mixed_view.delete_backward().unwrap();
+        assert_eq!(mixed_view.document().unwrap().plain(), "\t\n\t\n");
+        let table_board: *mut AnyObject = msg_send![class!(NSPasteboard), pasteboardWithUniqueName];
+        let _: isize = msg_send![table_board, clearContents];
+        let text_type = objc2_foundation::NSString::from_str("public.utf8-plain-text");
+        let text = objc2_foundation::NSString::from_str("A\nB 🌙");
+        let _: bool = msg_send![table_board, setString: &*text, forType: &*text_type];
+        mixed_view.paste_from_pasteboard(&*table_board).unwrap();
+        assert_eq!(mixed_view.document().unwrap().plain(), "\tA B 🌙\n\t\n");
+        let _: () = msg_send![table_board, releaseGlobally];
+        let mut read_only_grid = RichTextView::new(
+            main,
+            NSRect::new(NSPoint::new(0., 0.), NSSize::new(480., 320.)),
+            &two,
+            false,
+        )
+        .unwrap();
+        assert_eq!(read_only_grid.document().unwrap(), two);
+        assert!(read_only_grid.command(Command::AddColumn).is_err());
         drop(mixed_view);
         let _: () = msg_send![window, release];
         for command in [Command::Bullet, Command::Numbered] {
@@ -414,7 +505,7 @@ fn main() {
         let _: () = msg_send![pool, drain];
     }
     println!(
-        "TextKit adapter: mixed styles, headings, list metadata, empty blocks, read-only configuration and 40 lifecycles passed"
+        "TextKit adapter: tables, mixed styles, headings, list metadata, empty blocks, read-only configuration and 40 lifecycles passed"
     );
 }
 #[cfg(not(target_os = "macos"))]

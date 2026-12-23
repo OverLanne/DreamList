@@ -94,7 +94,7 @@ impl iced::advanced::widget::Operation for Bounds {
             "cinema-filter-statuses",
             "status-selection-mode",
             "cinema-status-0",
-            "cinema-status-4",
+            "cinema-status-5",
             "photo-content",
             "cinema-rail-toggle",
             "cinema-downloaded",
@@ -925,7 +925,12 @@ fn render_visual_fixtures() {
     render(&shell, "card-links");
     shell.card_section = 0;
     shell.note_editor = Some((None, Document::from_plain("Заметка")));
-    render(&shell, "note-editor");
+    let normal = render(&shell, "note-editor");
+    shell.formatting[8] = Some(true);
+    let table = render(&shell, "note-editor-table");
+    assert_eq!(normal.0["note-document"], table.0["note-document"]);
+    assert!(table.0["format-toolbar"].width <= table.0["note-document"].width);
+    shell.formatting[8] = Some(false);
     shell.note_editor = None;
     shell.media.items[0].height = 2400;
     let card = render(&shell, "note-cover-header");
@@ -1213,7 +1218,7 @@ fn render_cinema_status_exclusions() {
         let mode = layout.0["status-selection-mode"];
         assert_eq!((mode.width, mode.height), (88., 41.));
         let first = layout.0["cinema-status-0"];
-        let last = layout.0["cinema-status-4"];
+        let last = layout.0["cinema-status-5"];
         assert!(first.y >= statuses.y && last.y + last.height <= statuses.y + statuses.height);
         assert_eq!(first.height, last.height);
         assert!(last.height >= 28.);
@@ -1654,6 +1659,16 @@ fn motion_redraw_requests_stop_after_settling() {
     };
     assert_eq!(frame(MotionFx::Panel, 0, false), NextFrame);
     assert_eq!(frame(MotionFx::Panel, 350, false), Wait);
+    assert_eq!(frame(MotionFx::Episode(1, true, false), 360, false), Wait);
+    assert_eq!(
+        frame(MotionFx::Episode(1, true, true), 370, false),
+        NextFrame
+    );
+    assert_eq!(frame(MotionFx::Episode(2, true, false), 380, false), Wait);
+    viewport.set(iced::Rectangle { y: 150., ..bounds });
+    assert_eq!(frame(MotionFx::Episode(2, true, true), 390, false), Wait);
+    viewport.set(bounds);
+    assert_eq!(frame(MotionFx::Episode(2, true, true), 395, false), Wait);
     assert_eq!(frame(MotionFx::Slide("a".into()), 400, false), Wait);
     assert_eq!(frame(MotionFx::Slide("a".into()), 700, false), Wait);
     assert_eq!(frame(MotionFx::Slide("b".into()), 750, true), Wait);
@@ -1819,5 +1834,30 @@ fn render_card_cascade() {
         assert_eq!(rect, settled.0[id]);
         let panel = entering.0["card-panel"];
         assert!(rect.x + rect.width + crate::ui::effects::CASCADE_SHIFT <= panel.x + panel.width);
+    }
+}
+
+#[test]
+#[ignore = "render an active replay with separate episode marks"]
+fn render_active_replay() {
+    use crate::storage::cinema::REWATCHING;
+    use cinema::Action;
+    let mut shell = Shell::with_demo(true);
+    let id = uuid::Uuid::from_u128(105);
+    let _ = shell.update(Message::Navigate(Intent::Page(Page::Cinema)));
+    for action in [
+        Action::Open(id),
+        Action::Status(REWATCHING),
+        Action::EpisodePanel(true),
+        Action::ToggleEpisode(id, 2),
+    ] {
+        let _ = shell.update(Message::Cinema(action));
+    }
+    shell.activity_notice = None;
+    shell.cinema.tick(1.);
+    shell.light_theme = true;
+    for (w, h) in [(900., 640.), (1280., 850.)] {
+        resize(&mut shell, w, h);
+        render(&shell, "cinema-rewatching");
     }
 }

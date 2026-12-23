@@ -111,7 +111,7 @@ pub fn close() {
     });
 }
 
-pub fn formatting_state(generation: u64) -> Option<[Option<bool>; 8]> {
+pub fn formatting_state(generation: u64) -> Option<[Option<bool>; 9]> {
     HOST.with(|host| match &*host.borrow() {
         Some((id, view)) if *id == generation => Some(view.formatting_state()),
         _ => None,

@@ -13,6 +13,11 @@ pub enum Block {
         level: u8,
         spans: Vec<Span>,
     },
+    /// Row-major order. Each cell contains one styled paragraph.
+    Table {
+        columns: usize,
+        cells: Vec<Vec<Span>>,
+    },
     List {
         ordered: bool,
         items: Vec<Vec<Span>>,
@@ -41,23 +46,31 @@ impl Document {
             return Err("Описание должно иметь хотя бы один блок".into());
         }
         for block in &self.blocks {
-            let paragraphs = match block {
-                Block::Paragraph { spans } => vec![spans],
+            let paragraphs: &[Vec<Span>] = match block {
+                Block::Paragraph { spans } => std::slice::from_ref(spans),
                 Block::Heading { level, spans } => {
                     if ![1, 2].contains(level) {
                         return Err("Допустимы заголовки H1/H2".into());
                     }
-                    vec![spans]
+                    std::slice::from_ref(spans)
+                }
+                Block::Table { columns, cells } => {
+                    if *columns == 0 || cells.is_empty() || !cells.len().is_multiple_of(*columns) {
+                        return Err(
+                            "В каждой строке таблицы должно быть одинаковое число ячеек".into()
+                        );
+                    }
+                    cells
                 }
                 Block::List { items, .. } => {
                     if items.is_empty() {
                         return Err("Список должен иметь пункты".into());
                     }
-                    items.iter().collect()
+                    items
                 }
             };
             if paragraphs
-                .into_iter()
+                .iter()
                 .flatten()
                 .any(|span| span.text.contains(['\r', '\n']))
             {
@@ -66,38 +79,39 @@ impl Document {
         }
         Ok(())
     }
-    fn plain_lines(&self) -> impl Iterator<Item = &[Span]> {
-        self.blocks
-            .iter()
-            .flat_map(|block| match block {
+    pub fn is_blank(&self) -> bool {
+        !self.blocks.iter().any(|b| matches!(b, Block::Table { .. }))
+            && self.plain_parts().all(|part| part.trim().is_empty())
+    }
+
+    fn plain_parts(&self) -> impl Iterator<Item = &str> {
+        self.blocks.iter().enumerate().flat_map(|(index, block)| {
+            let (paragraphs, columns): (&[Vec<Span>], usize) = match block {
                 Block::Paragraph { spans } | Block::Heading { spans, .. } => {
-                    std::slice::from_ref(spans)
+                    (std::slice::from_ref(spans), 1)
                 }
-                Block::List { items, .. } => items,
+                Block::List { items, .. } => (items, 1),
+                Block::Table { columns, cells } => (cells, (*columns).max(1)),
+            };
+            paragraphs.iter().enumerate().flat_map(move |(i, spans)| {
+                let separator = if i.is_multiple_of(columns) {
+                    "\n"
+                } else {
+                    "\t"
+                };
+                (index != 0 || i != 0)
+                    .then_some(separator)
+                    .into_iter()
+                    .chain(spans.iter().map(|s| s.text.as_str()))
             })
-            .map(Vec::as_slice)
+        })
     }
     pub fn plain(&self) -> String {
-        let mut value = String::new();
-        for (index, spans) in self.plain_lines().enumerate() {
-            if index > 0 {
-                value.push('\n');
-            }
-            for span in spans {
-                value.push_str(&span.text);
-            }
-        }
-        value
+        self.plain_parts().collect()
     }
     pub fn plain_preview(&self, limit: usize) -> String {
-        self.plain_lines()
-            .enumerate()
-            .flat_map(|(index, spans)| {
-                (index > 0)
-                    .then_some('\n')
-                    .into_iter()
-                    .chain(spans.iter().flat_map(|span| span.text.chars()))
-            })
+        self.plain_parts()
+            .flat_map(str::chars)
             .take(limit)
             .collect()
     }
@@ -116,6 +130,33 @@ impl Document {
                     level: if block.kind == Kind::Heading1 { 1 } else { 2 },
                     spans,
                 }),
+                Kind::Cell {
+                    row,
+                    column,
+                    columns,
+                } => {
+                    if row == 0 && column == 0 {
+                        blocks.push(Block::Table {
+                            columns,
+                            cells: vec![],
+                        });
+                    }
+                    let Some(Block::Table {
+                        columns: width,
+                        cells,
+                    }) = blocks.last_mut()
+                    else {
+                        return Err("Отсутствует начало таблицы".into());
+                    };
+                    if columns == 0
+                        || *width != columns
+                        || row != cells.len() / columns
+                        || column != cells.len() % columns
+                    {
+                        return Err("Нарушен порядок ячеек таблицы".into());
+                    }
+                    cells.push(spans);
+                }
                 Kind::Bullet | Kind::Numbered => {
                     let ordered = block.kind == Kind::Numbered;
                     if let Some(Block::List {
@@ -134,10 +175,12 @@ impl Document {
                 }
             }
         }
-        Ok(Self {
+        let doc = Self {
             version: editor.version,
             blocks,
-        })
+        };
+        doc.validate()?;
+        Ok(doc)
     }
     pub fn to_editor(&self) -> Result<BlockDocument, String> {
         self.validate()?;
@@ -156,6 +199,18 @@ impl Document {
                     },
                     spans: spans.clone(),
                 }),
+                Block::Table { columns, cells } => {
+                    for (i, spans) in cells.iter().enumerate() {
+                        blocks.push(crate::editor::blocks::Block {
+                            kind: Kind::Cell {
+                                row: i / columns,
+                                column: i % columns,
+                                columns: *columns,
+                            },
+                            spans: spans.clone(),
+                        });
+                    }
+                }
                 Block::List { ordered, items } => {
                     for spans in items {
                         blocks.push(crate::editor::blocks::Block {
@@ -179,7 +234,7 @@ impl Document {
         for block in &mut self.blocks {
             match block {
                 Block::Paragraph { spans } | Block::Heading { spans, .. } => normalize_spans(spans),
-                Block::List { items, .. } => {
+                Block::List { items, .. } | Block::Table { cells: items, .. } => {
                     for spans in items {
                         normalize_spans(spans)
                     }

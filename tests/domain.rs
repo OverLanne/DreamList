@@ -269,3 +269,50 @@ fn file_fixtures_validate_and_roundtrip() {
         serde_json::from_str::<CardManifest>(include_str!("fixtures/corrupt/card.json")).is_err()
     );
 }
+
+#[test]
+fn tables_round_trip_and_preserve_empty_cells_in_plain_text() {
+    let mut bold = plain_span("Товар 🌙");
+    bold.marks.bold = true;
+    let table = Block::Table {
+        columns: 2,
+        cells: vec![
+            vec![bold],
+            vec![plain_span("Цена")],
+            vec![],
+            vec![plain_span("12")],
+        ],
+    };
+    let mut doc = Document::from_plain("Заголовок");
+    doc.blocks
+        .extend([table.clone(), table, Block::Paragraph { spans: vec![] }]);
+    doc.validate().unwrap();
+    let plain = "Заголовок\nТовар 🌙\tЦена\n\t12\nТовар 🌙\tЦена\n\t12\n";
+    assert_eq!(doc.plain(), plain);
+    let editor = doc.to_editor().unwrap();
+    assert_eq!(editor.plain(), plain);
+    assert_eq!(editor.paragraph_text(), plain.replace('\t', "\n"));
+    assert_eq!(
+        doc.plain_preview(18),
+        plain.chars().take(18).collect::<String>()
+    );
+    assert_eq!(
+        Document::from_editor(&doc.to_editor().unwrap()).unwrap(),
+        doc
+    );
+    assert_eq!(
+        serde_json::from_str::<Document>(&serde_json::to_string(&doc).unwrap()).unwrap(),
+        doc
+    );
+    let grid = |columns, count| Document {
+        version: 1,
+        blocks: vec![Block::Table {
+            columns,
+            cells: vec![vec![]; count],
+        }],
+    };
+    assert!(!grid(2, 4).is_blank());
+    assert!(grid(0, 4).validate().is_err());
+    assert!(grid(2, 0).validate().is_err());
+    assert!(grid(2, 3).validate().is_err());
+}

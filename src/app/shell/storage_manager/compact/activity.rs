@@ -75,9 +75,9 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Activity {
     ) {
         if self.animate
             && l.bounds().intersects(v)
-            && let iced::Event::Window(iced::window::Event::RedrawRequested(_)) = event
+            && let iced::Event::Window(iced::window::Event::RedrawRequested(now)) = event
         {
-            sh.request_redraw();
+            sh.request_redraw_at(*now + crate::ui::effects::FRAME_INTERVAL);
         }
     }
     fn draw(

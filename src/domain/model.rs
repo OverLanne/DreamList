@@ -233,7 +233,7 @@ pub fn has_content(
     media_count: usize,
 ) -> bool {
     title.is_some_and(|v| !v.trim().is_empty())
-        || !description.plain().trim().is_empty()
+        || !description.is_blank()
         || !note.trim().is_empty()
         || media_count > 0
 }

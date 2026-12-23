@@ -73,7 +73,7 @@ impl Shell {
         let accent = green(light);
         let muted = tokens::muted(light);
         let soft = if light {
-            Color::from_rgb8(244, 245, 247)
+            tokens::FIELD
         } else {
             Color::from_rgb8(27, 27, 32)
         };

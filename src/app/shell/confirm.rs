@@ -34,17 +34,23 @@ pub(super) fn accent(light: bool, tone: Tone) -> iced::Color {
 }
 
 pub(super) fn tint_action(
+    theme: &iced::Theme,
     style: &mut button::Style,
     status: button::Status,
     color: iced::Color,
     focused: bool,
 ) {
-    let alpha = if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-        0.26
+    let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let fill = if tokens::light(theme) {
+        if color == theme.palette().primary {
+            tokens::selected_fill(theme, hover, 0.)
+        } else {
+            color.scale_alpha(if hover { 0.14 } else { 0.09 })
+        }
     } else {
-        0.16
+        color.scale_alpha(if hover { 0.26 } else { 0.16 })
     };
-    style.background = Some(color.scale_alpha(alpha).into());
+    style.background = Some(fill.into());
     style.text_color = color;
     if !focused {
         style.border.color = color.scale_alpha(0.38);
@@ -177,9 +183,9 @@ impl Shell {
             .padding([9, 10])
             .on_press_maybe(enabled.then_some(message.clone()))
             .style(move |theme, status| {
-                let mut style = tokens::control(theme, status, true, focused);
+                let mut style = tokens::neutral_control(theme, status, focused);
                 if !matches!(tone, Tone::Neutral) {
-                    tint_action(&mut style, status, color, focused);
+                    tint_action(theme, &mut style, status, color, focused);
                 }
                 if !enabled {
                     style.text_color = style.text_color.scale_alpha(0.45);

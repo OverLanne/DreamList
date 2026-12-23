@@ -693,11 +693,6 @@ impl State {
             if t == old && next.journal.get(&id) == self.data.journal.get(&id) {
                 continue;
             }
-            if !t.replay_ready()
-                && let Some(p) = next.journal.get_mut(&id)
-            {
-                p.replay_active = false;
-            }
             if t.viewing_changed(old) {
                 let p = next.journal.entry(id).or_default();
                 p.progress(old, t);

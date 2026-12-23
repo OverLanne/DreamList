@@ -184,7 +184,7 @@ fn alias_chip(i: usize, name: &str) -> Element<'static, Message> {
     let title = button(text(short.clone().unwrap_or_else(|| name.to_owned())).size(13))
         .padding([6, 9])
         .on_press(msg(Action::EditAlias(Some(i))))
-        .style(|theme, s| tokens::control(theme, s, true, false));
+        .style(|theme, s| tokens::neutral_control(theme, s, false));
     let title: Element<'static, Message> = if short.is_some() {
         link_hint(title, name.to_owned())
     } else {
@@ -193,12 +193,12 @@ fn alias_chip(i: usize, name: &str) -> Element<'static, Message> {
     let remove = button(Icon::Close.view().width(13).height(13))
         .padding(6)
         .on_press(msg(Action::RemoveAlias(i)))
-        .style(|theme, s| tokens::control(theme, s, true, false));
+        .style(|theme, s| tokens::neutral_control(theme, s, false));
     container(row![title, link_hint(remove, "Удалить название".into())].align_y(Center))
         .style(|theme| {
             container::Style::default()
                 .background(
-                    tokens::control(theme, button::Status::Active, true, false)
+                    tokens::neutral_control(theme, button::Status::Active, false)
                         .background
                         .unwrap_or_else(|| tokens::surface(theme).into()),
                 )

@@ -237,6 +237,8 @@ mod tests {
         let id = Uuid::from_u128(103);
         let _ = s.update(Message::Navigate(Intent::Page(Page::Cinema)));
         let _ = s.cinema_update(Action::Open(id));
+        let _ = s.cinema_update(Action::Status(WATCHED));
+        let _ = s.cinema_update(Action::Status(PLANNED));
         for status in 0..STATUSES.len() {
             if status == PLANNED {
                 continue;
