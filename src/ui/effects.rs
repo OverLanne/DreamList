@@ -98,6 +98,7 @@ pub(crate) fn pace<M>(event: &Event, sh: &mut Shell<'_, M>) {
 }
 pub enum Effect {
     FramePacer,
+    VirtualRows(usize, usize),
     HomeValue {
         loading: bool,
         order: usize,
@@ -390,6 +391,10 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
     fn state(&self) -> tree::State {
         tree::State::new(State {
             kind: Some(std::mem::discriminant(&self.effect)),
+            index: match self.effect {
+                VirtualRows(start, _) => Some(start),
+                _ => None,
+            },
             ..State::default()
         })
     }
@@ -401,6 +406,24 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         // belongs to its original effect, even if the child remains the same.
         if t.state.downcast_ref::<State>().kind != Some(std::mem::discriminant(&self.effect)) {
             t.state = self.state();
+        }
+        if let VirtualRows(start, end) = self.effect {
+            // Column diffs by position. Align the overlapping row trees first,
+            // even when both ends move and the child count stays the same.
+            let old = t
+                .state
+                .downcast_mut::<State>()
+                .index
+                .replace(start)
+                .unwrap();
+            let rows = &mut t.children[0].children;
+            if start > old {
+                rows.drain(..(start - old).min(rows.len()));
+            } else if start < old {
+                rows.truncate(end.saturating_sub(old));
+                let added = (old - start).min(end - start);
+                rows.splice(..0, (0..added).map(|_| Tree::empty()));
+            }
         }
         t.diff_children(std::slice::from_ref(&self.content))
     }
@@ -495,6 +518,9 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         self.content
             .as_widget_mut()
             .update(&mut t.children[0], e, l, c, r, cb, sh, v);
+        if matches!(self.effect, VirtualRows(..)) {
+            return;
+        }
         if matches!(self.effect, FramePacer) {
             pace(e, sh);
             return;

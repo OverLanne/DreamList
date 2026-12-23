@@ -55,6 +55,9 @@ impl iced::advanced::widget::Operation for Bounds {
             "exchange-tip",
             "exchange-options",
             "priority-picker",
+            "cover-announcement",
+            "cinema-cover-art",
+            "cinema-favorite",
             "download-toggle",
             "exchange-count",
             "storage-panel",
@@ -336,6 +339,25 @@ pub(super) fn render_with_scroll_offset(
             );
         }
     }
+    let cover_preview = name.starts_with("cover-project-") || name.starts_with("cover-title-");
+    if cover_preview {
+        let position = measured.0["cover-announcement"].center();
+        cursor = iced::mouse::Cursor::Available(position);
+        for point in [position, iced::Point::ORIGIN] {
+            element.as_widget_mut().update(
+                &mut tree,
+                &iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: point }),
+                Layout::new(&node),
+                iced::mouse::Cursor::Available(point),
+                &renderer,
+                &mut clipboard,
+                &mut iced::advanced::Shell::new(&mut messages),
+                &bounds,
+            );
+            assert!(messages.iter().any(|message| matches!(message,
+                Message::Cinema(cinema::Action::HoverAnnouncement(_, on)) if *on == (point == position))));
+        }
+    }
     if menu_trigger.is_some() || help.is_some() {
         element.as_widget_mut().update(
             &mut tree,
@@ -505,12 +527,14 @@ pub(super) fn render_with_scroll_offset(
             1
         );
     }
-    let mut pixmap =
-        tiny_skia::Pixmap::new(shell.size.width as u32, shell.size.height as u32).unwrap();
-    let mut mask = tiny_skia::Mask::new(shell.size.width as u32, shell.size.height as u32).unwrap();
+    let scale = if cover_preview { 2 } else { 1 };
+    let width = shell.size.width as u32 * scale;
+    let height = shell.size.height as u32 * scale;
+    let mut pixmap = tiny_skia::Pixmap::new(width, height).unwrap();
+    let mut mask = tiny_skia::Mask::new(width, height).unwrap();
     let viewport = iced_tiny_skia::graphics::Viewport::with_physical_size(
-        iced::Size::new(shell.size.width as u32, shell.size.height as u32),
-        1.,
+        iced::Size::new(width, height),
+        scale as f32,
     );
     let iced::Renderer::Secondary(renderer) = &mut renderer else {
         unreachable!()
@@ -519,7 +543,10 @@ pub(super) fn render_with_scroll_offset(
         &mut pixmap.as_mut(),
         &mut mask,
         &viewport,
-        &[bounds],
+        &[iced::Rectangle::with_size(Size::new(
+            width as f32,
+            height as f32,
+        ))],
         theme.palette().background,
     );
     // The software compositor writes BGRA while the PNG encoder expects RGBA.
@@ -544,6 +571,21 @@ pub(super) fn render_with_scroll_offset(
     }
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/p12-visual");
     std::fs::create_dir_all(&folder).unwrap();
+    if cover_preview {
+        let art = measured.0["cinema-cover-art"];
+        let rect = tiny_skia::IntRect::from_xywh(
+            (art.x * 2.).round() as i32,
+            (art.y * 2.).round() as i32,
+            (art.width * 2.).round() as u32,
+            (art.height * 2.).round() as u32,
+        )
+        .unwrap();
+        pixmap
+            .clone_rect(rect)
+            .unwrap()
+            .save_png(folder.join(format!("{name}.png")))
+            .unwrap();
+    }
     pixmap
         .save_png(folder.join(format!(
             "{name}-{}x{}.png",
@@ -1626,6 +1668,61 @@ fn render_media_quality_flow() {
     let thumbs = bounds["attachment-quality-rail-content"];
     assert!(thumbs.height > rail.height);
     assert_eq!(rail.width - thumbs.width, 12.0);
+}
+
+#[test]
+fn scrolling_across_row_boundaries_does_not_restart_visible_animations() {
+    use iced::window::RedrawRequest::Wait;
+    let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+        crate::ui::fonts::FAMILY,
+        iced::Pixels(16.),
+    ));
+    let mut tree = Tree::empty();
+    let now = Instant::now();
+    let mut frame = |scroll, ms| {
+        let rows = crate::ui::virtual_rows::visible(6, 0., scroll, 175., 100.);
+        let mut column = iced::widget::column![];
+        for i in rows.start..rows.end {
+            let photo = motion(
+                MotionFx::Photo(i.to_string()),
+                iced::widget::Space::new().width(100).height(90),
+            );
+            column = column.push(container(motion(MotionFx::Item(i), photo)).height(100));
+        }
+        let mut grid: Element<'_, ()> = rows.column(column, 0.);
+        tree.diff(grid.as_widget());
+        let node = grid.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &Limits::new(Size::ZERO, Size::new(100., f32::INFINITY)),
+        );
+        assert_eq!(node.size().height, 600.);
+        let mut messages = vec![];
+        let mut shell = iced::advanced::Shell::new(&mut messages);
+        grid.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Window(iced::window::Event::RedrawRequested(
+                now + std::time::Duration::from_millis(ms),
+            )),
+            Layout::new(&node),
+            iced::mouse::Cursor::Unavailable,
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut shell,
+            &iced::Rectangle {
+                x: 0.,
+                y: scroll,
+                width: 100.,
+                height: 175.,
+            },
+        );
+        shell.redraw_request()
+    };
+    assert_ne!(frame(425., 0), Wait);
+    assert_eq!(frame(425., 500), Wait);
+    for (step, y) in (0..425).rev().chain(1..=425).enumerate() {
+        assert_eq!(frame(y as f32, 516 + step as u64 * 16), Wait, "scroll {y}");
+    }
 }
 
 #[test]

@@ -69,10 +69,10 @@ pub(super) fn picker(id: Uuid, level: Option<Priority>) -> Element<'static, Mess
         Some(Level(level)),
         move |v| msg(Action::SetPriority(id, v.0)),
     )
-    .text_size(13)
-    .padding(iced::Padding::from([8, 10]).left(32))
+    .text_size(12)
+    .padding(iced::Padding::from([7, 7]).left(27))
     // Iced shares the trigger width with the menu, including «Без приоритета».
-    .width(164)
+    .width(148)
     .style(move |theme, status| pick_list::Style {
         text_color: fg,
         handle_color: fg,
@@ -89,7 +89,7 @@ pub(super) fn picker(id: Uuid, level: Option<Priority>) -> Element<'static, Mess
     stack![
         container(motion(MotionFx::InlineMenu, picker)).id("priority-picker"),
         container(icon)
-            .padding(iced::Padding::ZERO.left(10))
+            .padding(iced::Padding::ZERO.left(7))
             .center_y(Fill)
     ]
     .into()
@@ -304,6 +304,57 @@ mod tests {
         assert_eq!(reopened.plans[&id].priority, None);
     }
     #[test]
+    #[ignore = "render collapsed and expanded announcements on a planned title"]
+    fn render_priority_announcements() {
+        use super::super::super::visual_tests::render;
+        let mut s = Shell::with_demo(true);
+        s.nav.page = Page::Cinema;
+        s.size = Size::new(1280., 850.);
+        s.reduce = false;
+        s.system_reduce = false;
+        let id = Uuid::from_u128(106);
+        let root = tempfile::tempdir().unwrap();
+        if let Some(file) = std::env::var_os("DREAMLIST_PREVIEW_POSTER") {
+            let dir = root.path().join(format!("titles/{id}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let t = s.cinema.data.titles.get_mut(&id).unwrap();
+            let digest = "a".repeat(64);
+            std::fs::copy(file, dir.join(format!("cover-{digest}.webp"))).unwrap();
+            t.cover = true;
+            t.cover_digest = Some(digest);
+            s.cinema.data.preview_covers(root.path());
+            assert!(s.cinema.data.cover_path(id).is_some());
+        }
+        s.cinema.data.plans.insert(
+            id,
+            PlanEntry {
+                priority: Some(Priority::High),
+                added: s.cinema.data.titles[&id].updated,
+            },
+        );
+        let _ = s.cinema_update(Action::Open(id));
+        for (own, name) in [(false, "project"), (true, "title")] {
+            s.cinema.data.titles.get_mut(&id).unwrap().upcoming = own;
+            let closed = render(&s, &format!("cover-{name}-closed")).0;
+            let icon = closed["cover-announcement"];
+            assert_eq!(icon.width, 34.);
+            assert_eq!(icon.x, closed["cinema-cover-art"].x + COVER_LEFT_INSET);
+            assert!(!icon.intersects(&closed["priority-picker"]));
+            let _ = s.cinema_update(Action::HoverAnnouncement(id, true));
+            s.cinema.tick(0.3);
+            let opened = render(&s, &format!("cover-{name}-open")).0;
+            let label = opened["cover-announcement"];
+            assert_eq!(label.position(), icon.position());
+            assert!(label.width > 100.);
+            assert!(!label.intersects(&opened["cinema-favorite"]));
+            assert_eq!(closed["priority-picker"], opened["priority-picker"]);
+            let _ = s.cinema_update(Action::HoverAnnouncement(id, false));
+            s.cinema.tick(0.3);
+            assert_eq!(s.cinema.announcement_reveal.value(), 0.);
+        }
+    }
+
+    #[test]
     #[ignore]
     fn render_priority() {
         let mut s = Shell::with_demo(true);
@@ -349,8 +400,8 @@ mod tests {
             let _ = s.cinema_update(Action::Open(id));
             super::super::super::visual_tests::render(&s, "planned-tags");
             let layout = super::super::super::visual_tests::render(&s, "priority-menu");
-            let available = layout.0["priority-picker"].width - 32. - 10. - 13.;
-            assert!(measured_width(&Level(None).to_string(), 13.) <= available);
+            let available = layout.0["priority-picker"].width - 27. - 7. - 12.;
+            assert!(measured_width(&Level(None).to_string(), 12.) <= available);
             let _ = s.cinema_update(Action::Close);
         }
     }

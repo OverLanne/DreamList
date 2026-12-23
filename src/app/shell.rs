@@ -7995,9 +7995,7 @@ impl Shell {
                             after: 0.,
                         }
                     };
-                    if rows.before > 0. {
-                        grid = grid.push(iced::widget::Space::new().height(rows.before));
-                    }
+                    let mut mounted = column![];
                     for (index, cards) in cards
                         .chunks(columns)
                         .enumerate()
@@ -8015,13 +8013,10 @@ impl Shell {
                                 incoming.get(&card.manifest.id).copied().unwrap_or(0),
                             ));
                         }
-                        grid = grid
-                            .push(motion(MotionFx::Item(index), line))
-                            .push(iced::widget::Space::new().height(tokens::GAP));
+                        mounted = mounted
+                            .push(container(motion(MotionFx::Item(index), line)).height(stride));
                     }
-                    if rows.after > 0. {
-                        grid = grid.push(iced::widget::Space::new().height(rows.after));
-                    }
+                    grid = grid.push(rows.column(mounted, 0.));
                     top += count as f32 * stride;
                 }
                 content = content.push(

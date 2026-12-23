@@ -145,6 +145,7 @@ pub enum Action {
     Favorite(Uuid, bool),
     SetPriority(Uuid, Option<Priority>),
     HideUnranked(bool),
+    HoverAnnouncement(Uuid, bool),
     HoverTicket(Uuid, bool),
     HoverTileTicket(Uuid, TileTicket, bool),
     FilmWatched(bool),
@@ -519,6 +520,7 @@ pub(super) struct State {
     ordered_ids: std::cell::OnceCell<Vec<Uuid>>,
     tile_captions: std::cell::RefCell<HashMap<Uuid, TileCaption>>,
     ticket_text_width: std::cell::OnceCell<f32>,
+    announcement_widths: [std::cell::OnceCell<f32>; 2],
     priority_widths: [std::cell::OnceCell<f32>; 3],
     counts: std::cell::OnceCell<HashMap<String, usize>>,
     pub(super) load_error: String,
@@ -529,6 +531,7 @@ pub(super) struct State {
     filter: StatusFilter,
     downloaded_only: bool,
     favorites_only: bool,
+    announcement_reveal: Transition,
     ticket_reveal: Transition,
     ticket_star: Transition,
     tile_tickets: HashMap<(Uuid, TileTicket), Transition>,
@@ -1346,6 +1349,7 @@ impl State {
             || self.rail_label.active()
             || self.related_motion.active()
             || self.format_motion.active()
+            || self.announcement_reveal.active()
             || self.ticket_reveal.active()
             || self.ticket_star.active()
             || self.tile_tickets.values().any(Transition::active)
@@ -1359,6 +1363,7 @@ impl State {
         self.rail_label.tick(seconds);
         self.related_motion.tick(seconds);
         self.format_motion.tick(seconds);
+        self.announcement_reveal.tick(seconds);
         self.ticket_reveal.tick(seconds);
         self.ticket_star.tick(seconds);
         self.tile_tickets.retain(|_, motion| {
@@ -1508,7 +1513,18 @@ impl State {
         self.episode_offset = 0.;
     }
 
+    fn reset_cover_motion(&mut self) {
+        self.announcement_reveal = Transition::default();
+        self.ticket_reveal = Transition::default();
+        self.ticket_star = Transition::default();
+    }
+
     fn show(&mut self, id: Uuid) {
+        // Saving refreshes the same card. The mouse area stays hovered and
+        // will not send a second enter event until the pointer leaves.
+        if self.current != Some(id) {
+            self.reset_cover_motion();
+        }
         if self.current != Some(id)
             || self.data.titles[&id].seen == 0 && self.data.titles[&id].episodes.is_none()
         {
@@ -1520,7 +1536,6 @@ impl State {
         self.related_motion = Transition::default();
         self.current = Some(id);
         let title = &self.data.titles[&id];
-        self.ticket_reveal = Transition::default();
         self.ticket_star
             .target(u8::from(title.favorite) as f32, 0., true);
         self.viewed_title = text_editor::Content::with_text(&title.name);
@@ -1528,6 +1543,7 @@ impl State {
     }
 
     fn edit(&mut self, t: Title) {
+        self.reset_cover_motion();
         self.reset_episode_panel();
         self.rail_motion
             .target(u8::from(self.rail_hidden) as f32, 0., true);
@@ -1581,6 +1597,7 @@ impl State {
         self.error.clear();
     }
     fn close(&mut self) {
+        self.reset_cover_motion();
         self.return_panel = None;
         self.panel = None;
         self.reset_episode_panel();
@@ -2431,38 +2448,56 @@ fn tile_ticket(
 }
 
 const COVER_ZOOM_SIZE: f32 = 32.;
+const COVER_LEFT_INSET: f32 = 5.;
 const COVER_ZOOM_INSET: f32 = 8.;
 
-fn announcement_mark(own: bool) -> Element<'static, Message> {
+fn announcement_mark(c: &State, id: Uuid, own: bool) -> Element<'static, Message> {
     let ink = if own {
         iced::Color::from_rgb8(255, 216, 150)
     } else {
         iced::Color::from_rgb8(192, 210, 234)
     };
     let icon = if own { Icon::Calendar } else { Icon::Links };
-    let mark = row![
-        icon.view()
-            .width(14)
-            .height(14)
-            .style(move |_, _| iced::widget::svg::Style { color: Some(ink) }),
-        text(if own {
-            "Анонс тайтла"
-        } else {
-            "Анонс в проекте"
-        })
-        .size(13)
-        .color(ink)
-    ]
-    .align_y(iced::Alignment::Center)
-    .spacing(5);
-    container(mark)
-        .padding([5, 8])
-        .style(move |_| container::Style {
-            background: Some(iced::Color::from_rgba(0.03, 0.05, 0.07, 0.88).into()),
-            border: iced::border::rounded(8),
-            ..Default::default()
-        })
-        .into()
+    let label = if own {
+        "Анонс тайтла"
+    } else {
+        "Анонс в проекте"
+    };
+    let glyph = icon
+        .view()
+        .width(16)
+        .height(16)
+        .style(move |_, _| iced::widget::svg::Style { color: Some(ink) });
+    let mut mark = row![glyph].align_y(iced::Alignment::Center).spacing(6);
+    let mut width = 34.;
+    let reveal = c.announcement_reveal.value();
+    if reveal > 0. {
+        let expanded = c.announcement_widths[usize::from(own)]
+            .get_or_init(|| 8. + measured_width(label, 13.).ceil());
+        width += expanded * reveal;
+        mark = mark.push(
+            text(label)
+                .size(13)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .color(ink.scale_alpha(reveal)),
+        );
+    }
+    mouse_area(
+        container(mark)
+            .id("cover-announcement")
+            .padding(iced::Padding::ZERO.left(9))
+            .width(width)
+            .center_y(34)
+            .clip(true)
+            .style(move |_| container::Style {
+                background: Some(iced::Color::from_rgba(0.03, 0.05, 0.07, 0.91).into()),
+                border: iced::border::rounded(17),
+                ..Default::default()
+            }),
+    )
+    .on_enter(msg(Action::HoverAnnouncement(id, true)))
+    .on_exit(msg(Action::HoverAnnouncement(id, false)))
+    .into()
 }
 
 fn release_badge(label: String, light: bool) -> Element<'static, Message> {
@@ -2939,6 +2974,8 @@ impl Shell {
                 a,
                 Action::Saved(_)
                     | Action::HoverRail(_)
+                    | Action::HoverAnnouncement(..)
+                    | Action::HoverTicket(..)
                     | Action::HoverReplay(_)
                     | Action::EpisodePanel(false)
                     | Action::UpgradeCopyReady(_)
@@ -3856,13 +3893,16 @@ impl Shell {
                     }
                 }
             }
+            Action::HoverAnnouncement(id, hover) => {
+                if c.current == Some(id) && c.draft.is_none() {
+                    c.announcement_reveal
+                        .target(u8::from(hover) as f32, 0.2, !motion_enabled);
+                }
+            }
             Action::HoverTicket(id, hover) => {
                 if c.current == Some(id) && c.draft.is_none() && !c.data.titles[&id].favorite {
-                    c.ticket_reveal.target(
-                        u8::from(hover) as f32,
-                        0.28,
-                        self.reduce || self.system_reduce,
-                    );
+                    c.ticket_reveal
+                        .target(u8::from(hover) as f32, 0.28, !motion_enabled);
                 }
             }
             Action::SetPriority(id, priority) => {
@@ -4829,9 +4869,6 @@ impl Shell {
             );
             // Spacers preserve the full scroll range. Only nearby cards need widgets and images.
             let mut grid = column![].spacing(0);
-            if rows.start > 0 {
-                grid = grid.push(Space::new().height(rows.before));
-            }
             for row_index in rows.start..rows.end {
                 let start = row_index * columns;
                 let mut r = row![].spacing(gap);
@@ -4846,14 +4883,11 @@ impl Shell {
                     },
                 ));
             }
-            if rows.end < row_count {
-                grid = grid.push(Space::new().height(rows.after - tokens::SECTION_GAP));
-            }
             page = page.push(crate::ui::effects::switch(
                 false,
                 collection_index,
                 c.grid_transition_key(),
-                grid,
+                rows.column(grid, tokens::SECTION_GAP),
             ));
         }
         scrollable(container(page).width(Fill).padding(pad))
@@ -6712,6 +6746,10 @@ impl Shell {
         .style(tokens::panel);
         let h = cover_height;
         let w = h * 2. / 3.;
+        let show_score = editing || t.score().is_some();
+        let show_priority = !editing && t.status == PLANNED && !read_only;
+        let priority_top = if show_score { 72. } else { 12. };
+        let notice_top = priority_top + if show_priority { 40. } else { 0. };
         let cover: Element<'_, Message> = if c.loading_cover() {
             container(
                 column![
@@ -6726,34 +6764,38 @@ impl Shell {
             .style(tokens::panel)
             .into()
         } else {
-            let artwork = stack![
-                motion(
-                    MotionFx::Photo(format!(
-                        "{}-{:?}",
-                        t.id,
-                        self.selected_cover(t).map(|image| image.id())
-                    )),
-                    self.poster(t, w, h, tokens::RADIUS)
-                ),
-                container(container(score(t, 1.)).padding([4, 8]).style(|_| {
-                    container::Style {
-                        border: iced::Border::default().rounded(8),
-                        background: Some(iced::Color::from_rgba(0., 0., 0., 0.7).into()),
-                        text_color: Some(iced::Color::WHITE),
-                        ..Default::default()
-                    }
-                }))
-                .padding(12)
-            ];
-            let artwork = if let Some(own) = notice {
+            let artwork = stack![motion(
+                MotionFx::Photo(format!(
+                    "{}-{:?}",
+                    t.id,
+                    self.selected_cover(t).map(|image| image.id())
+                )),
+                self.poster(t, w, h, tokens::RADIUS)
+            ),];
+            let artwork = if show_score {
                 artwork.push(
-                    container(announcement_mark(own))
-                        .padding(iced::Padding::ZERO.left(12.).top(72.)),
+                    container(container(score(t, 1.)).padding([4, 8]).style(|_| {
+                        container::Style {
+                            border: iced::Border::default().rounded(8),
+                            background: Some(iced::Color::from_rgba(0., 0., 0., 0.7).into()),
+                            text_color: Some(iced::Color::WHITE),
+                            ..Default::default()
+                        }
+                    }))
+                    .padding(12),
                 )
             } else {
                 artwork
             };
-            let cover = button(artwork)
+            let artwork = if let Some(own) = notice {
+                artwork.push(
+                    container(announcement_mark(c, t.id, own))
+                        .padding(iced::Padding::ZERO.left(COVER_LEFT_INSET).top(notice_top)),
+                )
+            } else {
+                artwork
+            };
+            let cover = button(container(artwork).id("cinema-cover-art"))
                 .padding(0)
                 .width(w)
                 .height(h)
@@ -6817,12 +6859,11 @@ impl Shell {
         } else {
             cover
         };
-        let cover: Element<Message> = if !editing && t.status == PLANNED && !read_only {
-            let top = if notice.is_some() { 114. } else { 72. };
+        let cover: Element<Message> = if show_priority {
             stack![
                 cover,
                 container(priorities::picker(t.id, c.data.priority(t.id)))
-                    .padding(iced::Padding::ZERO.top(top))
+                    .padding(iced::Padding::ZERO.top(priority_top))
             ]
             .into()
         } else {
@@ -6877,7 +6918,7 @@ impl Shell {
                 } else {
                     534.
                 };
-                let width = w + 16. + article_width - 5.;
+                let width = w + 16. + article_width - COVER_LEFT_INSET;
                 episodes::panel(c, t, total, width, motion, self.light_theme)
             } else {
                 episodes::counter(t, c.replay(t.id).map(|m| m.len()))
@@ -6885,7 +6926,7 @@ impl Shell {
             frame = frame.push(
                 container(control)
                     .align_bottom(cover_top + h)
-                    .padding(iced::Padding::ZERO.left(5.).bottom(5.)),
+                    .padding(iced::Padding::ZERO.left(COVER_LEFT_INSET).bottom(5.)),
             );
         }
         let mut layers = stack![self.backdrop_with(frame.into(), close.clone())];
@@ -8865,6 +8906,26 @@ mod tests {
         assert_eq!(progress(&shell.cinema.data.titles[&id]), "1 / 1");
         let _ = shell.update(msg(Action::Status(0)));
         assert_eq!(progress(&shell.cinema.data.titles[&id]), "0 / 1");
+    }
+
+    #[test]
+    fn cover_hover_survives_a_save_and_stops_on_close() {
+        let mut shell = Shell::with_demo(true);
+        shell.reduce = false;
+        shell.system_reduce = false;
+        let id = Uuid::from_u128(106);
+        let _ = shell.cinema_update(Action::Open(id));
+        shell.cinema.saving = true;
+        let _ = shell.cinema_update(Action::HoverAnnouncement(id, true));
+        shell.cinema.tick(0.3);
+        let saved = Box::new(shell.cinema.data.clone());
+        let _ = shell.cinema_update(Action::Saved(Ok(saved)));
+        assert_eq!(shell.cinema.announcement_reveal.value(), 1.);
+        let _ = shell.cinema_update(Action::HoverAnnouncement(id, false));
+        assert!(shell.cinema.announcement_reveal.active());
+        let _ = shell.cinema_update(Action::Close);
+        assert!(!shell.cinema.announcement_reveal.active());
+        assert_eq!(shell.cinema.announcement_reveal.value(), 0.);
     }
 
     #[test]
