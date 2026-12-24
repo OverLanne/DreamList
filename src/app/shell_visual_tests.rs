@@ -100,6 +100,10 @@ impl iced::advanced::widget::Operation for Bounds {
             "cinema-filter-statuses",
             "status-selection-mode",
             "cinema-status-0",
+            "cinema-whole-series",
+            "cinema-cover-auto",
+            "cinema-cover-present",
+            "cinema-cover-missing",
             "cinema-status-5",
             "photo-content",
             "cinema-rail-toggle",
@@ -1265,7 +1269,7 @@ fn render_view_status_menu() {
 #[test]
 #[ignore = "render the cinema filter with multiple statuses excluded"]
 fn render_cinema_status_exclusions() {
-    use crate::storage::cinema::{PLANNED, WATCHED};
+    use crate::storage::cinema::{PLANNED, WATCHING};
     use cinema::Action;
 
     let mut shell = Shell::with_demo(true);
@@ -1275,8 +1279,9 @@ fn render_cinema_status_exclusions() {
         cinema::FilterSection::Status,
     )));
     let _ = shell.update(Message::Cinema(Action::StatusExclusion(true)));
-    let _ = shell.update(Message::Cinema(Action::Filter(Some(WATCHED))));
+    let _ = shell.update(Message::Cinema(Action::Filter(Some(WATCHING))));
     let _ = shell.update(Message::Cinema(Action::Filter(Some(PLANNED))));
+    let _ = shell.update(Message::Cinema(Action::WholeSeries(true)));
     for (width, height) in [(900., 640.), (1280., 850.)] {
         resize(&mut shell, width, height);
         let layout = render(&shell, "cinema-filter-two-columns");
@@ -1292,12 +1297,29 @@ fn render_cinema_status_exclusions() {
         assert!(statuses.x + statuses.width < width);
         let mode = layout.0["status-selection-mode"];
         assert_eq!((mode.width, mode.height), (88., 41.));
+        let toggle = layout.0["cinema-whole-series"];
+        assert!(toggle.y >= statuses.y && toggle.y + toggle.height <= statuses.y + statuses.height);
         let first = layout.0["cinema-status-0"];
         let last = layout.0["cinema-status-5"];
         assert!(first.y >= statuses.y && last.y + last.height <= statuses.y + statuses.height);
         assert_eq!(first.height, last.height);
         assert!(last.height >= 28.);
     }
+    for (key, state) in [
+        ("cinema-mode-true".to_string(), "выбрано"),
+        (format!("cinema-status-{WATCHING}"), "исключено"),
+    ] {
+        let id = iced::advanced::widget::Id::from(key);
+        assert!(shell.accessible.borrow()[&id].control.label.contains(state));
+    }
+    let id = iced::advanced::widget::Id::new("cinema-whole-series");
+    assert!(matches!(
+        shell.accessible.borrow()[&id].action,
+        Message::Cinema(Action::WholeSeries(false))
+    ));
+    shell.light_theme = true;
+    render(&shell, "cinema-exclude-light");
+    shell.light_theme = false;
     let _ = shell.update(Message::Cinema(Action::ToggleFilters));
     render(&shell, "cinema-exclude-chips");
     let _ = shell.update(Message::Cinema(Action::ToggleFilters));
@@ -1318,6 +1340,7 @@ fn render_cinema_status_exclusions() {
             "cinema-rating",
             vec![
                 Action::FilterFavorite(true),
+                Action::FilterCover(Some(false)),
                 Action::RatingOperator(cinema::RatingOperator::GreaterOrEqual),
                 Action::RatingQuery("8,5".into()),
             ],
@@ -1335,12 +1358,41 @@ fn render_cinema_status_exclusions() {
         for (w, h) in [(900., 640.), (1280., 850.)] {
             resize(&mut shell, w, h);
             let layout = render(&shell, name);
+            if section == cinema::FilterSection::Rating {
+                let panel = layout.0["cinema-filter-statuses"];
+                for id in [
+                    "cinema-cover-auto",
+                    "cinema-cover-present",
+                    "cinema-cover-missing",
+                ] {
+                    let control = layout.0[id];
+                    assert!(
+                        control.x >= panel.x && control.x + control.width <= panel.x + panel.width
+                    );
+                    assert!(
+                        control.y >= panel.y
+                            && control.y + control.height <= panel.y + panel.height
+                    );
+                }
+            }
             assert_eq!(
                 layout.0["cinema-filter-options"].height,
                 layout.0["cinema-filter-statuses"].height
             );
         }
     }
+    let _ = shell.update(Message::Cinema(Action::RatingQuery(String::new())));
+    let _ = shell.update(Message::Cinema(Action::FilterCover(Some(true))));
+    shell.light_theme = true;
+    resize(&mut shell, 900., 640.);
+    render(&shell, "cinema-cover-light");
+    let id = iced::advanced::widget::Id::new("cinema-cover-present");
+    assert!(
+        shell.accessible.borrow()[&id]
+            .control
+            .label
+            .contains("выбрано")
+    );
 }
 
 #[test]
@@ -1835,7 +1887,8 @@ fn motion_redraw_requests_stop_after_settling() {
         Wait
     );
     let last = || MotionFx::WizardRow(Some(at(9000)), 4);
-    assert_eq!(frame(last(), 9000, false), NextFrame);
+    assert_eq!(frame(last(), 9000, false), At(at(9096)));
+    assert_eq!(frame(last(), 9096, false), NextFrame);
     assert_eq!(frame(last(), 9200, true), Wait);
     assert_eq!(frame(last(), 9399, false), NextFrame);
     assert_eq!(frame(last(), 9400, false), Wait);

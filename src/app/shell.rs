@@ -262,6 +262,8 @@ enum Focus {
     CinemaSection(cinema::FilterSection),
     StatusMode,
     StatusMulti,
+    WholeSeries,
+    CinemaCover(Option<bool>),
     StatusChoice(usize),
     CinemaRating(cinema::RatingOperator),
     RatingInput,
@@ -2881,6 +2883,9 @@ impl Shell {
                         | CinemaAction::Section(_)
                         | CinemaAction::StatusExclusion(_)
                         | CinemaAction::MultiStatus(_)
+                        | CinemaAction::WholeSeries(_)
+                        | CinemaAction::FilterCover(_)
+                        | CinemaAction::Filter(_)
                         | CinemaAction::ResetFilters
                 );
                 let opens_media = matches!(action, cinema::Action::Cover);

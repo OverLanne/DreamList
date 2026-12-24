@@ -157,6 +157,8 @@ pub enum Action {
     Filter(Option<usize>),
     StatusExclusion(bool),
     MultiStatus(bool),
+    WholeSeries(bool),
+    FilterCover(Option<bool>),
     Section(FilterSection),
     Announcement(usize, Option<bool>),
     Year(Option<i32>),
@@ -390,6 +392,16 @@ impl std::fmt::Display for Year {
     }
 }
 
+const COVER_OPTIONS: [Option<bool>; 3] = [None, Some(true), Some(false)];
+
+fn cover_label(value: Option<bool>) -> &'static str {
+    match value {
+        None => "Авто",
+        Some(true) => "С обложкой",
+        Some(false) => "Без обложки",
+    }
+}
+
 #[derive(Default, Debug)]
 struct StatusSelection {
     // In click order, so switching back to single selection keeps the latest choice.
@@ -405,6 +417,8 @@ struct StatusFilter {
     announcements: [Option<bool>; 2],
     year: Option<i32>,
     excluding: bool,
+    whole_series: bool,
+    cover: Option<bool>,
 }
 
 impl Default for StatusFilter {
@@ -419,10 +433,16 @@ impl Default for StatusFilter {
             announcements: [None; 2],
             year: None,
             excluding: false,
+            whole_series: false,
+            cover: None,
         }
     }
 }
 impl StatusFilter {
+    fn excludes_series(&self) -> bool {
+        self.excluding && self.whole_series && !self.hidden.items.is_empty()
+    }
+
     fn selection(&self) -> &StatusSelection {
         if self.excluding {
             &self.hidden
@@ -502,6 +522,7 @@ impl StatusFilter {
 
     fn has_selection(&self) -> bool {
         self.premiere != journal::Premiere::All
+            || self.cover.is_some()
             || self.year.is_some()
             || self.announcements.iter().any(Option::is_some)
             || !self.selection().items.is_empty()
@@ -653,6 +674,12 @@ impl State {
         if self.favorites_only {
             out.push("Избранное".into())
         }
+        if self.filter.cover.is_some() {
+            out.push(cover_label(self.filter.cover).into());
+        }
+        if self.filter.excludes_series() {
+            out.push("Исключать сериал целиком".into());
+        }
         if self.downloaded_only {
             out.push("Скачано".into())
         }
@@ -681,6 +708,8 @@ impl State {
                 (
                     statuses,
                     f.excluding && !statuses.is_empty(),
+                    f.excludes_series(),
+                    f.cover,
                     f.premiere,
                     f.announcements,
                     f.year
@@ -711,9 +740,31 @@ impl State {
         let projects = self.filter.announcements[1]
             .is_some()
             .then(|| self.data.titles_in_announced_projects());
+        // Inspect all active parts before applying search, year or other card filters.
+        let mut excluded = std::collections::HashSet::new();
+        if self.filter.excludes_series() {
+            for work in self.data.links().chronologies.iter().flat_map(|c| &c.works) {
+                if work.titles.len() > 1
+                    && work.titles.iter().any(|id| {
+                        self.data
+                            .titles
+                            .get(id)
+                            .is_some_and(|t| self.filter.selected(t.status))
+                            && !self.data.catalog.trash.contains(id)
+                    })
+                {
+                    excluded.extend(work.titles.iter().copied());
+                }
+            }
+        }
         self.data.active_titles().filter(move |t| {
-            self.filter
-                .matches(t, projects.as_ref().is_some_and(|ids| ids.contains(&t.id)))
+            !excluded.contains(&t.id)
+                && self
+                    .filter
+                    .matches(t, projects.as_ref().is_some_and(|ids| ids.contains(&t.id)))
+                // Use the same cached file lookup as the poster. A missing file
+                // can leave the manifest flag set while the tile shows a placeholder.
+                && self.filter.cover.is_none_or(|v| self.data.cover_path(t.id).is_some() == v)
                 && (!self.hide_unranked || self.data.priority(t.id).is_some())
                 && (!self.downloaded_only || t.downloaded)
                 && (!self.favorites_only || t.favorite)
@@ -809,9 +860,13 @@ impl State {
         match self.section {
             Status => {
                 targets.extend([Focus::StatusMode, Focus::StatusMulti]);
+                if self.filter.excluding {
+                    targets.push(Focus::WholeSeries);
+                }
                 targets.extend((0..STATUSES.len()).map(Focus::StatusChoice));
             }
             Rating => {
+                targets.extend(COVER_OPTIONS.map(Focus::CinemaCover));
                 targets.extend(RatingOperator::ALL.map(Focus::CinemaRating));
                 targets.push(Focus::RatingInput);
             }
@@ -824,6 +879,9 @@ impl State {
         }
         Some(msg(match *focus {
             Focus::CinemaSection(v) => Action::Section(v),
+            Focus::CinemaCover(v) if self.section == FilterSection::Rating => {
+                Action::FilterCover(v)
+            }
             Focus::CinemaRating(v) if self.section == FilterSection::Rating => {
                 Action::RatingOperator(v)
             }
@@ -832,6 +890,11 @@ impl State {
             }
             Focus::StatusMulti if self.section == FilterSection::Status => {
                 Action::MultiStatus(!self.filter.selection().multi)
+            }
+            Focus::WholeSeries
+                if self.section == FilterSection::Status && self.filter.excluding =>
+            {
+                Action::WholeSeries(!self.filter.whole_series)
             }
             Focus::StatusChoice(i) if self.section == FilterSection::Status => {
                 Action::Filter(Some(i))
@@ -845,7 +908,7 @@ impl State {
             let focused = !active && shell.keyboard_focus && shell.focus == Some(Focus::StatusMode);
             shell.accessible_control(
                 format!("cinema-mode-{exclude}"),
-                label,
+                &format!("{label}{}", if active { ", выбрано" } else { "" }),
                 true,
                 msg(Action::StatusExclusion(exclude)),
                 button(container(text(label).size(13)).center_x(Fill))
@@ -921,7 +984,44 @@ impl State {
                 )
             )
         ]
-        .spacing(14)
+        .extend(excluding.then(|| {
+            let checked = self.filter.whole_series;
+            let focused = shell.keyboard_focus && shell.focus == Some(Focus::WholeSeries);
+            Element::from(crate::ui::tooltip::hint(
+                shell.accessible_control(
+                    "cinema-whole-series".into(),
+                    if checked {
+                        "Весь сериал выбран. Исключать только отдельные части"
+                    } else {
+                        "Исключать сериал целиком"
+                    },
+                    true,
+                    msg(Action::WholeSeries(!checked)),
+                    button(
+                        row![
+                            if checked {
+                                Icon::CircleCheck
+                            } else {
+                                Icon::StackLayers
+                            }
+                            .view()
+                            .width(16)
+                            .height(16),
+                            text("Весь сериал").size(13)
+                        ]
+                        .align_y(iced::Alignment::Center)
+                        .spacing(8),
+                    )
+                    .padding([6, 10])
+                    .width(Fill)
+                    .style(move |t, s| filters::style(t, s, checked, focused))
+                    .on_press(msg(Action::WholeSeries(!checked))),
+                ),
+                "Скрыть весь сериал, если хотя бы один сезон имеет выбранный статус",
+                tooltip::Position::Bottom,
+            ))
+        }))
+        .spacing(if excluding { 7 } else { 14 })
         .width(iced::Length::FillPortion(5));
         let mut choices = column![].spacing(2).width(iced::Length::FillPortion(6));
         for (i, (label, glyph)) in STATUSES
@@ -997,7 +1097,16 @@ impl State {
                 .on_press(msg(Action::Filter(Some(i))));
             choices = choices.push(shell.accessible_control(
                 format!("cinema-status-{i}"),
-                label,
+                &format!(
+                    "{label}{}",
+                    if excluded {
+                        ", исключено"
+                    } else if active {
+                        ", выбрано"
+                    } else {
+                        ""
+                    }
+                ),
                 true,
                 msg(Action::Filter(Some(i))),
                 choice,
@@ -1012,6 +1121,35 @@ impl State {
         .spacing(16)
         .into()
     }
+    fn cover_controls(&self, shell: &Shell) -> Element<'static, Message> {
+        let mut options = row![].spacing(3);
+        for value in COVER_OPTIONS {
+            let label = cover_label(value);
+            let active = self.filter.cover == value;
+            let focused = shell.keyboard_focus && shell.focus == Some(Focus::CinemaCover(value));
+            let action = msg(Action::FilterCover(value));
+            options = options.push(
+                shell.accessible_control(
+                    match value {
+                        None => "cinema-cover-auto",
+                        Some(true) => "cinema-cover-present",
+                        Some(false) => "cinema-cover-missing",
+                    }
+                    .into(),
+                    &format!("Обложка, {label}{}", if active { ", выбрано" } else { "" }),
+                    true,
+                    action.clone(),
+                    button(text(label).size(13))
+                        .height(28)
+                        .padding([6, 9])
+                        .style(move |t, s| filters::segment_style(t, s, active, focused))
+                        .on_press(if active { Message::Noop } else { action }),
+                ),
+            );
+        }
+        filter_line(Icon::Cover, "Обложка", options.into())
+    }
+
     fn flag_controls(&self) -> Element<'static, Message> {
         row![
             filters::tile(
@@ -1061,7 +1199,8 @@ impl State {
                     Rating,
                     Icon::Star,
                     "Оценка и отметки",
-                    self.downloaded_only as usize
+                    usize::from(self.filter.cover.is_some())
+                        + self.downloaded_only as usize
                         + self.favorites_only as usize
                         + usize::from(!self.rating_query.trim().is_empty()),
                 ),
@@ -1161,6 +1300,7 @@ impl State {
                 }
                 column![
                     filters::reveal(reveal, 0, self.flag_controls()),
+                    filters::reveal(reveal, 45, self.cover_controls(shell)),
                     filters::reveal(
                         reveal,
                         90,
@@ -3049,6 +3189,12 @@ impl Shell {
             matches!(a, Action::MultiStatus(false)) && c.filter.selection().items.len() > 1;
         let reset_scroll = match &a {
             Action::MultiStatus(_) => changed_status_set,
+            Action::WholeSeries(v) => {
+                c.filter.excluding
+                    && !c.filter.hidden.items.is_empty()
+                    && *v != c.filter.whole_series
+            }
+            Action::FilterCover(v) => *v != c.filter.cover,
             Action::StatusExclusion(next) => {
                 *next != c.filter.excluding
                     && (!c.filter.shown.items.is_empty() || !c.filter.hidden.items.is_empty())
@@ -4095,6 +4241,18 @@ impl Shell {
                 c.filter.excluding = excluding;
                 c.sync_priority_filter();
             }
+            Action::WholeSeries(v) => {
+                if c.filters_open && c.section == FilterSection::Status && c.filter.excluding {
+                    self.focus = Some(Focus::WholeSeries);
+                }
+                c.filter.whole_series = v;
+            }
+            Action::FilterCover(v) => {
+                if c.filters_open && c.section == FilterSection::Rating {
+                    self.focus = Some(Focus::CinemaCover(v));
+                }
+                c.filter.cover = v;
+            }
             Action::FilterFavorite(v) => c.favorites_only = v,
             Action::FilterDownloaded(v) => c.downloaded_only = v,
             Action::HideUnranked(on) => {
@@ -4811,6 +4969,16 @@ impl Shell {
                     (format!("{label}  ×"), Action::Filter(Some(i)))
                 };
                 chips = chips.push(btn(label, action, true));
+            }
+            if c.filter.excludes_series() {
+                chips = chips.push(btn("Весь сериал  ×", Action::WholeSeries(false), true));
+            }
+            if c.filter.cover.is_some() {
+                chips = chips.push(btn(
+                    format!("{}  ×", cover_label(c.filter.cover)),
+                    Action::FilterCover(None),
+                    true,
+                ));
             }
             if c.filter.premiere != journal::Premiere::All {
                 chips = chips.push(btn(
@@ -8417,6 +8585,8 @@ mod tests {
         for a in [
             Action::MultiStatus(true),
             Action::StatusExclusion(true),
+            Action::WholeSeries(true),
+            Action::FilterCover(None),
             Action::RatingOperator(RatingOperator::Greater),
         ] {
             let _ = shell.update(msg(a));
@@ -8445,9 +8615,18 @@ mod tests {
         assert!(shell.cinema.filter.selection().multi);
         activate(&mut shell, Focus::StatusChoice(PLANNED));
         assert!(shell.cinema.filter.selected(PLANNED));
+        assert!(!shell.targets().contains(&Focus::WholeSeries));
         activate(&mut shell, Focus::StatusMode);
         assert!(shell.cinema.filter.excluding);
+        activate(&mut shell, Focus::WholeSeries);
+        assert!(shell.cinema.filter.whole_series);
         let _ = shell.update(msg(Action::Section(FilterSection::Rating)));
+        assert!(!shell.targets().contains(&Focus::WholeSeries));
+        assert_eq!(
+            shell.focus,
+            Some(Focus::CinemaSection(FilterSection::Rating))
+        );
+        let _ = shell.update(msg(Action::WholeSeries(false)));
         assert_eq!(
             shell.focus,
             Some(Focus::CinemaSection(FilterSection::Rating))
@@ -8455,6 +8634,10 @@ mod tests {
         let _ = shell.activate();
         assert_eq!(shell.cinema.section, FilterSection::Rating);
         assert!(!shell.targets().contains(&Focus::StatusMulti));
+        for value in COVER_OPTIONS {
+            activate(&mut shell, Focus::CinemaCover(value));
+            assert_eq!(shell.cinema.filter.cover, value);
+        }
         for op in RatingOperator::ALL {
             activate(&mut shell, Focus::CinemaRating(op));
             assert_eq!(shell.cinema.rating_operator, op);
@@ -8463,6 +8646,7 @@ mod tests {
         let _ = shell.update(msg(Action::RatingQuery("8,5".into())));
         assert_eq!(shell.focus, Some(Focus::RatingInput));
         let _ = shell.update(msg(Action::ToggleFilters));
+        assert!(!shell.targets().contains(&Focus::CinemaCover(None)));
         assert!(!shell.targets().contains(&Focus::RatingInput));
         assert_eq!(shell.focus, Some(Focus::Filters));
         let _ = shell.activate();
@@ -8502,6 +8686,59 @@ mod tests {
         let _ = shell.update(msg(Action::Filter(Some(WATCHING))));
         assert_eq!(shell.cinema.filtered_titles().count(), 7);
     }
+    #[test]
+    fn cinema_excludes_entire_work_before_filtering_by_cover() {
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::Cinema;
+        let [first, second, special] = [105, 100, 101].map(Uuid::from_u128);
+        let data = &mut shell.cinema.data;
+        data.catalog.links = Links::default();
+        assert!(data.catalog.links.add_part(first, "Сериал", second));
+        assert!(data.catalog.links.add_work(first, "Сериал", special));
+        let root = tempfile::tempdir().unwrap();
+        for id in [first, special] {
+            let t = data.titles.get_mut(&id).unwrap();
+            t.cover = true;
+            t.status = WATCHED;
+            let dir = root.path().join(format!("titles/{id}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("cover.png"),
+                include_bytes!("../../../assets/cinema/backgrounds/city.png"),
+            )
+            .unwrap();
+        }
+        let t = data.titles.get_mut(&second).unwrap();
+        t.cover = true; // missing file
+        t.status = PLANNED;
+        data.preview_covers(root.path());
+        let visible = |s: &Shell, id| s.cinema.sorted_ids().contains(&id);
+        let _ = shell.update(msg(Action::FilterCover(Some(false))));
+        assert!(visible(&shell, second) && !visible(&shell, first));
+        let _ = shell.update(msg(Action::FilterCover(Some(true))));
+        let _ = shell.update(msg(Action::StatusExclusion(true)));
+        let _ = shell.update(msg(Action::Filter(Some(WATCHING))));
+        let _ = shell.update(msg(Action::Filter(Some(PLANNED))));
+        assert!(visible(&shell, first) && !visible(&shell, second));
+        let _ = shell.update(msg(Action::WholeSeries(true)));
+        assert!(!visible(&shell, first) && visible(&shell, special));
+        let _ = shell.update(msg(Action::Query("Первый сигнал".into())));
+        assert!(!visible(&shell, first));
+        let mut trashed = shell.cinema.data.clone();
+        trashed.catalog.trash.push(second);
+        let original = shell.cinema.data.clone();
+        shell.cinema.replace_data(trashed);
+        assert!(visible(&shell, first));
+        shell.cinema.replace_data(original);
+        assert!(!visible(&shell, first));
+        let _ = shell.update(msg(Action::StatusExclusion(false)));
+        assert!(visible(&shell, first) && !visible(&shell, second));
+        let _ = shell.update(msg(Action::ResetFilters));
+        assert!(visible(&shell, first) && visible(&shell, second));
+        assert!(!shell.cinema.filter.whole_series);
+        assert_eq!(shell.cinema.filter.cover, None);
+    }
+
     #[test]
     fn cinema_excludes_multiple_statuses_and_combines_with_the_other_filters() {
         let mut shell = Shell::with_demo(true);

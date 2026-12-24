@@ -496,8 +496,7 @@ impl Cinema {
             .and_then(|title| {
                 cover_paths(root, id, false, title.cover_digest.as_deref())
                     .find(|path| path.is_file())
-            })
-            .filter(|path| path.is_file());
+            });
         if let Some(path) = path {
             self.cover_paths.insert(id, path);
         } else {

@@ -385,12 +385,109 @@ impl Effect {
         chosen
     }
 }
+// The grid's entrance and slide use the same clip and translation for painting
+// and pointer events. A fully obscured row cannot be selected during its delay.
+#[derive(Clone, Copy)]
+struct GridFrame {
+    clip: Rectangle,
+    offset: Vector,
+    veil: f32,
+}
+impl GridFrame {
+    fn cursor(self, cursor: mouse::Cursor) -> mouse::Cursor {
+        if self.veil >= 1. || !cursor.is_over(self.clip) {
+            mouse::Cursor::Unavailable
+        } else {
+            cursor - self.offset
+        }
+    }
+}
+
 impl<M> Motion<'_, M> {
+    fn grid_frame(
+        &self,
+        state: &State,
+        bounds: Rectangle,
+        viewport: &Rectangle,
+    ) -> Option<GridFrame> {
+        if self.reduce {
+            return None;
+        }
+        if let Page(_, pending) | Outgoing(_, pending) = self.effect {
+            return (state.index.is_some() && (state.at.is_some() || pending.is_some())).then(
+                || GridFrame {
+                    clip: bounds.intersection(viewport).unwrap_or_default(),
+                    offset: Vector::new(state.phase, 0.),
+                    veil: 1. - state.value,
+                },
+            );
+        }
+        state.at?;
+        let (clip, travel, veil) = match self.effect {
+            Item(index) => {
+                // Keep the row inside the viewport even at the outside edges of a grid.
+                let travel = if index.is_multiple_of(2) {
+                    (viewport.x + viewport.width - bounds.x - bounds.width).clamp(0., 21.)
+                } else {
+                    -(bounds.x - viewport.x).clamp(0., 21.)
+                };
+                (
+                    bounds.expand(21.),
+                    travel,
+                    1. - ease_motion(state.phase, 0.2, 0.72, 0.22),
+                )
+            }
+            Switch(..) => (bounds, state.origin * 22., 1. - state.value),
+            _ => return None,
+        };
+        Some(GridFrame {
+            clip: clip.intersection(viewport).unwrap_or_default(),
+            offset: Vector::new(travel * veil, 0.),
+            veil,
+        })
+    }
+
+    fn cursor(
+        &self,
+        state: &State,
+        cursor: mouse::Cursor,
+        bounds: Rectangle,
+        viewport: &Rectangle,
+    ) -> mouse::Cursor {
+        if let Some(frame) = self.grid_frame(state, bounds, viewport) {
+            frame.cursor(cursor)
+        } else {
+            self.row_cursor(state, cursor, bounds)
+        }
+    }
+
     // Hit testing follows the last painted position, including the stagger delay.
-    fn row_cursor(&self, state: &State, cursor: mouse::Cursor) -> mouse::Cursor {
-        if let FilterRow(Some(start), delay) = self.effect
-            && !self.reduce
+    fn row_cursor(&self, state: &State, cursor: mouse::Cursor, bounds: Rectangle) -> mouse::Cursor {
+        if self.reduce {
+            return cursor;
+        }
+        if let Cascade(ms, index) = self.effect
+            && ms < 400.
         {
+            let progress = cascade_progress(ms, index);
+            if progress <= 0. {
+                return mouse::Cursor::Unavailable;
+            }
+            return cursor - Vector::new(CASCADE_SHIFT * (1. - progress), 0.);
+        }
+        if let WizardRow(Some(start), row) = self.effect {
+            // Unlike the note rows, the wizard clips each group at its final bounds.
+            if state.at != Some(start) || state.index != Some(row) || state.value <= 0. {
+                return mouse::Cursor::Unavailable;
+            }
+            if state.value < 1. {
+                if !cursor.is_over(bounds) {
+                    return mouse::Cursor::Unavailable;
+                }
+                return cursor - Vector::new(wizard_offset(row, state.value), 0.);
+            }
+        }
+        if let FilterRow(Some(start), delay) = self.effect {
             let at = start + std::time::Duration::from_millis(delay);
             if state.at == Some(at) {
                 if state.value <= 0. {
@@ -533,7 +630,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             sh.request_redraw();
             return;
         }
-        let c = self.row_cursor(s, c);
+        let c = self.cursor(s, c, l.bounds(), v);
         let was_captured = sh.is_event_captured();
         let previous_press = PRESSED.get();
         self.content
@@ -900,6 +997,12 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                     && !self.reduce
                     && b.intersects(v)
                 {
+                    let at = *start + wizard_delay(*row);
+                    if now < at {
+                        s.value = 0.;
+                        sh.request_redraw_at(at);
+                        return;
+                    }
                     wizard_progress(now.saturating_duration_since(*start), *row)
                 } else {
                     1.
@@ -1075,7 +1178,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         v: &Rectangle,
         r: &Renderer,
     ) -> mouse::Interaction {
-        let c = self.row_cursor(t.state.downcast_ref::<State>(), c);
+        let c = self.cursor(t.state.downcast_ref::<State>(), c, l.bounds(), v);
         self.content
             .as_widget()
             .mouse_interaction(&t.children[0], l, c, v, r)
@@ -1137,7 +1240,8 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
     ) {
         let b = l.bounds();
         let s = t.state.downcast_ref::<State>();
-        let c = self.row_cursor(s, c);
+        let grid = self.grid_frame(s, b, v);
+        let c = grid.map_or_else(|| self.row_cursor(s, c, b), |frame| frame.cursor(c));
         let draw = |r: &mut Renderer| {
             self.content
                 .as_widget()
@@ -1430,21 +1534,20 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 }
                 return;
             }
-            Page(_, pending) | Outgoing(_, pending) if s.at.is_some() || pending.is_some() => {
-                if self.reduce || s.index.is_none() {
+            Page(..) | Outgoing(..) => {
+                if let Some(frame) = grid {
+                    if frame.clip.width > 0. && frame.clip.height > 0. {
+                        r.with_layer(frame.clip, |r| r.with_translation(frame.offset, draw));
+                        quad(
+                            r,
+                            frame.clip,
+                            0.,
+                            theme.palette().background.scale_alpha(frame.veil),
+                            Default::default(),
+                        );
+                    }
+                } else {
                     draw(r);
-                    return;
-                }
-                if let Some(clip) = b.intersection(v) {
-                    let dx = s.phase;
-                    r.with_layer(clip, |r| r.with_translation(Vector::new(dx, 0.), draw));
-                    quad(
-                        r,
-                        clip,
-                        0.,
-                        theme.palette().background.scale_alpha(1. - s.value),
-                        Default::default(),
-                    );
                 }
                 return;
             }
@@ -1806,50 +1909,31 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             }
             Press(..) => zoom(r, b, spring(s.phase), draw),
             Check(_) => zoom(r, b, check_scale(s.phase), draw),
-            Item(i) => {
-                if let Some(clip) = v.intersection(&b.expand(21.)) {
-                    let progress = ease_motion(s.phase, 0.2, 0.72, 0.22);
-                    if progress > 0. {
-                        // Respect the scroll viewport even at the outside edges of a grid.
-                        let travel = if i.is_multiple_of(2) {
-                            (v.x + v.width - b.x - b.width).clamp(0., 21.)
-                        } else {
-                            -(b.x - v.x).clamp(0., 21.)
-                        };
-                        r.with_layer(clip, |r| {
-                            r.with_translation(Vector::new(travel * (1. - progress), 0.), |r| {
-                                draw(r);
-                                quad(
-                                    r,
-                                    b,
-                                    9.,
-                                    theme.palette().background.scale_alpha(1. - progress),
-                                    Default::default(),
-                                );
-                            })
-                        })
-                    }
+            Item(_) | Switch(..) => {
+                let Some(frame) = grid else { return };
+                if frame.clip.width <= 0. || frame.clip.height <= 0. {
+                    return;
+                }
+                let item = matches!(self.effect, Item(_));
+                if item && frame.veil >= 1. {
+                    return;
+                }
+                let veil = theme.palette().background.scale_alpha(frame.veil);
+                r.with_layer(frame.clip, |r| {
+                    r.with_translation(frame.offset, |r| {
+                        draw(r);
+                        if item {
+                            quad(r, b, 9., veil, Default::default());
+                        }
+                    })
+                });
+                if !item {
+                    quad(r, frame.clip, 0., veil, Default::default());
                 }
             }
-            Slide(_) | Switch(..) => {
+            Slide(_) => {
                 if let Some(clip) = b.intersection(v) {
-                    let direction = if matches!(self.effect, Switch(..)) {
-                        s.origin
-                    } else {
-                        1.
-                    };
-                    r.with_layer(clip, |r| {
-                        r.with_translation(Vector::new(direction * 22. * q, 0.), draw)
-                    });
-                    if matches!(self.effect, Switch(..)) {
-                        quad(
-                            r,
-                            clip,
-                            0.,
-                            theme.palette().background.scale_alpha(q),
-                            Default::default(),
-                        );
-                    }
+                    r.with_layer(clip, |r| r.with_translation(Vector::new(22. * q, 0.), draw));
                 }
             }
             Review(style) => {
@@ -1914,8 +1998,12 @@ fn ease_motion(x: f32, x1: f32, y1: f32, x2: f32) -> f32 {
 }
 
 // Five groups start 24 ms apart. Each moves for 304 ms (400 ms overall).
+fn wizard_delay(row: usize) -> std::time::Duration {
+    std::time::Duration::from_millis(24 * row as u64)
+}
+
 fn wizard_progress(elapsed: std::time::Duration, row: usize) -> f32 {
-    let x = (elapsed.as_secs_f64() * 1000. - 24. * row as f64) / 304.;
+    let x = elapsed.saturating_sub(wizard_delay(row)).as_secs_f64() / 0.304;
     if x <= 0. {
         return 0.;
     }
@@ -2253,15 +2341,90 @@ mod tests {
             at: Some(start + std::time::Duration::from_millis(90)),
             ..State::default()
         };
-        assert_eq!(row.row_cursor(&state, cursor).position(), None);
+        let bounds = Rectangle::with_size(Size::new(100., 20.));
+        assert_eq!(row.row_cursor(&state, cursor, bounds).position(), None);
         state.value = 0.5;
         assert_eq!(
-            row.row_cursor(&state, cursor).position(),
+            row.row_cursor(&state, cursor, bounds).position(),
             Some(iced::Point::new(12., 5.))
         );
+        row.effect = Cascade(22., 1);
+        assert_eq!(row.row_cursor(&state, cursor, bounds).position(), None);
+        row.effect = WizardRow(Some(start), 1);
+        assert_eq!(row.row_cursor(&state, cursor, bounds).position(), None);
+        state.at = Some(start);
+        state.index = Some(1);
+        assert_eq!(
+            row.row_cursor(&state, cursor, bounds).position(),
+            Some(iced::Point::new(45., 5.))
+        );
+        let outside = mouse::Cursor::Available(iced::Point::new(-5., 5.));
+        assert_eq!(row.row_cursor(&state, outside, bounds).position(), None);
         row.reduce = true;
-        assert_eq!(row.row_cursor(&state, cursor).position(), cursor.position());
+        assert_eq!(
+            row.row_cursor(&state, cursor, bounds).position(),
+            cursor.position()
+        );
     }
+    #[test]
+    fn moving_grid_hit_test_respects_delay_viewport_and_switch_clip() {
+        let mut row: Motion<'_, ()> = Motion {
+            effect: Item(2),
+            wheel_step: None,
+            content: iced::widget::Space::new().into(),
+            reduce: false,
+        };
+        let bounds = Rectangle {
+            x: 5.,
+            y: 0.,
+            width: 100.,
+            height: 20.,
+        };
+        let viewport = Rectangle::with_size(Size::new(114., 20.));
+        let cursor = |x| mouse::Cursor::Available(iced::Point::new(x, 5.));
+        let hit = |row: &Motion<'_, ()>, state: &State, x| {
+            row.cursor(state, cursor(x), bounds, &viewport)
+                .position()
+                .map(|p| p.x)
+        };
+        let mut state = State {
+            at: Some(Instant::now()),
+            ..State::default()
+        };
+        assert_eq!(hit(&row, &state, 50.), None);
+        state.phase = 0.25;
+        let veil = 1. - ease_motion(state.phase, 0.2, 0.72, 0.22);
+        assert_eq!(hit(&row, &state, 50.), Some(50. - 9. * veil));
+        assert_eq!(hit(&row, &state, 115.), None);
+        row.effect = Item(1);
+        assert_eq!(hit(&row, &state, 50.), Some(50. + 5. * veil));
+        row.effect = Switch(1, "cover".into());
+        state.origin = 1.;
+        assert_eq!(hit(&row, &state, 50.), None);
+        state.value = 0.5;
+        assert_eq!(hit(&row, &state, 50.), Some(39.));
+        assert_eq!(hit(&row, &state, 110.), None);
+        state.origin = -1.;
+        assert_eq!(hit(&row, &state, 50.), Some(61.));
+        assert_eq!(hit(&row, &state, 3.), None);
+        row.reduce = true;
+        assert_eq!(hit(&row, &state, 50.), Some(50.));
+        row.reduce = false;
+        state.at = None;
+        assert_eq!(hit(&row, &state, 50.), Some(50.));
+        state.index = Some(0);
+        state.phase = -8.;
+        row.effect = Outgoing(0, Some((1, Instant::now())));
+        assert_eq!(hit(&row, &state, 50.), Some(58.));
+        state.value = 0.;
+        assert_eq!(hit(&row, &state, 50.), None);
+        row.effect = Page(1, None);
+        state.at = Some(Instant::now());
+        state.phase = 10.;
+        state.value = 0.5;
+        assert_eq!(hit(&row, &state, 50.), Some(40.));
+    }
+
     #[test]
     fn closing_panel_finishes_before_removal_and_stops_requesting_frames() {
         use iced::window::RedrawRequest::{NextFrame, Wait};
