@@ -54,6 +54,8 @@ pub enum Icon {
     Table,
     AddRow,
     AddColumn,
+    DeleteRow,
+    DeleteColumn,
     Attach,
     Cover,
     Undo,
@@ -300,6 +302,12 @@ impl Icon {
             }
             Self::AddColumn => {
                 r#"<rect x="3" y="3" width="10" height="18" rx="2"/><path d="M3 12h10m3 0h6m-3-3v6"/>"#
+            }
+            Self::DeleteRow => {
+                r#"<rect x="3" y="3" width="18" height="10" rx="2"/><path d="M12 3v10M8 19h8"/>"#
+            }
+            Self::DeleteColumn => {
+                r#"<rect x="3" y="3" width="10" height="18" rx="2"/><path d="M3 12h10m3 0h6"/>"#
             }
             Self::Numbered => {
                 r#"<path d="M10 6h11M10 12h11M10 18h11M3 3h1v6M2 13c0-3 4-3 4 0 0 2-4 3-4 6h4"/>"#

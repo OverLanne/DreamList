@@ -96,6 +96,12 @@ pub(crate) fn pace<M>(event: &Event, sh: &mut Shell<'_, M>) {
         Shell::replace_redraw_request(sh, RedrawRequest::At(*now + FRAME_INTERVAL));
     }
 }
+pub struct MenuIcons {
+    pub items: Vec<super::icons::Icon>,
+    pub inset: f32,
+    pub size: f32,
+}
+
 pub enum Effect {
     FramePacer,
     VirtualRows(usize, usize),
@@ -112,6 +118,7 @@ pub enum Effect {
     Press(bool, std::rc::Rc<Cell<Option<f32>>>),
     Check(bool),
     Menu,
+    IconMenu(MenuIcons),
     // An outside click also activates the other control in the same card.
     InlineMenu,
     Rail(usize),
@@ -151,11 +158,25 @@ use Effect::*;
 pub fn motion<'a, M: 'a>(effect: Effect, child: impl Into<Element<'a, M>>) -> Element<'a, M> {
     Element::new(Motion {
         effect,
+        wheel_step: None,
         content: child.into(),
         reduce: REDUCED.get(),
     })
 }
+pub fn icon_menu<'a, M: 'a>(
+    icons: MenuIcons,
+    child: impl Into<Element<'a, M>>,
+    step: impl Fn(f32) -> Option<M> + 'a,
+) -> Element<'a, M> {
+    Element::new(Motion {
+        effect: IconMenu(icons),
+        content: child.into(),
+        reduce: REDUCED.get(),
+        wheel_step: Some(Box::new(step)),
+    })
+}
 struct Motion<'a, M> {
+    wheel_step: Option<Box<dyn Fn(f32) -> Option<M> + 'a>>,
     effect: Effect,
     content: Element<'a, M>,
     reduce: bool,
@@ -492,7 +513,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         }
         // iced sends outside clicks to the field, selections to its overlay.
         // Keep each event with its original owner until the reveal collapses.
-        if matches!(self.effect, Menu | InlineMenu)
+        if matches!(self.effect, Menu | IconMenu(_) | InlineMenu)
             && s.closing
                 .as_ref()
                 .is_some_and(|close| !close.inside && (self.reduce || close.ready(e)))
@@ -518,6 +539,18 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         self.content
             .as_widget_mut()
             .update(&mut t.children[0], e, l, c, r, cb, sh, v);
+        // A pick list without its current value captures command-wheel but
+        // cannot find the adjacent item. Keep iced's hover and modifier checks.
+        if let Some(step) = &self.wheel_step
+            && !was_captured
+            && sh.is_event_captured()
+            && let Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { y, .. },
+            }) = e
+            && let Some(message) = step(*y)
+        {
+            sh.publish(message);
+        }
         if matches!(self.effect, VirtualRows(..)) {
             return;
         }
@@ -596,7 +629,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         };
         let now = *now;
         let ms = match &self.effect {
-            Cascade(..) | SectionMarker(..) | Menu | InlineMenu => return,
+            Cascade(..) | SectionMarker(..) | Menu | IconMenu(_) | InlineMenu => return,
             HomeValue { loading, order, .. } => {
                 let visible = b.intersects(v) && !self.reduce;
                 if *loading {
@@ -1060,10 +1093,18 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             .as_widget_mut()
             .overlay(&mut t.children[0], l, r, v, tr);
         let s = t.state.downcast_mut::<State>();
-        if !matches!(self.effect, Menu | InlineMenu | Hover | Episode(..)) {
+        if !matches!(
+            self.effect,
+            Menu | IconMenu(_) | InlineMenu | Hover | Episode(..)
+        ) {
             return child;
         }
-        if self.reduce && s.closing.is_none() {
+        let icons = match &self.effect {
+            IconMenu(icons) => Some(icons),
+            _ => None,
+        };
+        let instant = self.reduce && s.closing.is_none();
+        if instant && icons.is_none() {
             s.tip_at = (matches!(self.effect, InlineMenu) && child.is_some()).then(Instant::now);
             return child;
         }
@@ -1074,9 +1115,11 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         };
         let start = *s.tip_at.get_or_insert_with(Instant::now);
         Some(overlay::Element::new(Box::new(Pop {
+            icons,
+            instant,
             child,
             start,
-            anchor: matches!(self.effect, Menu | InlineMenu)
+            anchor: matches!(self.effect, Menu | IconMenu(_) | InlineMenu)
                 .then_some(l.bounds().center_y() + tr.y),
             inline: matches!(self.effect, InlineMenu),
             closing: &mut s.closing,
@@ -1929,6 +1972,8 @@ fn menu_press(event: &Event) -> bool {
     )
 }
 struct Pop<'a, M> {
+    icons: Option<&'a MenuIcons>,
+    instant: bool,
     inline: bool,
     child: overlay::Element<'a, M, Theme, Renderer>,
     start: Instant,
@@ -1948,6 +1993,30 @@ impl<M> overlay::Overlay<M, Theme, Renderer> for Pop<'_, M> {
         c: mouse::Cursor,
     ) {
         let b = l.children().next().unwrap_or(l).bounds();
+        let draw = |r: &mut Renderer| {
+            self.child.as_overlay().draw(r, t, s, l, c);
+            if let Some(icons) = self.icons {
+                use iced::advanced::svg::{Renderer as _, Svg};
+                // The pick list lays out one equal-height row per option.
+                let stride = b.height / icons.items.len() as f32;
+                for (i, icon) in icons.items.iter().enumerate() {
+                    let bounds = Rectangle {
+                        x: b.x + icons.inset,
+                        y: b.y + (i as f32 + 0.5) * stride - icons.size / 2.,
+                        width: icons.size,
+                        height: icons.size,
+                    };
+                    r.draw_svg(
+                        Svg::new(icon.handle()).color(t.palette().text),
+                        bounds,
+                        bounds,
+                    );
+                }
+            }
+        };
+        if self.instant {
+            return draw(r);
+        }
         if let Some(anchor) = self.anchor {
             let fraction = if let Some(close) = self.closing.as_ref() {
                 close.fraction * exit_visibility(close.at.elapsed().as_secs_f32() / 0.148)
@@ -1955,7 +2024,7 @@ impl<M> overlay::Overlay<M, Theme, Renderer> for Pop<'_, M> {
                 menu_open(self.start.elapsed().as_secs_f32())
             };
             if fraction >= 1. {
-                self.child.as_overlay().draw(r, t, s, l, c);
+                draw(r);
                 return;
             }
             let height = b.height * fraction;
@@ -1970,15 +2039,13 @@ impl<M> overlay::Overlay<M, Theme, Renderer> for Pop<'_, M> {
                         },
                         ..b
                     },
-                    |r| self.child.as_overlay().draw(r, t, s, l, c),
+                    draw,
                 );
             }
             return;
         }
         let q = (1. - self.start.elapsed().as_secs_f32() / 0.19).max(0.);
-        zoom(r, b, 1. - 0.06 * q.powi(3), |r| {
-            self.child.as_overlay().draw(r, t, s, l, c)
-        })
+        zoom(r, b, 1. - 0.06 * q.powi(3), draw)
     }
     fn update(
         &mut self,
@@ -1989,6 +2056,9 @@ impl<M> overlay::Overlay<M, Theme, Renderer> for Pop<'_, M> {
         cb: &mut dyn Clipboard,
         sh: &mut Shell<'_, M>,
     ) {
+        if self.instant {
+            return self.child.as_overlay_mut().update(e, l, c, r, cb, sh);
+        }
         if self.anchor.is_some() {
             if let Some(close) = self.closing.as_ref() {
                 if close.ready(e) {
@@ -2174,6 +2244,7 @@ mod tests {
         let start = Instant::now() - std::time::Duration::from_millis(120);
         let mut row: Motion<'_, ()> = Motion {
             effect: FilterRow(Some(start), 90),
+            wheel_step: None,
             content: iced::widget::Space::new().into(),
             reduce: false,
         };

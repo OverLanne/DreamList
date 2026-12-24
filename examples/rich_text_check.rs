@@ -240,11 +240,11 @@ fn main() {
         mixed_view.move_to_start();
         mixed_view.command(Command::Table).unwrap();
         mixed_view.command(Command::AddRow).unwrap();
-        mixed_view.insert_plain_text("Третий ряд").unwrap();
+        mixed_view.insert_plain_text("Новый ряд").unwrap();
         let two = mixed_view.document().unwrap();
         assert_eq!(
             two.plain(),
-            "\t\n\t\nТретий ряд\t\nДо 🌙\nИмя 🌙\tЦена\t\n\t\t\n"
+            "\t\nНовый ряд\t\n\t\nДо 🌙\nИмя 🌙\tЦена\t\n\t\t\n"
         );
         mixed_view.load(&two).unwrap();
         assert_eq!(mixed_view.document().unwrap(), two);
@@ -283,6 +283,10 @@ fn main() {
         let caret_color: *mut AnyObject = msg_send![native, insertionPointColor];
         let matching: bool = msg_send![color, isEqual: caret_color];
         assert!(matching, "Reload must preserve the active theme");
+        let _: () = msg_send![native, setSelectedRange: objc2_foundation::NSRange::new(0, 7)];
+        assert_eq!(mixed_view.formatting_state()[8], None);
+        mixed_view.command(Command::DeleteRow).unwrap();
+        assert_eq!(mixed_view.document().unwrap(), grid);
         mixed_view.load(&Document::default()).unwrap();
         mixed_view.command(Command::Table).unwrap();
         mixed_view.insert_newline().unwrap();
@@ -305,6 +309,96 @@ fn main() {
         .unwrap();
         assert_eq!(read_only_grid.document().unwrap(), two);
         assert!(read_only_grid.command(Command::AddColumn).is_err());
+        assert!(read_only_grid.command(Command::DeleteRow).is_err());
+        assert!(read_only_grid.command(Command::DeleteColumn).is_err());
+
+        let matrix = Document {
+            version: 1,
+            blocks: vec![
+                Block::Table {
+                    columns: 3,
+                    cells: ["А🌙", "B", "C", "D", "E", "F", "G", "H", "I"]
+                        .into_iter()
+                        .map(|v| {
+                            if v == "А🌙" {
+                                vec![span("А", true, true), span("🌙", false, false)]
+                            } else {
+                                vec![span(v, true, true)]
+                            }
+                        })
+                        .collect(),
+                },
+                Block::Paragraph {
+                    spans: vec![span("После", false, false)],
+                },
+            ],
+        };
+        mixed_view.load(&matrix).unwrap();
+        assert_eq!(mixed_view.document().unwrap(), matrix);
+        for (add, delete, expected, caret) in [
+            (
+                Command::AddRow,
+                Command::DeleteRow,
+                "А🌙\tB\tC\nD\tE\tF\n\t\t\nG\tH\tI\nПосле",
+                15,
+            ),
+            (
+                Command::AddColumn,
+                Command::DeleteColumn,
+                "А🌙\tB\t\tC\nD\tE\t\tF\nG\tH\t\tI\nПосле",
+                13,
+            ),
+        ] {
+            mixed_view.move_to_start();
+            for _ in 0..4 {
+                mixed_view.insert_newline().unwrap();
+            }
+            mixed_view.command(add).unwrap();
+            assert_eq!(mixed_view.document().unwrap().plain(), expected);
+            assert_eq!(mixed_view.selection().location, caret);
+            mixed_view.command(delete).unwrap();
+            assert_eq!(mixed_view.document().unwrap(), matrix);
+        }
+        mixed_view.move_to_start();
+        for _ in 0..4 {
+            mixed_view.insert_newline().unwrap();
+        }
+        mixed_view.command(Command::DeleteColumn).unwrap();
+        let narrow = mixed_view.document().unwrap();
+        assert_eq!(narrow.plain(), "А🌙\tC\nD\tF\nG\tI\nПосле");
+        assert_eq!(mixed_view.selection().location, 8);
+        mixed_view.command(Command::Undo).unwrap();
+        assert_eq!(mixed_view.document().unwrap(), matrix);
+        mixed_view.command(Command::Redo).unwrap();
+        assert_eq!(mixed_view.document().unwrap(), narrow);
+        mixed_view.move_to_start();
+        for _ in 0..3 {
+            mixed_view.insert_newline().unwrap();
+        }
+        mixed_view.command(Command::DeleteRow).unwrap();
+        assert_eq!(
+            mixed_view.document().unwrap().plain(),
+            "А🌙\tC\nG\tI\nПосле"
+        );
+        assert_eq!(mixed_view.selection().location, 8);
+        mixed_view.command(Command::DeleteRow).unwrap();
+        assert_eq!(mixed_view.selection().location, 4);
+        mixed_view.command(Command::DeleteColumn).unwrap();
+        assert_eq!(mixed_view.selection().location, 0);
+        let single = mixed_view.document().unwrap();
+        assert_eq!(single.plain(), "А🌙\nПосле");
+        assert!(
+            matches!(&single.blocks[0], Block::Table { columns: 1, cells } if cells[0][0] == span("А", true, true))
+        );
+        for command in [Command::DeleteRow, Command::DeleteColumn] {
+            mixed_view.load(&single).unwrap();
+            mixed_view.move_to_start();
+            mixed_view.command(command).unwrap();
+            assert_eq!(mixed_view.document().unwrap().plain(), "После");
+            assert_eq!(mixed_view.formatting_state()[8], Some(false));
+            mixed_view.command(Command::Undo).unwrap();
+            assert_eq!(mixed_view.document().unwrap(), single);
+        }
         drop(mixed_view);
         let _: () = msg_send![window, release];
         for command in [Command::Bullet, Command::Numbered] {

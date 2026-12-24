@@ -700,12 +700,9 @@ pub(super) fn counter(t: &Title, replay: Option<usize>) -> Element<'static, Mess
             .padding([10, 12])
             .on_press(msg(Action::EpisodePanel(true)))
             .style(|theme, status| {
-                let mut style = tokens::control(theme, status, false, false);
-                style.background = Some(iced::Color::from_rgba(0.03, 0.05, 0.07, 0.94).into());
-                style.text_color = iced::Color::WHITE;
-                style.border.radius = 8.into();
-                if status == button::Status::Hovered {
-                    style.border.color = theme.palette().primary;
+                let mut style = cover_control(theme, status);
+                if status == button::Status::Active {
+                    style.background = Some(iced::Color::from_rgba(0.03, 0.05, 0.07, 0.94).into());
                 }
                 style
             }),

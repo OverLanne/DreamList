@@ -2477,7 +2477,9 @@ impl Shell {
                 || self.cinema_present()
                 || self.exchange.as_ref().is_some_and(|e| e.visible()))
         {
-            if self.nav.dialog.is_none() && self.journal_stays_open() {
+            if self.nav.dialog.is_none()
+                && (self.journal_stays_open() || self.dismisses_episode_panel())
+            {
                 return self.update(Message::Dismiss);
             }
             let nested = self.nav.dialog.is_some() && self.nav.overlay.is_some()
@@ -2513,6 +2515,11 @@ impl Shell {
                 None
             };
             if !self.motion_enabled()
+                || self.cinema.saving
+                    && matches!(
+                        *action,
+                        Message::Cinema(cinema::Action::Close) | Message::Dismiss
+                    )
                 || self.nav.dirty
                     && self.nav.dialog.is_none()
                     && matches!(*action, Message::Navigate(Intent::Close) | Message::Dismiss)
@@ -2754,6 +2761,11 @@ impl Shell {
         }
         if self.cinema_present() && self.nav.dialog.is_none() {
             match &message {
+                // Escape dismisses the sheet first. The backdrop sends Close directly
+                // so the card and its episode sheet share one exit animation.
+                Message::Dismiss if self.dismisses_episode_panel() => {
+                    return self.update(Message::Cinema(cinema::Action::EpisodePanel(false)));
+                }
                 Message::Dismiss => return self.update(Message::Cinema(cinema::Action::Close)),
                 Message::Save => return self.cinema_update(cinema::Action::Save),
                 Message::Navigate(intent) => {
@@ -3582,6 +3594,8 @@ impl Shell {
                     8 => Command::Table,
                     9 => Command::AddRow,
                     10 => Command::AddColumn,
+                    11 => Command::DeleteRow,
+                    12 => Command::DeleteColumn,
                     _ => return Task::none(),
                 };
                 let generation = self.native_generation;
@@ -6056,6 +6070,8 @@ impl Shell {
                 Icon::Table,
                 Icon::AddRow,
                 Icon::AddColumn,
+                Icon::DeleteRow,
+                Icon::DeleteColumn,
             ]
             .get(index)
             .copied(),
@@ -6132,6 +6148,29 @@ impl Shell {
                 .center(24)
                 .into()
             }
+            Some(icon) if matches!(focus, Focus::Format(9..=12)) => {
+                let delete = matches!(icon, Icon::DeleteRow | Icon::DeleteColumn);
+                icon.view()
+                    .width(18)
+                    .height(18)
+                    .style(move |theme, _| {
+                        let color = if !delete {
+                            tokens::accent(tokens::light(theme))
+                        } else if tokens::light(theme) {
+                            theme.palette().danger
+                        } else {
+                            iced::Color::from_rgb8(255, 170, 162)
+                        };
+                        iced::widget::svg::Style {
+                            color: Some(if enabled {
+                                color
+                            } else {
+                                color.scale_alpha(0.38)
+                            }),
+                        }
+                    })
+                    .into()
+            }
             Some(icon) if state.is_none() => row![
                 icon.view(),
                 text("·").size(16).color(tokens::accent(self.light_theme))
@@ -6160,25 +6199,17 @@ impl Shell {
                         | Focus::AttachmentLayout(_)
                         | Focus::CardSection(_)
                         | Focus::AddTag
-                        | Focus::Format(9 | 10)
                 ) || (matches!(self.nav.overlay, Some(Overlay::NewCard | Overlay::Card(_)))
                     && matches!(focus, Focus::Save | Focus::CancelEdit | Focus::Edit))
                     || (self.media_section_open() && matches!(focus, Focus::MediaOpen(_))) =>
             {
                 row![
                     labeled_icon(icon),
-                    text(
-                        match focus {
-                            Focus::Format(9) => "Строка",
-                            Focus::Format(10) => "Столбец",
-                            _ => label,
-                        }
-                        .to_owned()
-                    )
-                    .size(13)
-                    .height(20)
-                    .line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(16.)))
-                    .align_y(iced::Alignment::Center),
+                    text(label.to_owned())
+                        .size(13)
+                        .height(20)
+                        .line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(16.)))
+                        .align_y(iced::Alignment::Center),
                 ]
                 .spacing(6)
                 .align_y(iced::Alignment::Center)
@@ -6244,6 +6275,8 @@ impl Shell {
                     )
                 {
                     [6, 6]
+                } else if matches!(focus, Focus::Format(9..=12)) {
+                    [9, 7]
                 } else if storage_button && icon.is_some() {
                     [5, 5]
                 } else if matches!(
@@ -8944,15 +8977,17 @@ impl Shell {
     }
 
     fn format_actions(&self) -> impl Iterator<Item = usize> {
-        let in_table = self.formatting[8] == Some(true);
-        (0..11).filter(move |i| match i {
-            0..=2 | 6..=7 => !in_table,
-            9 | 10 => in_table,
+        let table_state = self.formatting[8];
+        (0..13).filter(move |i| match i {
+            0..=2 | 6..=7 => table_state == Some(false),
+            9..=12 => table_state == Some(true),
             _ => true,
         })
     }
     fn format_toolbar(&self) -> Element<'_, Message> {
-        let mut toolbar = row![].spacing(tokens::COMPACT_ACTION_GAP);
+        let mut toolbar = row![]
+            .spacing(tokens::COMPACT_ACTION_GAP)
+            .align_y(iced::Alignment::Center);
         let labels = [
             labels::ABZATS,
             "H1",
@@ -8967,10 +9002,26 @@ impl Shell {
             } else {
                 "Вставить таблицу 2 × 2"
             },
-            "Добавить строку снизу",
-            "Добавить столбец справа",
+            "Вставить строку под текущей",
+            "Вставить столбец справа от текущего",
+            "Удалить текущую строку",
+            "Удалить текущий столбец",
         ];
         for index in self.format_actions() {
+            if matches!(index, 9 | 11) {
+                let name = if index == 9 {
+                    "Добавить"
+                } else {
+                    "Удалить"
+                };
+                toolbar = toolbar
+                    .push(
+                        container(iced::widget::rule::vertical(1))
+                            .height(21)
+                            .padding([0, 3]),
+                    )
+                    .push(text(name).size(12).color(tokens::muted(self.light_theme)));
+            }
             toolbar = toolbar.push(self.action(
                 labels[index],
                 Focus::Format(index),
@@ -10191,7 +10242,7 @@ mod tests {
         assert_eq!(shell.focus, Some(Focus::Format(8)));
         assert_eq!(
             shell.format_actions().collect::<Vec<_>>(),
-            [3, 4, 5, 8, 9, 10]
+            [3, 4, 5, 8, 9, 10, 11, 12]
         );
         assert_eq!(shell.update(selection()).units(), 0);
         assert_eq!(shell.update(Message::Format(0)).units(), 0);

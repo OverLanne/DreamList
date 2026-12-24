@@ -41,7 +41,7 @@ pub(super) fn style(table: &AnyObject, row: usize, column: usize) -> Retained<An
     }
 }
 
-fn table_block(style: &AnyObject) -> Option<&AnyObject> {
+pub(super) fn table_block(style: &AnyObject) -> Option<&AnyObject> {
     // SAFETY: the style owns the array and its blocks.
     unsafe {
         let blocks: *mut AnyObject = msg_send![style, textBlocks];
@@ -234,15 +234,39 @@ pub(super) fn edit(editor: &AnyObject, command: Command) -> Result<(), String> {
                 return Err("Неполная строка таблицы".into());
             }
         }
-        let (rows, columns) = if let Some(old_rows) = cells.len().checked_div(old_columns) {
-            (
-                old_rows + usize::from(matches!(command, Command::AddRow)),
-                old_columns + usize::from(matches!(command, Command::AddColumn)),
-            )
-        } else {
-            (2, 2)
-        };
-        let table = new_table(columns);
+        // Each axis maps the new coordinates to the old grid. None is a blank
+        // row or column, so moving a cell preserves its entire attributed string.
+        let (rows, columns, destination) =
+            if let Some(old_rows) = cells.len().checked_div(old_columns) {
+                let mut rows: Vec<_> = (0..old_rows).map(Some).collect();
+                let mut columns: Vec<_> = (0..old_columns).map(Some).collect();
+                // Cell ranges and the selection both use UTF-16 offsets.
+                let index = cells.partition_point(|cell| cell.location <= selected.location) - 1;
+                let (mut row, mut col) = (index / old_columns, index % old_columns);
+                match command {
+                    Command::AddRow => {
+                        row += 1;
+                        rows.insert(row, None);
+                    }
+                    Command::AddColumn => {
+                        col += 1;
+                        columns.insert(col, None);
+                    }
+                    Command::DeleteRow => {
+                        rows.remove(row);
+                        row = row.min(rows.len().saturating_sub(1));
+                    }
+                    Command::DeleteColumn => {
+                        columns.remove(col);
+                        col = col.min(columns.len().saturating_sub(1));
+                    }
+                    _ => unreachable!(),
+                }
+                (rows, columns, (row, col))
+            } else {
+                (vec![None; 2], vec![None; 2], (0, 0))
+            };
+        let table = new_table(columns.len().max(1));
         let output: *mut AnyObject = msg_send![class!(NSMutableAttributedString), new];
         let output = Retained::from_raw(output).ok_or("Не удалось создать таблицу")?;
         let out = &*output;
@@ -258,19 +282,20 @@ pub(super) fn edit(editor: &AnyObject, command: Command) -> Result<(), String> {
                 msg_send![out, replaceCharactersInRange: NSRange::new(0,0), withString: &*newline];
             let _: () = msg_send![out, setAttributes: attrs, range: NSRange::new(0,1)];
         }
-        let mut caret = None;
-        for row in 0..rows {
-            for col in 0..columns {
+        let mut caret = range.location;
+        for (row, &source_row) in rows.iter().enumerate() {
+            for (col, &source_col) in columns.iter().enumerate() {
                 let start: usize = msg_send![out, length];
-                let length = if col < old_columns
-                    && let Some(old) = cells.get(row * old_columns + col)
-                {
+                if destination == (row, col) {
+                    caret = range.location + start;
+                }
+                let length = if let (Some(r), Some(c)) = (source_row, source_col) {
+                    let old = cells[r * old_columns + c];
                     let text: *mut AnyObject =
-                        msg_send![storage, attributedSubstringFromRange: *old];
+                        msg_send![storage, attributedSubstringFromRange: old];
                     let _: () = msg_send![out, appendAttributedString: text];
                     old.length
                 } else {
-                    caret.get_or_insert(range.location + start);
                     let _: () = msg_send![out, replaceCharactersInRange: NSRange::new(start,0), withString: &*newline];
                     let cell = NSRange::new(start, 1);
                     let _: () =
@@ -295,7 +320,7 @@ pub(super) fn edit(editor: &AnyObject, command: Command) -> Result<(), String> {
         }
         let _: () = msg_send![storage, replaceCharactersInRange: range, withAttributedString: out];
         let _: () = msg_send![editor, didChangeText];
-        move_caret(editor, caret.unwrap_or(range.location));
+        move_caret(editor, caret);
         Ok(())
     }
 }

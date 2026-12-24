@@ -164,6 +164,8 @@ pub enum Command {
     Table,
     AddRow,
     AddColumn,
+    DeleteRow,
+    DeleteColumn,
 }
 pub struct RichTextView {
     scroll: Retained<AnyObject>,
@@ -395,7 +397,12 @@ impl RichTextView {
             let manager: *mut AnyObject = msg_send![class!(NSFontManager), sharedFontManager];
             let font_key = NSString::from_str("NSFont");
             let paragraph_key = NSString::from_str("NSParagraphStyle");
-            result[8] = Some(table::contains_cell(&self.editor, selected));
+            // Grid commands use the first selected character. If a selection
+            // starts outside a grid but reaches one, neither grid commands
+            // nor paragraph styles apply. Check that during the existing walk.
+            if selected.length == 0 {
+                result[8] = Some(table::contains_cell(&self.editor, selected));
+            }
             let mut index = selected.location;
             let end = selected.location + selected.length;
             loop {
@@ -426,6 +433,12 @@ impl RichTextView {
                 values[4] = traits & 1 != 0;
                 let mut list = None;
                 if !style.is_null() {
+                    if selected.length > 0
+                        && result[8] == Some(false)
+                        && table::table_block(&*style).is_some()
+                    {
+                        result[8] = first.then_some(true);
+                    }
                     let lists: *mut AnyObject = msg_send![style, textLists];
                     let count: usize = msg_send![lists, count];
                     if count > 0 {
@@ -565,7 +578,11 @@ impl RichTextView {
                 return Ok(());
             }
             match command {
-                Command::Table | Command::AddRow | Command::AddColumn => {
+                Command::Table
+                | Command::AddRow
+                | Command::AddColumn
+                | Command::DeleteRow
+                | Command::DeleteColumn => {
                     if self.has_composition() {
                         return Ok(());
                     }

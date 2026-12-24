@@ -2448,8 +2448,17 @@ fn tile_ticket(
 }
 
 const COVER_ZOOM_SIZE: f32 = 32.;
-const COVER_LEFT_INSET: f32 = 5.;
+const COVER_EDGE_INSET: f32 = 5.;
 const COVER_ZOOM_INSET: f32 = 8.;
+const COVER_BADGE_GAP: f32 = 6.;
+const COVER_SCORE_HEIGHT: f32 = 51.;
+
+fn cover_control(theme: &iced::Theme, status: button::Status) -> button::Style {
+    let mut style = tokens::control(theme, status, true, false);
+    style.text_color = iced::Color::WHITE;
+    style.background = Some(iced::Color::from_rgba(0.10, 0.11, 0.13, 0.94).into());
+    style
+}
 
 fn announcement_mark(c: &State, id: Uuid, own: bool) -> Element<'static, Message> {
     let ink = if own {
@@ -2537,16 +2546,17 @@ fn release_badge(label: String, light: bool) -> Element<'static, Message> {
 const STATUS_ICON_SIZE: f32 = 12.;
 const STATUS_ICON_GAP: f32 = 5.;
 
+const STATUS_ICONS: [Icon; STATUSES.len()] = [
+    Icon::Clock,
+    Icon::Play,
+    Icon::Check,
+    Icon::Pause,
+    Icon::Close,
+    Icon::Repeat,
+];
+
 fn status_icon(i: usize, color: iced::Color) -> iced::widget::Svg<'static> {
-    let icons: [Icon; STATUSES.len()] = [
-        Icon::Clock,
-        Icon::Play,
-        Icon::Check,
-        Icon::Pause,
-        Icon::Close,
-        Icon::Repeat,
-    ];
-    icons[i]
+    STATUS_ICONS[i]
         .view()
         .width(STATUS_ICON_SIZE)
         .height(STATUS_ICON_SIZE)
@@ -2568,23 +2578,33 @@ fn status_badge(i: usize) -> Element<'static, Message> {
     })
     .into()
 }
-fn ticket_width(reveal: f32, star: f32) -> f32 {
+// Two equal tabs with a 6 px gap on the 264 px detail cover.
+const COVER_TAB_WIDTH: f32 = 129.;
+const COVER_TAB_HEIGHT: f32 = 30.;
+
+fn ticket_width(reveal: f32, star: f32, paired: bool) -> f32 {
     let stub = 13. + 30. * star;
-    stub + (111. - stub) * reveal
+    let expanded = if paired { COVER_TAB_WIDTH } else { 111. };
+    stub + (expanded - stub) * reveal
 }
 
-fn favorite_ticket(reveal: f32, star: f32) -> Element<'static, Message> {
+fn favorite_ticket(reveal: f32, star: f32, paired: bool) -> Element<'static, Message> {
     use iced::widget::svg;
-    let width = ticket_width(reveal, star);
+    let width = ticket_width(reveal, star, paired);
+    let height = if paired { COVER_TAB_HEIGHT } else { 26. };
     let ink = iced::Color::from_rgb8(27, 73, 55);
     let paper = iced::Color::from_rgb8(167, 224, 201);
-    let edge =
-        |bytes: &'static [u8], width| svg(svg::Handle::from_memory(bytes)).width(width).height(26);
+    let edge = |bytes: &'static [u8], width| {
+        svg(svg::Handle::from_memory(bytes))
+            .width(width)
+            .height(height)
+            .content_fit(iced::ContentFit::Fill)
+    };
     let background = row![
         edge(include_bytes!("../../../assets/icons/ticket-edge.svg"), 5),
         container(Space::new())
             .width(Fill)
-            .height(26)
+            .height(height)
             .style(move |_| container::Style {
                 background: Some(paper.into()),
                 ..Default::default()
@@ -2593,14 +2613,14 @@ fn favorite_ticket(reveal: f32, star: f32) -> Element<'static, Message> {
     ]
     .width(width);
     let label = text("В избранное")
-        .size(13)
+        .size(if paired { 12 } else { 13 })
         .wrapping(iced::widget::text::Wrapping::None)
         .color(ink.scale_alpha(reveal * (1. - star)));
     let mut ticket = stack![
         background,
         container(label)
-            .padding(iced::Padding::ZERO.left(8))
-            .center_y(26)
+            .padding(iced::Padding::ZERO.left(if paired { 17. } else { 8. }))
+            .center_y(height)
             .width(width)
             .clip(true)
     ];
@@ -2608,10 +2628,10 @@ fn favorite_ticket(reveal: f32, star: f32) -> Element<'static, Message> {
         ticket = ticket.push(
             container(text("★").size(8. + 11. * star).color(ink.scale_alpha(star)))
                 .center_x((width - 7.).max(1.))
-                .center_y(26),
+                .center_y(height),
         );
     }
-    ticket.into()
+    container(ticket).id("favorite-tab").into()
 }
 
 fn downloaded_badge() -> Element<'static, Message> {
@@ -2638,35 +2658,57 @@ fn downloaded_badge() -> Element<'static, Message> {
     )
     .into()
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StatusChoice(usize);
+
+impl std::fmt::Display for StatusChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(STATUSES[self.0])
+    }
+}
+
+fn status_choices(current: usize, replay_ready: bool) -> Vec<StatusChoice> {
+    (0..STATUSES.len())
+        .filter(|&n| n != current && (n != REWATCHING || replay_ready))
+        .map(StatusChoice)
+        .collect()
+}
+
 fn status_picker(i: usize, replay_ready: bool) -> Element<'static, Message> {
-    let options = if replay_ready {
-        &STATUSES[..]
-    } else {
-        &STATUSES[..REWATCHING]
-    };
+    let options = status_choices(i, replay_ready);
     const INSET: f32 = 10.;
     let (fg, bg) = status_colors(i);
-    let picker = motion(
-        MotionFx::Menu,
-        pick_list(options, Some(STATUSES[i]), |label| {
-            STATUSES
-                .iter()
-                .position(|status| *status == label)
-                .map_or(Message::Noop, |n| msg(Action::Status(n)))
-        })
-        .text_size(13)
-        .menu_style(tokens::dropdown_menu)
-        .padding(iced::Padding {
-            left: INSET + STATUS_ICON_SIZE + STATUS_ICON_GAP,
-            ..[4, 10].into()
-        })
-        .style(move |theme, status| pick_list::Style {
-            text_color: fg,
-            handle_color: fg,
-            background: bg.into(),
-            border: iced::Border::default().rounded(16),
-            ..pick_list::default(theme, status)
-        }),
+    let picker = crate::ui::effects::icon_menu(
+        crate::ui::effects::MenuIcons {
+            items: options.iter().map(|n| STATUS_ICONS[n.0]).collect(),
+            inset: INSET,
+            size: STATUS_ICON_SIZE,
+        },
+        pick_list(options, Some(StatusChoice(i)), |n| msg(Action::Status(n.0)))
+            // Include the current label in iced's width calculation even when it is the longest.
+            .placeholder(STATUSES[i])
+            .text_size(13)
+            .menu_style(tokens::dropdown_menu)
+            .padding(iced::Padding {
+                left: INSET + STATUS_ICON_SIZE + STATUS_ICON_GAP,
+                ..[4, 10].into()
+            })
+            .style(move |theme, status| pick_list::Style {
+                text_color: fg,
+                handle_color: fg,
+                background: bg.into(),
+                border: iced::Border::default().rounded(16),
+                ..pick_list::default(theme, status)
+            }),
+        move |y| {
+            let options = status_choices(i, replay_ready);
+            let next = if y < 0. {
+                options.iter().find(|n| n.0 > i)
+            } else {
+                options.iter().rfind(|n| y > 0. && n.0 < i)
+            };
+            next.map(|n| msg(Action::Status(n.0)))
+        },
     );
     stack![
         picker,
@@ -2789,6 +2831,12 @@ fn custom_category(name: &str) -> bool {
 impl Shell {
     pub(super) fn cinema_present(&self) -> bool {
         self.cinema.current.is_some() || self.cinema.panel.is_some()
+    }
+    pub(super) fn dismisses_episode_panel(&self) -> bool {
+        self.cinema.episode_panel
+            && self.cinema.panel.is_none()
+            && self.cinema.trash_confirmation.is_none()
+            && self.cinema.calendar.is_none()
     }
     pub(super) fn cinema_navigation(&mut self, intent: Intent) -> bool {
         if self.cinema.saving || self.cinema.trash_confirmation.is_some() {
@@ -2965,10 +3013,6 @@ impl Shell {
         }
         let motion_enabled = self.motion_enabled();
         let c = &mut self.cinema;
-        let a = match a {
-            Action::Close if c.episode_panel => Action::EpisodePanel(false),
-            other => other,
-        };
         if c.saving
             && !matches!(
                 a,
@@ -3954,6 +3998,7 @@ impl Shell {
                     if let Some(t) = next.titles.get_mut(&id) {
                         let previous = t.status;
                         let v = match a {
+                            Action::Status(v) if v == previous => return Task::none(),
                             Action::Status(v) => v,
                             _ if !c.episode_panel || !t.replay_ready() => return Task::none(),
                             _ if previous == REWATCHING => WATCHED,
@@ -5010,7 +5055,7 @@ impl Shell {
         }
         if t.favorite {
             face = face.push(
-                container(favorite_ticket(0., 1.))
+                container(favorite_ticket(0., 1., false))
                     .padding(iced::Padding::ZERO.top(20))
                     .align_right(w),
             );
@@ -6294,7 +6339,9 @@ impl Shell {
                     .push(if read_only {
                         status_badge(t.status)
                     } else {
-                        status_picker(t.status, t.replay_ready())
+                        container(status_picker(t.status, t.replay_ready()))
+                            .id("view-status")
+                            .into()
                     })
                     .spacing(10)
                     .align_y(iced::Alignment::Center),
@@ -6748,8 +6795,17 @@ impl Shell {
         let w = h * 2. / 3.;
         let show_score = editing || t.score().is_some();
         let show_priority = !editing && t.status == PLANNED && !read_only;
-        let priority_top = if show_score { 72. } else { 12. };
-        let notice_top = priority_top + if show_priority { 40. } else { 0. };
+        let priority_top = if show_score {
+            COVER_EDGE_INSET + COVER_SCORE_HEIGHT + COVER_BADGE_GAP
+        } else {
+            12.
+        };
+        let notice_top = priority_top
+            + if show_priority {
+                COVER_TAB_HEIGHT + COVER_BADGE_GAP
+            } else {
+                0.
+            };
         let cover: Element<'_, Message> = if c.loading_cover() {
             container(
                 column![
@@ -6774,15 +6830,19 @@ impl Shell {
             ),];
             let artwork = if show_score {
                 artwork.push(
-                    container(container(score(t, 1.)).padding([4, 8]).style(|_| {
-                        container::Style {
-                            border: iced::Border::default().rounded(8),
-                            background: Some(iced::Color::from_rgba(0., 0., 0., 0.7).into()),
-                            text_color: Some(iced::Color::WHITE),
-                            ..Default::default()
-                        }
-                    }))
-                    .padding(12),
+                    container(
+                        container(score(t, 1.))
+                            .id("cover-score")
+                            .padding([4, 8])
+                            .center_y(COVER_SCORE_HEIGHT)
+                            .style(|_| container::Style {
+                                border: iced::Border::default().rounded(8),
+                                background: Some(iced::Color::from_rgba(0., 0., 0., 0.7).into()),
+                                text_color: Some(iced::Color::WHITE),
+                                ..Default::default()
+                            }),
+                    )
+                    .padding(COVER_EDGE_INSET),
                 )
             } else {
                 artwork
@@ -6790,7 +6850,7 @@ impl Shell {
             let artwork = if let Some(own) = notice {
                 artwork.push(
                     container(announcement_mark(c, t.id, own))
-                        .padding(iced::Padding::ZERO.left(COVER_LEFT_INSET).top(notice_top)),
+                        .padding(iced::Padding::ZERO.left(COVER_EDGE_INSET).top(notice_top)),
                 )
             } else {
                 artwork
@@ -6806,13 +6866,7 @@ impl Shell {
                 button(container(Icon::ZoomIn.view().width(17).height(17)).center(COVER_ZOOM_SIZE))
                     .padding(0)
                     .on_press(msg(Action::Cover))
-                    .style(|theme, status| {
-                        let mut style = tokens::control(theme, status, true, false);
-                        style.text_color = iced::Color::WHITE;
-                        style.background =
-                            Some(iced::Color::from_rgba(0.10, 0.11, 0.13, 0.94).into());
-                        style
-                    });
+                    .style(cover_control);
             iced::widget::hover(
                 cover,
                 container(crate::ui::tooltip::hint(
@@ -6828,12 +6882,18 @@ impl Shell {
         let cover = if !editing && !read_only {
             let reveal = c.ticket_reveal.value();
             let star = c.ticket_star.value();
+            let hit_height = 44.;
+            let ticket_top = if show_priority {
+                priority_top - (hit_height - COVER_TAB_HEIGHT) / 2.
+            } else {
+                6.
+            };
             let ticket = button(
-                container(favorite_ticket(reveal, star))
+                container(favorite_ticket(reveal, star, show_priority))
                     .id("cinema-favorite")
-                    .height(44)
+                    .height(hit_height)
                     .align_y(iced::Alignment::Center)
-                    .align_right(ticket_width(reveal, star).max(44.)),
+                    .align_right(ticket_width(reveal, star, show_priority).max(44.)),
             )
             .padding(0)
             .on_press(msg(Action::Favorite(t.id, !t.favorite)))
@@ -6844,14 +6904,14 @@ impl Shell {
             stack![
                 cover,
                 container(area)
-                    .padding(iced::Padding::ZERO.top(6))
+                    .padding(iced::Padding::ZERO.top(ticket_top))
                     .align_right(w)
             ]
             .into()
         } else if t.favorite {
             stack![
                 cover,
-                container(favorite_ticket(0., 1.))
+                container(favorite_ticket(0., 1., false))
                     .padding(iced::Padding::ZERO.top(15))
                     .align_right(w)
             ]
@@ -6918,15 +6978,17 @@ impl Shell {
                 } else {
                     534.
                 };
-                let width = w + 16. + article_width - COVER_LEFT_INSET;
+                let width = w + 16. + article_width - COVER_EDGE_INSET;
                 episodes::panel(c, t, total, width, motion, self.light_theme)
             } else {
                 episodes::counter(t, c.replay(t.id).map(|m| m.len()))
             };
             frame = frame.push(
-                container(control)
-                    .align_bottom(cover_top + h)
-                    .padding(iced::Padding::ZERO.left(COVER_LEFT_INSET).bottom(5.)),
+                container(control).align_bottom(cover_top + h).padding(
+                    iced::Padding::ZERO
+                        .left(COVER_EDGE_INSET)
+                        .bottom(COVER_EDGE_INSET),
+                ),
             );
         }
         let mut layers = stack![self.backdrop_with(frame.into(), close.clone())];
@@ -7170,8 +7232,7 @@ mod tests {
             crate::ui::fonts::FAMILY,
             iced::Pixels(16.),
         ));
-        let click = |shell: &Shell, x, y| {
-            let mut view = shell.cinema_overlay();
+        let click_view = |shell: &Shell, mut view: Element<'_, Message>, x, y| {
             let mut tree = Tree::new(view.as_widget());
             let node = view.as_widget_mut().layout(
                 &mut tree,
@@ -7197,6 +7258,7 @@ mod tests {
             assert_eq!(events.len(), 1, "{events:?}");
             events.remove(0)
         };
+        let click = |shell: &Shell, x, y| click_view(shell, shell.cinema_overlay(), x, y);
         // The counter and the first episode overlap on the cover.
         let hit = click(&shell, 195., 578.);
         assert!(matches!(hit, Message::Cinema(Action::EpisodePanel(true))));
@@ -7267,6 +7329,32 @@ mod tests {
         let _ = shell.update(Message::Dismiss);
         assert_eq!(shell.cinema.episode_motion.value(), 0.);
         assert_eq!(shell.cinema.current, Some(id));
+        let _ = shell.update(msg(Action::EpisodePanel(true)));
+        // A backdrop click closes both layers in one exit, even during the reveal.
+        for reduce in [true, false] {
+            shell.reduce = reduce;
+            let _ = shell.update(msg(Action::Open(id)));
+            let _ = shell.update(msg(Action::EpisodePanel(true)));
+            shell.cinema.tick(0.08);
+            shell.cinema.saving = true;
+            let blocked = click_view(&shell, shell.view(), 12., 12.);
+            let _ = shell.update(blocked);
+            assert!(shell.pending_motion.is_none());
+            assert!(shell.cinema.episode_panel);
+            shell.cinema.saving = false;
+            let background = click_view(&shell, shell.view(), 12., 12.);
+            let _ = shell.update(background);
+            if !reduce {
+                let end = shell.pending_motion.as_ref().unwrap().end;
+                assert!(shell.cinema.episode_panel);
+                let _ = shell.update(Message::Tick(end));
+            }
+            assert!(shell.cinema.current.is_none());
+            assert!(!shell.cinema.episode_panel);
+            assert_eq!(shell.cinema.episode_motion.value(), 0.);
+            assert!(shell.pending_motion.is_none());
+        }
+        let _ = shell.update(msg(Action::Open(id)));
         let _ = shell.update(msg(Action::EpisodePanel(true)));
         let _ = shell.update(msg(Action::Edit));
         assert!(!shell.cinema.episode_panel);
@@ -8457,6 +8545,21 @@ mod tests {
     }
 
     #[test]
+    fn status_menu_only_offers_other_available_statuses() {
+        for current in 0..STATUSES.len() {
+            for ready in [false, true] {
+                let options = status_choices(current, ready);
+                for index in 0..STATUSES.len() {
+                    assert_eq!(
+                        options.contains(&StatusChoice(index)),
+                        index != current && (ready || index != REWATCHING)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_status_icon_centers_in_the_list_and_the_interactive_picker() {
         use iced::advanced::{Layout, layout::Limits, widget::Tree};
 
@@ -8497,6 +8600,33 @@ mod tests {
                 "{status}"
             );
 
+            let mut messages = Vec::new();
+            for event in [
+                iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
+                    iced::keyboard::Modifiers::COMMAND,
+                )),
+                iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+                    delta: iced::mouse::ScrollDelta::Lines { x: 0., y: -1. },
+                }),
+            ] {
+                picker.as_widget_mut().update(
+                    &mut tree,
+                    &event,
+                    picker_layout,
+                    iced::mouse::Cursor::Available(icon.center()),
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut iced::advanced::Shell::new(&mut messages),
+                    &viewport,
+                );
+            }
+            if i + 1 < STATUSES.len() {
+                assert!(
+                    matches!(messages.as_slice(), [Message::Cinema(Action::Status(n))] if *n == i + 1)
+                );
+            } else {
+                assert!(messages.is_empty());
+            }
             picker.as_widget_mut().update(
                 &mut tree,
                 &iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),

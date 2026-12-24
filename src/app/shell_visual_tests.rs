@@ -55,9 +55,12 @@ impl iced::advanced::widget::Operation for Bounds {
             "exchange-tip",
             "exchange-options",
             "priority-picker",
+            "view-status",
             "cover-announcement",
+            "cover-score",
             "cinema-cover-art",
             "cinema-favorite",
+            "favorite-tab",
             "download-toggle",
             "exchange-count",
             "storage-panel",
@@ -301,7 +304,10 @@ pub(super) fn render_with_scroll_offset(
     };
     let sort = (name == "notes-sort-menu").then(|| measured.0["notes-sort-Title"]);
     let picker = (name == "priority-menu").then(|| measured.0["priority-picker"]);
-    let menu_trigger = picker;
+    let menu_trigger = picker.or_else(|| {
+        name.starts_with("view-status-")
+            .then(|| measured.0["view-status"])
+    });
     let mut messages = Vec::new();
     let mut clipboard = iced::advanced::clipboard::Null;
     let press = iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left));
@@ -339,7 +345,9 @@ pub(super) fn render_with_scroll_offset(
             );
         }
     }
-    let cover_preview = name.starts_with("cover-project-") || name.starts_with("cover-title-");
+    let cover_preview = name == "paired-tabs"
+        || name.starts_with("cover-project-")
+        || name.starts_with("cover-title-");
     if cover_preview {
         let position = measured.0["cover-announcement"].center();
         cursor = iced::mouse::Cursor::Available(position);
@@ -1227,6 +1235,31 @@ fn render_cinema_fixtures() {
     render(&shell, "cinema-view");
     let _ = shell.update(Message::Cinema(Action::Edit));
     render(&shell, "cinema-edit");
+}
+
+#[test]
+#[ignore = "render the status picker with and without replay"]
+fn render_view_status_menu() {
+    use cinema::Action;
+    for (id, light, name) in [
+        (105, false, "view-status-full"),
+        (100, true, "view-status-short"),
+    ] {
+        let mut shell = Shell::with_demo(true);
+        resize(&mut shell, 900., 640.);
+        shell.nav.page = Page::Cinema;
+        shell.light_theme = light;
+        shell.reduce = light;
+        shell.system_reduce = false;
+        let _ = shell.update(Message::Cinema(Action::Open(uuid::Uuid::from_u128(id))));
+        let layout = render(&shell, name).0;
+        let score = layout["cover-score"];
+        let cover = layout["cinema-cover-art"];
+        let announcement = layout["cover-announcement"];
+        assert_eq!(score.x, announcement.x);
+        assert_eq!(announcement.y - score.y - score.height, 6.);
+        assert_eq!((score.x - cover.x, score.y - cover.y), (5., 5.));
+    }
 }
 
 #[test]

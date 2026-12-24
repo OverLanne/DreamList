@@ -55,8 +55,8 @@ pub(super) fn picker(id: Uuid, level: Option<Priority>) -> Element<'static, Mess
     let border = iced::border::rounded(iced::border::Radius::default().right(9.));
     let icon = glyph
         .view()
-        .width(16)
-        .height(16)
+        .width(14)
+        .height(14)
         .style(move |_, _| iced::widget::svg::Style { color: Some(fg) });
     let picker = pick_list(
         [
@@ -70,9 +70,12 @@ pub(super) fn picker(id: Uuid, level: Option<Priority>) -> Element<'static, Mess
         move |v| msg(Action::SetPriority(id, v.0)),
     )
     .text_size(12)
-    .padding(iced::Padding::from([7, 7]).left(27))
+    .text_line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(
+        COVER_TAB_HEIGHT - 14.,
+    )))
+    .padding(iced::Padding::from([7, 5]).left(if level.is_some() { 22. } else { 8. }))
     // Iced shares the trigger width with the menu, including «Без приоритета».
-    .width(148)
+    .width(COVER_TAB_WIDTH)
     .style(move |theme, status| pick_list::Style {
         text_color: fg,
         handle_color: fg,
@@ -86,13 +89,15 @@ pub(super) fn picker(id: Uuid, level: Option<Priority>) -> Element<'static, Mess
     })
     .menu_style(tokens::dropdown_menu);
     // Only the picker owns the popup. A stack groups overlays in a window-sized layer.
-    stack![
-        container(motion(MotionFx::InlineMenu, picker)).id("priority-picker"),
-        container(icon)
-            .padding(iced::Padding::ZERO.left(7))
-            .center_y(Fill)
-    ]
-    .into()
+    let mut tab = stack![container(motion(MotionFx::InlineMenu, picker)).id("priority-picker")];
+    if level.is_some() {
+        tab = tab.push(
+            container(icon)
+                .padding(iced::Padding::ZERO.left(5))
+                .center_y(Fill),
+        );
+    }
+    tab.into()
 }
 
 impl State {
@@ -333,12 +338,22 @@ mod tests {
             },
         );
         let _ = s.cinema_update(Action::Open(id));
+        let _ = s.cinema_update(Action::HoverTicket(id, true));
+        s.cinema.tick(0.4);
+        let tabs = render(&s, "paired-tabs").0;
+        let priority = tabs["priority-picker"];
+        let favorite = tabs["favorite-tab"];
+        assert_eq!(priority.size(), favorite.size());
+        assert_eq!(priority.y, favorite.y);
+        assert_eq!(favorite.x - priority.x - priority.width, 6.);
+        let _ = s.cinema_update(Action::HoverTicket(id, false));
+        s.cinema.tick(0.4);
         for (own, name) in [(false, "project"), (true, "title")] {
             s.cinema.data.titles.get_mut(&id).unwrap().upcoming = own;
             let closed = render(&s, &format!("cover-{name}-closed")).0;
             let icon = closed["cover-announcement"];
             assert_eq!(icon.width, 34.);
-            assert_eq!(icon.x, closed["cinema-cover-art"].x + COVER_LEFT_INSET);
+            assert_eq!(icon.x, closed["cinema-cover-art"].x + COVER_EDGE_INSET);
             assert!(!icon.intersects(&closed["priority-picker"]));
             let _ = s.cinema_update(Action::HoverAnnouncement(id, true));
             s.cinema.tick(0.3);
@@ -400,7 +415,7 @@ mod tests {
             let _ = s.cinema_update(Action::Open(id));
             super::super::super::visual_tests::render(&s, "planned-tags");
             let layout = super::super::super::visual_tests::render(&s, "priority-menu");
-            let available = layout.0["priority-picker"].width - 27. - 7. - 12.;
+            let available = layout.0["priority-picker"].width - 22. - 5.;
             assert!(measured_width(&Level(None).to_string(), 12.) <= available);
             let _ = s.cinema_update(Action::Close);
         }
