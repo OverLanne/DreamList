@@ -100,9 +100,16 @@ impl Session {
         let settings = SettingsStore::open(directory)
             .and_then(|store| store.load())
             .map_err(|e| e.to_string())?;
-        let open = match settings.library_path {
+        Self::open_configured(directory, &settings)
+    }
+
+    pub(super) fn open_configured(
+        directory: &Path,
+        settings: &crate::storage::settings::Settings,
+    ) -> Result<(LibraryOpen, bool), String> {
+        let open = match &settings.library_path {
             Some(path) => {
-                Self::open_with_consent(directory, &path, false, settings.reduce_motion, None)?
+                Self::open_with_consent(directory, path, false, settings.reduce_motion, None)?
             }
             None => LibraryOpen::Unconfigured,
         };

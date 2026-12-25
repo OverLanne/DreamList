@@ -66,6 +66,10 @@ impl iced::advanced::widget::Operation for Bounds {
             "storage-panel",
             "compact-toast",
             "compact-footer",
+            "compact-result",
+            "recovery-OpenLibrary",
+            "recovery-CreateLibrary",
+            "recovery-RetryLibrary",
             "upgrade-panel",
             "upgrade-options",
             "upgrade-warning",
@@ -1886,7 +1890,7 @@ fn motion_redraw_requests_stop_after_settling() {
         frame(MotionFx::Notice(at(8800), "b".into()), 8800, false),
         Wait
     );
-    let last = || MotionFx::WizardRow(Some(at(9000)), 4);
+    let last = || MotionFx::WizardRow(Some(at(9000)), Some(4));
     assert_eq!(frame(last(), 9000, false), At(at(9096)));
     assert_eq!(frame(last(), 9096, false), NextFrame);
     assert_eq!(frame(last(), 9200, true), Wait);

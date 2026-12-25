@@ -730,3 +730,88 @@ fn larger_webp_is_only_measured_and_never_published() {
         assert_eq!(std::fs::read(dest.join(&item.path)).unwrap(), bytes);
     }
 }
+
+fn completed_wizard() -> Shell {
+    let mut shell = Shell::with_demo(true);
+    shell.nav.overlay = Some(Overlay::Settings);
+    shell.nav.dialog = Some(Dialog::Storage);
+    shell.nav.saving = true;
+    let mut inventory = Inventory::default();
+    inventory.sizes = [21_350_000, 400_000_000, 10_000_000];
+    shell.storage.wizard = Some(Wizard {
+        step: 2,
+        profiles: [2, 2],
+        inv: Some(Arc::new(inventory)),
+        busy: Some("Копирование"),
+        ..Default::default()
+    });
+    let _ = shell.update_wizard(Event::Created(Ok((
+        "/Volumes/Media/DreamList".into(),
+        172_540_000,
+    ))));
+    shell
+}
+
+#[test]
+fn completion_uses_verified_bytes_and_releases_previews() {
+    let mut shell = completed_wizard();
+    assert!(!shell.nav.saving);
+    let w = shell.storage.wizard.as_ref().unwrap();
+    let result = w.done.as_ref().unwrap();
+    assert_eq!(result.original, 431_350_000);
+    assert_eq!(result.size, 172_540_000);
+    assert!(w.inv.is_none() && w.plan.is_none() && w.sample.is_none());
+    assert_eq!(
+        w.targets(),
+        vec![focus(Click::Close), focus(Click::ShowCopy)]
+    );
+    let _ = shell.update_wizard(Event::Click(Click::Step(0)));
+    let _ = shell.update_wizard(Event::Created(Err("Устаревший ответ".into())));
+    let _ = shell.update_wizard(Event::FinderFailed(
+        "/tmp/other".into(),
+        "Другая копия".into(),
+    ));
+    let w = shell.storage.wizard.as_ref().unwrap();
+    assert_eq!(w.step, 2);
+    assert!(w.error.is_none());
+    let _ = shell.finish_wizard_close();
+    assert!(!shell.storage.copying());
+    assert_eq!(shell.nav.dialog, Some(Dialog::Storage));
+}
+
+#[test]
+#[ignore = "render verified compact copy completion in both themes"]
+fn render_compact_completion() {
+    let mut shell = completed_wizard();
+    shell.size = Shell::MIN_WINDOW_SIZE;
+    shell.reduce = true;
+    for (light, name) in [(false, "compact-done"), (true, "compact-done-light")] {
+        shell.light_theme = light;
+        let b = render(&shell, name);
+        let content = b.0["compact-result"];
+        let footer = b.0["compact-footer"];
+        assert!(content.y + content.height <= footer.y);
+        assert!(footer.y + footer.height < shell.size.height);
+    }
+    let w = shell.storage.wizard.as_mut().unwrap();
+    w.limit = limit::CUSTOM;
+    w.custom_limit = "50".into();
+    let _ = render(&shell, "compact-done-limit");
+    shell.reduce = false;
+    shell.system_reduce = false;
+    shell.window_focused = true;
+    shell.light_theme = false;
+    let mut previous = None;
+    for (name, ms) in [
+        ("compact-stamp", 360),
+        ("compact-flight", 720),
+        ("compact-settled", 1750),
+    ] {
+        let w = shell.storage.wizard.as_mut().unwrap();
+        w.limit = 0;
+        w.done.as_mut().unwrap().started = Instant::now() - std::time::Duration::from_millis(ms);
+        let bounds = render(&shell, name).0;
+        let layout = (bounds["compact-result"], bounds["compact-footer"]);
+        assert_eq!(*previous.get_or_insert(layout), layout);
+    }
+}

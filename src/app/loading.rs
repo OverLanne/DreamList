@@ -28,6 +28,9 @@ impl<T> Loader<T> {
         self.requests.switch_library();
         self.begin()
     }
+    pub(super) fn accepts(&self, token: RequestToken) -> bool {
+        self.requests.accepts(token)
+    }
     pub fn complete(&mut self, token: RequestToken, result: Result<Option<T>, String>) -> bool {
         if !self.requests.accepts(token) {
             return false;

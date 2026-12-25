@@ -208,7 +208,8 @@ impl Shell {
         }
     }
     fn can_show_quality_forecast(&self) -> bool {
-        !self.editing
+        !self.recovering()
+            && !self.editing
             && !self.nav.saving
             && !self.cinema.saving
             && !self.cinema_present()

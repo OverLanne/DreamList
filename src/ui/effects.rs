@@ -139,7 +139,8 @@ pub enum Effect {
     Spinner,
     Notice(Instant, String),
     Slide(String),
-    WizardRow(Option<Instant>, usize),
+    // Numbered rows slide in sequence. Summary labels fade in place.
+    WizardRow(Option<Instant>, Option<usize>),
     WizardLine(bool, Color),
     Review(ReviewStyle),
     Cascade(f32, usize),
@@ -477,14 +478,14 @@ impl<M> Motion<'_, M> {
         }
         if let WizardRow(Some(start), row) = self.effect {
             // Unlike the note rows, the wizard clips each group at its final bounds.
-            if state.at != Some(start) || state.index != Some(row) || state.value <= 0. {
+            if state.at != Some(start) || state.index != row || state.value <= 0. {
                 return mouse::Cursor::Unavailable;
             }
             if state.value < 1. {
                 if !cursor.is_over(bounds) {
                     return mouse::Cursor::Unavailable;
                 }
-                return cursor - Vector::new(wizard_offset(row, state.value), 0.);
+                return cursor - Vector::new(row.map_or(0., |i| wizard_offset(i, state.value)), 0.);
             }
         }
         if let FilterRow(Some(start), delay) = self.effect {
@@ -992,18 +993,21 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 // Use one frame timestamp for every group, even when drawing
                 // the large image between rows takes a few milliseconds.
                 s.at = *start;
-                s.index = Some(*row);
+                s.index = *row;
                 s.value = if let Some(start) = start
                     && !self.reduce
                     && b.intersects(v)
                 {
-                    let at = *start + wizard_delay(*row);
+                    let at = *start + wizard_delay(row.unwrap_or_default());
                     if now < at {
                         s.value = 0.;
                         sh.request_redraw_at(at);
                         return;
                     }
-                    wizard_progress(now.saturating_duration_since(*start), *row)
+                    wizard_progress(
+                        now.saturating_duration_since(*start),
+                        row.unwrap_or_default(),
+                    )
                 } else {
                     1.
                 };
@@ -1683,17 +1687,17 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             let Some(clip) = b.intersection(v) else {
                 return;
             };
-            let progress = if s.at == Some(start) && s.index == Some(row) {
+            let progress = if s.at == Some(start) && s.index == row {
                 s.value
             } else {
-                wizard_progress(start.elapsed(), row)
+                wizard_progress(start.elapsed(), row.unwrap_or_default())
             };
             if progress >= 1. {
                 draw(r);
                 return;
             }
             if progress > 0. {
-                let dx = wizard_offset(row, progress);
+                let dx = row.map_or(0., |i| wizard_offset(i, progress));
                 r.with_layer(clip, |r| r.with_translation(Vector::new(dx, 0.), draw));
                 let surface = if theme.palette().background.r < 0.5 {
                     Color::from_rgb8(16, 16, 18)
@@ -2285,7 +2289,7 @@ fn spring(p: f32) -> f32 {
 }
 
 // A bounded set of reusable SVG arcs avoids parsing a fresh SVG on every frame.
-fn draw_ring(r: &mut Renderer, b: Rectangle, color: Color, percent: usize) {
+pub(crate) fn draw_ring(r: &mut Renderer, b: Rectangle, color: Color, percent: usize) {
     use iced::advanced::svg::{Handle, Renderer as _, Svg};
     use std::sync::OnceLock;
     static ARCS: [OnceLock<Handle>; 101] = [const { OnceLock::new() }; 101];
@@ -2297,7 +2301,13 @@ fn draw_ring(r: &mut Renderer, b: Rectangle, color: Color, percent: usize) {
         let dash=length*percent as f32/100.;
         Handle::from_memory(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 49 49"><circle cx="24.5" cy="24.5" r="22.5" fill="none" stroke="white" stroke-width="4" stroke-dasharray="{dash} {length}" transform="rotate(-90 24.5 24.5)"/></svg>"#).into_bytes())
     });
-    r.draw_svg(Svg::new(handle.clone()).color(color), b, b)
+    r.draw_svg(
+        Svg::new(handle.clone())
+            .color(Color { a: 1., ..color })
+            .opacity(color.a),
+        b,
+        b,
+    )
 }
 
 fn input_focused(child: &Tree) -> bool {
@@ -2350,7 +2360,7 @@ mod tests {
         );
         row.effect = Cascade(22., 1);
         assert_eq!(row.row_cursor(&state, cursor, bounds).position(), None);
-        row.effect = WizardRow(Some(start), 1);
+        row.effect = WizardRow(Some(start), Some(1));
         assert_eq!(row.row_cursor(&state, cursor, bounds).position(), None);
         state.at = Some(start);
         state.index = Some(1);

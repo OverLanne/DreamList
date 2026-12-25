@@ -9,6 +9,7 @@ mod note_sections;
 mod optimization;
 mod progress;
 mod quality;
+mod recovery;
 use crate::storage::queued_optimization::Item as OptimizationItem;
 use confirm::{Tone, UpgradeChoice};
 pub mod storage_manager;
@@ -244,6 +245,7 @@ pub enum NotesSection {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Focus {
+    RetryLibrary,
     Home,
     List,
     Cinema,
@@ -419,6 +421,7 @@ pub enum Message {
     Covers(u64, Vec<(CardId, iced::widget::image::Handle)>),
     Format(usize),
     CancelEdit,
+    RetryLibrary,
     ChooseLibrary(bool),
     Directory(Option<std::path::PathBuf>),
     Connected(Result<Session, String>),
@@ -426,6 +429,7 @@ pub enum Message {
     BootLibrary(
         super::navigation::RequestToken,
         Result<(LibraryOpen, bool), String>,
+        crate::storage::settings::Settings,
     ),
     ApproveMigration,
     RestoreCompatibility,
@@ -555,6 +559,7 @@ pub struct Shell {
     accessible: RefCell<HashMap<iced::advanced::widget::Id, AccessibleControl>>,
     nav: Navigation,
     loader: Loader<Session>,
+    recovery: recovery::State,
     card_session: Option<Arc<Mutex<CardSession>>>,
     settings_dir: Option<std::path::PathBuf>,
     create_library: bool,
@@ -717,6 +722,7 @@ impl Shell {
             },
             nav: Navigation::default(),
             loader: Loader::default(),
+            recovery: recovery::State::default(),
             card_session: None,
             settings_dir: crate::storage::settings::SettingsStore::application_support_path().ok(),
             create_library: false,
@@ -1007,11 +1013,18 @@ impl Shell {
         let directory = self.settings_dir.clone();
         super::worker::run(
             move || {
-                directory
-                    .ok_or_else(|| labels::NE_UDALOS_NAYTI_PAPKU_NASTROEK.to_string())
-                    .and_then(|path| Session::boot_with_consent(&path))
+                let path =
+                    directory.ok_or_else(|| labels::NE_UDALOS_NAYTI_PAPKU_NASTROEK.to_string())?;
+                let settings = crate::storage::settings::SettingsStore::open(&path)
+                    .and_then(|store| store.load())
+                    .map_err(|e| e.to_string())?;
+                Ok((Session::open_configured(&path, &settings), settings))
             },
-            move |result| Message::BootLibrary(token, result),
+            move |result| {
+                let (opened, settings) =
+                    result.unwrap_or_else(|err| (Err(err), Default::default()));
+                Message::BootLibrary(token, opened, settings)
+            },
         )
     }
     fn animating(&self) -> bool {
@@ -1357,6 +1370,16 @@ impl Shell {
         }
         if let Some(overlay) = self.nav.overlay {
             return match overlay {
+                Overlay::Settings if matches!(self.loader.state, LoadState::Loading) => {
+                    vec![Focus::Close, Focus::Theme]
+                }
+                Overlay::Settings if self.recovering() => vec![
+                    Focus::Close,
+                    Focus::Theme,
+                    Focus::Reduce,
+                    Focus::CreateLibrary,
+                    Focus::OpenLibrary,
+                ],
                 Overlay::Settings => vec![
                     Focus::Close,
                     Focus::CreateLibrary,
@@ -1477,6 +1500,9 @@ impl Shell {
                     targets
                 }
             };
+        }
+        if self.recovering() {
+            return self.recovery_targets();
         }
         let mut targets = vec![
             Focus::Home,
@@ -1662,6 +1688,14 @@ impl Shell {
         ])
     }
     fn activate(&mut self) -> Task<Message> {
+        if self.recovering()
+            && self
+                .focus
+                .as_ref()
+                .is_none_or(|f| !self.targets().contains(f))
+        {
+            return Task::none();
+        }
         let message = match self.focus.clone() {
             Some(Focus::ConfirmSave)
                 if self.compatibility_restore.is_some() && self.nav.dialog.is_none() =>
@@ -1790,6 +1824,7 @@ impl Shell {
             Some(Focus::CalendarDay(day)) => Message::CalendarDay(day),
             Some(Focus::Format(index)) => Message::Format(index),
             Some(Focus::CancelEdit) => Message::CancelEdit,
+            Some(Focus::RetryLibrary) => Message::RetryLibrary,
             Some(Focus::CreateLibrary) => Message::ChooseLibrary(true),
             Some(Focus::OpenLibrary) => Message::ChooseLibrary(false),
             Some(Focus::Edit) => Message::Edit,
@@ -2473,6 +2508,7 @@ impl Shell {
             })
         ) && self.motion_enabled()
             && self.pending_motion.is_none()
+            && !self.nav.saving
             && !self.storage.copying()
             && (self.nav.overlay.is_some()
                 || self.nav.dialog.is_some()
@@ -2489,6 +2525,25 @@ impl Shell {
                 || self.journal_over_title()
                 || self.note_editor.is_some();
             return self.update(Message::Animate(Box::new(Message::Dismiss), nested));
+        }
+        // The boot worker may still be writing the selected path and motion preference.
+        if matches!(self.loader.state, LoadState::Loading)
+            && matches!(
+                message,
+                Message::ChooseLibrary(_)
+                    | Message::Directory(_)
+                    | Message::Navigate(Intent::SwitchLibrary)
+                    | Message::Reduce
+                    | Message::Save
+            )
+        {
+            return Task::none();
+        }
+        if self.recovering()
+            && (recovery::blocked(&message)
+                || self.recovery.retrying && matches!(message, Message::Navigate(Intent::Open(_))))
+        {
+            return Task::none();
         }
         if let Message::Animate(action, nested) = message {
             let tab = match action.as_ref() {
@@ -3204,6 +3259,27 @@ impl Shell {
                     }
                 }
             }
+            Message::RetryLibrary => {
+                if !self.recovering()
+                    || self.nav.overlay.is_some()
+                    || self.nav.dialog.is_some()
+                    || self.nav.saving
+                    || self.recovery.retrying
+                {
+                    return Task::none();
+                }
+                if let Some(path) = self.recovery.path.clone() {
+                    // Retry the displayed directory, including a failed manual choice.
+                    // Never create a new library implicitly on retry.
+                    self.create_library = false;
+                    self.settings_capture += 1;
+                    return self.update(Message::Directory(Some(path)));
+                } else {
+                    self.recovery.retrying = true;
+                    self.settings_capture += 1;
+                    task = self.load_library();
+                }
+            }
             Message::ChooseLibrary(create) => {
                 if self.demo || self.nav.saving {
                     return Task::none();
@@ -3212,7 +3288,11 @@ impl Shell {
                 let effect = self.nav.request(Intent::SwitchLibrary);
                 task = self.effect(effect);
             }
+            Message::Directory(_) if self.nav.saving => {}
             Message::Directory(path) => {
+                if !matches!(self.loader.state, LoadState::Ready(_)) && path.is_some() {
+                    self.recovery.path = path.clone();
+                }
                 if let Some(path) = path {
                     if let LoadState::Ready(session) = &self.loader.state
                         && std::fs::canonicalize(&path).ok().as_ref() == Some(&session.path)
@@ -3235,7 +3315,22 @@ impl Shell {
                     );
                 }
             }
-            Message::BootLibrary(token, result) => {
+            Message::BootLibrary(token, result, settings) => {
+                if !self.loader.accepts(token) {
+                    return Task::none();
+                }
+                if self.recovery.retrying && matches!(result, Ok((LibraryOpen::Unconfigured, _))) {
+                    return self.update(Message::Loaded(
+                        token,
+                        Err(labels::BIBLIOTEKA_NE_PODKLYUCHENA.into()),
+                        Some(settings.reduce_motion),
+                    ));
+                }
+                self.recovery.retrying = false;
+                self.recovery.path = settings.library_path;
+                if result.is_err() {
+                    self.reduce = settings.reduce_motion;
+                }
                 let (opened, reduce) = match result {
                     Ok((LibraryOpen::Confirm(request), reduce)) => {
                         if self.loader.complete(token, Ok(None)) {
@@ -3360,6 +3455,9 @@ impl Shell {
                 self.nav.saving = false;
                 match result {
                     Ok(session) => {
+                        if self.recovering() {
+                            self.leave_recovery();
+                        }
                         self.stop_old_optimization(&session.path);
                         self.quality_requeue = false;
                         self.quality = quality::State::default();
@@ -3397,6 +3495,15 @@ impl Shell {
                             task = Task::batch([task, self.scan_catalog()]);
                         }
                         task = Task::batch([task, self.startup_optimize()]);
+                    }
+                    Err(error)
+                        if !matches!(self.loader.state, LoadState::Ready(_))
+                            && self.migration.is_none()
+                            && self.compatibility_restore.is_none() =>
+                    {
+                        self.loader.switch_library();
+                        self.loader.state = LoadState::Failed(error);
+                        self.enter_recovery();
                     }
                     Err(error) => {
                         self.error = error;
@@ -3439,6 +3546,9 @@ impl Shell {
                     Kind::Tab(back) => {
                         self.keyboard_focus = true;
                         let targets = self.targets();
+                        if targets.is_empty() {
+                            return Task::none();
+                        }
                         let index = targets
                             .iter()
                             .position(|f| *f == Focus::Description)
@@ -3652,7 +3762,13 @@ impl Shell {
                 }
             }
             Message::Loaded(token, result, reduce) => {
+                let was_recovering = self.recovering();
                 if self.loader.complete(token, result) {
+                    if matches!(self.loader.state, LoadState::Failed(_)) {
+                        self.enter_recovery();
+                    } else if was_recovering {
+                        self.leave_recovery();
+                    }
                     if let Some(reduce) = reduce {
                         self.reduce = reduce;
                     }
@@ -3757,6 +3873,9 @@ impl Shell {
                     Key::Named(Named::Tab) => {
                         self.keyboard_focus = true;
                         let targets = self.targets();
+                        if targets.is_empty() {
+                            return Task::none();
+                        }
                         let index = self
                             .focus
                             .as_ref()
@@ -6103,6 +6222,10 @@ impl Shell {
                     !crate::domain::model::normalized_name(&self.catalog_name).is_empty()
                 }
                 Focus::CinemaRestore(_) => !self.cinema.saving,
+                Focus::Settings => !self.recovery.retrying,
+                Focus::CreateLibrary | Focus::OpenLibrary => {
+                    !matches!(self.loader.state, LoadState::Loading)
+                }
                 Focus::Theme => !self.theme_pending,
                 _ => true,
             };
@@ -7656,6 +7779,78 @@ impl Shell {
     }
     fn build_view(&self) -> Element<'_, Message> {
         self.accessible.borrow_mut().clear();
+        let base = if self.recovering() {
+            self.recovery_view()
+        } else {
+            self.library_view()
+        };
+        self.overlay_layers(base)
+    }
+    fn header_icon() -> iced::widget::image::Handle {
+        // from_bytes allocates a unique image ID. Keep it across view rebuilds
+        // and focus changes while the native folder picker is open.
+        static ICON: std::sync::LazyLock<iced::widget::image::Handle> =
+            std::sync::LazyLock::new(|| {
+                iced::widget::image::Handle::from_bytes(
+                    &include_bytes!("../../assets/icons/header-book.png")[..],
+                )
+            });
+        ICON.clone()
+    }
+
+    fn app_header<'a>(&self, navigation: Option<Element<'a, Message>>) -> Element<'a, Message> {
+        let padding = if self.size.width < 1100. {
+            tokens::COMPACT_PADDING
+        } else {
+            tokens::PAGE_PADDING
+        };
+        let brand = row![
+            iced::widget::image(Self::header_icon())
+                .width(34)
+                .height(34),
+            text("DreamList").size(21).font(iced::Font {
+                weight: iced::font::Weight::Bold,
+                ..crate::ui::fonts::FAMILY
+            })
+        ]
+        .spacing(9)
+        .align_y(iced::Alignment::Center);
+        let mut actions = row![].spacing(12).align_y(iced::Alignment::Center);
+        if navigation.is_some() {
+            actions = actions.push(
+                container(self.action(
+                    if self.light_theme {
+                        labels::VKLYUCHIT_TYOMNUYU_TEMU
+                    } else {
+                        labels::VKLYUCHIT_SVETLUYU_TEMU
+                    },
+                    Focus::Theme,
+                    Message::ThemeRequested(!self.light_theme),
+                    false,
+                ))
+                .id("quick-theme-button"),
+            );
+        }
+        actions = actions.push(self.action(
+            labels::NASTROYKI,
+            Focus::Settings,
+            Message::Navigate(Intent::Open(Overlay::Settings)),
+            self.nav.overlay == Some(Overlay::Settings),
+        ));
+        container(
+            row![
+                container(brand).width(Fill),
+                navigation,
+                container(actions).width(Fill).align_right(Fill)
+            ]
+            .align_y(iced::Alignment::Center),
+        )
+        .height(tokens::HEADER_HEIGHT)
+        .padding([12., padding])
+        .style(tokens::panel)
+        .into()
+    }
+    fn library_view(&self) -> Element<'_, Message> {
         let padding = if self.size.width < 1100. {
             tokens::COMPACT_PADDING
         } else {
@@ -7696,54 +7891,7 @@ impl Shell {
             MotionFx::Rail(pending.map_or(self.nav.page as usize, |p| p.0)),
             navigation,
         );
-        let header =
-            container(
-                row![
-                container(
-                    row![
-                        {
-                            static ICON: std::sync::LazyLock<iced::widget::image::Handle> =
-                                std::sync::LazyLock::new(|| iced::widget::image::Handle::from_bytes(
-                                    &include_bytes!("../../assets/icons/header-book.png")[..],
-                                ));
-                            iced::widget::image(ICON.clone()).width(34).height(34)
-                        },
-                        text("DreamList").size(21).font(iced::Font {
-                            weight: iced::font::Weight::Bold,
-                            ..crate::ui::fonts::FAMILY
-                        }),
-                    ].spacing(9).align_y(iced::Alignment::Center),
-                ).width(Fill),
-                navigation,
-                container(row![
-                    container(self.action(
-                        if self.light_theme {
-                            labels::VKLYUCHIT_TYOMNUYU_TEMU
-                        } else {
-                            labels::VKLYUCHIT_SVETLUYU_TEMU
-                        },
-                        Focus::Theme,
-                        Message::ThemeRequested(!self.light_theme),
-                        false,
-                    ))
-                    .id("quick-theme-button"),
-                    self.action(
-                        labels::NASTROYKI,
-                        Focus::Settings,
-                        Message::Navigate(Intent::Open(Overlay::Settings)),
-                        self.nav.overlay == Some(Overlay::Settings)
-                    )
-                ]
-                .spacing(12)
-                .align_y(iced::Alignment::Center))
-                .width(Fill)
-                .align_right(Fill)
-            ]
-                .align_y(iced::Alignment::Center),
-            )
-            .height(tokens::HEADER_HEIGHT)
-            .padding([12., padding])
-            .style(tokens::panel);
+        let header = self.app_header(Some(navigation));
         let mut letters = vec![];
         let body: Element<'_, Message> = if self.nav.page == Page::Cinema {
             self.cinema_page()
@@ -7953,9 +8101,6 @@ impl Shell {
                         labels::ZAGRUZKA_BIBLIOTEKI,
                         labels::PROVERYAEM_FAYLY_I_INDEKS,
                     ),
-                    LoadState::Failed(error) if !self.demo => {
-                        (labels::NE_UDALOS_OTKRYT_BIBLIOTEKU, error.as_str())
-                    }
                     LoadState::Unconfigured if !self.demo => (
                         labels::BIBLIOTEKA_NE_PODKLYUCHENA,
                         labels::PODKLYUCHITE_PAPKU_S_VASHEY_BIBLIOTEKOY,
@@ -8156,7 +8301,10 @@ impl Shell {
             .into()
         };
         let body = motion(MotionFx::Page(self.nav.page as usize, pending), body);
-        let mut layers = stack![column![header, body]];
+        column![header, body].into()
+    }
+    fn overlay_layers<'a>(&'a self, base: Element<'a, Message>) -> Element<'a, Message> {
+        let mut layers = stack![base];
         if self.cinema_present() {
             layers = layers.push(self.cinema_overlay());
         }
@@ -8568,7 +8716,9 @@ impl Shell {
         })
     }
     fn settings_content(&self) -> Element<'_, Message> {
-        let library_state = if self.demo {
+        let library_state = if self.recovering() {
+            labels::NE_PODKLYUCHENA
+        } else if self.demo {
             labels::DEMONSTRATSIONNAYA_BIBLIOTEKA
         } else if matches!(self.loader.state, LoadState::Loading) {
             labels::PODKLYUCHAETSYA
@@ -8601,11 +8751,13 @@ impl Shell {
                     false,
                 ));
         }
-        if matches!(self.loader.state, LoadState::Ready(_)) {
+        if !self.recovering() && matches!(self.loader.state, LoadState::Ready(_)) {
             heading = heading.push(self.exchange_button(true));
         }
         let mut library = column![heading].spacing(10);
-        if let LoadState::Ready(session) = &self.loader.state {
+        if !self.recovering()
+            && let LoadState::Ready(session) = &self.loader.state
+        {
             library = library.push(
                 container(
                     row![
@@ -8651,6 +8803,7 @@ impl Shell {
                     .on_toggle_maybe((!self.theme_pending).then_some(Message::ThemeRequested)),
             ),
         );
+        let motion_enabled = !self.nav.saving && !matches!(self.loader.state, LoadState::Loading);
         let motion = self.setting_cell(
             labels::UMEN_SHIT_ANIMATSII,
             Focus::Reduce,
@@ -8661,16 +8814,16 @@ impl Shell {
                 } else {
                     labels::UMEN_SHENIE_ANIMATSIY_VYKLYUCHENO_SOKRASHCHAET_PEREKHODY
                 },
-                !self.nav.saving,
+                motion_enabled,
                 Message::Reduce,
                 iced::widget::toggler(self.reduce)
                     .style(tokens::switch)
-                    .on_toggle_maybe((!self.nav.saving).then_some(|_| Message::Reduce)),
+                    .on_toggle_maybe(motion_enabled.then_some(|_| Message::Reduce)),
             ),
         );
         let mut left = column![theme].spacing(10).width(Fill);
         let mut right = column![motion].spacing(10).width(Fill);
-        if matches!(self.loader.state, LoadState::Ready(_)) {
+        if !self.recovering() && matches!(self.loader.state, LoadState::Ready(_)) {
             for (index, (label, hint, focus, message)) in [
                 (
                     labels::TEGI,

@@ -1,5 +1,6 @@
 use super::activity::{Activity, Kind};
 use super::*;
+mod finish;
 mod inspector_view;
 use Click::*;
 use iced::{
@@ -10,7 +11,7 @@ use iced::{
 };
 type El<'a> = Element<'a, Message>;
 fn reveal(w: &Wizard, row: usize, child: impl Into<El<'static>>) -> El<'static> {
-    motion(MotionFx::WizardRow(w.reveal, row), child)
+    motion(MotionFx::WizardRow(w.reveal, Some(row)), child)
 }
 const WHITE: Color = Color::WHITE;
 fn mb(bytes: u64) -> String {
@@ -240,11 +241,13 @@ impl Shell {
             content = content.push(text(label.to_owned()).size(13))
         }
         button(content)
-            .padding(if matches!(c, Prev | Next | Close | Edit(_)) {
-                [6, 7]
-            } else {
-                [9, 12]
-            })
+            .padding(
+                if matches!(c, Prev | Next | Edit(_)) || c == Close && !primary {
+                    [6, 7]
+                } else {
+                    [9, 12]
+                },
+            )
             .on_press_maybe(enabled.then(|| msg(Event::Click(c))))
             .style(move |theme, status| {
                 let mut st = tokens::control(theme, status, false, focused);
@@ -358,10 +361,13 @@ impl Shell {
         ]
         .spacing(10)
         .align_y(Center);
+        if let Some(done) = &w.done {
+            return self.completion_panel(w, done, head.into());
+        }
         let mut steps = row![].spacing(10).align_y(Center);
         for (i, label) in ["Профиль", "Проверка", "Копия"].into_iter().enumerate()
         {
-            let past = i < w.step || w.done.is_some();
+            let past = i < w.step;
             let current = w.step == i;
             let fg = if past || current { accent } else { muted };
             if i == 1 && checking {
@@ -416,8 +422,7 @@ impl Shell {
                     st
                 })
                 .on_press_maybe(
-                    (w.allowed(i) && w.busy.is_none() && w.done.is_none())
-                        .then(|| msg(Event::Click(Step(i)))),
+                    (w.allowed(i) && w.busy.is_none()).then(|| msg(Event::Click(Step(i)))),
                 ),
             );
         }
@@ -469,28 +474,7 @@ impl Shell {
                 .into()
         };
         let mut foot = row![].align_y(Center).spacing(8);
-        if let Some((path, size)) = &w.done {
-            body = body
-                .push(logo(Icon::Check))
-                .push(strong(format!("Копия создана · {}", mb(*size))).size(20))
-                .push(text(path.display().to_string()).size(14))
-                .push(note(
-                    "Файлы и связи проверены. Рабочая библиотека не изменилась.".into(),
-                    false,
-                ));
-            foot = foot
-                .push(space())
-                .push(btn(Close, "Закрыть", None, true, true));
-            if let Some(limit) = w.limit_bytes()
-                && limit > 0
-                && *size > limit
-            {
-                body = body.push(note(
-                    format!("Копия превышает лимит на {}.", mb(*size - limit)),
-                    true,
-                ));
-            }
-        } else if let Some(busy) = w.busy.filter(|_| !loading) {
+        if let Some(busy) = w.busy.filter(|_| !loading) {
             body = body.push(
                 container(
                     column![

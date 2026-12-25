@@ -58,6 +58,7 @@ pub enum Click {
     Inspect(usize),
     Folder,
     Create,
+    ShowCopy,
 }
 #[derive(Debug, Clone)]
 pub enum Event {
@@ -73,6 +74,7 @@ pub enum Event {
     Reviewed(Arc<Plan>, [Option<Handle>; 2]),
     Prepared(Result<Arc<Plan>, String>),
     Created(Result<(PathBuf, u64), String>),
+    FinderFailed(PathBuf, String),
     Location(Uuid, Result<(PathBuf, u64), String>),
 }
 fn msg(e: Event) -> Message {
@@ -146,8 +148,16 @@ pub(super) struct Wizard {
     error: Option<String>,
     busy: Option<&'static str>,
     cancel: Arc<AtomicBool>,
-    done: Option<(PathBuf, u64)>,
+    done: Option<Completion>,
 }
+
+struct Completion {
+    path: PathBuf,
+    original: u64,
+    size: u64,
+    started: Instant,
+}
+
 impl Shell {
     pub(in crate::app::shell) fn inspecting(&self) -> bool {
         self.storage
@@ -252,7 +262,9 @@ impl Wizard {
             return panel.targets();
         }
         let mut t = vec![focus(Click::Close)];
-        if self.busy.is_none() && self.done.is_none() && self.inv.is_some() {
+        if self.done.is_some() {
+            t.push(focus(Click::ShowCopy));
+        } else if self.busy.is_none() && self.inv.is_some() {
             for i in 0..=2 {
                 if self.allowed(i) {
                     t.push(focus(Click::Step(i)))
@@ -431,12 +443,39 @@ impl Shell {
         let Some(w) = &mut self.storage.wizard else {
             return Task::none();
         };
+        // A completed result is immutable. A delayed preview or validation reply
+        // must not reattach thumbnails or reenable the copy controls.
+        if let Some(done) = &w.done
+            && !matches!(e, Event::Click(Click::Close))
+        {
+            match e {
+                Event::Click(Click::ShowCopy) => {
+                    let path = done.path.clone();
+                    w.error = None;
+                    return Self::on_window(move |_| {
+                        match crate::platform::macos::open_library_in_finder(
+                            objc2::MainThreadMarker::new().expect("window thread"),
+                            &path,
+                        ) {
+                            Ok(()) => Message::Noop,
+                            Err(error) => msg(Event::FinderFailed(path, error)),
+                        }
+                    });
+                }
+                Event::FinderFailed(path, error) if path == done.path => w.error = Some(error),
+                _ => {}
+            }
+            return Task::none();
+        }
+        if matches!(e, Event::FinderFailed(..) | Event::Click(Click::ShowCopy)) {
+            return Task::none();
+        }
         if let Event::Location(ver, result) = e {
             if w.checking_location != Some(ver) {
                 return Task::none();
             }
             w.checking_location = None;
-            if w.step != 2 || w.busy.is_some() || w.done.is_some() {
+            if w.step != 2 || w.busy.is_some() {
                 return Task::none();
             }
             if ver != w.version {
@@ -519,7 +558,7 @@ impl Shell {
             }
             w.busy = None;
             w.started = None;
-        } else if w.busy.is_some() || w.done.is_some() {
+        } else if w.busy.is_some() {
             return Task::none();
         }
         if !matches!(e, Event::Cut(_) | Event::Click(Click::Zoom | Click::Folder)) {
@@ -549,8 +588,18 @@ impl Shell {
                 w.sample = Some(sample);
                 return Task::none();
             }
-            Event::Created(Ok(result)) => {
-                w.done = Some(result);
+            Event::Created(Ok((path, size))) => {
+                let Some(inv) = w.inv.take() else {
+                    return Task::none();
+                };
+                w.done = Some(Completion {
+                    path,
+                    original: inv.sizes.iter().sum(),
+                    size,
+                    started: Instant::now(),
+                });
+                w.sample = None;
+                w.thumbs = [None, None];
                 w.plan = None;
                 self.focus = None;
                 return Task::none();
