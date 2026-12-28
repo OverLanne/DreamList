@@ -178,10 +178,59 @@ impl Library {
     }
     /// Preserve a complete snapshot before a caller changes the storage schema.
     pub fn archive_before_schema_upgrade(&self) -> Result<PathBuf> {
+        self.create_backup()
+    }
+    /// Register a verified local ZIP, excluding previews and earlier archives.
+    pub fn create_backup(&self) -> Result<PathBuf> {
+        self.create_backup_checked(&std::sync::atomic::AtomicBool::new(false))
+    }
+    pub(super) fn create_backup_checked(
+        &self,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<PathBuf> {
+        self.verify_lock()?;
         transaction::recover(self.root(), |_| {})?;
         self.ensure_readable()?;
-        super::compatibility::archive_before_upgrade(self.root())
+        super::compatibility::archive_checked(self.root(), cancel)
     }
+    // A pathname can be reused after moving the current library in Finder.
+    // A retained file lock then belongs to the old location only.
+    fn verify_lock(&self) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let lock = self._lock.metadata()?;
+        let current = fs::symlink_metadata(checked_path(self.root(), ".dreamlist/lock")?)?;
+        if (lock.dev(), lock.ino()) != (current.dev(), current.ino())
+            || self.root.canonicalize()? != self.root
+        {
+            return Err("Папка библиотеки изменилась".into());
+        }
+        Ok(())
+    }
+    /// Both handles retain their own OS locks across the atomic exchange.
+    #[cfg(target_os = "macos")]
+    pub(super) fn exchange_with(&mut self, mut staged: Self) -> Result<Self> {
+        use std::os::unix::ffi::OsStrExt;
+        self.verify_lock()?;
+        staged.verify_lock()?;
+        let live = std::ffi::CString::new(self.root.as_os_str().as_bytes())?;
+        let new = std::ffi::CString::new(staged.root.as_os_str().as_bytes())?;
+        // SAFETY: both NUL-terminated buffers outlive the call. Never fall back
+        // to two moves: a crash between them would leave the live path missing.
+        if unsafe { libc::renamex_np(live.as_ptr(), new.as_ptr(), libc::RENAME_SWAP) } != 0 {
+            return Err(format!(
+                "Диск не позволил безопасно заменить библиотеку: {}",
+                std::io::Error::last_os_error()
+            )
+            .into());
+        }
+        std::mem::swap(&mut self.root, &mut staged.root);
+        Ok(std::mem::replace(self, staged))
+    }
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn exchange_with(&mut self, _: Self) -> Result<Self> {
+        Err("Замена библиотеки доступна на macOS".into())
+    }
+
     pub(super) fn lock(root: &Path) -> Result<File> {
         let service = checked_path(root, ".dreamlist")?;
         if !service.exists() {

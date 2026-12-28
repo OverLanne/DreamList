@@ -6,6 +6,7 @@ use std::{
     fs::{self, File},
     io::{self, BufWriter},
     path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
 };
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
@@ -24,20 +25,50 @@ fn service_file(relative: &str) -> bool {
     EXCLUDED.contains(&relative)
 }
 
-pub(super) fn create(root: &Path, target: &Path) -> Result<()> {
-    create_with(root, target, None)
+#[derive(Clone, Copy)]
+pub(super) enum Job<'a> {
+    Export(&'a Progress),
+    Snapshot(&'a AtomicBool),
 }
-pub(super) fn create_with(root: &Path, target: &Path, progress: Option<&Progress>) -> Result<()> {
+
+impl Job<'_> {
+    fn check(self) -> Result<()> {
+        match self {
+            Self::Export(progress) => progress.check(),
+            Self::Snapshot(cancel) => super::compact::check(cancel),
+        }
+    }
+
+    pub(super) fn copy(self, mut from: impl io::Read, mut to: impl io::Write) -> Result<u64> {
+        if let Self::Export(progress) = self {
+            return progress.copy(from, to, true);
+        }
+        let mut buffer = [0; 65536];
+        let mut count = 0;
+        loop {
+            self.check()?;
+            let n = from.read(&mut buffer)?;
+            if n == 0 {
+                return Ok(count);
+            }
+            to.write_all(&buffer[..n])?;
+            count += n as u64;
+        }
+    }
+}
+
+pub(super) fn create(root: &Path, target: &Path, job: Job<'_>) -> Result<()> {
+    job.check()?;
     let previews = media_assets::previews(root)?;
     let output = File::options().write(true).create_new(true).open(target)?;
     let mut zip = ZipWriter::new(BufWriter::new(output));
     let mut entries = Vec::new();
-    if let Some(p) = progress {
+    if let Job::Export(p) = job {
         p.start("Подготовка архива", 0)?;
     }
-    collect(root, root, &previews, &mut entries, progress)?;
+    collect(root, root, &previews, &mut entries, job)?;
     let files = entries.iter().filter(|(_, size)| size.is_some()).count();
-    if let Some(p) = progress {
+    if let Job::Export(p) = job {
         p.start("Архивация библиотеки", files)?;
         p.set_total_bytes(entries.iter().filter_map(|(_, size)| *size).sum())?;
     }
@@ -53,16 +84,12 @@ pub(super) fn create_with(root: &Path, target: &Path, progress: Option<&Progress
                     .compression_level(Some(3))
                     .large_file(length >= 4_000_000_000),
             )?;
-            let bytes = if let Some(p) = progress {
-                p.copy(&mut input, &mut zip, true)?
-            } else {
-                io::copy(&mut input, &mut zip)?
-            };
+            let bytes = job.copy(&mut input, &mut zip)?;
             if bytes != length {
                 return Err(format!("Размер файла изменился при архивации: {relative}").into());
             }
             done += 1;
-            if let Some(p) = progress {
+            if let Job::Export(p) = job {
                 p.record(done)?;
             }
         } else {
@@ -80,7 +107,7 @@ fn collect(
     directory: &Path,
     previews: &HashSet<PathBuf>,
     result: &mut Vec<(String, Option<u64>)>,
-    progress: Option<&Progress>,
+    job: Job<'_>,
 ) -> Result<()> {
     let mut entries = fs::read_dir(directory)?.collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_unstable_by_key(|entry| entry.file_name());
@@ -95,12 +122,10 @@ fn collect(
         }
         validate_name(relative)?;
         let kind = entry.file_type()?;
-        if let Some(p) = progress {
-            p.check()?;
-        }
+        job.check()?;
         if kind.is_dir() {
             result.push((relative.to_owned(), None));
-            collect(root, &path, previews, result, progress)?;
+            collect(root, &path, previews, result, job)?;
         } else if kind.is_file() {
             result.push((relative.to_owned(), Some(entry.metadata()?.len())));
         } else {
@@ -151,13 +176,8 @@ fn sync_tree(dir: &Path) -> Result<()> {
 }
 
 /// Read every entry to EOF to check CRC, then validate the library manifests.
-pub(super) fn verify(source: &Path) -> Result<(String, Option<String>)> {
-    verify_with(source, None)
-}
-pub(super) fn verify_with(
-    source: &Path,
-    progress: Option<&Progress>,
-) -> Result<(String, Option<String>)> {
+pub(super) fn verify(source: &Path, job: Job<'_>) -> Result<(String, Option<String>)> {
+    job.check()?;
     let mut library = None;
     let mut cinema = None;
     visit(source, |path, entry| {
@@ -170,19 +190,11 @@ pub(super) fn verify_with(
         let len = entry.size();
         let read = if let Some(output) = fingerprint {
             let mut digest = Sha256::new();
-            let read = if let Some(p) = progress {
-                p.copy(entry, &mut digest, true)?
-            } else {
-                io::copy(entry, &mut digest)?
-            };
+            let read = job.copy(entry, &mut digest)?;
             *output = Some(format!("{:x}", digest.finalize()));
             read
         } else {
-            if let Some(p) = progress {
-                p.copy(entry, io::sink(), true)?
-            } else {
-                io::copy(entry, &mut io::sink())?
-            }
+            job.copy(entry, io::sink())?
         };
         if read != len {
             return Err("Размер файла не совпал с ZIP-архивом.".into());
@@ -211,4 +223,31 @@ fn visit(
         read(&path, &mut entry)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn snapshot_cancellation_interrupts_a_single_large_entry() {
+        use std::sync::atomic::Ordering;
+        let cancel = AtomicBool::new(false);
+        struct Sink<'a>(&'a AtomicBool);
+        impl io::Write for Sink<'_> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.store(true, Ordering::Relaxed);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut source = &vec![1u8; 131072][..];
+        assert!(
+            Job::Snapshot(&cancel)
+                .copy(&mut source, Sink(&cancel))
+                .is_err()
+        );
+        assert_eq!(source.len(), 65536);
+    }
 }

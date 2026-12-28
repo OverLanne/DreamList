@@ -58,6 +58,7 @@ pub enum Click {
     Inspect(usize),
     Folder,
     Create,
+    Replace,
     ShowCopy,
 }
 #[derive(Debug, Clone)]
@@ -73,6 +74,7 @@ pub enum Event {
     Preview(Result<Arc<Sample>, String>),
     Reviewed(Arc<Plan>, [Option<Handle>; 2]),
     Prepared(Result<Arc<Plan>, String>),
+    Replaced(Result<Box<Replacement>, String>),
     Created(Result<(PathBuf, u64), String>),
     FinderFailed(PathBuf, String),
     Location(Uuid, Result<(PathBuf, u64), String>),
@@ -149,9 +151,50 @@ pub(super) struct Wizard {
     busy: Option<&'static str>,
     cancel: Arc<AtomicBool>,
     done: Option<Completion>,
+    refresh_on_close: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Replacement {
+    session: Session,
+    info: StorageInfo,
+    size: u64,
+    warning: Option<String>,
+}
+
+fn replace_session(
+    shared: Arc<std::sync::Mutex<crate::storage::library::Library>>,
+    reduce: bool,
+    inv: &Inventory,
+    plan: &Plan,
+    keep: &HashSet<usize>,
+    cancel: &AtomicBool,
+) -> Result<Box<Replacement>, String> {
+    let mut live = shared
+        .lock()
+        .map_err(|_| labels::BIBLIOTEKA_NEDOSTUPNA.to_string())?;
+    let ((session, info), size, warning) =
+        store::replace(&mut live, inv, plan, keep, cancel, |candidate| {
+            let mut session = Session::snapshot(candidate, shared.clone(), reduce)?;
+            session
+                .cinema
+                .as_mut()
+                .map_err(|e| e.clone())?
+                .relocate_covers(candidate.root(), &inv.root)?;
+            session.path = inv.root.clone();
+            Ok((session, candidate.storage_info()?))
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(Box::new(Replacement {
+        session,
+        info,
+        size,
+        warning,
+    }))
 }
 
 struct Completion {
+    replaced: bool,
     path: PathBuf,
     original: u64,
     size: u64,
@@ -184,9 +227,10 @@ impl Wizard {
                 Some("Исходное качество. Для сравнения выберите лимит или измените профиль.")
             }
             1 if self.profiles != [0, 0] => Some(
-                "Сжатие с потерями. Проверьте мелкий текст и линии. Оригиналы останутся в библиотеке.",
+                "Сжатие с потерями. Проверьте мелкий текст и линии. При замене оригиналы сохранятся в архиве.",
             ),
             1 => Some("Копия без сжатия. Размер изображений и их качество сохранятся."),
+            2 if self.replacing() => None,
             2 if self.dest.is_some() => {
                 Some("Расположение выбрано. При создании будут проверены файлы и связи.")
             }
@@ -249,11 +293,29 @@ impl Wizard {
                 .as_ref()
                 .is_some_and(|i| self.sizes(i).iter().sum::<u64>() > limit)
     }
+    fn replacing(&self) -> bool {
+        let Some(inv) = &self.inv else { return false };
+        match &self.dest {
+            Some((dest, _)) => dest == &inv.root,
+            None => self
+                .folder
+                .as_ref()
+                .is_some_and(|dir| store::requests_replacement(&inv.root, dir, &self.name)),
+        }
+    }
+    fn create_button(&self) -> Click {
+        if self.replacing() {
+            Click::Replace
+        } else {
+            Click::Create
+        }
+    }
     fn can_create(&self) -> bool {
         self.step == 2
             && self.limit_bytes().is_some()
             && self.plan.is_some()
             && self.dest.is_some()
+            && !self.refresh_on_close
             && self.done.is_none()
             && self.busy.is_none()
     }
@@ -294,7 +356,7 @@ impl Wizard {
                 _ => {
                     t.push(focus(Click::Folder));
                     if self.can_create() {
-                        t.push(focus(Click::Create))
+                        t.push(focus(self.create_button()))
                     }
                 }
             }
@@ -321,10 +383,16 @@ impl Wizard {
         let ver = self.version;
         worker::run(
             move || {
-                let dest =
-                    store::destination(&inv.root, &parent, &name).map_err(|e| e.to_string())?;
+                let dest = store::wizard_destination(&inv.root, &parent, &name)
+                    .map_err(|e| e.to_string())?;
                 let free = store::available(&parent).map_err(|e| e.to_string())?;
-                if free < store::required(&inv) {
+                if free
+                    < if dest == inv.root {
+                        store::replacement_space(&inv)
+                    } else {
+                        store::required(&inv)
+                    }
+                {
                     return Err("Недостаточно свободного места. Выберите другой диск.".into());
                 }
                 Ok((dest, free))
@@ -443,6 +511,11 @@ impl Shell {
         let Some(w) = &mut self.storage.wizard else {
             return Task::none();
         };
+        // A late preview or location reply must never release the saving guard
+        // while the worker owns both libraries.
+        if w.refresh_on_close && !matches!(e, Event::Replaced(_) | Event::Click(Click::Close)) {
+            return Task::none();
+        }
         // A completed result is immutable. A delayed preview or validation reply
         // must not reattach thumbnails or reenable the copy controls.
         if let Some(done) = &w.done
@@ -542,9 +615,53 @@ impl Shell {
                 }
                 return Task::none();
             }
+            let refresh = w.refresh_on_close;
+            let warning = w.error.take();
             self.storage.wizard = None;
             self.focus = Some(Focus::StorageControl(Control::Copy));
-            return Task::none();
+            return if refresh {
+                let refresh = self.storage_operation(None);
+                self.storage.warning = warning;
+                refresh
+            } else {
+                Task::none()
+            };
+        }
+        if let Event::Replaced(result) = e {
+            if !w.refresh_on_close || w.busy.is_none() {
+                return Task::none();
+            }
+            return match result {
+                Ok(data) => {
+                    let Replacement {
+                        session,
+                        info,
+                        size,
+                        warning,
+                    } = *data;
+                    w.refresh_on_close = false;
+                    let path = session.path.clone();
+                    self.storage.info = Some(info);
+                    self.storage.warning = warning.clone();
+                    // Connected already reloads the covers for the new session.
+                    self.storage.reload_previews = false;
+                    self.optimization = None;
+                    let finish = self.wizard_event(Event::Created(Ok((path, size))));
+                    if let Some(w) = &mut self.storage.wizard {
+                        w.error = warning;
+                    }
+                    Task::batch([finish, self.update(Message::Connected(Ok(session)))])
+                }
+                Err(err) => {
+                    // A registered ZIP changes the inventory even when the
+                    // switch fails. Discard the stale plan and refresh archives.
+                    if !w.cancel.swap(true, Ordering::Relaxed) {
+                        w.error = Some(format!("Не удалось заменить библиотеку. {err}"));
+                    }
+                    self.nav.saving = false;
+                    self.request_wizard_close()
+                }
+            };
         }
         let opening = matches!(&e, Event::Loaded(Ok(_)));
         let started = w.started;
@@ -589,10 +706,12 @@ impl Shell {
                 return Task::none();
             }
             Event::Created(Ok((path, size))) => {
+                let replaced = w.replacing();
                 let Some(inv) = w.inv.take() else {
                     return Task::none();
                 };
                 w.done = Some(Completion {
+                    replaced,
                     path,
                     original: inv.sizes.iter().sum(),
                     size,
@@ -694,7 +813,25 @@ impl Shell {
                         }
                         return Task::none();
                     }
-                    Click::Create if w.can_create() => {
+                    Click::Replace if w.can_create() && w.replacing() => {
+                        let LoadState::Ready(session) = &self.loader.state else {
+                            return Task::none();
+                        };
+                        let shared = session.library.clone();
+                        let reduce = self.reduce;
+                        let plan = w.plan.clone().unwrap();
+                        let keep = w.keep.clone();
+                        let cancel = w.cancel.clone();
+                        self.nav.saving = true;
+                        w.started = Some(Instant::now());
+                        w.refresh_on_close = true;
+                        w.busy = Some("Создаём архив и проверяем новую библиотеку…");
+                        return worker::run(
+                            move || replace_session(shared, reduce, &inv, &plan, &keep, &cancel),
+                            |r| msg(Event::Replaced(r)),
+                        );
+                    }
+                    Click::Create if w.can_create() && !w.replacing() => {
                         let dest = w.dest.clone().unwrap().0;
                         let plan = w.plan.clone().unwrap();
                         let keep = w.keep.clone();
@@ -719,7 +856,7 @@ impl Shell {
                             msg(Event::Folder(crate::platform::macos::pick_directory(
                                 objc2::MainThreadMarker::new().expect("window thread"),
                                 true,
-                                "Выберите папку для копии DreamList",
+                                "Выберите папку для копии или текущую библиотеку для замены",
                             )))
                         });
                     }

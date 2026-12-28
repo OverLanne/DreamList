@@ -1108,18 +1108,27 @@ impl Shell {
                     true,
                 ));
             } else {
+                let replacing = w.replacing();
+                // Choosing the library directly has no editable child name.
+                // Keep the layout stable while the disk check is pending.
+                let direct = w.folder.as_ref() == Some(&inv.root);
                 let source = column![
                     fine(format!("Исходная библиотека · {}", mb(base))),
                     strong(inv.root.display().to_string())
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                 ]
+                .width(Fill)
                 .spacing(4);
                 let dest = column![
                     fine("Куда сохранить".into()),
-                    strong(
+                    strong(if direct {
+                        "В текущую папку".into()
+                    } else {
                         w.folder
                             .as_ref()
                             .map_or_else(|| "Выберите папку".into(), |p| p.display().to_string())
-                    )
+                    })
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                 ]
                 .spacing(4)
                 .width(Fill);
@@ -1155,7 +1164,14 @@ impl Shell {
                 let mut summary = column![
                     pair("Копия на диске", format!("≈ {}", mb(total))),
                     pair("Качество", quality.into()),
-                    pair("Изменения в исходной папке", "Нет".into()),
+                    pair(
+                        "Исходная библиотека",
+                        if replacing {
+                            "В ZIP-архив".into()
+                        } else {
+                            "Без изменений".into()
+                        }
+                    ),
                 ]
                 .spacing(10);
                 if over {
@@ -1168,17 +1184,24 @@ impl Shell {
                         .color(warn),
                     );
                 }
-                let disk_note = fine(format!(
-                    "Для записи и временных файлов нужно {}. На одном диске обе папки займут около {}.",
-                    mb(store::required(inv)),
-                    mb(base + total)
-                ));
+                let disk_note = if replacing {
+                    fine(format!(
+                        "Для замены нужно около {} свободного места. Новый ZIP не входит в размер копии.",
+                        mb(store::replacement_space(inv))
+                    ))
+                } else {
+                    fine(format!(
+                        "Для записи и временных файлов нужно {}. На одном диске обе папки займут около {}.",
+                        mb(store::required(inv)),
+                        mb(base + total)
+                    ))
+                };
                 if let Some((_, free)) = &w.dest {
                     summary = summary.push(pair("Свободно на диске", mb(*free)))
                 }
-                body = body
-                    .push(container(route).padding(14).style(storage_panel))
-                    .push(reveal(
+                body = body.push(container(route).padding(14).style(storage_panel));
+                if !direct {
+                    body = body.push(reveal(
                         w,
                         2,
                         column![
@@ -1190,7 +1213,19 @@ impl Shell {
                                 .style(tokens::input)
                         ]
                         .spacing(6),
-                    ))
+                    ));
+                }
+                // Show validation results next to the selected path, above the
+                // size summary which can scroll below the fold in small windows.
+                if let Some(err) = &w.error {
+                    body = body.push(self.confirm_warning(err.clone(), Tone::Danger));
+                } else if replacing {
+                    let warning = "DreamList проверит и откроет новую библиотеку по прежнему пути, затем удалит старую рабочую папку.";
+                    body = body.push(reveal(w, 2, text(warning).size(13).color(warn)));
+                } else if w.folder.is_some() && w.dest.is_none() {
+                    body = body.push(fine("Проверяем расположение…".into()));
+                }
+                body = body
                     .push(reveal(
                         w,
                         3,
@@ -1199,12 +1234,28 @@ impl Shell {
                             .style(move |_| badge(soft, 12.)),
                     ))
                     .push(reveal(w, 4, disk_note));
-                if w.folder.is_some() && w.dest.is_none() && w.error.is_none() {
-                    body = body.push(fine("Проверяем расположение…".into()))
-                }
-                foot = foot.push(back).push(toast()).push(btn(
-                    Create,
-                    if over {
+                let notice = if replacing {
+                    container(
+                        row![
+                            icon(Icon::Archive, accent),
+                            text("Оригинал сохранится в ZIP-архиве")
+                                .size(12)
+                                .color(muted)
+                        ]
+                        .align_y(Center)
+                        .spacing(7),
+                    )
+                    .center_x(Fill)
+                    .center_y(36)
+                    .into()
+                } else {
+                    toast()
+                };
+                foot = foot.push(back).push(notice).push(btn(
+                    w.create_button(),
+                    if replacing {
+                        "Заменить библиотеку"
+                    } else if over {
                         "Создать сверх лимита"
                     } else {
                         "Создать копию"
@@ -1215,7 +1266,9 @@ impl Shell {
                 ));
             }
         }
-        if let Some(err) = &w.error {
+        if let Some(err) = &w.error
+            && (w.step != 2 || w.inv.is_none())
+        {
             body = body.push(self.confirm_warning(err.clone(), Tone::Danger))
         }
         let content = column![

@@ -3,6 +3,7 @@ pub(crate) use super::media_quality::Encoding;
 use super::transaction::hash_file_checked;
 use super::{
     cinema::Title,
+    compatibility::{self, ARCHIVES, HISTORY},
     library::Library,
     media_quality::{self, Decision, Edits, Mode, Policies},
     transaction::{Result, hash, physical_path},
@@ -28,7 +29,7 @@ pub const PRESETS: [[usize; 2]; 5] = [[0, 0], [1, 1], [3, 1], [2, 2], [2, 3]];
 pub fn disk(n: u64) -> u64 {
     n.div_ceil(4096) * 4096
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Asset {
     policy: Option<Mode>,
     pub path: PathBuf,
@@ -39,7 +40,7 @@ pub struct Asset {
     note: Option<(CardId, MediaId)>,
     digest: String,
 }
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Inventory {
     pub root: PathBuf,
     pub sizes: [u64; 3],
@@ -50,6 +51,7 @@ pub struct Inventory {
     pub(crate) originals: HashSet<usize>,
     files: BTreeMap<PathBuf, (u64, String)>,
     directories: Vec<PathBuf>,
+    archive_bytes: u64,
 }
 pub(crate) fn check(cancel: &AtomicBool) -> Result<()> {
     if cancel.load(Ordering::Relaxed) {
@@ -71,6 +73,9 @@ impl Inventory {
             } else if ty.is_file() {
                 let size = entry.metadata()?.len();
                 self.sizes[2] += disk(size);
+                if rel.starts_with(ARCHIVES) {
+                    self.archive_bytes += disk(size);
+                }
                 self.files.insert(
                     rel,
                     (size, hash_file_checked(&entry.path(), || check(cancel))?),
@@ -478,6 +483,32 @@ pub fn destination(root: &Path, parent: &Path, name: &str) -> Result<PathBuf> {
         Ok(_) => Err("Папка уже существует. Укажите другое имя".into()),
     }
 }
+/// A direct selection of the current library or its exact parent/name pair
+/// requires the separate replacement action. Ordinary publish never overwrites.
+pub(crate) fn wizard_destination(root: &Path, parent: &Path, name: &str) -> Result<PathBuf> {
+    let parent = parent.canonicalize()?;
+    if requests_replacement(root, &parent, name) {
+        return Ok(root.to_owned());
+    }
+    destination(root, &parent, name)
+}
+
+pub(crate) fn requests_replacement(root: &Path, parent: &Path, name: &str) -> bool {
+    root == parent
+        || (root.parent() == Some(parent)
+            && root.file_name().and_then(|n| n.to_str()) == Some(name.trim()))
+}
+
+pub(crate) fn replacement_space(inv: &Inventory) -> u64 {
+    // The live ZIP and its verified copy coexist until the atomic swap.
+    let payload = inv
+        .sizes
+        .iter()
+        .sum::<u64>()
+        .saturating_sub(inv.archive_bytes);
+    required(inv).saturating_add(payload.saturating_mul(2))
+}
+
 pub fn available(parent: &Path) -> Result<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(parent.as_os_str().as_bytes())?;
@@ -522,6 +553,49 @@ pub fn publish(
     if available(parent)? < required(inv) {
         return Err("Недостаточно свободного места".into());
     }
+    let (temp, copy) = stage(inv, plan, keep, parent, cancel)?;
+    let size = verified_size(copy.root(), inv, cancel, false)?;
+    if limit != 0 && size > limit {
+        return Err(format!(
+            "После проверки копия занимает {:.2} МБ. Увеличьте лимит или измените качество.",
+            size as f64 / 1e6
+        )
+        .into());
+    }
+    unchanged(inv, cancel)?;
+    super::trash::rename_exclusive(temp.path(), dest)?;
+    let _ = temp.keep();
+    drop(copy);
+    Ok(size)
+}
+
+fn copy_checked(source: &Path, target: &Path, cancel: &AtomicBool) -> Result<()> {
+    check(cancel)?;
+    // Keep copy-on-write on APFS. Other volumes need a cancellable stream.
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let from = std::ffi::CString::new(source.as_os_str().as_bytes())?;
+        let to = std::ffi::CString::new(target.as_os_str().as_bytes())?;
+        // SAFETY: the buffers stay live and NUL-terminated for the duration of clonefile.
+        if unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+            return Ok(());
+        }
+    }
+    let input = fs::File::open(source)?;
+    let output = fs::File::create_new(target)?;
+    output.set_permissions(input.metadata()?.permissions())?;
+    super::zip_snapshot::Job::Snapshot(cancel).copy(input, output)?;
+    Ok(())
+}
+
+fn stage(
+    inv: &Inventory,
+    plan: &Plan,
+    keep: &HashSet<usize>,
+    parent: &Path,
+    cancel: &AtomicBool,
+) -> Result<(tempfile::TempDir, Library)> {
     let temp = tempfile::Builder::new()
         .prefix(".dreamlist-copy-")
         .tempdir_in(parent)?;
@@ -537,38 +611,140 @@ pub fn publish(
         if target.try_exists()? {
             return Err("Имена файлов совпадают на выбранном диске".into());
         }
-        fs::copy(source, &target)?;
+        copy_checked(&source, &target, cancel)?;
         if hash_file_checked(&target, || check(cancel))? != *digest {
             return Err("Библиотека изменилась. Откройте мастер заново".into());
         }
     }
     plan.apply(root, inv, keep, cancel)?;
-    {
-        let copy = Library::open(root)?;
-        if copy.index_error.is_some() || !copy.diagnostics.is_empty() {
-            return Err("Ошибка проверки заметок или индекса".into());
-        }
-        copy.cinema()?;
+    let copy = Library::open(root)?;
+    if copy.index_error.is_some() || !copy.diagnostics.is_empty() {
+        return Err("Ошибка проверки заметок или индекса".into());
     }
+    copy.cinema()?;
+    Ok((temp, copy))
+}
+
+fn verified_size(
+    root: &Path,
+    inv: &Inventory,
+    cancel: &AtomicBool,
+    replacing: bool,
+) -> Result<u64> {
     let verified = Inventory::scan(root, cancel)?;
+    // Opening the staged library may rebuild its index. Archives, unlike the
+    // index, must still be byte-for-byte identical before publication.
+    for (path, expected) in &inv.files {
+        if (path.starts_with(ARCHIVES) || replacing && path == Path::new(HISTORY))
+            && verified.files.get(path) != Some(expected)
+        {
+            return Err("Архив изменился при проверке новой библиотеки".into());
+        }
+    }
     if verified.counts != inv.counts {
         return Err("Количество файлов изменилось".into());
     }
-    let size = verified.sizes.iter().sum();
-    if limit != 0 && size > limit {
-        return Err(format!(
-            "После проверки копия занимает {:.2} МБ. Увеличьте лимит или измените качество.",
-            size as f64 / 1e6
-        )
-        .into());
-    }
+    Ok(verified.sizes.iter().sum())
+}
+
+fn unchanged(inv: &Inventory, cancel: &AtomicBool) -> Result<()> {
     let current = Inventory::scan(&inv.root, cancel)?;
     if current.files != inv.files || current.directories != inv.directories {
         return Err("Библиотека изменилась во время копирования".into());
     }
+    check(cancel)
+}
+
+/// Hold the session mutex through publication. The only fallible work after the
+/// exchange is removing the retired directory, never opening the new session.
+pub(crate) fn replace<T>(
+    live: &mut Library,
+    inv: &Inventory,
+    plan: &Plan,
+    keep: &HashSet<usize>,
+    cancel: &AtomicBool,
+    prepare: impl FnOnce(&Library) -> Result<T>,
+) -> Result<(T, u64, Option<String>)> {
+    if live.root() != inv.root {
+        return Err("Текущая библиотека изменилась".into());
+    }
+    let parent = inv.root.parent().ok_or("Нет родительской папки")?;
     check(cancel)?;
-    super::trash::rename_exclusive(root, dest)?;
-    Ok(size)
+    if available(parent)? < replacement_space(inv) {
+        return Err("Недостаточно места для архива и копии".into());
+    }
+    unchanged(inv, cancel)?;
+    let backup = live.create_backup_checked(cancel)?;
+    check(cancel)?;
+    // Only the new ZIP and its registry entry may differ from the reviewed source.
+    let zip = backup.strip_prefix(&inv.root)?;
+    // Extend the original inventory without reordering the plan's asset IDs.
+    // stage() verifies every copied byte against these hashes, including the ZIP.
+    let mut fresh = inv.clone();
+    // Updating the registry also creates the transaction directory if the
+    // library was restored without its empty service folders.
+    for directory in [ARCHIVES, ".dreamlist/staging"] {
+        let path = PathBuf::from(directory);
+        if let Err(at) = fresh.directories.binary_search(&path) {
+            fresh.directories.insert(at, path);
+        }
+    }
+    let archive_bytes = fs::metadata(&backup)?.len();
+    let digest = compatibility::backup_digest(&inv.root, &backup)?;
+    fresh.files.insert(zip.to_owned(), (archive_bytes, digest));
+    let registry = fs::read(inv.root.join(HISTORY))?;
+    fresh
+        .files
+        .insert(HISTORY.into(), (registry.len() as u64, hash(&registry)));
+    fresh.sizes[2] += disk(archive_bytes);
+    fresh.archive_bytes += disk(archive_bytes);
+    if available(parent)? < required(&fresh) {
+        return Err("Для новой библиотеки недостаточно места".into());
+    }
+    let (temp, candidate) = stage(&fresh, plan, keep, parent, cancel)?;
+    if candidate.manifest().id != live.manifest().id {
+        return Err("Идентификатор библиотеки изменился".into());
+    }
+    let loaded = prepare(&candidate)?;
+    let size = verified_size(candidate.root(), &fresh, cancel, true)?;
+    // The archived original and its registry must survive independently of
+    // the old tree even if power is lost immediately after the directory swap.
+    for path in [zip, Path::new(HISTORY)] {
+        fs::File::open(candidate.root().join(path))?.sync_all()?;
+    }
+    for dir in [ARCHIVES, ".dreamlist", ""] {
+        fs::File::open(candidate.root().join(dir))?.sync_all()?;
+    }
+    unchanged(&fresh, cancel)?;
+    fs::set_permissions(temp.path(), fs::metadata(&inv.root)?.permissions())?;
+    check(cancel)?;
+    let _retired_lock = live.exchange_with(candidate)?;
+    let retired = temp.path().display().to_string();
+    if let Err(error) = fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+        // Keep the retired folder if the filesystem cannot confirm publication.
+        let _ = temp.keep();
+        return Ok((
+            loaded,
+            size.saturating_sub(disk(archive_bytes)),
+            Some(format!(
+                "Библиотека обновлена. Не удалось подтвердить запись на диск, старая папка сохранена в {retired}: {error}"
+            )),
+        ));
+    }
+    // External editors do not observe the DreamList lock. A write to an
+    // already scanned file could have raced the final pre-swap walk.
+    fresh.root = temp.keep();
+    let warning = match unchanged(&fresh, cancel) {
+        Err(e) => Some(format!(
+            "Библиотека обновлена. Старая папка сохранена в {retired}, проверка перед удалением не завершена: {e}"
+        )),
+        Ok(()) => fs::remove_dir_all(&fresh.root).err().map(|e| {
+            format!(
+                "Библиотека обновлена. Не удалось полностью удалить старую папку {retired}: {e}"
+            )
+        }),
+    };
+    Ok((loaded, size.saturating_sub(disk(archive_bytes)), warning))
 }
 
 #[cfg(test)]

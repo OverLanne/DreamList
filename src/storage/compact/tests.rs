@@ -217,3 +217,149 @@ fn prepared_images_use_independent_verified_ranges() {
     assert!(publish(&inv, &plan, &HashSet::new(), &dest, 0, &cancel).is_err());
     assert!(!dest.exists());
 }
+
+#[test]
+#[cfg(target_os = "macos")]
+fn replace_preserves_verified_archives_and_live_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("source");
+    let (mut live, id) = fixture(&root);
+    let original = live.read_card(id).unwrap().card().manifest.clone();
+    let prior = live.create_backup().unwrap();
+    let prior_hash = hash_file(&prior).unwrap();
+    // Restored libraries may have no empty staging directory.
+    fs::remove_dir(root.join(".dreamlist/staging")).unwrap();
+    let cancel = AtomicBool::new(false);
+    let inv = Inventory::scan(&root, &cancel).unwrap().for_wizard();
+    assert_eq!(
+        wizard_destination(&inv.root, &root, "copy").unwrap(),
+        inv.root
+    );
+    assert_eq!(
+        wizard_destination(&inv.root, temp.path(), "source").unwrap(),
+        inv.root
+    );
+    assert!(wizard_destination(&inv.root, &root.join("notes"), "copy").is_err());
+    let plan = Plan::prepare(&inv, [1, 1], &cancel).unwrap();
+    let (info, _, warning) = replace(&mut live, &inv, &plan, &inv.originals, &cancel, |lib| {
+        lib.storage_info()
+    })
+    .unwrap();
+    assert!(warning.is_none());
+    assert_eq!(live.root(), inv.root);
+    assert!(Library::open(&root).is_err());
+    assert_eq!(hash_file(&prior).unwrap(), prior_hash);
+    assert_eq!(info.archives.len(), 2);
+    assert!(info.archives.iter().all(|a| a.zip && a.available));
+    let file = root.join(format!(".dreamlist/archives/{}.zip", info.archives[0].id));
+    let restore = temp.path().join("restored");
+    fs::create_dir(&restore).unwrap();
+    crate::storage::zip_snapshot::extract(&file, &restore).unwrap();
+    let restored = Library::open(&restore).unwrap();
+    assert_eq!(restored.read_card(id).unwrap().card().manifest, original);
+    assert!(!restore.join(".dreamlist/archives").exists());
+    assert_ne!(
+        live.read_card(id).unwrap().card().manifest.media[0].path,
+        original.media[0].path
+    );
+    assert_eq!(
+        live.read_card(id).unwrap().card().manifest.media[2].path,
+        original.media[2].path
+    );
+    assert_eq!(live.cinema().unwrap().active_titles().count(), 1);
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+    drop(live);
+    let reopened = Library::open_for_ui(&root).unwrap();
+    assert_eq!(reopened.storage_info().unwrap().archives.len(), 2);
+    assert!(reopened.read_card(id).is_ok());
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn aborted_replacement_preserves_original_and_backup() {
+    for cancel_late in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut live, id) = fixture(&temp.path().join("live"));
+        let original = live.read_card(id).unwrap().card().manifest.clone();
+        let cancel = AtomicBool::new(false);
+        let inv = Inventory::scan(live.root(), &cancel).unwrap().for_wizard();
+        let plan = Plan::prepare(&inv, [1, 1], &cancel).unwrap();
+        let result = replace(&mut live, &inv, &plan, &inv.originals, &cancel, |_| {
+            if cancel_late {
+                cancel.store(true, Ordering::Relaxed);
+                Ok(())
+            } else {
+                Err("Ошибка загрузки данных".into())
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(live.read_card(id).unwrap().card().manifest, original);
+        assert_eq!(live.storage_info().unwrap().archives.len(), 1);
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn replacement_stops_on_archive_failure_or_concurrent_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut live = Library::create_for_ui(&dir.path().join("live")).unwrap();
+    let cancel = AtomicBool::new(false);
+    let root = live.root().to_owned();
+    let manifest = fs::read(root.join("library.json")).unwrap();
+    let blocked = root.join(ARCHIVES);
+    fs::write(&blocked, "occupied").unwrap();
+    let inv = Inventory::scan(&root, &cancel).unwrap().for_wizard();
+    let plan = Plan::prepare(&inv, [0, 0], &cancel).unwrap();
+    assert!(replace(&mut live, &inv, &plan, &inv.originals, &cancel, |_| Ok(())).is_err());
+    assert_eq!(fs::read_to_string(&blocked).unwrap(), "occupied");
+    fs::remove_file(blocked).unwrap();
+    let inv = Inventory::scan(&root, &cancel).unwrap().for_wizard();
+    let plan = Plan::prepare(&inv, [0, 0], &cancel).unwrap();
+    let external = root.join("concurrent.txt");
+    let result = replace(&mut live, &inv, &plan, &inv.originals, &cancel, |_| {
+        fs::write(&external, "new")?;
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read_to_string(external).unwrap(), "new");
+    assert_eq!(fs::read(root.join("library.json")).unwrap(), manifest);
+    assert_eq!(live.storage_info().unwrap().archives.len(), 1);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn staged_backup_damage_blocks_exchange() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut live = Library::create_for_ui(&dir.path().join("live")).unwrap();
+    let cancel = AtomicBool::new(false);
+    let inv = Inventory::scan(live.root(), &cancel).unwrap().for_wizard();
+    let plan = Plan::prepare(&inv, [0, 0], &cancel).unwrap();
+    let result = replace(
+        &mut live,
+        &inv,
+        &plan,
+        &inv.originals,
+        &cancel,
+        |candidate| {
+            let name = &candidate.storage_info()?.archives[0].name;
+            fs::write(candidate.root().join(ARCHIVES).join(name), b"broken")?;
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+    let original = live.storage_info().unwrap();
+    assert_eq!(original.archives.len(), 1);
+    assert!(original.archives[0].bytes > 6);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn manual_backup_refuses_reused_library_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = Library::create_for_ui(&dir.path().join("live")).unwrap();
+    fs::rename(live.root(), dir.path().join("moved")).unwrap();
+    let other = Library::create_for_ui(live.root()).unwrap();
+    assert!(live.create_backup().is_err());
+    assert!(other.storage_info().unwrap().archives.is_empty());
+}

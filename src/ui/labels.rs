@@ -25,9 +25,7 @@ pub const ARKHIVA: &str = "архива";
 pub const ARKHIVOV: &str = "архивов";
 pub const ARKHIVY: &str = "Архивы";
 pub const ARKHIVY_OTKATA_BUDUT_UDALENY_BEZVOZVRATNO: &str =
-    "Архивы отката будут удалены безвозвратно. Рабочая библиотека сохранится.";
-pub const ARKHIVY_POYAVYATSYA_PRI_OBNOVLENII_FORMATA: &str =
-    "Архивы появятся при обновлении формата библиотеки.";
+    "Все резервные копии из списка будут удалены безвозвратно. Рабочая библиотека сохранится.";
 pub const AVGUST: &str = "Август";
 pub const AVTOMATICHESKI: &str = "Автоматически";
 pub const BEZ_KATEGORII: &str = "Без категории";
@@ -299,7 +297,8 @@ pub const PROVERYAEM_VIDEO: &str = "Проверяем видео…";
 pub const PT: &str = "Пт";
 pub const RABOCHAYA_BIBLIOTEKA: &str = "Рабочая библиотека";
 pub const RASKRYT_GRUPPU: &str = "Раскрыть группу";
-pub const RAZMER_BIBLIOTEKI_PREV_YU_I_ARKHIVY: &str = "Размер библиотеки, превью и архивы отката.";
+pub const RAZMER_BIBLIOTEKI_PREV_YU_I_ARKHIVY: &str =
+    "Размер библиотеки, превью и резервные копии.";
 pub const RAZVERNUT_BLOK_MEDIA: &str = "Развернуть блок медиа";
 pub const REDAKTIROVANIE_TAYTLA: &str = "Редактирование тайтла";
 pub const REDAKTIROVAT: &str = "Редактировать";

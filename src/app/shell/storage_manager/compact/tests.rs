@@ -137,6 +137,18 @@ fn render_compact_wizard() {
     let _ = shell.update_wizard(Event::Click(Click::Details));
     shell.storage.wizard.as_mut().unwrap().step = 2;
     render(&shell, "compact-copy");
+    let w = shell.storage.wizard.as_mut().unwrap();
+    let sample_path = PathBuf::from("/Volumes/Media/DreamList");
+    Arc::make_mut(w.inv.as_mut().unwrap()).root = sample_path.clone();
+    w.folder = Some(sample_path.clone());
+    w.dest = Some((sample_path, 2_000_000_000));
+    render(&shell, "compact-replace");
+    shell.size = Shell::MIN_WINDOW_SIZE;
+    render(&shell, "compact-replace");
+    let w = shell.storage.wizard.as_mut().unwrap();
+    w.inv = Some(inv.clone());
+    w.folder = None;
+    w.dest = None;
     shell.light_theme = true;
     shell.size = Size::new(900., 640.);
     for (i, s) in ["compact-compare", "compact-check", "compact-copy"]
@@ -175,11 +187,21 @@ fn minimum_window_keeps_compact_actions_visible() {
         inv: Some(Arc::new(Inventory::default())),
         ..Default::default()
     };
-    for (i, label) in ["Проверить", "К размещению", "Создать копию"]
-        .iter()
-        .enumerate()
+    for (i, label) in [
+        "Проверить",
+        "К размещению",
+        "Создать копию",
+        "Заменить библиотеку",
+    ]
+    .iter()
+    .enumerate()
     {
-        w.step = i;
+        w.step = i.min(2);
+        if i == 3 {
+            let path = w.inv.as_ref().unwrap().root.clone();
+            w.folder = Some(path.clone());
+            w.dest = Some((path, 2_000_000_000));
+        }
         let mut element = shell.wizard_view(&w);
         let mut tree = Tree::new(element.as_widget());
         let widget = element.as_widget_mut();
@@ -192,7 +214,9 @@ fn minimum_window_keeps_compact_actions_visible() {
             .find(|(s, _)| s == label)
             .expect("primary action");
         assert!(
-            rect.height >= 12. && rect.y + rect.height <= shell.size.height - 24.,
+            rect.height >= 12.
+                && rect.y + rect.height <= shell.size.height - 24.
+                && rect.x + rect.width <= shell.size.width - 24.,
             "{label} is clipped: {rect:?}"
         );
     }
@@ -814,4 +838,182 @@ fn render_compact_completion() {
         let layout = (bounds["compact-result"], bounds["compact-footer"]);
         assert_eq!(*previous.get_or_insert(layout), layout);
     }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn replacement_reconnects_to_the_same_path_and_refreshes_storage() {
+    use crate::storage::cinema::Title;
+    let dir = tempfile::tempdir().unwrap();
+    let settings = tempfile::tempdir().unwrap();
+    let session = Session::connect(settings.path(), &dir.path().join("live"), true, true).unwrap();
+    let shared = session.library.clone();
+    let root = session.path.clone();
+    let id;
+    let mut note = DraftCard::new("2026-12-02T09:00:00+03:00".parse().unwrap());
+    let media = MediaId::new();
+    note.title = Some("Проверка поиска".into());
+    note.media.push(Media {
+        id: media,
+        path: format!("media/{media}.png"),
+        original_name: "Проверка.png".into(),
+        kind: MediaKind::Photo,
+        width: 540,
+        height: 810,
+        duration_ms: None,
+    });
+    {
+        let mut lib = shared.lock().unwrap();
+        let bytes = include_bytes!("../../../../../assets/cinema/backgrounds/orbit.png");
+        lib.save_new(&note, &[], &HashMap::from([(media, bytes.to_vec())]))
+            .unwrap();
+        let old = lib.cinema().unwrap();
+        let mut next = old.clone();
+        let mut title = Title::new("Аниме".into());
+        title.name = "Проверка".into();
+        id = title.id;
+        next.catalog.ids.push(id);
+        next.titles.insert(id, title);
+        lib.save_cinema(
+            &old,
+            next,
+            Some((
+                id,
+                include_bytes!("../../../../../assets/cinema/backgrounds/orbit.png").to_vec(),
+            )),
+        )
+        .unwrap();
+    }
+    let mut shell = Shell::with_demo(false);
+    shell.settings_dir = Some(settings.path().to_owned());
+    shell.loader.state = LoadState::Ready(session);
+    shell.nav.overlay = Some(Overlay::Settings);
+    shell.nav.dialog = Some(Dialog::Storage);
+    let cancel = AtomicBool::new(false);
+    let inv = Arc::new(Inventory::scan(&root, &cancel).unwrap().for_wizard());
+    let plan = Arc::new(Plan::prepare(&inv, [1, 1], &cancel).unwrap());
+    shell.storage.wizard = Some(Wizard {
+        step: 2,
+        inv: Some(inv.clone()),
+        plan: Some(plan.clone()),
+        dest: Some((root.clone(), 999_999_999)),
+        ..Default::default()
+    });
+    let _ = shell.update_wizard(Event::Click(Click::Create));
+    assert!(!shell.nav.saving);
+    assert_eq!(
+        shell.storage.wizard.as_ref().unwrap().create_button(),
+        Click::Replace
+    );
+    let w = shell.storage.wizard.as_mut().unwrap();
+    w.busy = Some("Замена");
+    w.refresh_on_close = true;
+    shell.nav.saving = true;
+    let result = replace_session(shared.clone(), true, &inv, &plan, &inv.originals, &cancel);
+    let _ = shell.update(msg(Event::Replaced(result)));
+    let LoadState::Ready(active) = &shell.loader.state else {
+        panic!()
+    };
+    assert_eq!(active.path, root);
+    assert!(
+        active
+            .search_index
+            .matches(note.id, &crate::app::search_index::Query::parse("поиска"))
+    );
+    assert_eq!(active.cards.len(), 1);
+    let changed = &shell.cards[0].manifest;
+    assert_eq!(changed.id, note.id);
+    assert_eq!(changed.media[0].path, format!("media/{media}.webp"));
+    assert_eq!(
+        shared
+            .lock()
+            .unwrap()
+            .read_card(note.id)
+            .unwrap()
+            .card()
+            .manifest,
+        *changed
+    );
+    assert!(Arc::ptr_eq(&active.library, &shared));
+    let path = active.cinema.as_ref().unwrap().cover_path(id).unwrap();
+    assert!(path.starts_with(&root) && path.is_file());
+    assert!(
+        shell
+            .cinema
+            .optimization_snapshot()
+            .titles
+            .contains_key(&id)
+    );
+    assert!(!shell.nav.saving);
+    assert_eq!(shell.storage.info.as_ref().unwrap().archives.len(), 1);
+    assert!(
+        shell
+            .storage
+            .wizard
+            .as_ref()
+            .unwrap()
+            .done
+            .as_ref()
+            .unwrap()
+            .replaced
+    );
+}
+
+#[test]
+fn failed_replacement_releases_stale_plan_and_preserves_error_after_refresh() {
+    let mut shell = Shell::with_demo(true);
+    shell.nav.overlay = Some(Overlay::Settings);
+    shell.nav.dialog = Some(Dialog::Storage);
+    shell.nav.saving = true;
+    shell.reduce = true;
+    shell.storage.wizard = Some(Wizard {
+        step: 2,
+        busy: Some("Замена"),
+        refresh_on_close: true,
+        ..Default::default()
+    });
+    let _ = shell.update(msg(Event::Preview(Err("Старый ответ".into()))));
+    assert!(shell.nav.saving);
+    let _ = shell.update(msg(Event::Replaced(Err("Нет места".into()))));
+    assert!(!shell.storage.copying());
+    let _ = shell.update(Message::Storage(Action::Loaded(Ok(Box::new(Refresh {
+        info: StorageInfo {
+            library_bytes: 100,
+            cinema_bytes: 0,
+            preview_bytes: 0,
+            archives: vec![],
+        },
+        warning: None,
+    })))));
+    assert!(!shell.nav.saving);
+    assert!(
+        shell
+            .storage
+            .warning
+            .as_deref()
+            .unwrap()
+            .contains("Нет места")
+    );
+    assert_eq!(shell.storage.info.as_ref().unwrap().library_bytes, 100);
+}
+
+#[test]
+fn low_space_keeps_replacement_label_but_disables_publication() {
+    let mut inv = Inventory::default();
+    inv.root = "/Volumes/Disk/Library".into();
+    let mut w = Wizard {
+        inv: Some(Arc::new(inv)),
+        step: 2,
+        folder: Some("/Volumes/Disk/Library".into()),
+        error: Some("Недостаточно места".into()),
+        ..Default::default()
+    };
+    assert_eq!(w.create_button(), Click::Replace);
+    assert!(!w.can_create());
+    w.folder = Some("/Volumes/Disk".into());
+    w.name = "Library".into();
+    assert_eq!(w.create_button(), Click::Replace);
+    assert!(!w.can_create());
+    w.name = "Other".into();
+    assert_eq!(w.create_button(), Click::Create);
 }

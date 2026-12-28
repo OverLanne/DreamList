@@ -148,11 +148,12 @@ pub fn backup(lib: &Library, path: &Path) -> Result<()> {
 pub fn backup_with(lib: &Library, path: &Path, progress: &Progress) -> Result<()> {
     lib.ensure_readable()?;
     output(lib, path, progress, |tmp| {
-        super::zip_snapshot::create_with(lib.root(), tmp, Some(progress))?;
+        let job = super::zip_snapshot::Job::Export(progress);
+        super::zip_snapshot::create(lib.root(), tmp, job)?;
         let bytes = progress.snapshot().bytes;
         progress.start("Проверка архива", 0)?;
         progress.set_total_bytes(bytes)?;
-        super::zip_snapshot::verify_with(tmp, Some(progress)).map(|_| ())
+        super::zip_snapshot::verify(tmp, job).map(|_| ())
     })
 }
 pub fn export(

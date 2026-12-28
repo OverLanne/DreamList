@@ -482,6 +482,16 @@ impl Cinema {
         self.cover_paths.get(&id).map(|path| path.as_path())
     }
 
+    pub(crate) fn relocate_covers(
+        &mut self,
+        from: &std::path::Path,
+        to: &std::path::Path,
+    ) -> Result<()> {
+        for path in self.cover_paths.values_mut() {
+            *path = to.join(path.strip_prefix(from)?);
+        }
+        Ok(())
+    }
     #[cfg(test)]
     pub(crate) fn preview_covers(&mut self, root: &std::path::Path) {
         for id in self.catalog.ids.clone() {

@@ -9,6 +9,7 @@ use uuid::Uuid;
 pub enum Control {
     ClearPreviews,
     Optimize,
+    Backup,
     Copy,
     Wizard(compact::Click),
     Zip(Uuid),
@@ -100,6 +101,17 @@ impl Shell {
                     return Task::none();
                 };
                 match control {
+                    Control::Backup => {
+                        if self.catalog_scanning
+                            || self.startup_optimization_running()
+                            || self.cinema.saving
+                        {
+                            self.storage.warning =
+                                Some("Дождитесь завершения проверки библиотеки".into());
+                            return Task::none();
+                        }
+                        return self.storage_operation(Some(control));
+                    }
                     Control::ClearPreviews if info.preview_bytes > 0 => {
                         return self.storage_operation(Some(control));
                     }
@@ -145,12 +157,20 @@ impl Shell {
             Action::Loaded(result) => {
                 self.nav.saving = false;
                 self.storage.running = None;
-                match result {
+                let warning = match result {
                     Ok(refresh) => {
                         self.storage.info = Some(refresh.info);
-                        self.storage.warning = refresh.warning;
+                        refresh.warning
                     }
-                    Err(error) => self.storage.warning = Some(error),
+                    Err(error) => Some(error),
+                };
+                // A failed replacement can leave a valid ZIP behind. Keep
+                // the original error visible after reloading the archive list.
+                if let Some(error) = warning {
+                    self.storage.warning = Some(match self.storage.warning.take() {
+                        Some(previous) => format!("{previous}\n{error}"),
+                        None => error,
+                    });
                 }
                 Task::none()
             }
@@ -186,6 +206,7 @@ impl Shell {
                 let result = match control {
                     None => library.prepare_archive_management(),
                     Some(Control::ClearPreviews) => library.clear_previews(),
+                    Some(Control::Backup) => library.create_backup().map(|_| ()),
                     Some(Control::Optimize) => unreachable!("uses the optimization queue"),
                     Some(Control::Zip(id)) => library.compress_library_archive(id),
                     Some(Control::Delete(id)) => library.delete_library_archives(&[id]),
@@ -237,6 +258,7 @@ impl Shell {
             if info.preview_bytes > 0 {
                 targets.push(Focus::StorageControl(Control::ClearPreviews));
             }
+            targets.push(Focus::StorageControl(Control::Backup));
             if !info.archives.is_empty() {
                 targets.push(Focus::StorageControl(Control::ClearAll));
             }
@@ -320,7 +342,7 @@ impl Shell {
         if !opening && self.nav.saving && !self.storage.copying() {
             let status = match self.storage.running {
                 Some(Control::Optimize) => labels::SZHIMAEM_VLOZHENIYA_I_OBLOZHKI_ETO,
-                Some(Control::Zip(_)) => labels::SOZDAYOM_I_PROVERYAEM_ZIP_ARKHIV,
+                Some(Control::Backup | Control::Zip(_)) => labels::SOZDAYOM_I_PROVERYAEM_ZIP_ARKHIV,
                 _ => labels::PODOZHDITE,
             };
             body = body.push(text(status).size(13).color(muted));
@@ -385,7 +407,7 @@ impl Shell {
                         row![
                             column![
                                 text("Компактная копия").size(14),
-                                text("Сравнить качество и сохранить библиотеку отдельно")
+                                text("Сохранить отдельно или заменить текущую библиотеку")
                                     .size(12)
                                     .color(muted)
                             ]
@@ -425,6 +447,9 @@ impl Shell {
                 .width(Fill),
             ]
             .align_y(iced::Alignment::Center);
+            header = header
+                .spacing(8)
+                .push(control("Создать бэкап", Control::Backup, false));
             if !info.archives.is_empty() {
                 header = header.push(control(labels::OCHISTIT_VSE, Control::ClearAll, false));
             }
@@ -434,7 +459,7 @@ impl Shell {
                     text(if opening {
                         "Проверяем наличие архивов…"
                     } else {
-                        labels::ARKHIVY_POYAVYATSYA_PRI_OBNOVLENII_FORMATA
+                        "Здесь появятся резервные копии библиотеки в формате ZIP."
                     })
                     .size(13)
                     .color(muted),
@@ -464,7 +489,7 @@ impl Shell {
                             archive
                                 .created_at
                                 .with_timezone(&chrono::Local)
-                                .format("%Y-%m-%d-%H%M"),
+                                .format("%Y-%m-%d-%H%M%S"),
                             if archive.zip { ".zip" } else { "" }
                         ))
                         .font(bold)
@@ -578,6 +603,34 @@ mod tests {
         let ready = render(&shell, "storage-loaded");
         assert_eq!(opening.0["storage-panel"], ready.0["storage-panel"]);
         assert!(ready.0["storage-panel"].height < 420.);
+        use crate::storage::compatibility::{ArchiveInfo, Format};
+        shell
+            .storage
+            .info
+            .as_mut()
+            .unwrap()
+            .archives
+            .push(ArchiveInfo {
+                id: Uuid::new_v4(),
+                name: "backup.zip".into(),
+                created_at: "2026-12-28T11:03:04Z".parse().unwrap(),
+                created_with: env!("CARGO_PKG_VERSION").into(),
+                format: Format {
+                    layout: 2,
+                    cinema: 2,
+                },
+                bytes: 107_500_000,
+                zip: true,
+                available: true,
+            });
+        assert!(
+            shell
+                .storage_focus_targets()
+                .contains(&Focus::StorageControl(Control::Backup))
+        );
+        render(&shell, "storage-backup");
+        shell.light_theme = true;
+        render(&shell, "storage-backup-light");
     }
 
     #[test]

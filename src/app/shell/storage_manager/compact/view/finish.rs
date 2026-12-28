@@ -258,9 +258,40 @@ impl Shell {
                 .align_y(Center)
                 .into()
             ),
-            reveal_row(1010, strong("Копия создана").size(23).into()),
-            reveal_row(1060, amount("Библиотека", done.original).into()),
-            reveal_row(1100, amount("Копия", done.size).into())
+            reveal_row(
+                1010,
+                strong(if done.replaced {
+                    "Библиотека обновлена"
+                } else {
+                    "Копия создана"
+                })
+                .size(23)
+                .into()
+            ),
+            reveal_row(
+                1060,
+                amount(
+                    if done.replaced {
+                        "Было"
+                    } else {
+                        "Библиотека"
+                    },
+                    done.original
+                )
+                .into()
+            ),
+            reveal_row(
+                1100,
+                amount(
+                    if done.replaced {
+                        "Без нового ZIP"
+                    } else {
+                        "Копия"
+                    },
+                    done.size
+                )
+                .into()
+            )
         ]
         .spacing(10)
         .width(Fill);
@@ -298,9 +329,13 @@ impl Shell {
         let safety = container(
             row![
                 icon(Icon::Shield, accent),
-                text("Файлы и связи проверены. Рабочая библиотека не изменилась.")
-                    .size(12)
-                    .color(muted)
+                text(if done.replaced {
+                    "Новая библиотека открыта. Оригинал сохранён в «Архивах»."
+                } else {
+                    "Файлы и связи проверены. Рабочая библиотека не изменилась."
+                })
+                .size(12)
+                .color(muted)
             ]
             .spacing(7)
             .align_y(Center),

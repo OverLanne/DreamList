@@ -11,13 +11,14 @@ use std::{
     collections::HashMap,
     fs::{self, File},
     path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
 };
 use uuid::Uuid;
 
-const HISTORY: &str = ".dreamlist/compatibility.json";
+pub(super) const HISTORY: &str = ".dreamlist/compatibility.json";
 pub(super) const INITIAL_HISTORY: &[u8] =
     br#"{"version":1,"min_app_version":"1.1.1","archives":[]}"#;
-const ARCHIVES: &str = ".dreamlist/archives";
+pub(super) const ARCHIVES: &str = ".dreamlist/archives";
 const SUPPORTED_LAYOUT: u32 = 2;
 const SUPPORTED_CINEMA: u32 = 2;
 
@@ -212,7 +213,13 @@ fn save_history(root: &Path, history: &History, fingerprint: Option<String>) -> 
     Ok(())
 }
 
-fn archive_zip(root: &Path, source: &Path, archive: &mut Archive) -> Result<PathBuf> {
+fn archive_zip(
+    root: &Path,
+    source: &Path,
+    archive: &mut Archive,
+    cancel: &AtomicBool,
+) -> Result<PathBuf> {
+    let job = zip_snapshot::Job::Snapshot(cancel);
     let folder = checked_path(root, ARCHIVES)?;
     fs::create_dir_all(&folder)?;
     File::open(folder.parent().unwrap())?.sync_all()?;
@@ -223,15 +230,15 @@ fn archive_zip(root: &Path, source: &Path, archive: &mut Archive) -> Result<Path
     .path(root)?;
     let temp = folder.join(format!(".preparing-{}.zip", Uuid::new_v4()));
     let result = (|| {
-        zip_snapshot::create(source, &temp)?;
-        let (library, cinema) = zip_snapshot::verify(&temp)?;
+        zip_snapshot::create(source, &temp, job)?;
+        let (library, cinema) = zip_snapshot::verify(&temp, job)?;
         if archive.fingerprints != (Fingerprints { library, cinema }) {
             return Err("Архив не совпал с исходной библиотекой.".into());
         }
-        let sha = transaction::hash_file(&temp)?;
+        let sha = transaction::hash_file_checked(&temp, || super::compact::check(cancel))?;
         // A verified ZIP can survive an interruption before the registry is committed.
         if target.try_exists()? {
-            let (library, cinema) = zip_snapshot::verify(&target)?;
+            let (library, cinema) = zip_snapshot::verify(&target, job)?;
             if archive.fingerprints != (Fingerprints { library, cinema })
                 || transaction::hash_file(&target)? != sha
             {
@@ -252,6 +259,11 @@ fn archive_zip(root: &Path, source: &Path, archive: &mut Archive) -> Result<Path
 
 /// Capture a verified snapshot while the library is locked by its caller.
 pub(super) fn archive_before_upgrade(root: &Path) -> Result<PathBuf> {
+    archive_checked(root, &AtomicBool::new(false))
+}
+pub(super) fn archive_checked(root: &Path, cancel: &AtomicBool) -> Result<PathBuf> {
+    super::compact::check(cancel)?;
+
     let (mut history, fingerprint) = history(root)?;
     let mut archive = Archive {
         id: Uuid::new_v4(),
@@ -261,10 +273,25 @@ pub(super) fn archive_before_upgrade(root: &Path) -> Result<PathBuf> {
         fingerprints: fingerprints(root)?,
         zip_sha256: None,
     };
-    let target = archive_zip(root, root, &mut archive)?;
+    let target = archive_zip(root, root, &mut archive, cancel)?;
     history.archives.push(archive);
     save_history(root, &history, fingerprint)?;
     Ok(target)
+}
+
+pub(super) fn backup_digest(root: &Path, path: &Path) -> Result<String> {
+    let (history, _) = history(root)?;
+    let archive = history
+        .archives
+        .last()
+        .ok_or("Не найден архив библиотеки")?;
+    if archive.file().path(root)? != path {
+        return Err("Изменился список архивов".into());
+    }
+    archive
+        .zip_sha256
+        .clone()
+        .ok_or_else(|| "Не найдена контрольная сумма архива".into())
 }
 
 fn finish_cleanup(root: &Path) -> Result<()> {
@@ -407,7 +434,7 @@ impl Library {
         if !matches_archive(&source, archive) {
             return Err("Содержимое старого архива изменено или недоступно.".into());
         }
-        archive_zip(root, &source, archive)?;
+        archive_zip(root, &source, archive, &AtomicBool::new(false))?;
         history.cleanup.push(legacy);
         save_history(root, &history, fingerprint)?;
         finish_cleanup(root)

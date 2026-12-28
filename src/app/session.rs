@@ -224,6 +224,15 @@ impl Session {
         Ok(session)
     }
     fn from_library(library: Library, reduce_motion: bool) -> Result<Self, String> {
+        let shared = Arc::new(Mutex::new(library));
+        let guard = shared.lock().map_err(|e| e.to_string())?;
+        Self::snapshot(&guard, shared.clone(), reduce_motion)
+    }
+    pub(crate) fn snapshot(
+        library: &Library,
+        shared: Arc<Mutex<Library>>,
+        reduce_motion: bool,
+    ) -> Result<Self, String> {
         let ids = library.indexed_card_ids().map_err(|e| e.to_string())?;
         let cards = ids
             .into_iter()
@@ -244,7 +253,7 @@ impl Session {
             cinema: library.cinema().map_err(|e| e.to_string()),
             path: library.root().to_path_buf(),
             tags: library.catalog().tags.clone(),
-            library: Arc::new(Mutex::new(library)),
+            library: shared,
             search_index: super::search_index::SearchIndex::new(&cards),
             total_hint: cards.len(),
             partial: false,
