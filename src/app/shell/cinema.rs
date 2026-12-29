@@ -1,4 +1,7 @@
+mod displays;
+pub(super) use displays::{CatalogCaptions, calendar_day};
 mod episodes;
+use crate::ui::card_layout::ViewMode;
 mod priorities;
 use crate::storage::cinema::{PlanEntry, Priority};
 mod extras;
@@ -167,6 +170,7 @@ pub enum Action {
     Sort(CinemaSort),
     ReverseSort,
     ToggleFilters,
+    OpenSort,
     ResetFilters,
     LinkQuery(String),
     Trash(Uuid, bool),
@@ -780,6 +784,16 @@ impl State {
         })
     }
 
+    pub(super) fn collapse_filters(&mut self) {
+        self.filters_open = false;
+        self.filter_reveal = None;
+        self.clear_tile_hover();
+    }
+
+    pub(super) fn list_order(&self) -> (CinemaSort, Direction) {
+        (self.sort, self.sort_direction)
+    }
+
     pub(super) fn sorted_ids(&self) -> &[Uuid] {
         self.ordered_ids.get_or_init(|| {
             let mut titles = self.filtered_titles().collect::<Vec<_>>();
@@ -799,6 +813,11 @@ impl State {
     }
 
     fn viewing_progress(&self, t: &Title) -> String {
+        let (seen, total) = self.viewing_counts(t);
+        format_progress(seen, total)
+    }
+
+    fn viewing_counts(&self, t: &Title) -> (u32, Option<u32>) {
         if t.status == REWATCHING
             && let Some(profile) = self.data.journal.get(&t.id)
         {
@@ -808,9 +827,9 @@ impl State {
                 .borrow_mut()
                 .entry(t.id)
                 .or_insert_with(|| profile.replay_marks_through(t.seen).len());
-            return format!("{count} / {}", t.seen);
+            return (count as u32, Some(t.seen));
         }
-        progress(t)
+        progress_counts(t)
     }
 
     pub(super) fn replace_data(&mut self, data: Cinema) {
@@ -2404,6 +2423,14 @@ fn link_icon(
     )
 }
 
+fn score_label(value: u16) -> String {
+    if value.is_multiple_of(10) {
+        (value / 10).to_string()
+    } else {
+        format!("{},{}", value / 10, value % 10)
+    }
+}
+
 fn score(t: &Title, opacity: f32) -> Element<'static, Message> {
     let numeral = |label: String| {
         text(label)
@@ -2417,11 +2444,7 @@ fn score(t: &Title, opacity: f32) -> Element<'static, Message> {
     let Some(value) = t.score() else {
         return numeral("—".into()).into();
     };
-    let n = if value % 10 == 0 {
-        (value / 10).to_string()
-    } else {
-        format!("{},{}", value / 10, value % 10)
-    };
+    let n = score_label(value);
     row![
         text("★").size(13).color(
             if value >= 90 {
@@ -2507,6 +2530,10 @@ fn status_colors(i: usize) -> (iced::Color, iced::Color) {
 }
 
 fn measured_width(value: &str, size: f32) -> f32 {
+    font_width(value, size, crate::ui::fonts::FAMILY)
+}
+
+fn font_width(value: &str, size: f32, font: iced::Font) -> f32 {
     use iced::advanced::text::{Paragraph, Renderer, Text};
 
     <iced::Renderer as Renderer>::Paragraph::with_text(Text {
@@ -2514,7 +2541,7 @@ fn measured_width(value: &str, size: f32) -> f32 {
         bounds: Size::INFINITE,
         size: size.into(),
         line_height: Default::default(),
-        font: crate::ui::fonts::FAMILY,
+        font,
         align_x: Default::default(),
         align_y: iced::alignment::Vertical::Top,
         shaping: Default::default(),
@@ -2946,16 +2973,18 @@ fn display_date(value: &str) -> String {
     )
 }
 fn progress(t: &Title) -> String {
+    let (seen, total) = progress_counts(t);
+    format_progress(seen, total)
+}
+fn progress_counts(t: &Title) -> (u32, Option<u32>) {
     if t.film {
-        return format!("{} / 1", t.watched_films());
+        (t.watched_films(), Some(1))
+    } else {
+        (t.seen, t.episodes)
     }
-    format!(
-        "{} / {}",
-        t.seen,
-        t.episodes
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| "?".into())
-    )
+}
+fn format_progress(seen: u32, total: Option<u32>) -> String {
+    total.map_or_else(|| format!("{seen} / ?"), |n| format!("{seen} / {n}"))
 }
 fn set_default_category(t: &mut Title, categories: &[String]) {
     let category = t.default_category();
@@ -3220,8 +3249,14 @@ impl Shell {
         if reset_scroll {
             c.ordered_ids.take();
             c.list_offset = 0.;
+            c.list_header_height = 0.;
         }
-        if reset_scroll || matches!(a, Action::New | Action::Open(_) | Action::ToggleFilters) {
+        if reset_scroll
+            || matches!(
+                a,
+                Action::New | Action::Open(_) | Action::ToggleFilters | Action::OpenSort
+            )
+        {
             c.clear_tile_hover();
         }
         match a {
@@ -4276,6 +4311,12 @@ impl Shell {
                     Direction::Descending => Direction::Ascending,
                 };
             }
+            Action::OpenSort => {
+                c.section = FilterSection::Sort;
+                self.focus = Some(Focus::CinemaSection(c.section));
+                c.filters_open = true;
+                c.filter_reveal = None;
+            }
             Action::ToggleFilters => {
                 self.focus = Some(Focus::Filters);
                 c.filters_open = !c.filters_open;
@@ -4610,8 +4651,8 @@ impl Shell {
         BACKGROUNDS[(id.as_u128() % BACKGROUNDS.len() as u128) as usize].clone()
     }
 
-    fn poster(&self, title: &Title, w: f32, h: f32, radius: f32) -> Element<'static, Message> {
-        let handle = self.selected_cover(title).cloned().unwrap_or_else(|| {
+    fn poster_handle(&self, title: &Title) -> Handle {
+        self.selected_cover(title).cloned().unwrap_or_else(|| {
             #[cfg(test)]
             if self.demo
                 && let Some(path) = self.cinema.data.cover_path(title.id)
@@ -4622,9 +4663,12 @@ impl Shell {
                 || Self::default_poster(title.id),
                 |(_, path)| Handle::from_path(path),
             )
-        });
+        })
+    }
+
+    fn poster(&self, title: &Title, w: f32, h: f32, radius: f32) -> Element<'static, Message> {
         crate::ui::poster::Poster {
-            handle,
+            handle: self.poster_handle(title),
             size: Size::new(w, h),
             fit: iced::ContentFit::Cover,
             radius,
@@ -4837,6 +4881,16 @@ impl Shell {
         &self.cinema.error
     }
 
+    pub(super) fn reset_cinema_view(&mut self) -> Task<Message> {
+        self.cinema.list_offset = 0.;
+        self.cinema.list_header_height = 0.;
+        self.cinema.clear_tile_hover();
+        iced::widget::operation::snap_to(
+            iced::widget::Id::new("cinema-list"),
+            iced::widget::scrollable::RelativeOffset::START,
+        )
+    }
+
     pub(super) fn cinema_page(&self) -> Element<'_, Message> {
         let c = &self.cinema;
         let counts = c.category_counts();
@@ -4905,16 +4959,13 @@ impl Shell {
         } else {
             tokens::PAGE_PADDING
         };
-        let (columns, gap) = crate::ui::card_layout::grid(self.size.width - 2. * pad, tokens::GAP);
+        let available = self.size.width - 2. * pad;
+        let (columns, gap) = self.cinema_view.grid(available, tokens::GAP);
+        let width = (available - (columns - 1) as f32 * gap) / columns as f32;
         let titles = c.sorted_ids();
         let mut controls = column![
             row![
-                self.action(
-                    labels::FIL_TRY,
-                    Focus::Filters,
-                    msg(Action::ToggleFilters),
-                    c.filters_open
-                ),
+                self.filter_buttons(self.cinema_view, msg(Action::ToggleFilters), c.filters_open),
                 text_input(labels::CINEMA_SEARCH_TITLE_OR_CHRONOLOGY, &c.query)
                     .id("search")
                     .style(tokens::input)
@@ -4931,13 +4982,14 @@ impl Shell {
                 text(labels::format_label!(FORMAT_NAYDENO_3 [], titles.len()))
                     .size(12)
                     .color(tokens::muted(self.light_theme)),
+                self.view_switch(self.cinema_view),
             ]
             .spacing(10)
             .align_y(iced::Alignment::Center)
         ]
         .spacing(10);
-        let ordered =
-            c.sort != CinemaSort::Updated || matches!(c.sort_direction, Direction::Ascending);
+        let ordered = self.cinema_view != ViewMode::List
+            && (c.sort != CinemaSort::Updated || matches!(c.sort_direction, Direction::Ascending));
         if c.filters_open {
             controls = controls.push(c.filter_panel(self));
         }
@@ -5027,7 +5079,7 @@ impl Shell {
                 };
                 chips = chips.push(btn(
                     format!("{} {direction}", c.sort),
-                    Action::ToggleFilters,
+                    Action::OpenSort,
                     false,
                 ));
             }
@@ -5069,8 +5121,13 @@ impl Shell {
             }))
         }
         let row_count = titles.len().div_ceil(columns);
-        let stride = self.cinema_tile_height() + tokens::SECTION_GAP;
-        let grid_height = (row_count as f32 * stride - tokens::SECTION_GAP).max(0.);
+        let (height, row_gap) = match self.cinema_view {
+            ViewMode::Cards => (self.cinema_tile_height(), tokens::SECTION_GAP),
+            ViewMode::Compact => (118., gap),
+            ViewMode::List => (76., 0.),
+        };
+        let stride = height + row_gap;
+        let grid_height = (row_count as f32 * stride - row_gap).max(0.);
         if row_count > 0 {
             let offset = c.list_offset.min(c.list_header_height + grid_height);
             let rows = crate::ui::virtual_rows::visible(
@@ -5086,11 +5143,21 @@ impl Shell {
                 let start = row_index * columns;
                 let mut r = row![].spacing(gap);
                 for id in &titles[start..(start + columns).min(titles.len())] {
-                    r = r.push(self.cinema_tile(&c.data.titles[id]));
+                    let title = &c.data.titles[id];
+                    r = r.push(match self.cinema_view {
+                        ViewMode::Cards => self.cinema_tile(title),
+                        ViewMode::Compact => self.cinema_block(title, width),
+                        ViewMode::List => self.cinema_entry(
+                            title,
+                            width,
+                            row_index == 0,
+                            row_index + 1 == row_count,
+                        ),
+                    });
                 }
                 grid = grid.push(container(motion(MotionFx::Item(row_index), r)).height(
                     if row_index + 1 == row_count {
-                        self.cinema_tile_height()
+                        height
                     } else {
                         stride
                     },
@@ -5099,8 +5166,8 @@ impl Shell {
             page = page.push(crate::ui::effects::switch(
                 false,
                 collection_index,
-                c.grid_transition_key(),
-                rows.column(grid, tokens::SECTION_GAP),
+                format!("{:?}-{}", self.cinema_view, c.grid_transition_key()),
+                rows.column(grid, row_gap),
             ));
         }
         scrollable(container(page).width(Fill).padding(pad))
@@ -8064,40 +8131,54 @@ mod tests {
                 .operate(&mut tree, Layout::new(&layout), &renderer, &mut geometry);
             (geometry.content.height, geometry.viewport.height)
         };
-        let stride = shell.cinema_tile_height() + tokens::SECTION_GAP;
-        let columns =
-            crate::ui::card_layout::grid(shell.size.width - 2. * tokens::PAGE_PADDING, tokens::GAP)
-                .0;
-        let rows = 1200_usize.div_ceil(columns);
-        let first = crate::ui::virtual_rows::visible(rows, 0., 0., shell.size.height, stride);
-        assert!((first.end - first.start) * columns < 50);
-        let opened = std::time::Instant::now();
-        let (height, viewport) = layout_height(&shell);
-        let open_time = opened.elapsed();
+        for mode in ViewMode::ALL {
+            shell.cinema_view = mode;
+            let _ = shell.reset_cinema_view();
+            let (columns, gap) =
+                mode.grid(shell.size.width - 2. * tokens::PAGE_PADDING, tokens::GAP);
+            let (stride, row_gap) = match mode {
+                ViewMode::Cards => (
+                    shell.cinema_tile_height() + tokens::SECTION_GAP,
+                    tokens::SECTION_GAP,
+                ),
+                ViewMode::Compact => (118. + gap, gap),
+                ViewMode::List => (76., 0.),
+            };
+            let rows = 1200_usize.div_ceil(columns);
+            let first = crate::ui::virtual_rows::visible(rows, 0., 0., shell.size.height, stride);
+            assert!((first.end - first.start) * columns < 50);
+            let opened = std::time::Instant::now();
+            let (height, viewport) = layout_height(&shell);
+            let open_time = opened.elapsed();
 
-        let header = height - tokens::PAGE_PADDING - (rows as f32 * stride - tokens::SECTION_GAP);
-        let last =
-            crate::ui::virtual_rows::visible(rows, header, height - viewport, viewport, stride);
-        assert_eq!(last.end, rows);
-        assert!((last.end - last.start) * columns < 50 && last.start > first.end);
-        let _ = shell.update(msg(Action::ListScrolled(height - viewport, header)));
-        assert_eq!(layout_height(&shell), (height, viewport));
-        if std::env::var_os("DREAMLIST_SCROLL_TIMING").is_some() {
-            let mut times = Vec::new();
-            for i in 0..240 {
-                let start = std::time::Instant::now();
-                let _ = shell.update(msg(Action::ListScrolled(
-                    (height - viewport) * i as f32 / 239.,
-                    header,
-                )));
-                std::hint::black_box(layout_height(&shell));
-                times.push(start.elapsed());
-            }
-            times.sort();
-            eprintln!(
-                "1200 titles: first layout {open_time:?}, scroll p50 {:?}, p95 {:?}",
-                times[120], times[228]
+            let header = height - tokens::PAGE_PADDING - (rows as f32 * stride - row_gap);
+            assert!(
+                (0.0..shell.size.height).contains(&header),
+                "{mode:?}: {header}"
             );
+            let last =
+                crate::ui::virtual_rows::visible(rows, header, height - viewport, viewport, stride);
+            assert_eq!(last.end, rows);
+            assert!((last.end - last.start) * columns < 50 && last.start > first.end);
+            let _ = shell.update(msg(Action::ListScrolled(height - viewport, header)));
+            assert_eq!(layout_height(&shell), (height, viewport));
+            if std::env::var_os("DREAMLIST_SCROLL_TIMING").is_some() {
+                let mut times = Vec::new();
+                for i in 0..240 {
+                    let start = std::time::Instant::now();
+                    let _ = shell.update(msg(Action::ListScrolled(
+                        (height - viewport) * i as f32 / 239.,
+                        header,
+                    )));
+                    std::hint::black_box(layout_height(&shell));
+                    times.push(start.elapsed());
+                }
+                times.sort();
+                eprintln!(
+                    "1200 titles: first layout {open_time:?}, scroll p50 {:?}, p95 {:?}",
+                    times[120], times[228]
+                );
+            }
         }
     }
 

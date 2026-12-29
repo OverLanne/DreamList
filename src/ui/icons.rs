@@ -49,6 +49,8 @@ pub enum Icon {
     Motion,
     Discard,
     Clear,
+    CardsView,
+    BlocksView,
     Bullet,
     Numbered,
     Table,
@@ -291,6 +293,12 @@ impl Icon {
             Self::Down => r#"<path d="M12 4v16m-6-6 6 6 6-6"/>"#,
             Self::Undo => r#"<path d="M9 5 3 11l6 6M3 11h11a6 6 0 0 1 6 6v2"/>"#,
             Self::Earlier => r#"<path d="m14 5-7 7 7 7M7 12h14"/>"#,
+            Self::CardsView => {
+                r#"<rect x="2" y="4" width="8" height="16" rx="2"/><rect x="14" y="4" width="8" height="16" rx="2"/>"#
+            }
+            Self::BlocksView => {
+                r#"<rect x="2" y="4" width="8" height="6" rx="1.5"/><rect x="14" y="4" width="8" height="6" rx="1.5"/><rect x="2" y="14" width="8" height="6" rx="1.5"/><rect x="14" y="14" width="8" height="6" rx="1.5"/>"#
+            }
             Self::Bullet => {
                 r#"<path d="M9 6h12M9 12h12M9 18h12"/><circle cx="3" cy="6" r="1"/><circle cx="3" cy="12" r="1"/><circle cx="3" cy="18" r="1"/>"#
             }

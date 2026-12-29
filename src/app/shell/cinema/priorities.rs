@@ -101,7 +101,7 @@ pub(super) fn picker(id: Uuid, level: Option<Priority>) -> Element<'static, Mess
 }
 
 impl State {
-    pub(super) fn planned_only(&self) -> bool {
+    pub(in crate::app::shell) fn planned_only(&self) -> bool {
         !self.filter.excluding && self.filter.shown.items == [PLANNED]
     }
     pub(super) fn sync_priority_filter(&mut self) {

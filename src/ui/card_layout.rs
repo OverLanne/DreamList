@@ -3,6 +3,33 @@ pub const COMPACT_BELOW_WIDTH: f32 = 1100.;
 pub const COMPACT_BELOW_HEIGHT: f32 = 760.;
 pub const CARD_WIDTH: f32 = 220.;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ViewMode {
+    #[default]
+    Cards,
+    Compact,
+    List,
+}
+impl ViewMode {
+    pub const ALL: [Self; 3] = [Self::Cards, Self::Compact, Self::List];
+    pub fn grid(self, available: f32, minimum_gap: f32) -> (usize, f32) {
+        match self {
+            Self::Cards => grid(available, minimum_gap),
+            // 1120 px window minus the two standard page insets.
+            Self::Compact => (if available >= 1072. { 3 } else { 2 }, 14.),
+            Self::List => (1, 0.),
+        }
+    }
+}
+
+#[test]
+fn display_modes_respect_available_width() {
+    assert_eq!(ViewMode::Compact.grid(1071., 16.), (2, 14.));
+    assert_eq!(ViewMode::Compact.grid(1072., 16.), (3, 14.));
+    assert_eq!(ViewMode::List.grid(1800., 16.), (1, 0.));
+    assert_eq!(ViewMode::default().grid(900., 16.), grid(900., 16.));
+}
+
 /// All rows share column positions, including a partially filled last row.
 pub fn grid(available: f32, minimum_gap: f32) -> (usize, f32) {
     let columns = ((available + minimum_gap) / (CARD_WIDTH + minimum_gap))

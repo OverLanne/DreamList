@@ -6,12 +6,17 @@ pub mod exchange;
 mod filters;
 mod library_upgrade;
 mod note_sections;
+mod note_views;
 mod optimization;
 mod progress;
 mod quality;
 mod recovery;
+mod sort_menu;
+mod view_modes;
 use crate::storage::queued_optimization::Item as OptimizationItem;
+use crate::ui::card_layout::ViewMode;
 use confirm::{Tone, UpgradeChoice};
+pub use sort_menu::QuickSort;
 pub mod storage_manager;
 use super::card_session::{CardSession, SaveNotice};
 use super::navigation::{Dialog, Effect, Intent, LeaveChoice, Navigation, Overlay, Page};
@@ -253,6 +258,8 @@ enum Focus {
     New,
     Search,
     Filters,
+    ListSort,
+    QuickSort(QuickSort),
     Sort(SortBy),
     Direction,
     Group,
@@ -278,6 +285,7 @@ enum Focus {
     DateWeek(bool),
     FilterFrom,
     FilterThrough,
+    Display(ViewMode),
     FilterReset,
     Finder,
     IndexRebuild,
@@ -389,7 +397,9 @@ pub enum Message {
     AttachmentLayout(bool),
     CardTimestampHover(bool),
 
-    ThemeLoaded(Result<bool, String>),
+    ThemeLoaded(Result<(bool, (ViewMode, ViewMode)), String>),
+    ChangeView(Page, ViewMode),
+    ViewsSaved(Result<(), String>),
     ThemeRequested(bool),
     ThemeSaved(Result<bool, String>),
     FilterTagSearch(String),
@@ -455,6 +465,7 @@ pub enum Message {
     Hover(CardId),
     Leave(CardId),
     Search(String),
+    QuickSort(QuickSort),
     Filters,
     Sort(SortBy),
     Direction,
@@ -588,6 +599,7 @@ pub struct Shell {
     catalog_scanning: bool,
     catalog_scan_error: String,
     search_query: String,
+    sort_open: bool,
     filters_open: bool,
     notes_section: NotesSection,
     notes_reveal: Option<Instant>,
@@ -603,6 +615,12 @@ pub struct Shell {
     attachment_grid: bool,
 
     theme_pending: bool,
+    notes_view: ViewMode,
+    catalog_captions: RefCell<cinema::CatalogCaptions>,
+    cinema_view: ViewMode,
+    views_loading: bool,
+    saving_views: Option<(ViewMode, ViewMode)>,
+    quit_after_views: bool,
     grouped: bool,
     grid_top: f32,
     filter_from: String,
@@ -735,6 +753,7 @@ impl Shell {
             catalog_scan_error: String::new(),
             search_index: super::search_index::SearchIndex::new(&cards),
             search_query: String::new(),
+            sort_open: false,
             filters_open: false,
             notes_section: NotesSection::default(),
             notes_reveal: None,
@@ -750,6 +769,12 @@ impl Shell {
             attachment_grid: false,
 
             theme_pending: false,
+            notes_view: ViewMode::Cards,
+            catalog_captions: RefCell::default(),
+            cinema_view: ViewMode::Cards,
+            views_loading: false,
+            saving_views: None,
+            quit_after_views: false,
             grouped: false,
             grid_top: 300.,
             filter_from: String::new(),
@@ -980,10 +1005,11 @@ impl Shell {
             return Task::none();
         };
         self.theme_pending = true;
+        self.views_loading = true;
         super::worker::run(
             move || {
                 crate::storage::settings::SettingsStore::open(&path)
-                    .and_then(|store| store.light_theme())
+                    .and_then(|store| Ok((store.light_theme()?, store.view_modes()?)))
                     .map_err(|e| e.to_string())
             },
             Message::ThemeLoaded,
@@ -1154,6 +1180,9 @@ impl Shell {
             && (self.note_editor.is_some() || self.description_visible())
     }
     fn targets(&self) -> Vec<Focus> {
+        if self.sort_open && self.can_show_sort() {
+            return self.sort_targets();
+        }
         if matches!(
             self.nav.dialog,
             Some(Dialog::QualityForecast | Dialog::QualityReview)
@@ -1516,7 +1545,12 @@ impl Shell {
         }
         if self.nav.page == Page::Cinema {
             targets.extend((0..=self.cinema_categories().len()).map(Focus::Tab));
-            targets.extend([Focus::Filters, Focus::Search, Focus::FilterReset]);
+            targets.push(Focus::Filters);
+            if self.cinema_view == ViewMode::List {
+                targets.push(Focus::ListSort);
+            }
+            targets.extend([Focus::Search, Focus::FilterReset]);
+            targets.extend(ViewMode::ALL.map(Focus::Display));
             self.cinema.filter_targets(&mut targets);
         }
         if self.nav.page == Page::Home
@@ -1530,7 +1564,12 @@ impl Shell {
                     .into_iter()
                     .map(|(letter, _)| Focus::GroupLetter(letter)),
             );
-            targets.extend([Focus::Search, Focus::Filters, Focus::FilterReset]);
+            targets.extend([Focus::Search, Focus::Filters]);
+            if self.notes_view == ViewMode::List {
+                targets.push(Focus::ListSort);
+            }
+            targets.push(Focus::FilterReset);
+            targets.extend(ViewMode::ALL.map(Focus::Display));
             if self.filters_open {
                 use NotesSection::*;
                 targets.extend([Sort, Dates, Tags, Media].map(Focus::NoteSection));
@@ -1580,15 +1619,19 @@ impl Shell {
             targets.extend((0..=self.tabs.len()).map(Focus::Tab));
         }
         if self.nav.page == Page::List {
-            targets.extend(self.visible_cards().iter().flat_map(|c| {
-                let id = c.manifest.id;
-                [
-                    Some(Focus::Card(id)),
-                    (!self.demo).then_some(Focus::TrashRequest(id, TrashAction::Trash)),
-                ]
-                .into_iter()
-                .flatten()
-            }));
+            // Grouped notes can occur under several tags. Reveal and focus the first occurrence.
+            let mut seen = std::collections::HashSet::new();
+            for (_, _, cards) in self.catalog_groups() {
+                for card in cards {
+                    let id = card.manifest.id;
+                    if !self.grouped || seen.insert(id) {
+                        targets.push(Focus::Card(id));
+                        if !self.demo {
+                            targets.push(Focus::TrashRequest(id, TrashAction::Trash));
+                        }
+                    }
+                }
+            }
         }
         targets
     }
@@ -1613,7 +1656,16 @@ impl Shell {
         } else {
             Task::none()
         };
-        let reveal = if let Some(Focus::Quality(quality::Action::Select(index))) = self.focus
+        let reveal = if matches!(self.focus, Some(Focus::Display(_) | Focus::ListSort)) {
+            match self.nav.page {
+                Page::List => Self::scroll_list(0.),
+                Page::Cinema => iced::widget::operation::snap_to(
+                    iced::widget::Id::new("cinema-list"),
+                    iced::widget::scrollable::RelativeOffset::START,
+                ),
+                _ => Task::none(),
+            }
+        } else if let Some(Focus::Quality(quality::Action::Select(index))) = self.focus
             && self.nav.dialog == Some(Dialog::QualityReview)
         {
             self.quality_scroll_to(index)
@@ -1635,9 +1687,12 @@ impl Shell {
                 } else {
                     tokens::PAGE_PADDING
                 };
-                let columns = self.catalog_grid(padding).0;
-                let height =
-                    crate::ui::card_layout::CARD_WIDTH * (2.5 - 0.9 * self.density.value());
+                let note_views::Grid {
+                    columns,
+                    height,
+                    stride,
+                    ..
+                } = self.catalog_grid(padding);
                 let mut top = self.grid_top;
                 let mut found = None;
                 for (_, label, cards) in self.catalog_groups() {
@@ -1645,10 +1700,10 @@ impl Shell {
                         top += 32. + tokens::GAP;
                     }
                     if let Some(index) = cards.iter().position(|c| c.manifest.id == id) {
-                        found = Some(top + (index / columns) as f32 * (height + tokens::GAP));
+                        found = Some(top + (index / columns) as f32 * stride);
                         break;
                     }
-                    top += cards.len().div_ceil(columns) as f32 * (height + tokens::GAP);
+                    top += cards.len().div_ceil(columns) as f32 * stride;
                 }
                 match found {
                     Some(top) if top < self.nav.list.scroll_y => Self::scroll_list(top),
@@ -1752,6 +1807,8 @@ impl Shell {
             Some(Focus::New) if self.nav.page == Page::Cinema => {
                 Message::Cinema(cinema::Action::New)
             }
+            Some(Focus::ListSort) => Message::QuickSort(QuickSort::Toggle),
+            Some(Focus::QuickSort(item)) => Message::QuickSort(item),
             Some(Focus::Filters) if self.nav.page == Page::Cinema => {
                 Message::Cinema(cinema::Action::ToggleFilters)
             }
@@ -1789,6 +1846,7 @@ impl Shell {
             Some(Focus::NoteSection(v)) => Message::NoteSection(v),
             Some(Focus::FilterPhoto) => Message::FilterPhoto,
             Some(Focus::FilterVideo) => Message::FilterVideo,
+            Some(Focus::Display(mode)) => Message::ChangeView(self.nav.page, mode),
             Some(Focus::FilterReset) => Message::FilterReset,
             Some(Focus::Quality(action)) => Message::Quality(action),
             Some(Focus::Close) if self.nav.dialog.is_some() => Message::Dismiss,
@@ -1843,6 +1901,10 @@ impl Shell {
     }
     fn effect(&mut self, effect: Effect) -> Task<Message> {
         match effect {
+            Effect::Quit if self.saving_views.is_some() => {
+                self.quit_after_views = true;
+                Task::none()
+            }
             Effect::Quit => Self::on_window(|_| {
                 crate::platform::media_player::close();
                 crate::platform::editor_host::close();
@@ -2661,6 +2723,9 @@ impl Shell {
             );
         let previous = tracks_tabs.then(|| (self.nav.list.tab, self.cinema.category.clone()));
         let task = self.update_inner(message, false);
+        if self.sort_open && !self.can_show_sort() {
+            self.close_sort_menu();
+        }
         if let Some((notes, category)) = previous
             && (notes != self.nav.list.tab || category != self.cinema.category)
             && let (Some(dir), LoadState::Ready(session)) = (&self.settings_dir, &self.loader.state)
@@ -2719,9 +2784,44 @@ impl Shell {
             }
             _ => {}
         }
+        if self.sort_open {
+            use iced::keyboard::{Key, key::Named};
+            match &message {
+                Message::Dismiss
+                | Message::Key(iced::keyboard::Event::KeyPressed {
+                    key: Key::Named(Named::Escape),
+                    ..
+                }) => {
+                    message = Message::QuickSort(QuickSort::Close);
+                }
+                Message::Key(iced::keyboard::Event::KeyPressed {
+                    key: Key::Named(key @ (Named::ArrowUp | Named::ArrowDown)),
+                    ..
+                }) => {
+                    return self.move_sort_focus(*key == Named::ArrowDown);
+                }
+                Message::Navigate(_)
+                | Message::WindowFocus(false)
+                | Message::ChangeView(..)
+                | Message::Filters
+                | Message::Tab(_)
+                | Message::Exchange(exchange::Action::Open(_))
+                | Message::TilePressed(_)
+                | Message::Cinema(
+                    cinema::Action::ToggleFilters
+                    | cinema::Action::Open(_)
+                    | cinema::Action::New
+                    | cinema::Action::Category(_),
+                ) => {
+                    self.close_sort_menu();
+                }
+                _ => {}
+            }
+        }
         let refresh_accessibility = !matches!(
             message,
             Message::Tick(_)
+                | Message::ViewsSaved(Ok(()))
                 | Message::MediaSizes(..)
                 | Message::MediaEvent(_, super::media_import::Event::Progress { .. })
                 | Message::Exchange(exchange::Action::Pulse)
@@ -3463,6 +3563,7 @@ impl Shell {
                         self.quality = quality::State::default();
                         self.migration = None;
                         self.compatibility_restore = None;
+                        self.catalog_captions.get_mut().clear();
                         self.cinema = cinema::State::load(&session.cinema);
                         self.cards = session.cards.clone();
                         self.tabs = session.tabs.clone();
@@ -3773,6 +3874,7 @@ impl Shell {
                         self.reduce = reduce;
                     }
                     if let LoadState::Ready(session) = &self.loader.state {
+                        self.catalog_captions.get_mut().clear();
                         self.cinema = cinema::State::load(&session.cinema);
                         self.cards = session.cards.clone();
                         self.tabs = session.tabs.clone();
@@ -4602,9 +4704,14 @@ impl Shell {
                     }
                 }
             }
+            Message::ChangeView(page, mode) => task = self.change_view(page, mode),
+            Message::ViewsSaved(result) => task = self.finish_view_save(result),
             Message::ThemeLoaded(result) => {
+                self.views_loading = false;
                 self.theme_pending = false;
-                if let Ok(light) = result {
+                if let Ok((light, (notes, cinema))) = result {
+                    self.notes_view = notes;
+                    self.cinema_view = cinema;
                     self.light_theme = light;
                 } else if let Err(error) = result {
                     self.error = error;
@@ -4823,6 +4930,9 @@ impl Shell {
                 }
                 self.notes_section = v;
                 self.focus = Some(Focus::NoteSection(v));
+            }
+            Message::QuickSort(choice) => {
+                task = self.quick_sort_update(choice);
             }
             Message::Filters => {
                 self.focus = Some(Focus::Filters);
@@ -5568,6 +5678,7 @@ impl Shell {
             || old_overlay != self.nav.overlay
             || old_dialog != self.nav.dialog
         {
+            self.close_sort_menu();
             self.tile_delete.clear();
             self.letter_motion.clear();
             self.motion.clear();
@@ -5879,9 +5990,9 @@ impl Shell {
         } else {
             tokens::PAGE_PADDING
         };
-        let columns = self.catalog_grid(padding).0;
-        let height = crate::ui::card_layout::CARD_WIDTH * (2.5 - 0.9 * self.density.value());
-        let stride = height + tokens::GAP;
+        let note_views::Grid {
+            columns, stride, ..
+        } = self.catalog_grid(padding);
         let mut top = self.grid_top;
         let mut cells = vec![];
         for (group, label, cards) in self.catalog_groups() {
@@ -6156,6 +6267,11 @@ impl Shell {
             Focus::LinkRemove(_) => Some(Icon::Minus),
             Focus::LinkAdd(_) => Some(Icon::New),
             Focus::Filters => Some(Icon::Settings),
+            Focus::ListSort => Some(if self.list_sort_ascending() {
+                Icon::SortAscending
+            } else {
+                Icon::SortDescending
+            }),
             Focus::Group => Some(Icon::Group),
             Focus::FilterReset | Focus::ClearTagSearch => Some(Icon::Clear),
             Focus::Settings => Some(Icon::Settings),
@@ -7342,7 +7458,7 @@ impl Shell {
         format!(
             "{:?}",
             (
-                list.tab,
+                (self.notes_view, list.tab),
                 &f.tags,
                 (f.tags.len() > 1).then_some(f.tag_match),
                 f.from,
@@ -7360,12 +7476,7 @@ impl Shell {
         let filter = &self.nav.list.filter;
         let mut panel = column![
             row![
-                self.action(
-                    labels::FIL_TRY,
-                    Focus::Filters,
-                    Message::Filters,
-                    self.filters_open
-                ),
+                self.filter_buttons(self.notes_view, Message::Filters, self.filters_open),
                 text_input(
                     labels::POISK_PO_ZAMETKAM_ILI_KARTOCHKI,
                     &self.nav.list.search
@@ -7390,6 +7501,7 @@ impl Shell {
                 text(labels::format_label!(FORMAT_NAYDENO[results]))
                     .size(12)
                     .color(tokens::muted(self.light_theme)),
+                self.view_switch(self.notes_view),
             ]
             .spacing(10)
             .align_y(iced::Alignment::Center),
@@ -7683,11 +7795,6 @@ impl Shell {
         }
     }
 
-    fn catalog_grid(&self, padding: f32) -> (usize, f32) {
-        let gutter = if self.grouped { 56. } else { 0. };
-        crate::ui::card_layout::grid(self.size.width - 2. * padding - gutter, tokens::GAP)
-    }
-
     fn group_letters(&self) -> Vec<(char, f32)> {
         if !self.grouped || self.nav.page != Page::List || self.nav.overlay.is_some() {
             return vec![];
@@ -7697,9 +7804,9 @@ impl Shell {
         } else {
             tokens::PAGE_PADDING
         };
-        let (columns, _) = self.catalog_grid(padding);
-        let stride =
-            crate::ui::card_layout::CARD_WIDTH * (2.5 - 0.9 * self.density.value()) + tokens::GAP;
+        let note_views::Grid {
+            columns, stride, ..
+        } = self.catalog_grid(padding);
         let mut top = self.grid_top;
         let mut letters = vec![];
         for (tag, label, cards) in self.group_catalog_cards(self.visible_cards()) {
@@ -8137,12 +8244,16 @@ impl Shell {
                     .style(tokens::panel),
                 );
             } else if self.nav.page == Page::List {
-                let (columns, gap) = self.catalog_grid(padding);
-                let width = crate::ui::card_layout::CARD_WIDTH;
-                let height = width * (2.5 - 0.9 * self.density.value());
+                let layout = self.catalog_grid(padding);
+                let note_views::Grid {
+                    columns,
+                    gap,
+                    height,
+                    stride,
+                    ..
+                } = layout;
                 let mut grid = column![].spacing(0);
                 let mut top = self.grid_top;
-                let stride = height + tokens::GAP;
                 let numbers = self.collection_numbers();
                 let mut incoming = HashMap::<CardId, usize>::new();
                 for target in self.cards.iter().flat_map(|card| &card.manifest.outgoing) {
@@ -8190,8 +8301,8 @@ impl Shell {
                             line = line.push(self.tile(
                                 card,
                                 group,
-                                width,
-                                height,
+                                layout,
+                                (index, count),
                                 numbers.get(&card.manifest.id).copied(),
                                 incoming.get(&card.manifest.id).copied().unwrap_or(0),
                             ));
@@ -8243,8 +8354,11 @@ impl Shell {
                     .into()
             }
         };
-        let body = if letters.is_empty() {
+        // Keep the same widget tree when a new sort removes the group rail.
+        let body = if self.nav.page != Page::List {
             body
+        } else if letters.is_empty() {
+            stack![body].into()
         } else {
             let mut shortcuts = column![].spacing(3);
             for (letter, offset) in letters {
@@ -9559,13 +9673,58 @@ impl Shell {
         &self,
         card: &'a SavedCard,
         group: Option<TagId>,
-        width: f32,
-        height: f32,
+        layout: note_views::Grid,
+        (index, count): (usize, usize),
         collection_number: Option<u64>,
         incoming: usize,
     ) -> Element<'a, Message> {
         let id = card.manifest.id;
         let number = collection_number.unwrap_or_else(|| card.manifest.number.get());
+        let note_views::Grid { width, height, .. } = layout;
+        let tile = if self.notes_view == crate::ui::card_layout::ViewMode::Cards {
+            self.full_note(card, width, height, number, incoming)
+        } else {
+            self.condensed_note(card, layout, number, index, count)
+        };
+        let tile = container(tile)
+            .id(crate::ui::positions::cell_id(id, group))
+            .clip(true)
+            .width(width)
+            .height(height);
+        let outgoing = card.manifest.outgoing.len();
+        if self.nav.overlay.is_some() || self.nav.dialog.is_some() {
+            return tile.into();
+        }
+        let label = card.manifest.title.as_ref().map_or_else(
+            || labels::format_label!(FORMAT_KARTOCHKA[number]),
+            |title| labels::format_label!(FORMAT_KARTOCHKA_2 [number, title]),
+        );
+        let label = if outgoing > 0 || incoming > 0 {
+            labels::format_label!(FORMAT_ISKHODYASHCHIE_SVYAZI_VKHODYASHCHIE_SVYAZI [label, outgoing, incoming])
+        } else {
+            label
+        };
+        self.accessible_control(
+            format!("card:{id}:{group:?}"),
+            &label,
+            true,
+            Message::TilePressed(id),
+            mouse_area(tile)
+                .on_enter(Message::Hover(id))
+                .on_exit(Message::Leave(id))
+                .on_press(Message::TilePressed(id)),
+        )
+    }
+
+    fn full_note<'a>(
+        &self,
+        card: &'a SavedCard,
+        width: f32,
+        height: f32,
+        number: u64,
+        incoming: usize,
+    ) -> Element<'a, Message> {
+        let id = card.manifest.id;
         let outer = self.motion.get(&id).map_or(0., Transition::value);
         let focused = self.keyboard_focus && self.focus == Some(Focus::Card(id));
         let has_cover = self.covers.contains_key(&id);
@@ -9780,38 +9939,15 @@ impl Shell {
                     .padding(10),
             );
         }
-        let tile = container(layers)
-            .id(crate::ui::positions::cell_id(id, group))
-            .clip(true)
+        container(layers)
             .width(width)
             .height(height)
             .style(|theme| container::Style {
                 background: Some(tokens::surface(theme).into()),
                 border: iced::Border::default().rounded(tokens::RADIUS),
                 ..Default::default()
-            });
-        if self.nav.overlay.is_some() || self.nav.dialog.is_some() {
-            return tile.into();
-        }
-        let label = card.manifest.title.as_ref().map_or_else(
-            || labels::format_label!(FORMAT_KARTOCHKA[number]),
-            |title| labels::format_label!(FORMAT_KARTOCHKA_2 [number, title]),
-        );
-        let label = if outgoing > 0 || incoming > 0 {
-            labels::format_label!(FORMAT_ISKHODYASHCHIE_SVYAZI_VKHODYASHCHIE_SVYAZI [label, outgoing, incoming])
-        } else {
-            label
-        };
-        self.accessible_control(
-            format!("card:{id}:{group:?}"),
-            &label,
-            true,
-            Message::TilePressed(id),
-            mouse_area(tile)
-                .on_enter(Message::Hover(id))
-                .on_exit(Message::Leave(id))
-                .on_press(Message::TilePressed(id)),
-        )
+            })
+            .into()
     }
 }
 

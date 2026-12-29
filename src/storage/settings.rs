@@ -1,6 +1,6 @@
 //! Global settings live outside the user-selected library.
 use super::transaction::{Result, checked_path};
-use crate::domain::ids::TabId;
+use crate::{domain::ids::TabId, ui::card_layout::ViewMode};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     fs,
@@ -51,9 +51,57 @@ impl SettingsStore {
         }
         tx.execute_batch("CREATE TABLE IF NOT EXISTS selected_tabs(library_path TEXT PRIMARY KEY, notes_tab TEXT, cinema_category TEXT)")?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS cinema_view(library_path TEXT PRIMARY KEY, rail_hidden INTEGER NOT NULL CHECK(rail_hidden IN (0,1)))")?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS view_modes(
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                notes TEXT NOT NULL,
+                cinema TEXT NOT NULL
+            )",
+        )?;
         tx.commit()?;
         Ok(Self { db })
     }
+    /// Global display modes in (notes, cinema) order, independent of the library path.
+    pub fn view_modes(&self) -> Result<(ViewMode, ViewMode)> {
+        fn decode(value: &str) -> ViewMode {
+            match value {
+                "compact" => ViewMode::Compact,
+                "list" => ViewMode::List,
+                _ => ViewMode::Cards,
+            }
+        }
+        Ok(self
+            .db
+            .query_row(
+                "SELECT notes, cinema FROM view_modes WHERE singleton=1",
+                [],
+                |row| {
+                    Ok((
+                        decode(&row.get::<_, String>(0)?),
+                        decode(&row.get::<_, String>(1)?),
+                    ))
+                },
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    pub fn save_view_modes(directory: &Path, notes: ViewMode, cinema: ViewMode) -> Result<()> {
+        fn encode(mode: ViewMode) -> &'static str {
+            match mode {
+                ViewMode::Cards => "cards",
+                ViewMode::Compact => "compact",
+                ViewMode::List => "list",
+            }
+        }
+        Self::open(directory)?.db.execute(
+            "INSERT INTO view_modes(singleton, notes, cinema) VALUES (1,?1,?2)
+             ON CONFLICT(singleton) DO UPDATE SET notes=excluded.notes, cinema=excluded.cinema",
+            [encode(notes), encode(cinema)],
+        )?;
+        Ok(())
+    }
+
     pub fn cinema_rail_hidden(&self, library: &Path) -> Result<bool> {
         let key = library
             .to_str()

@@ -17,3 +17,4 @@ pub mod tooltip;
 pub mod control;
 pub mod effects;
 pub mod labels;
+pub mod sort_popup;

@@ -176,18 +176,22 @@ pub(super) enum Order {
     Priority,
 }
 
+pub(super) fn direction_words(order: Order) -> [&'static str; 2] {
+    match order {
+        Order::Date => ["Сначала новые", "Сначала старые"],
+        Order::Name => ["От Я до А", "От А до Я"],
+        Order::Number => [labels::PO_UBYVANIYU, labels::PO_VOZRASTANIYU],
+        Order::Priority => ["Сначала высокий", "Сначала низкий"],
+    }
+}
+
 pub(super) fn direction(
     asc: bool,
     order: Order,
     focus: Option<bool>,
     reverse: Option<Message>,
 ) -> Element<'static, Message> {
-    let words = match order {
-        Order::Date => ["Сначала новые", "Сначала старые"],
-        Order::Name => ["От Я до А", "От А до Я"],
-        Order::Number => [labels::PO_UBYVANIYU, labels::PO_VOZRASTANIYU],
-        Order::Priority => ["Сначала высокий", "Сначала низкий"],
-    };
+    let words = direction_words(order);
     paired_choice(
         "filter-direction",
         asc,

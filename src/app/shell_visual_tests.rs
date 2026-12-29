@@ -59,6 +59,10 @@ impl iced::advanced::widget::Operation for Bounds {
             "cover-announcement",
             "cover-score",
             "cinema-cover-art",
+            "list-sort",
+            "view-Cards",
+            "view-Compact",
+            "view-List",
             "cinema-favorite",
             "favorite-tab",
             "download-toggle",
@@ -395,7 +399,7 @@ pub(super) fn render_with_scroll_offset(
         cursor,
         &bounds,
     );
-    if menu_trigger.is_some() || help.is_some() {
+    if menu_trigger.is_some() || help.is_some() || shell.sort_open {
         let overlay = element
             .as_widget_mut()
             .overlay(
@@ -412,7 +416,59 @@ pub(super) fn render_with_scroll_offset(
             // Render the expanded menu, not its first (fully clipped) frame.
             std::thread::sleep(std::time::Duration::from_millis(206));
         }
+        if shell.sort_open {
+            overlay.update(
+                &iced::Event::Window(iced::window::Event::RedrawRequested(
+                    Instant::now() + std::time::Duration::from_millis(220),
+                )),
+                Layout::new(&menu),
+                cursor,
+                &renderer,
+                &mut clipboard,
+                &mut iced::advanced::Shell::new(&mut messages),
+            );
+        }
         overlay.draw(&mut renderer, &theme, &style, Layout::new(&menu), cursor);
+
+        if shell.sort_open {
+            let trigger = measured.0["list-sort"];
+            let position = iced::Point::new(trigger.center_x(), trigger.y + trigger.height + 54.);
+            messages.clear();
+            for event in [
+                press.clone(),
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                    iced::mouse::Button::Left,
+                )),
+            ] {
+                let mut dispatch = iced::advanced::Shell::new(&mut messages);
+                overlay.update(
+                    &event,
+                    Layout::new(&menu),
+                    iced::mouse::Cursor::Available(position),
+                    &renderer,
+                    &mut clipboard,
+                    &mut dispatch,
+                );
+                assert!(dispatch.is_event_captured());
+            }
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|m| matches!(
+                        match m {
+                            Message::PressResponse(_, msg) => msg.as_ref(),
+                            other => other,
+                        },
+                        Message::QuickSort(
+                            QuickSort::Note(SortBy::Updated)
+                                | QuickSort::Cinema(cinema::CinemaSort::Updated)
+                        )
+                    ))
+                    .count(),
+                1,
+                "{messages:?}"
+            );
+        }
 
         if let Some(field) = picker {
             let last = iced::Point::new(field.center_x(), field.y + 4.5 * field.height);
@@ -2071,5 +2127,72 @@ fn render_active_replay() {
     for (w, h) in [(900., 640.), (1280., 850.)] {
         resize(&mut shell, w, h);
         render(&shell, "cinema-rewatching");
+    }
+}
+
+#[test]
+#[ignore = "render responsive display modes"]
+fn render_display_modes() {
+    for (page, section) in [(Page::List, "notes"), (Page::Cinema, "cinema")] {
+        let mut shell = Shell::with_demo(true);
+        shell.reduce = true;
+        if page == Page::List {
+            for (card, art) in shell.cards.iter().rev().zip([
+                &include_bytes!("../../assets/cinema/backgrounds/orbit.png")[..],
+                &include_bytes!("../../assets/cinema/backgrounds/city.png")[..],
+                &include_bytes!("../../assets/cinema/backgrounds/ether.png")[..],
+            ]) {
+                shell.covers.insert(
+                    card.manifest.id,
+                    iced::widget::image::Handle::from_bytes(art),
+                );
+            }
+        }
+        let _ = shell.update(Message::Navigate(Intent::Page(page)));
+        for (width, height) in [(900., 640.), (1280., 850.)] {
+            resize(&mut shell, width, height);
+            shell.light_theme = width == 900.;
+            for mode in [ViewMode::Compact, ViewMode::List] {
+                let _ = shell.update(Message::ChangeView(page, mode));
+                let bounds = render(&shell, &format!("display-{section}-{mode:?}")).0;
+                let last = bounds["view-List"];
+                assert_eq!(bounds.contains_key("list-sort"), mode == ViewMode::List);
+                if let Some(sort) = bounds.get("list-sort") {
+                    assert_eq!(sort.center_y(), last.center_y());
+                    assert!(sort.x < 105.);
+                }
+                assert!(last.x + last.width <= width);
+                assert_eq!(last.width, 39.);
+                assert_eq!(last.height, 36.);
+                assert_eq!(last.x - bounds["view-Cards"].x, 84.);
+            }
+            if width == 1280. {
+                let _ = shell.update(if page == Page::List {
+                    Message::Sort(SortBy::Title)
+                } else {
+                    Message::Cinema(cinema::Action::Sort(cinema::CinemaSort::Rating))
+                });
+                render(&shell, &format!("display-{section}-sorted"));
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "render the anchored list sort menus"]
+fn render_list_sort_popup() {
+    for (page, section) in [(Page::List, "notes"), (Page::Cinema, "cinema")] {
+        let mut shell = Shell::with_demo(true);
+        shell.reduce = true;
+        let _ = shell.update(Message::Navigate(Intent::Page(page)));
+        let _ = shell.update(Message::ChangeView(page, ViewMode::List));
+        let _ = shell.update(Message::QuickSort(QuickSort::Toggle));
+        assert!(shell.sort_open);
+        for (width, height) in [(900., 640.), (1280., 850.)] {
+            resize(&mut shell, width, height);
+            shell.light_theme = width == 900.;
+            let layout = render(&shell, &format!("sort-popup-{section}"));
+            assert!(layout.0.contains_key("list-sort"));
+        }
     }
 }

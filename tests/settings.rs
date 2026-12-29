@@ -61,3 +61,50 @@ fn motion_save_preserves_unavailable_library_and_boot_without_library() {
     assert!(!boot.reduce_motion && boot.session.is_err());
     assert!(!missing.exists());
 }
+
+#[test]
+fn view_modes_are_independent_and_survive_restart_and_library_changes() {
+    use dreamlist::ui::card_layout::ViewMode::{Cards, Compact, List};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let mut store = SettingsStore::open(dir).unwrap();
+    assert_eq!(store.view_modes().unwrap(), (Cards, Cards));
+    store.save_light_theme(true).unwrap();
+    for (notes, cinema) in [
+        (Compact, Cards),
+        (Compact, List),
+        (List, List),
+        (List, Compact),
+        (Cards, Compact),
+    ] {
+        SettingsStore::save_view_modes(dir, notes, cinema).unwrap();
+        let settings = Settings {
+            library_path: Some(dir.join(format!("{notes:?}-{cinema:?}"))),
+            reduce_motion: true,
+        };
+        store.save(&settings).unwrap();
+        let restored = SettingsStore::open(dir).unwrap();
+        assert_eq!(restored.view_modes().unwrap(), (notes, cinema));
+        assert!(restored.light_theme().unwrap());
+        assert_eq!(restored.load().unwrap(), settings);
+    }
+}
+
+#[test]
+fn legacy_settings_default_to_cards_and_unknown_modes_fall_back_individually() {
+    use dreamlist::ui::card_layout::ViewMode::{Cards, List};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let db = rusqlite::Connection::open(dir.join("settings.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE settings(singleton INTEGER PRIMARY KEY, library_path TEXT, reduce_motion INTEGER);
+         INSERT INTO settings VALUES(1,NULL,1);
+         PRAGMA user_version=1;",
+    ).unwrap();
+    let store = SettingsStore::open(dir).unwrap();
+    assert!(store.load().unwrap().reduce_motion);
+    assert_eq!(store.view_modes().unwrap(), (Cards, Cards));
+    db.execute_batch("INSERT INTO view_modes VALUES(1,'future-mode','list')")
+        .unwrap();
+    assert_eq!(store.view_modes().unwrap(), (Cards, List));
+}
