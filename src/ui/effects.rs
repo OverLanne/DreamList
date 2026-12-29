@@ -104,6 +104,8 @@ pub struct MenuIcons {
 
 pub enum Effect {
     FramePacer,
+    ClipBounds,
+    ScrollFit,
     VirtualRows(usize, usize),
     HomeValue {
         loading: bool,
@@ -160,6 +162,7 @@ pub fn motion<'a, M: 'a>(effect: Effect, child: impl Into<Element<'a, M>>) -> El
     Element::new(Motion {
         effect,
         wheel_step: None,
+        on_fit: None,
         content: child.into(),
         reduce: REDUCED.get(),
     })
@@ -174,9 +177,25 @@ pub fn icon_menu<'a, M: 'a>(
         content: child.into(),
         reduce: REDUCED.get(),
         wheel_step: Some(Box::new(step)),
+        on_fit: None,
+    })
+}
+/// Iced skips on_scroll when the entire content fits after a resize.
+/// Keep the wrapper mounted even when the scroll offset is zero.
+pub fn watch_scroll_fit<'a, M: 'a>(
+    content: iced::widget::Scrollable<'a, M>,
+    on_fit: Option<fn() -> M>,
+) -> Element<'a, M> {
+    Element::new(Motion {
+        effect: ScrollFit,
+        wheel_step: None,
+        on_fit,
+        content: content.into(),
+        reduce: true,
     })
 }
 struct Motion<'a, M> {
+    on_fit: Option<fn() -> M>,
     wheel_step: Option<Box<dyn Fn(f32) -> Option<M> + 'a>>,
     effect: Effect,
     content: Element<'a, M>,
@@ -455,6 +474,9 @@ impl<M> Motion<'_, M> {
         bounds: Rectangle,
         viewport: &Rectangle,
     ) -> mouse::Cursor {
+        if matches!(self.effect, ClipBounds) && !cursor.is_over(bounds) {
+            return mouse::Cursor::Unavailable;
+        }
         if let Some(frame) = self.grid_frame(state, bounds, viewport) {
             frame.cursor(cursor)
         } else {
@@ -550,6 +572,10 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         self.content.as_widget().size()
     }
     fn size_hint(&self) -> Size<Length> {
+        // Column drops zero-sized children. Keep the folded strip mounted.
+        if matches!(self.effect, ClipBounds) {
+            return Size::new(self.content.as_widget().size().width, iced::Length::Shrink);
+        }
         self.content.as_widget().size_hint()
     }
     fn layout(&mut self, t: &mut Tree, r: &Renderer, l: &layout::Limits) -> layout::Node {
@@ -558,6 +584,9 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             .layout(&mut t.children[0], r, l)
     }
     fn operate(&mut self, t: &mut Tree, l: Layout<'_>, r: &Renderer, o: &mut dyn Operation) {
+        if matches!(self.effect, ClipBounds) && l.bounds().height <= 0. {
+            return;
+        }
         self.content
             .as_widget_mut()
             .operate(&mut t.children[0], l, r, o)
@@ -573,6 +602,9 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         sh: &mut Shell<'_, M>,
         v: &Rectangle,
     ) {
+        if matches!(self.effect, ClipBounds) && l.bounds().height <= 0. {
+            return;
+        }
         let s = t.state.downcast_mut::<State>();
         if matches!(self.effect, HomeValue { loading: true, .. })
             && !matches!(e, Event::Window(iced::window::Event::RedrawRequested(_)))
@@ -649,7 +681,15 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         {
             sh.publish(message);
         }
-        if matches!(self.effect, VirtualRows(..)) {
+        if let Some(on_fit) = self.on_fit
+            && matches!(e, Event::Window(iced::window::Event::RedrawRequested(_)))
+            && l.children()
+                .next()
+                .is_some_and(|child| child.bounds().height <= l.bounds().height)
+        {
+            sh.publish(on_fit());
+        }
+        if matches!(self.effect, VirtualRows(..) | ClipBounds | ScrollFit) {
             return;
         }
         if matches!(self.effect, FramePacer) {
@@ -1182,6 +1222,9 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         v: &Rectangle,
         r: &Renderer,
     ) -> mouse::Interaction {
+        if matches!(self.effect, ClipBounds) && l.bounds().height <= 0. {
+            return mouse::Interaction::None;
+        }
         let c = self.cursor(t.state.downcast_ref::<State>(), c, l.bounds(), v);
         self.content
             .as_widget()
@@ -1195,6 +1238,9 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         v: &Rectangle,
         tr: Vector,
     ) -> Option<overlay::Element<'b, M, Theme, Renderer>> {
+        if matches!(self.effect, ClipBounds) && l.bounds().height <= 0. {
+            return None;
+        }
         let child = self
             .content
             .as_widget_mut()
@@ -1242,6 +1288,9 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         c: mouse::Cursor,
         v: &Rectangle,
     ) {
+        if matches!(self.effect, ClipBounds) && l.bounds().height <= 0. {
+            return;
+        }
         let b = l.bounds();
         let s = t.state.downcast_ref::<State>();
         let grid = self.grid_frame(s, b, v);
@@ -1251,6 +1300,12 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 .as_widget()
                 .draw(&t.children[0], r, theme, style, l, c, v)
         };
+        if matches!(self.effect, ClipBounds) {
+            if let Some(clip) = b.intersection(v) {
+                r.with_layer(clip, draw);
+            }
+            return;
+        }
         let primary = crate::ui::theme::highlight(theme);
         let dark = theme.palette().background.r < 0.5;
         let quad = |r: &mut Renderer,
@@ -2343,6 +2398,7 @@ mod tests {
         let mut row: Motion<'_, ()> = Motion {
             effect: FilterRow(Some(start), 90),
             wheel_step: None,
+            on_fit: None,
             content: iced::widget::Space::new().into(),
             reduce: false,
         };
@@ -2381,6 +2437,7 @@ mod tests {
         let mut row: Motion<'_, ()> = Motion {
             effect: Item(2),
             wheel_step: None,
+            on_fit: None,
             content: iced::widget::Space::new().into(),
             reduce: false,
         };

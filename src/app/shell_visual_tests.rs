@@ -85,6 +85,7 @@ impl iced::advanced::widget::Operation for Bounds {
             "home-watching-progress",
             "home-planned-date",
             "search-filter-panel",
+            "catalog-grip",
             "description",
             "description-frame",
             "card-title-view",
@@ -2194,5 +2195,93 @@ fn render_list_sort_popup() {
             let layout = render(&shell, &format!("sort-popup-{section}"));
             assert!(layout.0.contains_key("list-sort"));
         }
+    }
+}
+
+#[test]
+#[ignore = "render pinned catalog header and hover states"]
+fn render_catalog_grip() {
+    for (page, section) in [(Page::List, "notes"), (Page::Cinema, "cinema")] {
+        let mut shell = Shell::with_demo(true);
+        shell.reduce = true;
+        shell.window_focused = true;
+        let _ = shell.update(Message::Navigate(Intent::Page(page)));
+        let _ = shell.update(Message::ChangeView(page, ViewMode::List));
+        resize(&mut shell, 1280., 850.);
+        let scroll = |y| {
+            if page == Page::List {
+                Message::Scroll(y, 640.)
+            } else {
+                Message::Cinema(cinema::Action::ListScrolled(y, 24.))
+            }
+        };
+        let at_top = render(&shell, &format!("grip-{section}-top")).0;
+        assert!(!at_top.contains_key("catalog-grip"));
+        let _ = shell.update(scroll(140.));
+        let down = render(&shell, &format!("grip-{section}-down")).0;
+        assert_eq!(down["catalog-grip"].center_x(), 640.);
+        assert_eq!(down["search-filter-panel"].y, tokens::HEADER_HEIGHT + 24.);
+        let _ = shell.update(Message::CatalogHover(true));
+        let hover = render(&shell, &format!("grip-{section}-hover")).0;
+        assert_eq!(
+            hover["search-filter-panel"].y,
+            at_top["search-filter-panel"].y
+        );
+        let _ = shell.update(scroll(0.));
+        assert!(
+            !render(&shell, &format!("grip-{section}-back"))
+                .0
+                .contains_key("catalog-grip")
+        );
+    }
+}
+
+#[test]
+fn resizing_until_catalog_fits_restores_tabs_once() {
+    let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+        crate::ui::fonts::FAMILY,
+        iced::Pixels(16.),
+    ));
+    for page in [Page::List, Page::Cinema] {
+        let mut shell = Shell::with_demo(true);
+        shell.reduce = true;
+        let _ = shell.update(Message::Navigate(Intent::Page(page)));
+        let _ = shell.update(Message::ChangeView(page, ViewMode::List));
+        let _ = shell.update(if page == Page::List {
+            Message::Scroll(60., 480.)
+        } else {
+            Message::Cinema(cinema::Action::ListScrolled(60., 24.))
+        });
+        let mut tree = Tree::empty();
+        for (height, expected) in [(640., 0), (950., 1), (950., 0)] {
+            resize(&mut shell, 900., height);
+            let mut messages = Vec::new();
+            {
+                let mut view = shell.view();
+                tree.diff(view.as_widget());
+                let node = view.as_widget_mut().layout(
+                    &mut tree,
+                    &renderer,
+                    &Limits::new(Size::ZERO, shell.size),
+                );
+                view.as_widget_mut().update(
+                    &mut tree,
+                    &iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now())),
+                    Layout::new(&node),
+                    iced::mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut iced::advanced::Shell::new(&mut messages),
+                    &iced::Rectangle::with_size(shell.size),
+                );
+            }
+            messages.retain(|m| matches!(m, Message::CatalogFits(p) if *p == page));
+            assert_eq!(messages.len(), expected, "{page:?} {height}");
+            for message in messages {
+                let _ = shell.update(message);
+            }
+        }
+        assert_eq!(shell.nav.list.scroll_y, 0.);
+        assert!(!shell.cinema_scrolled());
     }
 }

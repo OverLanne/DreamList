@@ -12,6 +12,7 @@ pub struct Positions {
     pub cards: Vec<(CardId, f32)>,
     origin: f32,
     cells: std::collections::HashMap<Id, usize>,
+    pub viewport: Option<f32>,
     pub grid_top: Option<f32>,
 }
 impl Operation<Self> for Positions {
@@ -21,13 +22,14 @@ impl Operation<Self> for Positions {
     fn scrollable(
         &mut self,
         id: Option<&Id>,
-        _: Rectangle,
+        bounds: Rectangle,
         content: Rectangle,
         _: iced::Vector,
         _: &mut dyn Scrollable,
     ) {
         if id == Some(&Id::new("list")) {
             self.origin = content.y;
+            self.viewport = Some(bounds.height);
         }
     }
     fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
@@ -68,6 +70,7 @@ impl Positions {
             cards,
             cells: mapping,
             grid_top: None,
+            viewport: None,
             origin: 0.,
         }
     }

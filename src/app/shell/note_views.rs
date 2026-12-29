@@ -13,6 +13,8 @@ pub(super) struct Grid {
 }
 
 impl Shell {
+    pub(super) const RAIL_WIDTH: f32 = 20.;
+
     // Drawing, keyboard reveal, scroll anchors and group jumps share exactly one geometry.
     pub(super) fn catalog_grid(&self, padding: f32) -> Grid {
         let gutter = if self.grouped { 56. } else { 0. };
@@ -47,30 +49,35 @@ impl Shell {
         first: bool,
         last: bool,
         color: Color,
+        marker: Option<Element<'static, Message>>,
     ) -> Element<'static, Message> {
         let segment = |hidden: bool| {
             container(Space::new())
-                .width(1)
+                .width(2)
                 .height(Fill)
                 .style(move |theme: &iced::Theme| container::Style {
                     background: (!hidden).then(|| tokens::panel(theme).border.color.into()),
                     ..Default::default()
                 })
         };
-        column![
-            segment(first),
+        let marker = marker.unwrap_or_else(|| {
             container(Space::new())
                 .width(10)
                 .height(10)
                 .style(move |_| container::Style {
                     border: iced::Border::default().width(2).rounded(5).color(color),
                     ..Default::default()
-                }),
+                })
+                .into()
+        });
+        column![
+            segment(first),
+            container(marker).center_x(Self::RAIL_WIDTH),
             segment(last)
         ]
         .align_x(Center)
         .spacing(4)
-        .width(12)
+        .width(Self::RAIL_WIDTH)
         .height(76)
         .into()
     }
@@ -315,7 +322,7 @@ impl Shell {
                 }
             };
             let gap = if narrow { 12. } else { 16. };
-            let body_width = width - axis_width - 12. - 2. * gap;
+            let body_width = width - axis_width - Self::RAIL_WIDTH - 2. * gap;
             let badge = if narrow { 118. } else { 146. };
             let show_date = sort != SortBy::DreamDate;
             let show_number = sort != SortBy::Number;
@@ -365,7 +372,7 @@ impl Shell {
             }
             row![
                 container(datum).align_right(axis_width),
-                Self::timeline_rail(index == 0, index + 1 == count, accent),
+                Self::timeline_rail(index == 0, index + 1 == count, accent, None),
                 content
             ]
             .spacing(gap)

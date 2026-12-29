@@ -540,6 +540,7 @@ pub(super) struct State {
     undo: Option<journal::Undo>,
     pending_undo: Option<journal::Undo>,
     undoing: bool,
+    announced: std::cell::OnceCell<std::collections::HashSet<Uuid>>,
     blocked: std::cell::OnceCell<std::collections::HashSet<Uuid>>,
     data: Cinema,
     ordered_ids: std::cell::OnceCell<Vec<Uuid>>,
@@ -727,6 +728,11 @@ impl State {
         )
     }
 
+    fn announced_projects(&self) -> &std::collections::HashSet<Uuid> {
+        self.announced
+            .get_or_init(|| self.data.titles_in_announced_projects())
+    }
+
     fn filtered_titles(&self) -> impl Iterator<Item = &Title> {
         let needle = crate::domain::model::name_key(&self.query);
         let rating = rating_threshold(&self.rating_query);
@@ -743,7 +749,7 @@ impl State {
             .collect();
         let projects = self.filter.announcements[1]
             .is_some()
-            .then(|| self.data.titles_in_announced_projects());
+            .then(|| self.announced_projects());
         // Inspect all active parts before applying search, year or other card filters.
         let mut excluded = std::collections::HashSet::new();
         if self.filter.excludes_series() {
@@ -765,7 +771,7 @@ impl State {
             !excluded.contains(&t.id)
                 && self
                     .filter
-                    .matches(t, projects.as_ref().is_some_and(|ids| ids.contains(&t.id)))
+                    .matches(t, projects.is_some_and(|ids| ids.contains(&t.id)))
                 // Use the same cached file lookup as the poster. A missing file
                 // can leave the manifest flag set while the tile shows a placeholder.
                 && self.filter.cover.is_none_or(|v| self.data.cover_path(t.id).is_some() == v)
@@ -829,10 +835,16 @@ impl State {
                 .or_insert_with(|| profile.replay_marks_through(t.seen).len());
             return (count as u32, Some(t.seen));
         }
-        progress_counts(t)
+        let (seen, total) = progress_counts(t);
+        // The next episode is a display horizon only. Leave the stored total unknown.
+        (
+            seen,
+            total.or_else(|| (seen > 0).then(|| seen.saturating_add(1))),
+        )
     }
 
     pub(super) fn replace_data(&mut self, data: Cinema) {
+        self.announced.take();
         self.home_counts.take();
         self.home_choices.take();
         self.blocked.take();
@@ -2565,17 +2577,24 @@ fn tile_ticket(
         let expanded = 37. + text_width.get_or_init(|| measured_width(label, 13.).ceil()) + 12.;
         43. + (expanded - 43.) * reveal
     };
-    let edge = |bytes: &'static [u8], w| {
-        svg(svg::Handle::from_memory(bytes))
+    static STUB: std::sync::LazyLock<svg::Handle> = std::sync::LazyLock::new(|| {
+        svg::Handle::from_memory(
+            include_bytes!("../../../assets/icons/announcement-stub.svg").as_slice(),
+        )
+    });
+    static EDGE: std::sync::LazyLock<svg::Handle> = std::sync::LazyLock::new(|| {
+        svg::Handle::from_memory(
+            include_bytes!("../../../assets/icons/announcement-edge.svg").as_slice(),
+        )
+    });
+    let edge = |handle: &svg::Handle, w| {
+        svg(handle.clone())
             .width(w)
             .height(26)
             .style(move |_, _| svg::Style { color: Some(paper) })
     };
     let paper_row = row![
-        edge(
-            include_bytes!("../../../assets/icons/announcement-stub.svg"),
-            8
-        ),
+        edge(&STUB, 8),
         container(Space::new())
             .width(Fill)
             .height(26)
@@ -2583,10 +2602,7 @@ fn tile_ticket(
                 background: Some(paper.into()),
                 ..Default::default()
             }),
-        edge(
-            include_bytes!("../../../assets/icons/announcement-edge.svg"),
-            5
-        )
+        edge(&EDGE, 5)
     ]
     .width(width);
     let icon = glyph
@@ -4963,42 +4979,40 @@ impl Shell {
         let (columns, gap) = self.cinema_view.grid(available, tokens::GAP);
         let width = (available - (columns - 1) as f32 * gap) / columns as f32;
         let titles = c.sorted_ids();
-        let mut controls = column![
-            row![
-                self.filter_buttons(self.cinema_view, msg(Action::ToggleFilters), c.filters_open),
-                text_input(labels::CINEMA_SEARCH_TITLE_OR_CHRONOLOGY, &c.query)
-                    .id("search")
-                    .style(tokens::input)
-                    .padding([9, 12])
-                    .size(14)
-                    .width(Fill)
-                    .on_input(|value| msg(Action::Query(value))),
-                self.action(
-                    labels::SBROSIT_POISK_I_FIL_TRY,
-                    Focus::FilterReset,
-                    msg(Action::ResetFilters),
-                    false
-                ),
-                text(labels::format_label!(FORMAT_NAYDENO_3 [], titles.len()))
-                    .size(12)
-                    .color(tokens::muted(self.light_theme)),
-                self.view_switch(self.cinema_view),
-            ]
-            .spacing(10)
-            .align_y(iced::Alignment::Center)
+        let search = row![
+            self.filter_buttons(self.cinema_view, msg(Action::ToggleFilters), c.filters_open),
+            text_input(labels::CINEMA_SEARCH_TITLE_OR_CHRONOLOGY, &c.query)
+                .id("search")
+                .style(tokens::input)
+                .padding([9, 12])
+                .size(14)
+                .width(Fill)
+                .on_input(|value| msg(Action::Query(value))),
+            self.action(
+                labels::SBROSIT_POISK_I_FIL_TRY,
+                Focus::FilterReset,
+                msg(Action::ResetFilters),
+                false
+            ),
+            text(labels::format_label!(FORMAT_NAYDENO_3 [], titles.len()))
+                .size(12)
+                .color(tokens::muted(self.light_theme)),
+            self.view_switch(self.cinema_view),
         ]
-        .spacing(10);
+        .spacing(10)
+        .align_y(iced::Alignment::Center);
+        let mut controls = column![].spacing(10);
         let ordered = self.cinema_view != ViewMode::List
             && (c.sort != CinemaSort::Updated || matches!(c.sort_direction, Direction::Ascending));
         if c.filters_open {
             controls = controls.push(c.filter_panel(self));
         }
-        if c.filter.has_selection()
+        let chips_visible = c.filter.has_selection()
             || c.favorites_only
             || c.downloaded_only
             || !c.rating_query.trim().is_empty()
-            || (ordered && !c.filters_open)
-        {
+            || (ordered && !c.filters_open);
+        if chips_visible {
             let mut chips = row![].spacing(8);
             if c.hide_unranked {
                 chips = chips.push(btn(
@@ -5085,7 +5099,7 @@ impl Shell {
             }
             controls = controls.push(chips.wrap());
         }
-        let mut page = column![heading].spacing(tokens::SECTION_GAP);
+        let mut page = column![].spacing(tokens::SECTION_GAP);
         if self.demo {
             page = page.push(
                 text(labels::DEMONSTRATSIONNAYA_BIBLIOTEKA_IZMENENIYA_NE_ZAPISYVAYUTSYA)
@@ -5108,7 +5122,7 @@ impl Shell {
                 .style(tokens::panel),
             );
         }
-        page = page.push(search_filter_panel(controls));
+
         if titles.is_empty() {
             page = page.push(text(if !c.load_error.is_empty() {
                 &c.load_error
@@ -5170,14 +5184,33 @@ impl Shell {
                 rows.column(grid, row_gap),
             ));
         }
-        scrollable(container(page).width(Fill).padding(pad))
+        let padding = self.catalog_padding(pad);
+        let results = scrollable(container(page).width(Fill).padding(padding))
             .id("cinema-list")
             .on_scroll(move |viewport| {
-                let header = (viewport.content_bounds().height - pad - grid_height).max(0.);
+                let header =
+                    (viewport.content_bounds().height - padding.bottom - grid_height).max(0.);
                 msg(Action::ListScrolled(viewport.absolute_offset().y, header))
             })
-            .height(Fill)
-            .into()
+            .height(Fill);
+        self.pinned_catalog(
+            pad,
+            heading.into(),
+            self.catalog_search(
+                search.into(),
+                controls.into(),
+                c.filters_open || chips_visible,
+            ),
+            crate::ui::effects::watch_scroll_fit(
+                results,
+                self.cinema_scrolled()
+                    .then_some(|| Message::CatalogFits(Page::Cinema)),
+            ),
+        )
+    }
+
+    pub(super) fn cinema_scrolled(&self) -> bool {
+        self.cinema.list_offset > 0.
     }
 
     fn cinema_tile_height(&self) -> f32 {
