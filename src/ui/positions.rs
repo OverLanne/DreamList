@@ -34,6 +34,10 @@ impl Operation<Self> for Positions {
     }
     fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
         if let Some(id) = id {
+            if *id == Id::new("catalog-content") {
+                self.viewport = self.viewport.map(|h| h - (bounds.y - self.origin));
+                self.origin = bounds.y;
+            }
             if *id == Id::new("catalog-grid") {
                 self.grid_top = Some(bounds.y - self.origin);
             }

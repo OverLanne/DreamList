@@ -52,7 +52,7 @@ pub fn switch<'a, M: 'a>(
         .filter(|p| p.0 == vertical)
         .map(|(_, i, t)| (i, t));
     if vertical {
-        motion(Outgoing(index, target), child)
+        motion(FilterPage(index, target), child)
     } else {
         motion(Outgoing(index, target), motion(Switch(index, key), child))
     }
@@ -104,8 +104,11 @@ pub struct MenuIcons {
 
 pub enum Effect {
     FramePacer,
-    ClipBounds,
+    ClipBounds(Option<super::glass::Reveal>),
     ScrollFit,
+    MeasureInset(super::glass::Inset),
+    Spacer(super::glass::Inset),
+    Glass(super::glass::Panels),
     VirtualRows(usize, usize),
     HomeValue {
         loading: bool,
@@ -115,6 +118,7 @@ pub enum Effect {
     Panel,
     Shade(DepthCount, usize, Option<Instant>, f32),
     Outgoing(usize, Option<(usize, Instant)>),
+    FilterPage(usize, Option<(usize, Instant)>),
     Depth(DepthCount, usize, Option<Instant>),
     Page(usize, Option<(usize, Instant)>),
     Press(bool, std::rc::Rc<Cell<Option<f32>>>),
@@ -126,6 +130,7 @@ pub enum Effect {
     Rail(usize),
     RailVertical(usize),
     Switch(usize, String),
+    PanelSwitch(usize, String),
     Invalid(bool),
     Warning,
     Photo(String),
@@ -147,6 +152,8 @@ pub enum Effect {
     Review(ReviewStyle),
     Cascade(f32, usize),
     FilterRow(Option<Instant>, u64),
+    TitleShift(Vector, f32),
+    TitleGhost,
     SectionMarker(f32, f32, u8, u8),
     Hover,
     Episode(u32, bool, bool),
@@ -222,6 +229,7 @@ struct State {
     initial_width: f32,
     phase: f32,
     closing: Option<MenuClose>,
+    glass: std::cell::RefCell<Option<Box<super::glass::Cache>>>,
 }
 impl State {
     // Keep position independent of opacity: a reversal may begin anywhere
@@ -424,6 +432,10 @@ impl GridFrame {
 }
 
 impl<M> Motion<'_, M> {
+    fn leaving_panel(&self) -> bool {
+        matches!(&self.effect, Depth(count, level, Some(_)) if count.get() == *level + 1)
+    }
+
     fn grid_frame(
         &self,
         state: &State,
@@ -433,7 +445,7 @@ impl<M> Motion<'_, M> {
         if self.reduce {
             return None;
         }
-        if let Page(_, pending) | Outgoing(_, pending) = self.effect {
+        if let Page(_, pending) | Outgoing(_, pending) | FilterPage(_, pending) = self.effect {
             return (state.index.is_some() && (state.at.is_some() || pending.is_some())).then(
                 || GridFrame {
                     clip: bounds.intersection(viewport).unwrap_or_default(),
@@ -457,7 +469,7 @@ impl<M> Motion<'_, M> {
                     1. - ease_motion(state.phase, 0.2, 0.72, 0.22),
                 )
             }
-            Switch(..) => (bounds, state.origin * 22., 1. - state.value),
+            Switch(..) | PanelSwitch(..) => (bounds, state.origin * 22., 1. - state.value),
             _ => return None,
         };
         Some(GridFrame {
@@ -474,8 +486,16 @@ impl<M> Motion<'_, M> {
         bounds: Rectangle,
         viewport: &Rectangle,
     ) -> mouse::Cursor {
-        if matches!(self.effect, ClipBounds) && !cursor.is_over(bounds) {
+        if let ClipBounds(reveal) = self.effect
+            && !cursor.is_over(reveal.map_or(bounds, |reveal| reveal.clip(bounds)))
+        {
             return mouse::Cursor::Unavailable;
+        }
+        if let Depth(_, _, None) = self.effect
+            && !self.reduce
+            && state.at.is_some()
+        {
+            return cursor - panel_offset(state.value);
         }
         if let Some(frame) = self.grid_frame(state, bounds, viewport) {
             frame.cursor(cursor)
@@ -484,45 +504,50 @@ impl<M> Motion<'_, M> {
         }
     }
 
-    // Hit testing follows the last painted position, including the stagger delay.
-    fn row_cursor(&self, state: &State, cursor: mouse::Cursor, bounds: Rectangle) -> mouse::Cursor {
+    // None means the row is still hidden. Hit testing and floating menus
+    // must track the same last-painted displacement through a stagger delay.
+    fn row_offset(&self, state: &State) -> Option<Vector> {
         if self.reduce {
-            return cursor;
+            return Some(Vector::ZERO);
         }
         if let Cascade(ms, index) = self.effect
             && ms < 400.
         {
             let progress = cascade_progress(ms, index);
-            if progress <= 0. {
-                return mouse::Cursor::Unavailable;
-            }
-            return cursor - Vector::new(CASCADE_SHIFT * (1. - progress), 0.);
+            return (progress > 0.).then_some(Vector::new(CASCADE_SHIFT * (1. - progress), 0.));
         }
         if let WizardRow(Some(start), row) = self.effect {
-            // Unlike the note rows, the wizard clips each group at its final bounds.
             if state.at != Some(start) || state.index != row || state.value <= 0. {
-                return mouse::Cursor::Unavailable;
+                return None;
             }
-            if state.value < 1. {
-                if !cursor.is_over(bounds) {
-                    return mouse::Cursor::Unavailable;
-                }
-                return cursor - Vector::new(row.map_or(0., |i| wizard_offset(i, state.value)), 0.);
-            }
+            return Some(Vector::new(
+                row.map_or(0., |i| wizard_offset(i, state.value)),
+                0.,
+            ));
         }
         if let FilterRow(Some(start), delay) = self.effect {
             let at = start + std::time::Duration::from_millis(delay);
             if state.at == Some(at) {
-                if state.value <= 0. {
-                    return mouse::Cursor::Unavailable;
-                }
-                return cursor - Vector::new((1. - state.value) * 12., 0.);
+                return (state.value > 0.).then_some(Vector::new((1. - state.value) * 12., 0.));
             }
             if Instant::now() <= at {
-                return mouse::Cursor::Unavailable;
+                return None;
             }
         }
-        cursor
+        Some(Vector::ZERO)
+    }
+
+    fn row_cursor(&self, state: &State, cursor: mouse::Cursor, bounds: Rectangle) -> mouse::Cursor {
+        // Unlike the note rows, the wizard clips each group at its final bounds.
+        if !self.reduce
+            && matches!(self.effect, WizardRow(Some(_), _))
+            && state.value < 1.
+            && !cursor.is_over(bounds)
+        {
+            return mouse::Cursor::Unavailable;
+        }
+        self.row_offset(state)
+            .map_or(mouse::Cursor::Unavailable, |delta| cursor - delta)
     }
 }
 impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
@@ -573,18 +598,42 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
     }
     fn size_hint(&self) -> Size<Length> {
         // Column drops zero-sized children. Keep the folded strip mounted.
-        if matches!(self.effect, ClipBounds) {
+        if matches!(self.effect, ClipBounds(_)) {
             return Size::new(self.content.as_widget().size().width, iced::Length::Shrink);
         }
         self.content.as_widget().size_hint()
     }
     fn layout(&mut self, t: &mut Tree, r: &Renderer, l: &layout::Limits) -> layout::Node {
+        if let ClipBounds(Some(reveal)) = self.effect {
+            // Lay out the tabs at full height even while only a sliver is exposed.
+            let node = self
+                .content
+                .as_widget_mut()
+                .layout(&mut t.children[0], r, l);
+            if reveal.progress < 1. {
+                let size = Size::new(node.size().width, node.size().height * reveal.progress);
+                return layout::Node::with_children(size, node.children().to_vec());
+            }
+            return node;
+        }
+        if let Spacer(inset) = &self.effect {
+            return layout::Node::new(Size::new(0., inset.get()));
+        }
+        if let MeasureInset(inset) = &self.effect {
+            // The surrounding stack fills the viewport, but the panels shrink to content.
+            let node = self
+                .content
+                .as_widget_mut()
+                .layout(&mut t.children[0], r, &l.loose());
+            inset.set(node.size().height);
+            return node;
+        }
         self.content
             .as_widget_mut()
             .layout(&mut t.children[0], r, l)
     }
     fn operate(&mut self, t: &mut Tree, l: Layout<'_>, r: &Renderer, o: &mut dyn Operation) {
-        if matches!(self.effect, ClipBounds) && l.bounds().height <= 0. {
+        if matches!(self.effect, ClipBounds(_)) && l.bounds().height <= 0. {
             return;
         }
         self.content
@@ -602,7 +651,9 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         sh: &mut Shell<'_, M>,
         v: &Rectangle,
     ) {
-        if matches!(self.effect, ClipBounds) && l.bounds().height <= 0. {
+        if matches!(self.effect, TitleGhost)
+            || matches!(self.effect, ClipBounds(_)) && l.bounds().height <= 0.
+        {
             return;
         }
         let s = t.state.downcast_mut::<State>();
@@ -666,9 +717,14 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         let c = self.cursor(s, c, l.bounds(), v);
         let was_captured = sh.is_event_captured();
         let previous_press = PRESSED.get();
-        self.content
-            .as_widget_mut()
-            .update(&mut t.children[0], e, l, c, r, cb, sh, v);
+        // The final bounds are no longer hit targets during the exit zoom.
+        // Keep advancing the panel itself without forwarding input or
+        // scheduling work from controls that are about to disappear.
+        if !self.leaving_panel() {
+            self.content
+                .as_widget_mut()
+                .update(&mut t.children[0], e, l, c, r, cb, sh, v);
+        }
         // A pick list without its current value captures command-wheel but
         // cannot find the adjacent item. Keep iced's hover and modifier checks.
         if let Some(step) = &self.wheel_step
@@ -689,7 +745,10 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         {
             sh.publish(on_fit());
         }
-        if matches!(self.effect, VirtualRows(..) | ClipBounds | ScrollFit) {
+        if matches!(
+            self.effect,
+            VirtualRows(..) | ClipBounds(_) | ScrollFit | MeasureInset(_) | Spacer(_) | Glass(_)
+        ) {
             return;
         }
         if matches!(self.effect, FramePacer) {
@@ -767,7 +826,8 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         };
         let now = *now;
         let ms = match &self.effect {
-            Cascade(..) | SectionMarker(..) | Menu | IconMenu(_) | InlineMenu => return,
+            TitleShift(..) | TitleGhost | Cascade(..) | SectionMarker(..) | Menu | IconMenu(_)
+            | InlineMenu => return,
             HomeValue { loading, order, .. } => {
                 let visible = b.intersects(v) && !self.reduce;
                 if *loading {
@@ -939,13 +999,13 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                     (false, false) => 310.,
                 }
             }
-            Page(index, pending) | Outgoing(index, pending) => {
+            Page(index, pending) | Outgoing(index, pending) | FilterPage(index, pending) => {
                 s.page_frame(
                     *index,
                     *pending,
                     now,
                     self.reduce,
-                    matches!(self.effect, Outgoing(..)),
+                    matches!(self.effect, Outgoing(..) | FilterPage(..)),
                 );
                 if s.at.is_some() {
                     sh.request_redraw()
@@ -1016,7 +1076,8 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                     && b.intersects(v)
                 {
                     let at = *start + std::time::Duration::from_millis(*delay);
-                    let t = now.saturating_duration_since(at).as_secs_f32() / 0.220;
+                    let duration = 0.220;
+                    let t = now.saturating_duration_since(at).as_secs_f32() / duration;
                     if t < 1. {
                         s.at = Some(at);
                         s.value = ease_motion(t, 0.2, 0.74, 0.24);
@@ -1094,7 +1155,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                     Photo(k) => k.as_str(),
                     Notice(_, key) => key.as_str(),
                     Toast(key) => key,
-                    Slide(k) | Switch(_, k) => k.as_str(),
+                    Slide(k) | Switch(_, k) | PanelSwitch(_, k) => k.as_str(),
                     Review(style) => match style {
                         ReviewStyle::Cascade => "cascade",
                         ReviewStyle::Scan => "scan",
@@ -1134,8 +1195,9 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                     s.target(1., now, self.reduce);
                 } else if s.key.as_deref() != Some(key) || s.notice_end != end {
                     s.notice_end = end;
-                    let skip = s.key.is_none() && matches!(self.effect, Slide(_) | Switch(..));
-                    if let Switch(i, _) = self.effect {
+                    let skip = s.key.is_none()
+                        && matches!(self.effect, Slide(_) | Switch(..) | PanelSwitch(..));
+                    if let Switch(i, _) | PanelSwitch(i, _) = self.effect {
                         s.origin = if s.index.replace(i).is_some_and(|old| old > i) {
                             -1.
                         } else {
@@ -1171,7 +1233,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                     Panel => 310.,
 
                     Slide(_) => 260.,
-                    Switch(..) => 192.,
+                    Switch(..) | PanelSwitch(..) => 192.,
                     Review(_) => 420.,
                     Episode(..) => 330.,
                     _ => unreachable!(),
@@ -1194,10 +1256,18 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 s.at = None;
             }
         } else if let Some(at) = s.at
-            && matches!(self.effect, Switch(..) | Photo(_))
+            && matches!(self.effect, Depth(..) | Shade(..))
+        {
+            let t = now.saturating_duration_since(at).as_secs_f32() * 1000. / ms;
+            s.value = s.to + (s.from - s.to) * exit_visibility(t);
+            if t >= 1. {
+                s.at = None;
+            }
+        } else if let Some(at) = s.at
+            && matches!(self.effect, Switch(..) | PanelSwitch(..) | Photo(_))
         {
             let elapsed = now.saturating_duration_since(at).as_secs_f32() * 1000. / ms;
-            let x = if matches!(self.effect, Switch(..)) {
+            let x = if matches!(self.effect, Switch(..) | PanelSwitch(..)) {
                 0.18
             } else {
                 0.2
@@ -1222,7 +1292,10 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         v: &Rectangle,
         r: &Renderer,
     ) -> mouse::Interaction {
-        if matches!(self.effect, ClipBounds) && l.bounds().height <= 0. {
+        if matches!(self.effect, TitleGhost)
+            || self.leaving_panel()
+            || matches!(self.effect, ClipBounds(_)) && l.bounds().height <= 0.
+        {
             return mouse::Interaction::None;
         }
         let c = self.cursor(t.state.downcast_ref::<State>(), c, l.bounds(), v);
@@ -1238,9 +1311,25 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         v: &Rectangle,
         tr: Vector,
     ) -> Option<overlay::Element<'b, M, Theme, Renderer>> {
-        if matches!(self.effect, ClipBounds) && l.bounds().height <= 0. {
+        if matches!(self.effect, TitleGhost)
+            || self.leaving_panel()
+            || matches!(self.effect, ClipBounds(_)) && l.bounds().height <= 0.
+        {
             return None;
         }
+        // Overlay anchors are in window coordinates. Compose with the
+        // parent's translation (including any scroll offset), not the cursor.
+        let s = t.state.downcast_ref::<State>();
+        let tr = if matches!(self.effect, Depth(_, _, None)) && !self.reduce && s.at.is_some() {
+            tr + panel_offset(s.value)
+        } else if let Some(frame) = self.grid_frame(s, l.bounds(), v) {
+            if frame.veil >= 1. {
+                return None;
+            }
+            tr + frame.offset
+        } else {
+            tr + self.row_offset(s)?
+        };
         let child = self
             .content
             .as_widget_mut()
@@ -1257,8 +1346,8 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             _ => None,
         };
         let instant = self.reduce && s.closing.is_none();
-        if instant && icons.is_none() {
-            s.tip_at = (matches!(self.effect, InlineMenu) && child.is_some()).then(Instant::now);
+        if instant && matches!(self.effect, Hover | Episode(..)) {
+            s.tip_at = None;
             return child;
         }
         let Some(child) = child else {
@@ -1288,22 +1377,93 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         c: mouse::Cursor,
         v: &Rectangle,
     ) {
-        if matches!(self.effect, ClipBounds) && l.bounds().height <= 0. {
+        if matches!(self.effect, ClipBounds(_)) && l.bounds().height <= 0. {
             return;
         }
         let b = l.bounds();
         let s = t.state.downcast_ref::<State>();
         let grid = self.grid_frame(s, b, v);
-        let c = grid.map_or_else(|| self.row_cursor(s, c, b), |frame| frame.cursor(c));
+        let c = if matches!(self.effect, TitleGhost) || self.leaving_panel() {
+            mouse::Cursor::Unavailable
+        } else if matches!(self.effect, Depth(..)) {
+            self.cursor(s, c, b, v)
+        } else {
+            grid.map_or_else(|| self.row_cursor(s, c, b), |frame| frame.cursor(c))
+        };
         let draw = |r: &mut Renderer| {
             self.content
                 .as_widget()
                 .draw(&t.children[0], r, theme, style, l, c, v)
         };
-        if matches!(self.effect, ClipBounds) {
-            if let Some(clip) = b.intersection(v) {
-                r.with_layer(clip, draw);
+        // Iced batches quads below text, images and child clips within a layer.
+        // Put the fade in its own subsequent layer, clipped to the viewport.
+        let fade = |r: &mut Renderer, bounds: Rectangle, radius: f32, color: Color| {
+            if color.a > 0.
+                && let Some(clip) = bounds.intersection(v)
+            {
+                r.with_layer(clip, |r| {
+                    r.fill_quad(
+                        renderer::Quad {
+                            bounds,
+                            border: iced::border::rounded(radius),
+                            ..Default::default()
+                        },
+                        color,
+                    );
+                });
             }
+        };
+        if let TitleShift(offset, opacity) = self.effect {
+            if opacity > 0.
+                && let Some(clip) = b.intersection(v)
+            {
+                // Child layers may establish their own clip, so constrain their viewport too.
+                r.with_layer(clip, |r| {
+                    r.with_translation(offset, |r| {
+                        self.content.as_widget().draw(
+                            &t.children[0],
+                            r,
+                            theme,
+                            style,
+                            l,
+                            c,
+                            &(clip - offset),
+                        )
+                    })
+                });
+                fade(
+                    r,
+                    clip,
+                    0.,
+                    super::theme::surface(theme).scale_alpha(1. - opacity),
+                );
+            }
+            return;
+        }
+        if let ClipBounds(reveal) = self.effect {
+            let mask = reveal.map_or(b, |reveal| reveal.clip(b));
+            if let Some(clip) = mask.intersection(v) {
+                r.with_layer(clip, |r| {
+                    self.content
+                        .as_widget()
+                        .draw(&t.children[0], r, theme, style, l, c, &clip)
+                });
+            }
+            return;
+        }
+        if let Glass(panels) = &self.effect {
+            draw(r);
+            panels.paint(&s.glass, r, theme, b, |sample, strip| {
+                self.content.as_widget().draw(
+                    &t.children[0],
+                    sample,
+                    theme,
+                    style,
+                    l,
+                    mouse::Cursor::Unavailable,
+                    &strip,
+                )
+            });
             return;
         }
         let primary = crate::ui::theme::highlight(theme);
@@ -1412,50 +1572,78 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                     draw(r)
                 } else if s.value > 0. {
                     let q = 1. - s.value;
-                    r.with_translation(Vector::new(0., 8. * q), |r| {
-                        draw(r);
-                        quad(
-                            r,
-                            b,
-                            8.,
-                            if wide {
-                                theme.palette().background
-                            } else {
-                                crate::ui::theme::surface(theme)
-                            }
-                            .scale_alpha(q),
-                            Default::default(),
-                        );
-                    });
+                    let delta = Vector::new(0., 8. * q);
+                    r.with_translation(delta, draw);
+                    let surface = if wide {
+                        theme.palette().background
+                    } else {
+                        crate::ui::theme::surface(theme)
+                    };
+                    fade(r, b + delta, 8., surface.scale_alpha(q));
                 }
                 return;
             }
             Rail(i) | RailVertical(i) => {
-                quad(
-                    r,
-                    b.expand(4.),
-                    14.,
-                    if dark {
-                        Color::BLACK.scale_alpha(0.32)
-                    } else {
-                        crate::ui::theme::RAIL
-                    },
-                    Default::default(),
-                );
+                if matches!(self.effect, RailVertical(_)) {
+                    if let Some(tab) = l.children().nth(i) {
+                        let mut rect = tab.bounds();
+                        if !self.reduce && s.at.is_some() {
+                            rect.y = b.y + s.value;
+                        }
+                        let (start, end) = if dark {
+                            (primary.scale_alpha(0.18), primary.scale_alpha(0.04))
+                        } else {
+                            (
+                                super::theme::selected_fill(theme, false, 0.18),
+                                Color::from_rgb8(244, 251, 248),
+                            )
+                        };
+                        r.fill_quad(
+                            renderer::Quad {
+                                bounds: rect,
+                                border: iced::border::rounded(super::theme::FILTER_ITEM_RADIUS),
+                                ..Default::default()
+                            },
+                            iced::gradient::Linear::new(std::f32::consts::FRAC_PI_2)
+                                .add_stop(0., start)
+                                .add_stop(1., end),
+                        );
+                        let height = (rect.height - 8.).max(0.);
+                        quad(
+                            r,
+                            Rectangle {
+                                x: b.x - super::theme::FILTER_PADDING,
+                                y: rect.center_y() - height / 2.,
+                                width: 3.,
+                                height,
+                            },
+                            1.5,
+                            primary,
+                            Default::default(),
+                        );
+                    }
+                    draw(r);
+                    return;
+                }
+                if dark {
+                    quad(
+                        r,
+                        b.expand(4.),
+                        14.,
+                        Color::BLACK.scale_alpha(0.32),
+                        Default::default(),
+                    );
+                }
                 if let Some(tab) = l.children().nth(i) {
                     let mut rect = tab.bounds();
                     if !self.reduce && s.at.is_some() {
-                        if matches!(self.effect, RailVertical(_)) {
-                            rect.y = b.y + s.value
-                        } else {
-                            rect.x = b.x + s.value
-                        }
+                        rect.x = b.x + s.value;
                         rect.width = s.width + (s.initial_width - s.width) * s.phase;
                     }
                     let pill = if dark {
                         Color::from_rgb8(43, 44, 51)
                     } else {
-                        Color::WHITE
+                        super::theme::selected_fill(theme, false, 0.)
                     };
                     quad(
                         r,
@@ -1466,34 +1654,19 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                             color: if dark {
                                 Color::BLACK.scale_alpha(0.25)
                             } else {
-                                theme.palette().text.scale_alpha(0.14)
+                                Color::TRANSPARENT
                             },
                             offset: Vector::new(0., 2.),
                             blur_radius: 6.,
                         },
                     );
-                    let (indicator, offset) = if matches!(self.effect, RailVertical(_)) {
-                        let height = (rect.height - 12.).clamp(0., 24.);
-                        (
-                            Rectangle {
-                                x: rect.x + 2.,
-                                y: rect.center_y() - height / 2.,
-                                width: 3.,
-                                height,
-                            },
-                            Vector::new(2., 0.),
-                        )
-                    } else {
-                        (
-                            Rectangle {
-                                x: rect.center_x() - 14.,
-                                y: rect.y + rect.height - 4.,
-                                width: 28.,
-                                height: 3.,
-                            },
-                            Vector::new(0., -2.),
-                        )
+                    let indicator = Rectangle {
+                        x: rect.center_x() - 14.,
+                        y: rect.y + rect.height - 4.,
+                        width: 28.,
+                        height: 3.,
                     };
+                    let offset = Vector::new(0., -2.);
                     quad(
                         r,
                         indicator,
@@ -1555,7 +1728,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 draw(r);
                 return;
             }
-            Depth(ref count, level, _) => {
+            Depth(ref count, level, closing) => {
                 let k = if s.index.is_none() || self.reduce {
                     1.
                 } else {
@@ -1565,11 +1738,17 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                     return;
                 } else if k == 1. {
                     draw(r)
+                } else if closing.is_none() {
+                    // Keep glyphs and SVGs at their final raster size while entering.
+                    r.with_translation(panel_offset(k), draw);
                 } else {
+                    // A close can interrupt the entrance before the panel settles.
+                    // Start at the last painted offset and at full glyph size.
+                    let k = (k / s.from.max(f32::EPSILON)).min(1.);
                     let dy = if count.get() > level + 1 {
                         0.
                     } else {
-                        100. * (1. - k).min(0.09)
+                        panel_offset(s.from).y * k + 100. * (1. - k).min(0.09)
                     };
                     // Soften fine detail as the panel recedes. Avoid rasterizing
                     // tiny glyphs and thumbnails during the last frames.
@@ -1580,12 +1759,11 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                                 draw(r);
                             }
                             if veil > 0. {
-                                quad(
+                                fade(
                                     r,
                                     b,
                                     crate::ui::theme::RADIUS,
                                     crate::ui::theme::surface(theme).scale_alpha(veil),
-                                    Default::default(),
                                 );
                             }
                         })
@@ -1593,16 +1771,23 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 }
                 return;
             }
-            Page(..) | Outgoing(..) => {
+            Page(..) | Outgoing(..) | FilterPage(..) => {
                 if let Some(frame) = grid {
                     if frame.clip.width > 0. && frame.clip.height > 0. {
-                        r.with_layer(frame.clip, |r| r.with_translation(frame.offset, draw));
-                        quad(
+                        if frame.veil < 1. {
+                            r.with_layer(frame.clip, |r| r.with_translation(frame.offset, draw));
+                        }
+                        fade(
                             r,
                             frame.clip,
                             0.,
-                            theme.palette().background.scale_alpha(frame.veil),
-                            Default::default(),
+                            // Filters sit inside a panel, not on the page background.
+                            if matches!(self.effect, FilterPage(..)) {
+                                crate::ui::theme::surface(theme)
+                            } else {
+                                theme.palette().background
+                            }
+                            .scale_alpha(frame.veil),
                         );
                     }
                 } else {
@@ -1759,13 +1944,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 } else {
                     crate::ui::theme::surface(theme)
                 };
-                r.fill_quad(
-                    renderer::Quad {
-                        bounds: clip,
-                        ..Default::default()
-                    },
-                    surface.scale_alpha(1. - progress),
-                );
+                fade(r, clip, 0., surface.scale_alpha(1. - progress));
             }
             return;
         }
@@ -1823,16 +2002,14 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 let q = 1. - s.value;
                 let dx = q * 12.;
                 // Reveal within the panel padding without clipping the moving corners.
-                r.with_translation(Vector::new(dx, 0.), |r| {
-                    draw(r);
-                    quad(
-                        r,
-                        b,
-                        0.,
-                        crate::ui::theme::surface(theme).scale_alpha(q),
-                        Default::default(),
-                    );
-                });
+                let delta = Vector::new(dx, 0.);
+                r.with_translation(delta, draw);
+                fade(
+                    r,
+                    b + delta,
+                    0.,
+                    crate::ui::theme::surface(theme).scale_alpha(q),
+                );
             }
             return;
         }
@@ -1850,18 +2027,13 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             // bounds would slice off the moving trailing corners.
             let delta = Vector::new(CASCADE_SHIFT * q, 0.);
             if (b + delta).intersects(v) {
-                r.with_translation(delta, |r| {
-                    draw(r);
-                    if q > 0.001 {
-                        quad(
-                            r,
-                            b,
-                            0.,
-                            crate::ui::theme::surface(theme).scale_alpha(q),
-                            Default::default(),
-                        );
-                    }
-                });
+                r.with_translation(delta, draw);
+                fade(
+                    r,
+                    b + delta,
+                    0.,
+                    crate::ui::theme::surface(theme).scale_alpha(q),
+                );
             }
             return;
         }
@@ -1933,13 +2105,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                         // Match the projected size of the reference's perspective(700px) translateZ(-65px).
                         zoom(r, b, 700. / (700. + 65. * q), |r| {
                             draw(r);
-                            quad(
-                                r,
-                                b,
-                                9.,
-                                crate::ui::theme::surface(theme).scale_alpha(q),
-                                Default::default(),
-                            );
+                            fade(r, b, 9., crate::ui::theme::surface(theme).scale_alpha(q));
                         })
                     })
                 }
@@ -1968,26 +2134,26 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             }
             Press(..) => zoom(r, b, spring(s.phase), draw),
             Check(_) => zoom(r, b, check_scale(s.phase), draw),
-            Item(_) | Switch(..) => {
+            Item(_) | Switch(..) | PanelSwitch(..) => {
                 let Some(frame) = grid else { return };
                 if frame.clip.width <= 0. || frame.clip.height <= 0. {
                     return;
                 }
                 let item = matches!(self.effect, Item(_));
-                if item && frame.veil >= 1. {
+                if frame.veil >= 1. {
                     return;
                 }
-                let veil = theme.palette().background.scale_alpha(frame.veil);
-                r.with_layer(frame.clip, |r| {
-                    r.with_translation(frame.offset, |r| {
-                        draw(r);
-                        if item {
-                            quad(r, b, 9., veil, Default::default());
-                        }
-                    })
-                });
-                if !item {
-                    quad(r, frame.clip, 0., veil, Default::default());
+                let surface = if matches!(self.effect, PanelSwitch(..)) {
+                    super::theme::surface(theme)
+                } else {
+                    theme.palette().background
+                };
+                let veil = surface.scale_alpha(frame.veil);
+                r.with_layer(frame.clip, |r| r.with_translation(frame.offset, draw));
+                if item {
+                    fade(r, b + frame.offset, 9., veil);
+                } else {
+                    fade(r, frame.clip, 0., veil);
                 }
             }
             Slide(_) => {
@@ -2017,11 +2183,10 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                     }
                     ReviewStyle::Assemble => zoom(r, b, 1. + 0.13 * remaining, draw),
                 });
-                r.fill_quad(
-                    renderer::Quad {
-                        bounds: clip,
-                        ..Default::default()
-                    },
+                fade(
+                    r,
+                    clip,
+                    0.,
                     crate::ui::theme::surface(theme).scale_alpha(remaining),
                 );
             }
@@ -2086,6 +2251,10 @@ fn wizard_offset(row: usize, progress: f32) -> f32 {
     (if row.is_multiple_of(2) { 54. } else { -54. }) * (1. - progress)
 }
 
+fn panel_offset(value: f32) -> Vector {
+    Vector::new(0., 140. * (1. - value))
+}
+
 fn zoom(r: &mut Renderer, b: Rectangle, k: f32, draw: impl FnOnce(&mut Renderer)) {
     r.with_transformation(
         Transformation::translate(b.center_x(), b.center_y())
@@ -2103,6 +2272,7 @@ struct MenuClose {
     at: Instant,
     event: Event,
     cursor: mouse::Cursor,
+    origin: iced::Point,
     inside: bool,
 }
 impl MenuClose {
@@ -2203,6 +2373,26 @@ impl<M> overlay::Overlay<M, Theme, Renderer> for Pop<'_, M> {
         cb: &mut dyn Clipboard,
         sh: &mut Shell<'_, M>,
     ) {
+        // iced pick_list selects its last hovered row on mouse press. A wheel
+        // scroll or moving parent can change that row under a stationary mouse.
+        // Resolve it once at press time, before freezing input for the exit.
+        if self.anchor.is_some()
+            && self.closing.is_none()
+            && matches!(
+                e,
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            )
+            && let Some(position) = c.position_over(l.bounds())
+        {
+            self.child.as_overlay_mut().update(
+                &Event::Mouse(mouse::Event::CursorMoved { position }),
+                l,
+                c,
+                r,
+                cb,
+                sh,
+            );
+        }
         if self.instant {
             return self.child.as_overlay_mut().update(e, l, c, r, cb, sh);
         }
@@ -2212,10 +2402,13 @@ impl<M> overlay::Overlay<M, Theme, Renderer> for Pop<'_, M> {
                     if close.inside
                         && let Some(close) = self.closing.take()
                     {
+                        // The window or tab can finish sliding during the menu's
+                        // exit. Replay at the same point within the moved menu.
+                        let travel = l.bounds().position() - close.origin;
                         self.child.as_overlay_mut().update(
                             &close.event,
                             l,
-                            close.cursor,
+                            close.cursor + travel,
                             r,
                             cb,
                             sh,
@@ -2250,6 +2443,7 @@ impl<M> overlay::Overlay<M, Theme, Renderer> for Pop<'_, M> {
                     at: Instant::now(),
                     event: e.clone(),
                     cursor: c,
+                    origin: l.bounds().position(),
                     inside,
                 });
                 sh.request_redraw();
@@ -2392,6 +2586,100 @@ fn check_scale(t: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tab_fade_covers_nested_layers() {
+        use iced::widget::{Space, container};
+        let size = Size::new(64., 32.);
+        let bounds = Rectangle::with_size(size);
+        for effect in [
+            Page(0, None),
+            FilterPage(0, None),
+            PanelSwitch(0, "card".into()),
+            Switch(0, "list".into()),
+        ] {
+            let mut renderer = Renderer::Secondary(iced_tiny_skia::Renderer::new(
+                crate::ui::fonts::FAMILY,
+                iced::Pixels(16.),
+            ));
+            let content = container(Space::new().width(64).height(32))
+                .style(|_| container::Style::default().background(Color::BLACK));
+            let mut panel: Element<'_, ()> = motion(effect, motion(ClipBounds(None), content));
+            let mut tree = Tree::new(panel.as_widget());
+            let node = panel.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, size),
+            );
+            let phase = tree.state.downcast_mut::<State>();
+            phase.index = Some(0);
+            phase.at = Some(Instant::now());
+            phase.value = 0.5;
+            panel.as_widget().draw(
+                &tree,
+                &mut renderer,
+                &Theme::Light,
+                &renderer::Style {
+                    text_color: Color::BLACK,
+                },
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &bounds,
+            );
+            let Renderer::Secondary(renderer) = &mut renderer else {
+                unreachable!()
+            };
+            let mut pixels = tiny_skia::Pixmap::new(64, 32).unwrap();
+            renderer.draw(
+                &mut pixels.as_mut(),
+                &mut tiny_skia::Mask::new(64, 32).unwrap(),
+                &iced_tiny_skia::graphics::Viewport::with_physical_size(Size::new(64, 32), 1.),
+                &[bounds],
+                Color::WHITE,
+            );
+            let intensity = pixels.pixel(32, 16).unwrap().green();
+            assert!(
+                (120..=134).contains(&intensity),
+                "halfway fade rendered {intensity}"
+            );
+        }
+    }
+
+    #[test]
+    fn closing_panel_stops_forwarding_clicks_to_child_controls() {
+        let renderer = Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            crate::ui::fonts::FAMILY,
+            iced::Pixels(16.),
+        ));
+        let bounds = Rectangle::with_size(Size::new(64., 32.));
+        for closing in [None, Some(Instant::now())] {
+            let mut panel: Element<'_, ()> = scoped(false, || {
+                motion(
+                    depth(closing),
+                    iced::widget::mouse_area(iced::widget::Space::new().width(64).height(32))
+                        .on_press(()),
+                )
+            });
+            let mut tree = Tree::new(panel.as_widget());
+            let node = panel.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, bounds.size()),
+            );
+            let mut events = Vec::new();
+            panel.as_widget_mut().update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Layout::new(&node),
+                mouse::Cursor::Available(bounds.center()),
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut events),
+                &bounds,
+            );
+            assert_eq!(events.len(), usize::from(closing.is_none()));
+        }
+    }
+
     #[test]
     fn cascade_hit_test_tracks_visible_row() {
         let start = Instant::now() - std::time::Duration::from_millis(120);
@@ -2538,7 +2826,12 @@ mod tests {
                     shell.redraw_request(),
                 )
             };
-            frame(0, None);
+            let mut previous = panel_offset(frame(0, None).0).y;
+            for ms in (16..=320).step_by(16) {
+                let y = panel_offset(frame(ms, None).0).y;
+                assert!((0.0..1.2).contains(&(previous - y)));
+                previous = y;
+            }
             assert_eq!(frame(400, None), (1., Wait));
             let close = Some(start + std::time::Duration::from_millis(400));
             let end = if nested { 594 } else { 623 };
@@ -2598,17 +2891,101 @@ mod tests {
         assert_eq!((s.phase, s.value, s.at), (0., 1., None));
     }
     #[test]
+    fn menu_follows_moving_panel_and_tab_until_close() {
+        let renderer = Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            crate::ui::fonts::FAMILY,
+            iced::Pixels(16.),
+        ));
+        let bounds = Rectangle::with_size(Size::new(300., 320.));
+        let start = Instant::now();
+        let make = |closing| -> Element<'static, u8> {
+            scoped(false, || {
+                motion(
+                    depth(closing),
+                    motion(
+                        PanelSwitch(1, "details".into()),
+                        motion(
+                            Menu,
+                            iced::widget::pick_list([1u8, 2], Some(1), |n| n).width(120),
+                        ),
+                    ),
+                )
+            })
+        };
+        let mut panel = make(None);
+        let mut tree = Tree::new(&panel);
+        let widget = panel.as_widget_mut();
+        let node = widget.layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, bounds.size()),
+        );
+        let field = Layout::new(&node);
+        let depth = tree.state.downcast_mut::<State>();
+        depth.index = Some(0);
+        depth.at = Some(start);
+        depth.value = 0.93;
+        let tab = tree.children[0].state.downcast_mut::<State>();
+        tab.at = Some(start);
+        tab.origin = 1.;
+        tab.value = 0.5;
+        let displacement = panel_offset(0.93) + Vector::new(11., 0.);
+        widget.update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            field,
+            mouse::Cursor::Available(field.bounds().center() + displacement),
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+            &bounds,
+        );
+        let parent = Vector::new(4., 8.);
+        let menu = widget
+            .overlay(&mut tree, field, &renderer, &bounds, parent)
+            .unwrap()
+            .as_overlay_mut()
+            .layout(&renderer, bounds.size());
+        let expected = parent + displacement;
+        assert!((menu.bounds().x - expected.x).abs() < 0.001);
+        assert!((menu.bounds().y - field.bounds().height - expected.y).abs() < 0.001);
+        tree.children[0].state.downcast_mut::<State>().value = 0.;
+        assert!(
+            widget
+                .overlay(&mut tree, field, &renderer, &bounds, parent)
+                .is_none()
+        );
+        tree.children[0].state.downcast_mut::<State>().value = 1.;
+        let mut closing = make(Some(start));
+        tree.diff(closing.as_widget());
+        assert!(
+            closing
+                .as_widget_mut()
+                .overlay(&mut tree, field, &renderer, &bounds, parent)
+                .is_none()
+        );
+    }
+
+    #[test]
     fn menu_selection_replays_once_after_collapse() {
+        check_menu_replay(Vector::ZERO, false);
+        check_menu_replay(Vector::new(11., 10.), false);
+        check_menu_replay(Vector::ZERO, true);
+    }
+
+    fn check_menu_replay(initial_offset: Vector, reduce: bool) {
         use iced::advanced::clipboard::Null;
         let renderer = Renderer::Secondary(iced_tiny_skia::Renderer::new(
             crate::ui::fonts::FAMILY,
             iced::Pixels(16.),
         ));
         let bounds = Rectangle::with_size(Size::new(240., 180.));
-        let mut element: Element<'_, u8> = motion(
-            Menu,
-            iced::widget::pick_list([1u8, 2], Some(1), |n| n).width(120),
-        );
+        let mut element: Element<'_, u8> = scoped(reduce, || {
+            motion(
+                Menu,
+                iced::widget::pick_list([1u8, 2], Some(1), |n| n).width(120),
+            )
+        });
         let mut tree = Tree::new(&element);
         let widget = element.as_widget_mut();
         let node = widget.layout(
@@ -2633,13 +3010,26 @@ mod tests {
                              widget: &mut dyn Widget<u8, Theme, Renderer>,
                              e: &Event,
                              messages: &mut Vec<u8>| {
+            let offset = if matches!(e, Event::Window(_)) {
+                Vector::ZERO
+            } else {
+                initial_offset
+            };
             let mut overlay = widget
-                .overlay(tree, field, &renderer, &bounds, Vector::ZERO)
+                .overlay(tree, field, &renderer, &bounds, offset)
                 .unwrap();
             let layer = overlay.as_overlay_mut();
             let menu = layer.layout(&renderer, bounds.size());
             let layout = Layout::new(&menu);
-            let point = layout.bounds().center() + Vector::new(0., layout.bounds().height * 0.25);
+            // A press by the bottom edge would miss after a 10px upward slide.
+            // Start with a stale first-row hover as after a wheel scroll.
+            let side = if matches!(e, Event::Mouse(mouse::Event::CursorMoved { .. })) {
+                -1.
+            } else {
+                1.
+            };
+            let point = layout.bounds().center()
+                + Vector::new(0., side * (layout.bounds().height * 0.5 - 4.));
             layer.update(
                 e,
                 layout,
@@ -2658,6 +3048,10 @@ mod tests {
             &mut messages,
         );
         overlay_event(&mut tree, widget, &press, &mut messages);
+        if reduce {
+            assert_eq!(messages, [2]);
+            return;
+        }
         assert!(messages.is_empty());
         tree.state
             .downcast_mut::<State>()

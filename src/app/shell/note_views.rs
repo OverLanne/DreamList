@@ -18,7 +18,7 @@ impl Shell {
     // Drawing, keyboard reveal, scroll anchors and group jumps share exactly one geometry.
     pub(super) fn catalog_grid(&self, padding: f32) -> Grid {
         let gutter = if self.grouped { 56. } else { 0. };
-        let available = (self.size.width - 2. * padding - gutter).max(1.);
+        let available = (self.size.width - self.catalog_padding(padding).x() - gutter).max(1.);
         let (columns, gap) = self.notes_view.grid(available, tokens::GAP);
         let width = if self.notes_view == ViewMode::Cards {
             CARD_WIDTH
@@ -441,16 +441,16 @@ mod tests {
         shell.notes_view = ViewMode::Compact;
         let grid = shell.catalog_grid(tokens::PAGE_PADDING);
         assert_eq!((grid.columns, grid.height, grid.stride), (3, 118., 132.));
-        assert_eq!(3. * grid.width + 2. * grid.gap, 1072.);
+        assert_eq!(3. * grid.width + 2. * grid.gap, 1048.);
         shell.grouped = true;
         let grid = shell.catalog_grid(tokens::PAGE_PADDING);
         assert_eq!(grid.columns, 2);
-        assert_eq!(2. * grid.width + grid.gap, 1016.);
+        assert_eq!(2. * grid.width + grid.gap, 992.);
         shell.notes_view = ViewMode::List;
         let grid = shell.catalog_grid(tokens::PAGE_PADDING);
         assert_eq!(
             (grid.columns, grid.width, grid.height, grid.stride),
-            (1, 1016., 76., 76.)
+            (1, 992., 76., 76.)
         );
     }
 

@@ -61,6 +61,7 @@ pub enum Icon {
     Attach,
     Cover,
     Undo,
+    Exchange,
     Repeat,
     Minus,
     Earlier,
@@ -135,6 +136,7 @@ impl Icon {
             Self::Star => {
                 r#"<path d="m12 2 3 6.5 7 .9-5.1 5 1.2 7-6.1-3.3-6.1 3.3 1.2-7-5.1-5 7-.9Z"/>"#
             }
+            Self::Exchange => r#"<path d="M3 7h18l-4-4m4 14H3l4 4M21 7l-4 4M3 17l4-4"/>"#,
             Self::Repeat => {
                 r#"<path d="m16 2 4 4-4 4M20 6H8a5 5 0 0 0-5 5m5 11-4-4 4-4M4 18h12a5 5 0 0 0 5-5"/>"#
             }

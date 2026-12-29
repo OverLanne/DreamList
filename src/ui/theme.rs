@@ -10,7 +10,7 @@ pub const MUTED: Color = Color::from_rgb(135. / 255., 135. / 255., 146. / 255.);
 pub const PRIMARY: Color = Color::from_rgb8(52, 211, 153);
 pub const BORDER: Color = Color::from_rgb(43. / 255., 43. / 255., 49. / 255.);
 // Opaque light surfaces keep the same tone on the canvas and inside white panels.
-const CANVAS: Color = Color::from_rgb8(241, 245, 247);
+const CANVAS: Color = Color::WHITE;
 const INK: Color = Color::from_rgb8(26, 39, 46);
 pub const FIELD: Color = Color::from_rgb8(247, 249, 250);
 pub const RAIL: Color = Color::from_rgb8(229, 236, 239);
@@ -28,6 +28,8 @@ pub const COMPACT_ACTION_GAP: f32 = 4.;
 pub const GAP: f32 = 16.;
 pub const SECTION_GAP: f32 = 24.;
 pub const RADIUS: f32 = 12.;
+pub const FILTER_PADDING: f32 = 8.;
+pub const FILTER_ITEM_RADIUS: f32 = RADIUS - FILTER_PADDING;
 pub const TITLE_SIZE: f32 = 30.;
 pub const SECTION_SIZE: f32 = 20.;
 pub const BODY_SIZE: f32 = 16.;

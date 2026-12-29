@@ -167,7 +167,11 @@ fn filter_sections<T: Copy + PartialEq>(
                     .height(34)
                     .padding([8, 9])
                     .on_press(action(section))
-                    .style(move |t, s| rail_style(t, s, active, focus)),
+                    .style(move |t, s| {
+                        let mut style = rail_style(t, s, active, focus);
+                        style.border.radius = tokens::FILTER_ITEM_RADIUS.into();
+                        style
+                    }),
             ),
         );
     }
@@ -176,20 +180,11 @@ fn filter_sections<T: Copy + PartialEq>(
         menu,
     ))
     .id(id)
-    .padding(8)
+    .padding(tokens::FILTER_PADDING)
     .width(194)
     .height(height)
     .style(tokens::card_frame)
     .into()
-}
-
-fn search_filter_panel<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    container(content)
-        .id("search-filter-panel")
-        .padding(16)
-        .width(Fill)
-        .style(tokens::panel)
-        .into()
 }
 
 fn scrollable<'a>(
@@ -288,6 +283,7 @@ enum Focus {
     FilterThrough,
     Display(ViewMode),
     FilterReset,
+    CatalogTop,
     Finder,
     IndexRebuild,
     TrashOpen,
@@ -518,8 +514,9 @@ pub enum Message {
     CinemaCatalogUpdated(Result<cinema::CatalogUpdate, String>),
     Tab(usize),
     Scroll(f32, f32),
-    CatalogHover(bool),
+    CatalogHover(Page, bool),
     CatalogFits(Page),
+    CatalogTop(Page),
     Positions(bool, crate::ui::positions::Positions),
     Title(String),
     Note(String),
@@ -545,6 +542,7 @@ pub enum Message {
     Save,
     Reduce,
     Choice(LeaveChoice),
+    GlassReady,
     Noop,
     Dismiss,
 }
@@ -1095,6 +1093,7 @@ impl Shell {
 
     pub fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
+            Subscription::run(crate::ui::glass::preview_updates).map(|()| Message::GlassReady),
             Subscription::run(crate::platform::accessible::stream).map(Message::AxPress),
             Subscription::run(crate::platform::editor_events::stream).map(Message::NativeEvent),
             iced::event::listen_with(|event, status, _| {
@@ -1556,6 +1555,9 @@ impl Shell {
                 targets.push(Focus::ListSort);
             }
             targets.extend([Focus::Search, Focus::FilterReset]);
+            if self.show_catalog_top() {
+                targets.push(Focus::CatalogTop);
+            }
             targets.extend(ViewMode::ALL.map(Focus::Display));
             self.cinema.filter_targets(&mut targets);
         }
@@ -1575,6 +1577,9 @@ impl Shell {
                 targets.push(Focus::ListSort);
             }
             targets.push(Focus::FilterReset);
+            if self.show_catalog_top() {
+                targets.push(Focus::CatalogTop);
+            }
             targets.extend(ViewMode::ALL.map(Focus::Display));
             if self.filters_open {
                 use NotesSection::*;
@@ -1807,6 +1812,9 @@ impl Shell {
             Some(Focus::QuickSort(item)) => Message::QuickSort(item),
             Some(Focus::Filters) if self.nav.page == Page::Cinema => {
                 Message::Cinema(cinema::Action::ToggleFilters)
+            }
+            Some(Focus::CatalogTop) if self.show_catalog_top() => {
+                Message::CatalogTop(self.nav.page)
             }
             Some(Focus::FilterReset) if self.nav.page == Page::Cinema => {
                 Message::Cinema(cinema::Action::ResetFilters)
@@ -2604,6 +2612,18 @@ impl Shell {
             return Task::none();
         }
         if let Message::Animate(action, nested) = message {
+            // Returning to the same title only switches the contents of the card.
+            if !nested
+                && self.nav.dialog.is_none()
+                && self.nav.overlay.is_none()
+                && self.editing_existing_title()
+                && matches!(
+                    *action,
+                    Message::Cinema(cinema::Action::Close) | Message::Dismiss
+                )
+            {
+                return self.update(*action);
+            }
             let tab = match action.as_ref() {
                 Message::NoteSection(section) => {
                     Some((true, self.notes_section as usize, *section as usize))
@@ -2719,8 +2739,46 @@ impl Shell {
             );
         let previous = tracks_tabs.then(|| (self.nav.list.tab, self.cinema.category.clone()));
         let page = self.nav.page;
-        let task = self.update_inner(message, false);
+        let before = self.catalog_reclaimed();
+        let mut task = self.update_inner(message, false);
+        if self.nav.page != page {
+            // A new catalog starts at the top. Overlay changes keep the current anchor.
+            self.catalog_header.viewport = None;
+            if matches!(self.focus, Some(Focus::Tab(_) | Focus::New)) {
+                self.focus = Some(match self.nav.page {
+                    Page::Home => Focus::Home,
+                    Page::List => Focus::List,
+                    Page::Cinema => Focus::Cinema,
+                });
+            }
+            match self.nav.page {
+                Page::List => {
+                    self.nav.list.reset_scroll();
+                    self.grid_top = tokens::SECTION_GAP;
+                    task =
+                        Task::batch([task, Self::scroll_list(0.), self.measure_positions(false)]);
+                }
+                Page::Cinema => task = Task::batch([task, self.reset_cinema_view()]),
+                Page::Home => {}
+            }
+        }
         self.sync_catalog_header(self.nav.page != page);
+        // Folding trades space with bottom padding. Iced won't report another
+        // scroll event while both the scroll extent and offset stay constant.
+        if self.nav.page == page {
+            let delta = self.catalog_reclaimed() - before;
+            if delta != 0. {
+                match page {
+                    Page::List => {
+                        if let Some(h) = &mut self.catalog_header.viewport {
+                            *h += delta;
+                        }
+                    }
+                    Page::Cinema => self.adjust_cinema_header(delta),
+                    _ => {}
+                }
+            }
+        }
         if self.sort_open && !self.can_show_sort() {
             self.close_sort_menu();
         }
@@ -2741,6 +2799,7 @@ impl Shell {
     }
     fn update_inner(&mut self, mut message: Message, captured: bool) -> Task<Message> {
         match message {
+            Message::GlassReady => return Task::none(),
             Message::Noop
                 if self.nav.page != Page::Home
                     || self.featured.is_some()
@@ -4079,6 +4138,7 @@ impl Shell {
             | Message::Animate(..)
             | Message::Key(_)
             | Message::Noop
+            | Message::GlassReady
             | Message::AxRefresh => {}
             Message::AxLayout(_) | Message::AxPress(_) => unreachable!("handled before update"),
             Message::Resize(size) => {
@@ -5102,6 +5162,7 @@ impl Shell {
                 self.nav.list.reset_scroll();
                 task = Self::scroll_list(0.);
             }
+            Message::Positions(..) if self.nav.page != Page::List => return Task::none(),
             Message::Positions(restore, positions) => {
                 if let Some(h) = positions.viewport {
                     self.catalog_header.viewport = Some(h);
@@ -5109,29 +5170,43 @@ impl Shell {
                 if let Some(top) = positions.grid_top {
                     self.grid_top = top;
                 }
-                if self.nav.page == Page::List {
-                    if restore {
-                        task = Self::scroll_list(self.nav.list.restore_positions(&positions.cards));
-                    } else {
-                        self.nav
-                            .list
-                            .remember_positions(&positions.cards, self.nav.list.scroll_y);
-                    }
+                if restore {
+                    task = Self::scroll_list(self.nav.list.restore_positions(&positions.cards));
+                } else {
+                    self.nav
+                        .list
+                        .remember_positions(&positions.cards, self.nav.list.scroll_y);
                 }
             }
-            Message::CatalogFits(page) => {
+            Message::CatalogTop(page)
+                if self.nav.overlay.is_some()
+                    || self.nav.dialog.is_some()
+                    || self.cinema_present()
+                    || page != self.nav.page =>
+            {
+                return Task::none();
+            }
+            Message::CatalogTop(page) | Message::CatalogFits(page) => {
+                if page != self.nav.page {
+                    return Task::none();
+                }
+                if self.focus == Some(Focus::CatalogTop) {
+                    self.focus = Some(Focus::FilterReset);
+                }
+                match page {
+                    Page::List if self.nav.list.scroll_y > 0. => {
+                        self.nav.list.reset_scroll();
+                        task = Self::scroll_list(0.);
+                    }
+                    Page::Cinema if self.cinema_scrolled() => task = self.reset_cinema_view(),
+                    _ => return Task::none(),
+                }
+            }
+            Message::CatalogHover(page, hover) => {
                 if page == self.nav.page {
-                    match page {
-                        Page::List if self.nav.list.scroll_y > 0. => {
-                            self.nav.list.reset_scroll();
-                            task = Self::scroll_list(0.);
-                        }
-                        Page::Cinema if self.cinema_scrolled() => task = self.reset_cinema_view(),
-                        _ => return Task::none(),
-                    }
+                    self.catalog_header.hovered = hover;
                 }
             }
-            Message::CatalogHover(hover) => self.catalog_header.hovered = hover,
             Message::Scroll(y, height) => {
                 if self.nav.page == Page::List {
                     self.catalog_header.viewport = Some(height);
@@ -5709,9 +5784,6 @@ impl Shell {
             self.cinema.clear_tile_hover();
             self.hover = None;
         }
-        if old_page != self.nav.page && self.nav.page == Page::List {
-            task = Task::batch([task, self.measure_positions(true)]);
-        }
         if old_overlay != self.nav.overlay {
             if self.nav.overlay != Some(Overlay::Settings) {
                 self.settings_backdrop = None;
@@ -5795,7 +5867,9 @@ impl Shell {
                     self.media_generation += 1;
                     self.media_previews = None;
                     self.focus = self.return_focus.take();
-                    task = Task::batch([task, self.measure_positions(true)]);
+                    if old_page == self.nav.page {
+                        task = Task::batch([task, self.measure_positions(true)]);
+                    }
                 }
             }
             task = Task::batch([task, self.focus_task()]);
@@ -6297,6 +6371,7 @@ impl Shell {
                 Icon::SortDescending
             }),
             Focus::Group => Some(Icon::Group),
+            Focus::CatalogTop => Some(Icon::Up),
             Focus::FilterReset | Focus::ClearTagSearch => Some(Icon::Clear),
             Focus::Settings => Some(Icon::Settings),
             Focus::Theme => Some(if self.light_theme {
@@ -6438,6 +6513,15 @@ impl Shell {
                         }
                     })
                     .into()
+            }
+            Some(icon) if focus == Focus::CatalogTop => {
+                container(icon.view().width(17).height(17).style(|theme, _| {
+                    iced::widget::svg::Style {
+                        color: Some(tokens::accent(tokens::light(theme))),
+                    }
+                }))
+                .center(24)
+                .into()
             }
             Some(icon) if state.is_none() => row![
                 icon.view(),
@@ -7524,7 +7608,7 @@ impl Shell {
             text(labels::format_label!(FORMAT_NAYDENO[results]))
                 .size(12)
                 .color(tokens::muted(self.light_theme)),
-            self.view_switch(self.notes_view),
+            self.catalog_view_controls(self.notes_view),
         ]
         .spacing(10)
         .align_y(iced::Alignment::Center);
@@ -7980,7 +8064,11 @@ impl Shell {
         )
         .height(tokens::HEADER_HEIGHT)
         .padding([12., padding])
-        .style(tokens::panel)
+        .style(|theme| {
+            let mut style = tokens::panel(theme);
+            style.border.radius = 0.into();
+            style
+        })
         .into()
     }
     fn library_view(&self) -> Element<'_, Message> {
@@ -8024,7 +8112,7 @@ impl Shell {
             MotionFx::Rail(pending.map_or(self.nav.page as usize, |p| p.0)),
             navigation,
         );
-        let header = self.join_grip(self.app_header(Some(navigation)));
+        let header = self.app_header(Some(navigation));
         let mut letters = vec![];
         let body: Element<'_, Message> = if self.nav.page == Page::Cinema {
             self.cinema_page()
@@ -8082,13 +8170,14 @@ impl Shell {
             ]
             .spacing(24)
             .align_y(iced::Alignment::Center);
+            let mut tools = row![].spacing(4).align_y(iced::Alignment::Center);
             if self.nav.page == Page::List {
-                controls = controls.push(self.exchange_button(false));
+                tools = tools.push(self.exchange_button(false));
             }
             if self.nav.page == Page::Home && matches!(self.loader.state, LoadState::Loading) {
-                controls = controls.push(iced::widget::Space::new().width(40).height(40));
+                tools = tools.push(iced::widget::Space::new().width(40).height(40));
             } else if self.can_create() {
-                controls = controls.push(self.action(
+                tools = tools.push(self.action(
                     labels::DOBAVIT_ZAMETKU,
                     Focus::New,
                     Message::Navigate(Intent::Open(Overlay::NewCard)),
@@ -8096,6 +8185,9 @@ impl Shell {
                 ));
             }
             let home = self.nav.page == Page::Home;
+            if !home || self.can_create() || matches!(self.loader.state, LoadState::Loading) {
+                controls = controls.push(tools);
+            }
             let mut heading = Some(controls);
             let mut content = column![if home { heading.take() } else { None }].spacing(if home {
                 10.
@@ -8305,7 +8397,9 @@ impl Shell {
                     let rows = if self.nav.page == Page::List {
                         crate::ui::virtual_rows::visible(
                             count,
-                            top,
+                            top + self.catalog_header.viewport.map_or(0., |height| {
+                                (self.size.height - tokens::HEADER_HEIGHT - height).max(0.)
+                            }),
                             self.nav.list.scroll_y,
                             self.size.height,
                             stride,
@@ -8372,19 +8466,30 @@ impl Shell {
                 .height(Fill)
                 .into()
             } else {
+                let inset = crate::ui::glass::Inset::default();
                 let results = scrollable(
-                    container(content)
-                        .padding(self.catalog_padding(padding))
-                        .width(Fill),
+                    inset.content(
+                        container(content)
+                            .id("catalog-content")
+                            .padding(self.catalog_padding(padding))
+                            .width(Fill),
+                    ),
                 )
                 .id("list")
-                .on_scroll(|v| Message::Scroll(v.absolute_offset().y, v.bounds().height))
+                .on_scroll({
+                    let measured = inset.clone();
+                    move |v| {
+                        Message::Scroll(v.absolute_offset().y, v.bounds().height - measured.get())
+                    }
+                })
                 .height(Fill);
                 self.pinned_catalog(
+                    inset.clone(),
                     padding,
                     heading.unwrap().into(),
                     self.catalog_controls(result_count),
                     self.group_rail(
+                        inset,
                         crate::ui::effects::watch_scroll_fit(
                             results,
                             (self.nav.list.scroll_y > 0.)
@@ -8396,10 +8501,11 @@ impl Shell {
             }
         };
         let body = motion(MotionFx::Page(self.nav.page as usize, pending), body);
-        column![header, body].into()
+        self.join_grip(column![header, body].into())
     }
     fn group_rail<'a>(
         &'a self,
+        inset: crate::ui::glass::Inset,
         body: Element<'a, Message>,
         letters: Vec<(char, f32)>,
     ) -> Element<'a, Message> {
@@ -8448,16 +8554,18 @@ impl Shell {
             }
             stack![
                 body,
-                container(
-                    container(scrollable(shortcuts).height(iced::Length::Shrink))
-                        .max_height((self.size.height - 160.).max(80.))
+                inset.content(
+                    container(
+                        container(scrollable(shortcuts).height(iced::Length::Shrink))
+                            .max_height((self.size.height - 160.).max(80.))
+                    )
+                    .align_right(Fill)
+                    .center_y(Fill)
+                    .padding(iced::Padding {
+                        right: 16.,
+                        ..iced::Padding::ZERO
+                    })
                 )
-                .align_right(Fill)
-                .center_y(Fill)
-                .padding(iced::Padding {
-                    right: 16.,
-                    ..iced::Padding::ZERO
-                })
             ]
             .into()
         }
@@ -10015,6 +10123,19 @@ mod tests {
         ));
         assert_eq!(shell.nav.dialog, Some(Dialog::Error));
         assert_eq!(crate::ui::effects::rejected_press(), Some(origin));
+    }
+
+    #[test]
+    fn stale_catalog_measurement_does_not_steal_scroll_button_focus() {
+        let mut shell = Shell::with_demo(true);
+        shell.reduce = true;
+        let _ = shell.update(Message::Navigate(Intent::Page(Page::List)));
+        let _ = shell.update(Message::Scroll(430., 500.));
+        assert!(shell.show_catalog_top());
+        shell.focus = Some(Focus::CatalogTop);
+        let _ = shell.update(Message::CatalogFits(Page::Cinema));
+        assert_eq!(shell.nav.list.scroll_y, 430.);
+        assert_eq!(shell.focus, Some(Focus::CatalogTop));
     }
 
     #[test]

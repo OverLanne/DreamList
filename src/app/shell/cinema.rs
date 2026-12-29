@@ -1,3 +1,45 @@
+mod bridge;
+mod title_head;
+mod title_text;
+
+// Linear shared clock. Each group eases only inside its own interval.
+fn part(p: f32, start: f32, end: f32) -> f32 {
+    let x = ((p - start) / (end - start)).clamp(0., 1.);
+    x * x * (3. - 2. * x)
+}
+fn shift<'a>(
+    inner: impl Into<Element<'a, Message>>,
+    x: f32,
+    y: f32,
+    opacity: f32,
+) -> Element<'a, Message> {
+    if opacity == 1. && x == 0. && y == 0. {
+        inner.into()
+    } else {
+        motion(
+            MotionFx::TitleShift(iced::Vector::new(x, y), opacity),
+            inner,
+        )
+    }
+}
+fn cascade<'a>(
+    inner: impl Into<Element<'a, Message>>,
+    p: f32,
+    editing: bool,
+    delay: f32,
+) -> Element<'a, Message> {
+    let alpha = if editing {
+        part(p, 0.30 + delay, 0.70 + delay)
+    } else {
+        1. - part(p, delay, 0.33 + delay)
+    };
+    shift(
+        inner,
+        0.,
+        if editing { 16. } else { -16. } * (1. - alpha),
+        alpha,
+    )
+}
 mod displays;
 pub(super) use displays::{CatalogCaptions, calendar_day};
 mod episodes;
@@ -569,12 +611,12 @@ pub(super) struct State {
     filter_reveal: Option<Instant>,
     years: std::cell::OnceCell<Vec<Year>>,
     episode_offset: f32,
+    editor_strip: bridge::StripPosition,
     episode_panel: bool,
     replay_marks: std::cell::OnceCell<std::collections::BTreeSet<u32>>,
     replay_next: std::cell::OnceCell<Option<u32>>,
     replay_counts: std::cell::RefCell<HashMap<Uuid, usize>>,
     episode_extras: std::cell::OnceCell<episodes::Extras>,
-    view_height: std::cell::OnceCell<f32>,
     neighbors: std::cell::OnceCell<Option<seasons::Neighbors>>,
     episode_motion: Transition,
     replay_hint: Transition,
@@ -588,6 +630,7 @@ pub(super) struct State {
     #[cfg(test)]
     pub(super) header_save_preview: bool,
     format_motion: Transition,
+    mode_progress: Option<f32>,
     tile_motion: std::collections::HashMap<Uuid, Transition>,
     current: Option<Uuid>,
     trail: Vec<Uuid>,
@@ -869,7 +912,6 @@ impl State {
         self.replay_marks.take();
         self.replay_next.take();
         self.episode_extras.take();
-        self.view_height.take();
         self.neighbors.take();
         self.ordered_ids.take();
         self.counts.take();
@@ -1514,7 +1556,8 @@ impl State {
             && !self.data.needs_link_upgrade()
     }
     pub(super) fn animating(&self) -> bool {
-        self.episode_motion.active()
+        self.mode_progress.is_some()
+            || self.episode_motion.active()
             || self.replay_hint.active()
             || self.rail_motion.active()
             || self.rail_label.active()
@@ -1528,6 +1571,17 @@ impl State {
     }
 
     pub(super) fn tick(&mut self, seconds: f32) {
+        if let Some(p) = self.mode_progress {
+            let step = seconds.max(0.) / 0.84;
+            self.mode_progress = if self.draft.is_some() {
+                (p + step < 1.).then_some(p + step)
+            } else {
+                if p <= step {
+                    self.release_editor_rows();
+                }
+                (p > step).then_some(p - step)
+            };
+        }
         self.episode_motion.tick(seconds);
         self.replay_hint.tick(seconds);
         self.rail_motion.tick(seconds);
@@ -1674,7 +1728,6 @@ impl State {
         self.replay_marks.take();
         self.replay_next.take();
         self.episode_extras.take();
-        self.view_height.take();
         self.neighbors.take();
         self.episode_panel = false;
         self.rail_label = Transition::default();
@@ -1694,6 +1747,9 @@ impl State {
         // Saving refreshes the same card. The mouse area stays hovered and
         // will not send a second enter event until the pointer leaves.
         if self.current != Some(id) {
+            if self.mode_progress.take().is_some() && self.draft.is_none() {
+                self.release_editor_rows();
+            }
             self.reset_cover_motion();
         }
         if self.current != Some(id)
@@ -1714,7 +1770,11 @@ impl State {
     }
 
     fn edit(&mut self, t: Title) {
+        self.editor_strip = Default::default();
+        self.mode_progress = (self.current == Some(t.id) && self.draft.is_none())
+            .then_some(self.mode_progress.unwrap_or(0.));
         self.reset_cover_motion();
+        self.ticket_star.target(f32::from(t.favorite), 0., true);
         self.reset_episode_panel();
         self.rail_motion
             .target(u8::from(self.rail_hidden) as f32, 0., true);
@@ -1781,13 +1841,23 @@ impl State {
         self.clear_editor();
     }
 
-    fn clear_editor(&mut self) {
-        self.draft = None;
-        self.editing_alias = None;
+    // Retain the outgoing tab and row labels until its last visible frame.
+    fn release_editor_rows(&mut self) {
         self.extra_settings = false;
+        self.detail_ratings = false;
         self.lengths.clear();
         self.aliases.clear();
+    }
+
+    fn clear_editor(&mut self) {
+        self.mode_progress = (self.current.is_some() && self.draft.is_some())
+            .then_some(self.mode_progress.unwrap_or(1.));
+        self.draft = None;
         self.draft_links = Links::default();
+        self.editing_alias = None;
+        if self.mode_progress.is_none() {
+            self.release_editor_rows();
+        }
         self.format_motion = Transition::default();
         self.calendar = None;
         self.link_settings = None;
@@ -2492,11 +2562,14 @@ fn stars(t: &Title, index: usize) -> Element<'static, Message> {
     }
     r.into()
 }
-fn rating_panel(t: &Title) -> Element<'static, Message> {
+fn rating_panel(t: &Title, wave: &bridge::Wave) -> Element<'static, Message> {
     let criterion = |i: usize| {
-        row![text(CRITERIA[i]).size(12).width(Fill), stars(t, i + 1)]
-            .align_y(iced::Alignment::Center)
-            .width(Fill)
+        wave.grade(
+            i,
+            row![text(CRITERIA[i]).size(12).width(Fill), stars(t, i + 1)]
+                .align_y(iced::Alignment::Center)
+                .width(Fill),
+        )
     };
     column![
         row![criterion(0), criterion(1)].spacing(12),
@@ -3014,6 +3087,17 @@ fn custom_category(name: &str) -> bool {
     !name.is_empty() && !DEFAULT_CATEGORIES.contains(&name)
 }
 impl Shell {
+    pub(super) fn editing_existing_title(&self) -> bool {
+        let c = &self.cinema;
+        c.draft.is_some()
+            && c.current.is_some_and(|id| c.data.titles.contains_key(&id))
+            && c.panel.is_none()
+            && c.pending_exit.is_none()
+            && c.calendar.is_none()
+            && c.trash_confirmation.is_none()
+            && c.link_settings.is_none()
+    }
+
     pub(super) fn cinema_present(&self) -> bool {
         self.cinema.current.is_some() || self.cinema.panel.is_some()
     }
@@ -3165,6 +3249,16 @@ impl Shell {
     }
 
     pub(super) fn cinema_update(&mut self, a: Action) -> Task<Message> {
+        let task = self.apply_cinema_action(a);
+        if !self.motion_enabled()
+            && self.cinema.mode_progress.take().is_some()
+            && self.cinema.draft.is_none()
+        {
+            self.cinema.release_editor_rows();
+        }
+        task
+    }
+    fn apply_cinema_action(&mut self, a: Action) -> Task<Message> {
         if !self.cinema.saving {
             if let Action::Journal(cmd) = &a {
                 return self.journal_action(cmd.clone());
@@ -3277,6 +3371,7 @@ impl Shell {
         }
         match a {
             Action::Journal(_) => return Task::none(),
+            Action::ListScrolled(..) if self.nav.page != Page::Cinema => return Task::none(),
             Action::ListScrolled(offset, header) => {
                 c.list_offset = offset;
                 c.list_header_height = header;
@@ -3633,7 +3728,9 @@ impl Shell {
             }
             Action::Stay => c.pending_exit = None,
             Action::Back => {
-                if let Some(prev) = c.trail.pop() {
+                if c.draft.is_none()
+                    && let Some(prev) = c.trail.pop()
+                {
                     c.show(prev);
                 }
             }
@@ -4947,15 +5044,17 @@ impl Shell {
         ]
         .spacing(tokens::SECTION_GAP)
         .align_y(iced::Alignment::Center);
-        heading = heading.push(self.exchange_button(false));
         const TOOL_SIZE: u16 = 40;
-        let mut tools = row![toolbar_icon(
-            "Статистика просмотров",
-            Icon::Clock,
-            journal::Command::Stats.into(),
-            false,
-            TOOL_SIZE,
-        )]
+        let mut tools = row![
+            self.exchange_button(false),
+            toolbar_icon(
+                "Статистика просмотров",
+                Icon::Clock,
+                journal::Command::Stats.into(),
+                false,
+                TOOL_SIZE,
+            )
+        ]
         .spacing(4);
         if c.undo.is_some() {
             tools = tools.push(journal::undo_button(c, TOOL_SIZE));
@@ -4975,7 +5074,8 @@ impl Shell {
         } else {
             tokens::PAGE_PADDING
         };
-        let available = self.size.width - 2. * pad;
+        let padding = self.catalog_padding(pad);
+        let available = (self.size.width - padding.x()).max(1.);
         let (columns, gap) = self.cinema_view.grid(available, tokens::GAP);
         let width = (available - (columns - 1) as f32 * gap) / columns as f32;
         let titles = c.sorted_ids();
@@ -4997,7 +5097,7 @@ impl Shell {
             text(labels::format_label!(FORMAT_NAYDENO_3 [], titles.len()))
                 .size(12)
                 .color(tokens::muted(self.light_theme)),
-            self.view_switch(self.cinema_view),
+            self.catalog_view_controls(self.cinema_view),
         ]
         .spacing(10)
         .align_y(iced::Alignment::Center);
@@ -5184,8 +5284,8 @@ impl Shell {
                 rows.column(grid, row_gap),
             ));
         }
-        let padding = self.catalog_padding(pad);
-        let results = scrollable(container(page).width(Fill).padding(padding))
+        let inset = crate::ui::glass::Inset::default();
+        let results = scrollable(inset.content(container(page).width(Fill).padding(padding)))
             .id("cinema-list")
             .on_scroll(move |viewport| {
                 let header =
@@ -5194,6 +5294,7 @@ impl Shell {
             })
             .height(Fill);
         self.pinned_catalog(
+            inset,
             pad,
             heading.into(),
             self.catalog_search(
@@ -5207,6 +5308,12 @@ impl Shell {
                     .then_some(|| Message::CatalogFits(Page::Cinema)),
             ),
         )
+    }
+
+    pub(super) fn adjust_cinema_header(&mut self, reclaimed: f32) {
+        if self.cinema.list_offset > 0. {
+            self.cinema.list_header_height = (self.cinema.list_header_height - reclaimed).max(0.);
+        }
     }
 
     pub(super) fn cinema_scrolled(&self) -> bool {
@@ -6192,7 +6299,16 @@ impl Shell {
             return editor;
         }
         let editing = c.draft.is_some();
-        let notice = c.data.announcement(t).filter(|_| !editing);
+        let p = c
+            .mode_progress
+            .filter(|_| self.motion_enabled())
+            .unwrap_or(u8::from(editing) as f32);
+        let moving = p > 0. && p < 1.;
+        let notice = if p < 0.5 {
+            c.data.announcement(t)
+        } else {
+            None
+        };
         let header_save = cfg!(test) && {
             #[cfg(test)]
             {
@@ -6203,632 +6319,646 @@ impl Shell {
                 false
             }
         };
-        let series_reveal = c.format_motion.value();
+        let series_reveal = if editing {
+            c.format_motion.value()
+        } else {
+            u8::from(!t.film) as f32
+        };
         let reveal = c.rail_motion.value();
-        let navigation = if editing || reveal == 0. {
-            None
+        let has_rail = c.data.links().find(t.id).is_some();
+        let total = t.strip_total(t.seen, t.episodes);
+        let existing = c.data.titles.contains_key(&t.id);
+        // The artwork and the panel share one footprint in both modes.
+        let height = (self.size.height - 96.).min(if existing {
+            526. + 60. * series_reveal
         } else {
-            seasons::navigation(self, t.id)
-        };
-        let has_rail = editing || c.data.links().find(t.id).is_some();
-        let total = t.strip_total(t.seen, t.episodes).filter(|_| !editing);
-        let preferred_height = if editing {
             490. + 96. * series_reveal
-        } else if total.is_none() {
-            518.
-        } else {
-            *c.view_height.get_or_init(|| {
-                let width = if has_rail { 426. } else { 530. };
-                let title = paragraph_height(
-                    &t.name,
-                    width,
-                    30.,
-                    Default::default(),
-                    iced::font::Weight::Bold,
-                    Default::default(),
-                );
-                let description = paragraph_height(
-                    &t.description,
-                    width,
-                    15.,
-                    1.55.into(),
-                    iced::font::Weight::Normal,
-                    Default::default(),
-                );
-                (360. + title + description).clamp(490., 580.)
-            })
-        };
-        let height = (self.size.height - 96.).min(
-            preferred_height
-                + if navigation.is_some() {
-                    36. * reveal
-                } else {
-                    0.
-                },
-        );
+        });
         let cover_top = 78.;
         let cover_actions_top = 12. - 4. * series_reveal;
         let footer_top_gap = 4.;
-        let cover_height = (if editing {
-            330. + 66. * series_reveal
-        } else {
+        let cover_height = (if existing {
             396.
+        } else {
+            330. + 66. * series_reveal
         })
         .min(height - 84.);
         let read_only = c.data.needs_link_upgrade();
         let scrollbar_gap = 8.;
-        let scrollbar_gutter = if has_rail && !editing {
-            scrollbar_gap + 6.
-        } else {
-            0.
-        };
-        let mut head = row![].spacing(10).align_y(iced::Alignment::Center);
-        if !editing && !c.trail.is_empty() {
-            head = head.push(icon(labels::NAZAD, Icon::Earlier, Action::Back))
-        }
-        head = head.push(
-            text(if editing {
-                labels::REDAKTIROVANIE_TAYTLA
-            } else {
-                labels::KARTOCHKA_TAYTLA
-            })
-            .font(iced::Font {
-                weight: iced::font::Weight::Bold,
-                ..crate::ui::fonts::FAMILY
-            }),
+        let scrollbar_gutter = if has_rail { scrollbar_gap + 6. } else { 0. };
+        let header = self.title_head(t, p, header_save);
+        let anchors = title_text::Anchors::default();
+        let wave = bridge::Wave::new(
+            p,
+            t,
+            !t.film && total.is_some() && !c.extra_settings && !c.detail_ratings,
         );
-        if has_rail && !editing {
-            head = head.push(self.rail_toggle());
-        }
-        head = head.push(Space::new().width(Fill));
-        if !editing && !read_only {
-            if c.undo.as_ref().is_some_and(|u| u.owner == t.id) {
-                head = head.push(journal::undo_button(c, 32));
-            }
-            let has_note = c
-                .data
-                .journal
-                .get(&t.id)
-                .is_some_and(|p| !p.note.trim().is_empty());
-            head = head.push(link_hint(
-                button(container(Icon::Clock.view().width(17).height(17)).center(32))
-                    .padding(0)
-                    .style(|t, s| tokens::control(t, s, false, false))
-                    .on_press(msg(journal::Command::History.into())),
-                "История и повторный просмотр".into(),
-            ));
-            head = head.push(framed_icon(
-                "Личная заметка",
-                Icon::FileText,
-                Some(msg(journal::Command::Details.into())),
-                has_note,
-            ));
-        }
-        if editing && header_save {
-            head = head.push(btn(labels::SOKHRANIT, Action::Save, true));
-        }
-        if !read_only && c.data.titles.contains_key(&t.id) {
-            head = head.push(icon(
-                labels::V_KORZINU,
-                Icon::Discard,
-                Action::RequestTrash(t.id),
-            ));
-        }
-        if editing {
-            head = head.push(icon(labels::NASTROIT_SVYAZI, Icon::Links, Action::Links));
-        } else if !read_only {
-            head = head.push(icon(labels::REDAKTIROVAT, Icon::Edit, Action::Edit));
-        }
-        head = head.push(icon(labels::ZAKRYT, Icon::Close, Action::Close));
-        let header: Element<'_, Message> = if editing {
-            stack![
-                head,
-                container(motion(
-                    MotionFx::Rail(usize::from(!t.film)),
-                    row![
-                        tab_button(labels::FIL_M, Action::Film(true), t.film),
-                        tab_button(labels::SERIAL, Action::Film(false), !t.film)
-                    ]
-                    .spacing(4)
-                ))
-                .center_x(Fill)
-                .center_y(32)
-            ]
-            .into()
-        } else {
-            head.into()
-        };
-        let rating_label = text(labels::OSNOVNAYA_OTSENKA).size(12);
+        let build_body = |editing: bool| -> Element<'_, Message> {
+            let navigation = if editing || reveal == 0. {
+                None
+            } else {
+                seasons::navigation(self, t.id)
+            };
+            let rating_label = text(labels::OSNOVNAYA_OTSENKA).size(12);
 
-        const CARD_HEADER_GAP: f32 = 10.;
-        const CARD_CONTROLS_HEIGHT: f32 = 29.;
-        const EDIT_PROGRESS_GAP: f32 = 14.;
-        let mut progress_footer = None;
-        let mut fields = column![].spacing(if editing { 8. } else { CARD_HEADER_GAP });
-        let mut editor_header = None;
-        let editor_tab = if c.extra_settings {
-            2
-        } else {
-            usize::from(c.detail_ratings)
-        };
-        if editing {
-            let header = column![].spacing(8).push(
-                row![
-                    column![rating_label, stars(t, 0)].spacing(5),
-                    Space::new().width(Fill),
-                    btn("Анонс тайтла", Action::Upcoming(!t.upcoming), t.upcoming)
-                ]
-                .spacing(12)
-                .align_y(iced::Alignment::End),
-            );
-            editor_header = Some(
-                header
-                    .push(motion(
-                        MotionFx::Rail(editor_tab),
-                        row![
-                            tab_button("Карточка", Action::DetailRatings(false), editor_tab == 0),
-                            tab_button(
-                                "Детальные оценки",
-                                Action::DetailRatings(true),
-                                editor_tab == 1
-                            ),
-                            tab_button("Дополнительно", Action::ExtraSettings, editor_tab == 2),
-                        ]
-                        .spacing(4),
-                    ))
-                    .push(iced::widget::rule::horizontal(1)),
-            );
-        } else {
-            let mut rating =
-                row![stars(t, 0), Space::new().width(Fill)].align_y(iced::Alignment::Center);
-            if !read_only {
-                rating = rating.push(
-                    container(episodes::labeled(
-                        labels::SKACHANO,
-                        Icon::Archive,
-                        Action::Downloaded(!t.downloaded),
-                        t.downloaded,
-                    ))
-                    .id("download-toggle"),
-                );
-            } else if t.downloaded {
-                rating = rating.push(downloaded_badge());
-            }
-            fields = fields
-                .push(rating_label)
-                .push(container(rating).center_y(CARD_CONTROLS_HEIGHT));
-        }
-        let fill_extras = editing && c.extra_settings && height >= 470. && c.error.is_empty();
-        if editing && c.extra_settings {
-            fields = fields.push(extras::view(c, t, self.light_theme, fill_extras));
-        } else if editing && c.detail_ratings {
-            for (index, criterion) in CRITERIA.iter().enumerate() {
-                fields = fields.push(
-                    row![text(*criterion).size(13).width(Fill), stars(t, index + 1)]
-                        .align_y(iced::Alignment::Center),
-                );
-            }
-        } else if editing {
-            let field = |label: &'static str, v: &str, f: Field| {
-                column![
-                    text(label).size(12),
-                    text_input(label, v)
-                        .style(tokens::input)
-                        .padding(7)
-                        .on_input(move |v| msg(Action::Field(f, v)))
-                ]
-                .spacing(3)
-            };
-            let date_field = |field: ReleaseDate| {
-                column![
-                    text(field.label()).size(12),
-                    stack![
-                        text_input(labels::DD_MM_GGGG_ILI_GOD, &c.dates[field.index()])
-                            .style(tokens::input)
-                            .size(13)
-                            .padding(iced::Padding::new(8.).right(34.))
-                            .on_input(move |value| msg(Action::Field(Field::Date(field), value))),
-                        container(crate::ui::tooltip::hint(
-                            button(Icon::Calendar.view().width(15).height(15))
-                                .padding(6)
-                                .style(button::text)
-                                .on_press(msg(Action::Calendar(field))),
-                            labels::VYBRAT_DATU,
-                            tooltip::Position::Bottom
-                        ))
-                        .align_right(Fill)
-                        .center_y(33)
-                        .padding([0, 3]),
-                    ],
-                ]
-                .spacing(3)
-                .width(Fill)
-            };
-            let custom: Vec<_> = c
-                .data
-                .catalog
-                .categories
-                .iter()
-                .filter(|name| custom_category(name))
-                .map(String::as_str)
-                .collect();
-            // Use spare height for the description, keeping dates and progress together.
-            let description_height = if t.film {
-                52.
+            const CARD_HEADER_GAP: f32 = 10.;
+            const CARD_CONTROLS_HEIGHT: f32 = 29.;
+            const EDIT_PROGRESS_GAP: f32 = 14.;
+            let mut progress_footer = None;
+            let mut fields = column![].spacing(if editing { 8. } else { CARD_HEADER_GAP });
+            let mut editor_header = None;
+            let editor_tab = if c.extra_settings {
+                2
             } else {
-                let category_height = if custom.is_empty() { 0. } else { 40. };
-                (height - 469. - category_height - EDIT_PROGRESS_GAP).max(52.)
+                usize::from(c.detail_ratings)
             };
-            fields = fields
-                .push(field(labels::NAZVANIE, &t.name, Field::Name))
-                .push(
-                    column![
-                        text(labels::OPISANIE).size(12),
-                        text_editor(&c.description_editor)
-                            .id("cinema-description-editor")
-                            .height(description_height)
-                            .padding(7)
-                            .style(tokens::note_input)
-                            .on_action(|a| msg(Action::EditDescription(a)))
-                    ]
-                    .spacing(3),
-                );
-            if !custom.is_empty() {
-                let mut chooser = row![
-                    text(labels::KATEGORIYA).size(12),
-                    motion(
-                        MotionFx::Menu,
-                        pick_list(
-                            custom,
-                            custom_category(&t.category).then_some(t.category.as_str()),
-                            |name| { msg(Action::Field(Field::Category, name.into())) }
-                        )
-                        .placeholder(if t.category.is_empty() {
-                            labels::BEZ_KATEGORII
-                        } else {
-                            &t.category
-                        })
-                        .style(tokens::dropdown)
-                        .menu_style(tokens::dropdown_menu)
-                        .text_size(13)
-                        .padding([6, 10])
-                    )
-                ]
-                .spacing(8)
-                .align_y(iced::Alignment::Center);
-                if custom_category(&t.category) {
-                    chooser = chooser.push(icon(
-                        labels::VERNUT_KATEGORIYU_PO_FORMATU,
-                        Icon::Close,
-                        Action::Field(Field::Category, String::new()),
-                    ));
-                }
-                fields = fields.push(chooser);
-            }
-            let dates = if t.film {
-                let watched = row![
-                    btn(
-                        labels::PROSMOTRENO,
-                        Action::FilmWatched(!c.film_watched),
-                        c.film_watched
-                    ),
-                    text(if c.film_watched { "1/1" } else { "0/1" })
-                        .size(13)
-                        .color(tokens::muted(self.light_theme))
-                ]
-                .spacing(8)
-                .align_y(iced::Alignment::Center);
-                column![
+            if editing {
+                let header = column![].spacing(8).push(
                     row![
-                        date_field(ReleaseDate::Premiere),
-                        container(watched).center_y(35),
+                        shift(
+                            column![
+                                rating_label,
+                                container(stars(t, 0)).center_y(CARD_CONTROLS_HEIGHT)
+                            ]
+                            .spacing(CARD_HEADER_GAP),
+                            0.,
+                            0.,
+                            if moving { 0. } else { 1. }
+                        ),
+                        Space::new().width(Fill),
+                        shift(
+                            btn("Анонс тайтла", Action::Upcoming(!t.upcoming), t.upcoming),
+                            0.,
+                            26. * (1. - part(p, 0.37, 0.83)),
+                            part(p, 0.37, 0.83)
+                        )
                     ]
-                    .spacing(16)
+                    .spacing(12)
                     .align_y(iced::Alignment::End),
-                ]
-            } else {
-                column![
-                    row![
-                        date_field(ReleaseDate::Premiere),
-                        date_field(ReleaseDate::End)
-                    ]
-                    .spacing(8),
-                ]
-            };
-            if !t.film || series_reveal > 0. {
-                let counter = |value: &str, placeholder: &'static str, key: Field| {
-                    text_input(placeholder, value)
-                        .size(13)
-                        .width(
-                            (measured_width(
-                                if value.is_empty() { placeholder } else { value },
-                                13.,
-                            )
-                            .ceil()
-                                + 20.)
-                                .clamp(34., 120.),
-                        )
-                        .align_x(iced::alignment::Horizontal::Center)
-                        .padding([4, 7])
-                        .style(framed_input)
-                        .on_input(move |v| msg(Action::Field(key, v)))
-                };
-                let mut series_fields = column![
-                    row![
-                        text(labels::PROSMOTRENO_SERIY).size(12).width(Fill),
-                        counter(&c.seen, "0", Field::Seen),
-                        text("из").size(12),
-                        counter(&c.total, "?", Field::Episodes)
-                    ]
-                    .spacing(6)
-                    .align_y(iced::Alignment::Center)
-                ]
-                .spacing(1);
-                let seen = c.seen.trim().parse::<u32>().unwrap_or(0);
-                let extent = if c.total.trim().is_empty() {
-                    t.strip_total(seen, None)
-                } else {
-                    c.total.trim().parse::<u32>().ok().filter(|&n| n > 0)
-                };
-                if let Some(total) = extent {
-                    series_fields = series_fields
-                        .push(episodes::strip(c, t, total, Some(seen), self.light_theme, 410.).0);
-                }
-                // Keep the fields at their natural size while their viewport opens.
-                let reveal_height = if c.format_motion.active() {
-                    72. * series_reveal
-                } else {
-                    f32::INFINITY
-                };
-                let hidden = iced::widget::scrollable::Scrollbar::hidden();
-                progress_footer = Some(
-                    column![
-                        dates,
-                        container(
-                            scrollable(series_fields)
-                                .direction(iced::widget::scrollable::Direction::Vertical(hidden))
-                                .height(iced::Length::Shrink),
-                        )
-                        .max_height(reveal_height)
-                    ]
-                    .spacing(EDIT_PROGRESS_GAP),
                 );
-            } else {
-                fields = fields.push(dates);
-            }
-        } else {
-            let mut badges = row![category_badge(t.format_label())];
-            if custom_category(&t.category) {
-                badges = badges.push(category_badge(&t.category));
-            }
-            fields = fields.push(selectable_text(&c.viewed_title, ViewText::Title));
-            fields = fields.push(
-                badges
-                    .push(if read_only {
-                        status_badge(t.status)
-                    } else {
-                        container(status_picker(t.status, t.replay_ready()))
-                            .id("view-status")
-                            .into()
-                    })
-                    .spacing(10)
-                    .align_y(iced::Alignment::Center),
-            );
-        }
-        if !editing {
-            let dates = if t.film || t.end.is_empty() {
-                display_date(&t.premiere)
-            } else {
-                format!("{} — {}", display_date(&t.premiere), display_date(&t.end))
-            };
-            let count = format!(
-                "{} {}",
-                c.viewing_progress(t),
-                if t.film {
-                    labels::FIL_M_2
-                } else {
-                    labels::SERIY
-                }
-            );
-            let muted = tokens::muted(self.light_theme);
-            if !t.description.is_empty() {
-                fields = fields.push(Space::new().height(4)).push(selectable_text(
-                    &c.description_editor,
-                    ViewText::Description,
-                ));
-            }
-            let date_label = if t.film {
-                labels::PREM_ERA
-            } else {
-                labels::VYKHOD_SEZONA
-            };
-            let dates =
-                column![text(date_label).size(13).color(muted), text(dates).size(15)].spacing(4);
-            let mut facts = row![dates].spacing(30);
-            if t.film || (total.is_none() && !t.upcoming) {
-                facts = facts.push(
-                    column![
-                        text(labels::PROSMOTRENO).size(13).color(muted),
-                        text(count).size(15)
-                    ]
-                    .spacing(4),
-                );
-            }
-            if !t.film {
-                let release = c.data.release_label(t, chrono::Local::now().date_naive());
-                let state = column![
-                    text(labels::VYPUSK_SERIALA).size(13).color(muted),
-                    release_badge(release, self.light_theme)
-                ]
-                .spacing(4);
-                if total.is_none() && !t.upcoming {
-                    fields = fields.push(facts).push(state);
-                } else {
-                    fields = fields.push(facts.push(state));
-                }
-            } else {
-                fields = fields.push(facts);
-            }
-        }
-        if !c.error.is_empty() {
-            fields = fields.push(self.validation_slot(&c.error))
-        }
-        // Bound the aliases viewport to the actual space left above the footer.
-        // Only compact layouts need an additional outer scroll area.
-        let fields_scroll: Element<'_, Message> = if fill_extras {
-            fields.height(Fill).into()
-        } else {
-            scrollable(fields)
-                .id("cinema-card-fields")
-                .width(Fill)
-                .height(Fill)
-                .spacing(if editing { 10 } else { 8 })
-                .into()
-        };
-        // Keep rating, announcement and tabs outside both the slide and the scroll area.
-        let content = column![fields_scroll, progress_footer].spacing(6);
-        let mut article = if let Some(header) = editor_header {
-            let tab = if c.extra_settings {
-                "extras"
-            } else if c.detail_ratings {
-                "ratings"
-            } else {
-                "card"
-            };
-            let panel = motion(MotionFx::Switch(editor_tab, tab.into()), content);
-            column![column![header, panel].spacing(8)].spacing(6)
-        } else {
-            content
-        };
-        if editing {
-            let mut footer = row![].spacing(8).align_y(iced::Alignment::Center);
-            if !header_save {
-                footer = footer
-                    .push(Space::new().width(Fill))
-                    .push(btn(labels::OTMENA, Action::Close, false))
-                    .push(btn(labels::SOKHRANIT, Action::Save, true));
-            }
-            article = article
-                .push(
-                    container(iced::widget::rule::horizontal(1)).padding(iced::Padding {
-                        top: footer_top_gap,
-                        ..iced::Padding::ZERO
-                    }),
-                )
-                .push(footer);
-        } else {
-            if let Some(bar) = navigation {
-                // Include the column gap in the animated height.
-                let height = seasons::NAV_HEIGHT * reveal - 6.;
-                if height > 0. {
-                    article = article.push(
-                        scrollable(bar)
-                            .direction(iced::widget::scrollable::Direction::Vertical(
-                                iced::widget::scrollable::Scrollbar::hidden(),
+                editor_header = Some(
+                    header.push(cascade(
+                        column![
+                            container(motion(
+                                MotionFx::Rail(editor_tab),
+                                row![
+                                    tab_button(
+                                        "Карточка",
+                                        Action::DetailRatings(false),
+                                        editor_tab == 0
+                                    ),
+                                    tab_button(
+                                        "Детальные оценки",
+                                        Action::DetailRatings(true),
+                                        editor_tab == 1
+                                    ),
+                                    tab_button(
+                                        "Дополнительно",
+                                        Action::ExtraSettings,
+                                        editor_tab == 2
+                                    ),
+                                ]
+                                .spacing(4),
                             ))
-                            .width(Fill)
-                            .height(height),
+                            .center_x(Fill),
+                            iced::widget::rule::horizontal(1)
+                        ]
+                        .spacing(8),
+                        p,
+                        true,
+                        0.,
+                    )),
+                );
+            } else {
+                let mut rating =
+                    row![stars(t, 0), Space::new().width(Fill)].align_y(iced::Alignment::Center);
+                if !read_only {
+                    rating = rating.push(shift(
+                        container(episodes::labeled(
+                            labels::SKACHANO,
+                            Icon::Archive,
+                            Action::Downloaded(!t.downloaded),
+                            t.downloaded,
+                        ))
+                        .id("download-toggle"),
+                        0.,
+                        -26. * part(p, 0.08, 0.45),
+                        1. - part(p, 0.08, 0.45),
+                    ));
+                } else if t.downloaded {
+                    rating = rating.push(downloaded_badge());
+                }
+                fields = fields
+                    .push(rating_label)
+                    .push(container(rating).center_y(CARD_CONTROLS_HEIGHT));
+            }
+            let fill_extras = editing && c.extra_settings && height >= 470. && c.error.is_empty();
+            if editing && c.extra_settings {
+                fields = fields.push(extras::view(c, t, self.light_theme, fill_extras));
+            } else if editing && c.detail_ratings {
+                for (index, criterion) in CRITERIA.iter().enumerate() {
+                    fields = fields.push(
+                        row![text(*criterion).size(13).width(Fill), stars(t, index + 1)]
+                            .align_y(iced::Alignment::Center),
                     );
                 }
-            }
-            article = article
-                .push(iced::widget::rule::horizontal(1))
-                .push(rating_panel(t));
-        }
-        let mut body =
-            row![article.width(Fill)].spacing(if editing { 10. } else { 10. * (1. - reveal) });
-        let muted = tokens::muted(self.light_theme);
-        if editing {
-            let name_input = |value: &str, right| {
-                text_input("", value)
-                    .size(14)
-                    .padding(iced::Padding::from([6, 7]).right(right))
-                    .style(framed_input)
-            };
-            let empty = t.link_name.trim().is_empty();
-            let mut link_name = stack![
-                name_input(&t.link_name, if empty { 25. } else { 7. })
-                    .on_input(|v| msg(Action::Field(Field::LinkName, v)))
-            ];
-            if empty {
-                link_name = link_name.push(
-                    container(crate::ui::tooltip::hint(
-                        text("ⓘ").size(15).color(muted),
-                        "В связях будет показано основное название тайтла.",
-                        tooltip::Position::Left,
-                    ))
-                    .align_right(Fill)
-                    .center_y(30)
-                    .padding([0, 7]),
-                );
-            }
-            let mut rail = column![
-                column![
-                    text(labels::STIL).size(13),
-                    motion(
-                        MotionFx::Menu,
-                        pick_list(ProjectStyle::ALL, Some(t.project_style()), |style| msg(
-                            Action::Style(style)
-                        ),)
-                        .style(tokens::dropdown)
-                        .menu_style(tokens::dropdown_menu)
-                        .width(Fill)
-                        .text_size(12)
-                        .padding([6, 5])
-                    )
-                ]
-                .spacing(5),
-                (!t.film).then(|| {
-                    let options = [
-                        labels::AVTOMATICHESKI,
-                        labels::PRODOLZHAETSYA,
-                        labels::ZAVERSHYON,
-                        labels::PREKRASHCHYON,
-                    ];
-                    let selected = options
-                        .iter()
-                        .copied()
-                        .find(|v| *v == t.release)
-                        .unwrap_or(options[0]);
+            } else if editing {
+                let field = |label: &'static str, v: &str, f: Field| {
                     column![
-                        text(labels::SOSTOYANIE_VYPUSKA).size(12),
+                        text(label).size(12),
+                        text_input(label, v)
+                            .style(tokens::input)
+                            .padding(7)
+                            .on_input(move |v| msg(Action::Field(f, v)))
+                    ]
+                    .spacing(3)
+                };
+                let date_field = |field: ReleaseDate| {
+                    column![
+                        text(field.label()).size(12),
+                        stack![
+                            text_input(labels::DD_MM_GGGG_ILI_GOD, &c.dates[field.index()])
+                                .style(tokens::input)
+                                .size(13)
+                                .padding(iced::Padding::new(8.).right(34.))
+                                .on_input(move |value| msg(Action::Field(
+                                    Field::Date(field),
+                                    value
+                                ))),
+                            container(crate::ui::tooltip::hint(
+                                button(Icon::Calendar.view().width(15).height(15))
+                                    .padding(6)
+                                    .style(button::text)
+                                    .on_press(msg(Action::Calendar(field))),
+                                labels::VYBRAT_DATU,
+                                tooltip::Position::Bottom
+                            ))
+                            .align_right(Fill)
+                            .center_y(33)
+                            .padding([0, 3]),
+                        ],
+                    ]
+                    .spacing(3)
+                    .width(Fill)
+                };
+                let custom: Vec<_> = c
+                    .data
+                    .catalog
+                    .categories
+                    .iter()
+                    .filter(|name| custom_category(name))
+                    .map(String::as_str)
+                    .collect();
+                // Use spare height for the description, keeping dates and progress together.
+                let description_height = if t.film {
+                    52.
+                } else {
+                    let category_height = if custom.is_empty() { 0. } else { 40. };
+                    (height - 469. - category_height - EDIT_PROGRESS_GAP).max(52.)
+                };
+                fields = fields
+                    .push(anchors.wrap(
+                        p,
+                        true,
+                        false,
+                        field(labels::NAZVANIE, &t.name, Field::Name),
+                    ))
+                    .push(
+                        anchors.wrap(
+                            p,
+                            true,
+                            true,
+                            column![
+                                text(labels::OPISANIE).size(12),
+                                text_editor(&c.description_editor)
+                                    .id("cinema-description-editor")
+                                    .height(description_height)
+                                    .padding(7)
+                                    .style(tokens::note_input)
+                                    .on_action(|a| msg(Action::EditDescription(a)))
+                            ]
+                            .spacing(3),
+                        ),
+                    );
+                if !custom.is_empty() {
+                    let mut chooser = row![
+                        text(labels::KATEGORIYA).size(12),
                         motion(
                             MotionFx::Menu,
-                            pick_list(options, Some(selected), |v| msg(Action::Field(
-                                Field::Release,
-                                v.into()
-                            )))
+                            pick_list(
+                                custom,
+                                custom_category(&t.category).then_some(t.category.as_str()),
+                                |name| { msg(Action::Field(Field::Category, name.into())) }
+                            )
+                            .placeholder(if t.category.is_empty() {
+                                labels::BEZ_KATEGORII
+                            } else {
+                                &t.category
+                            })
                             .style(tokens::dropdown)
                             .menu_style(tokens::dropdown_menu)
-                            .width(Fill)
-                            .text_size(12)
-                            .padding([6, 5])
+                            .text_size(13)
+                            .padding([6, 10])
                         )
                     ]
-                    .spacing(5)
-                    .padding(iced::Padding::ZERO.top(6))
-                }),
-                Space::new().height(6),
-                text(labels::SVYAZI).size(13),
-                text("Название в связях").size(12).color(muted),
-                link_name,
-                text(labels::KOROTKOE_NAZVANIE).size(12).color(muted),
-                name_input(&c.short_name, 7.).on_input(|value| msg(Action::ShortName(value))),
-            ]
-            .spacing(6)
-            .width(134);
-            if !t.film {
-                rail = rail.push(seasons::fields(c));
+                    .spacing(8)
+                    .align_y(iced::Alignment::Center);
+                    if custom_category(&t.category) {
+                        chooser = chooser.push(icon(
+                            labels::VERNUT_KATEGORIYU_PO_FORMATU,
+                            Icon::Close,
+                            Action::Field(Field::Category, String::new()),
+                        ));
+                    }
+                    fields = fields.push(cascade(chooser, p, true, 0.115));
+                }
+                let dates = if t.film {
+                    let watched = row![
+                        btn(
+                            labels::PROSMOTRENO,
+                            Action::FilmWatched(!c.film_watched),
+                            c.film_watched
+                        ),
+                        text(if c.film_watched { "1/1" } else { "0/1" })
+                            .size(13)
+                            .color(tokens::muted(self.light_theme))
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Alignment::Center);
+                    column![
+                        row![
+                            date_field(ReleaseDate::Premiere),
+                            container(watched).center_y(35),
+                        ]
+                        .spacing(16)
+                        .align_y(iced::Alignment::End),
+                    ]
+                } else {
+                    column![
+                        row![
+                            date_field(ReleaseDate::Premiere),
+                            date_field(ReleaseDate::End)
+                        ]
+                        .spacing(8),
+                    ]
+                };
+                if !t.film || series_reveal > 0. {
+                    let counter = |value: &str, placeholder: &'static str, key: Field| {
+                        text_input(placeholder, value)
+                            .size(13)
+                            .width(
+                                (measured_width(
+                                    if value.is_empty() { placeholder } else { value },
+                                    13.,
+                                )
+                                .ceil()
+                                    + 20.)
+                                    .clamp(34., 120.),
+                            )
+                            .align_x(iced::alignment::Horizontal::Center)
+                            .padding([4, 7])
+                            .style(framed_input)
+                            .on_input(move |v| msg(Action::Field(key, v)))
+                    };
+                    let mut series_fields = column![
+                        wave.caption(
+                            row![
+                                text(labels::PROSMOTRENO_SERIY).size(12).width(Fill),
+                                counter(&c.seen, "0", Field::Seen),
+                                text("из").size(12),
+                                counter(&c.total, "?", Field::Episodes)
+                            ]
+                            .spacing(6)
+                            .align_y(iced::Alignment::Center)
+                        )
+                    ]
+                    .spacing(1);
+                    let seen = c.seen.trim().parse::<u32>().unwrap_or(0);
+                    let extent = if c.total.trim().is_empty() {
+                        t.strip_total(seen, None)
+                    } else {
+                        c.total.trim().parse::<u32>().ok().filter(|&n| n > 0)
+                    };
+                    if let Some(total) = extent {
+                        series_fields =
+                            series_fields.push(wave.strip(c, t, total, seen, self.light_theme));
+                    }
+                    // Keep the fields at their natural size while their viewport opens.
+                    let reveal_height = if c.format_motion.active() {
+                        72. * series_reveal
+                    } else {
+                        f32::INFINITY
+                    };
+                    let hidden = iced::widget::scrollable::Scrollbar::hidden();
+                    progress_footer = Some(
+                        column![
+                            cascade(dates, p, true, 0.165),
+                            container(
+                                scrollable(series_fields)
+                                    .direction(iced::widget::scrollable::Direction::Vertical(
+                                        hidden
+                                    ))
+                                    .height(iced::Length::Shrink),
+                            )
+                            .max_height(reveal_height)
+                        ]
+                        .spacing(EDIT_PROGRESS_GAP),
+                    );
+                } else {
+                    fields = fields.push(cascade(dates, p, true, 0.165));
+                }
+            } else {
+                let mut badges = row![category_badge(t.format_label())];
+                if custom_category(&t.category) {
+                    badges = badges.push(category_badge(&t.category));
+                }
+                fields = fields.push(anchors.wrap(
+                    p,
+                    false,
+                    false,
+                    selectable_text(&c.viewed_title, ViewText::Title),
+                ));
+                fields = fields.push(cascade(
+                    badges
+                        .push(if read_only {
+                            status_badge(t.status)
+                        } else {
+                            container(status_picker(t.status, t.replay_ready()))
+                                .id("view-status")
+                                .into()
+                        })
+                        .spacing(10)
+                        .align_y(iced::Alignment::Center),
+                    p,
+                    false,
+                    0.055,
+                ));
             }
-            if let Some((chronology, work)) = c.draft_links.find(t.id) {
-                let positions: Vec<_> = chronology
-                    .ordered_parts(work)
-                    .filter(|id| !c.data.catalog.trash.contains(id))
-                    .collect();
-                if positions.len() > 1
-                    && let Some(i) = positions.iter().position(|id| *id == t.id)
-                {
-                    rail = rail.push(
+            if !editing {
+                let dates = if t.film || t.end.is_empty() {
+                    display_date(&t.premiere)
+                } else {
+                    format!("{} — {}", display_date(&t.premiere), display_date(&t.end))
+                };
+                let count = format!(
+                    "{} {}",
+                    c.viewing_progress(t),
+                    if t.film {
+                        labels::FIL_M_2
+                    } else {
+                        labels::SERIY
+                    }
+                );
+                let muted = tokens::muted(self.light_theme);
+                if !t.description.is_empty() {
+                    fields = fields.push(Space::new().height(4)).push(anchors.wrap(
+                        p,
+                        false,
+                        true,
+                        selectable_text(&c.description_editor, ViewText::Description),
+                    ));
+                }
+                let date_label = if t.film {
+                    labels::PREM_ERA
+                } else {
+                    labels::VYKHOD_SEZONA
+                };
+                let dates = column![text(date_label).size(13).color(muted), text(dates).size(15)]
+                    .spacing(4);
+                let mut facts = row![dates].spacing(30);
+                if t.film || (total.is_none() && !t.upcoming) {
+                    facts = facts.push(
+                        column![
+                            text(labels::PROSMOTRENO).size(13).color(muted),
+                            text(count).size(15)
+                        ]
+                        .spacing(4),
+                    );
+                }
+                if !t.film {
+                    let release = c.data.release_label(t, chrono::Local::now().date_naive());
+                    let state = column![
+                        text(labels::VYPUSK_SERIALA).size(13).color(muted),
+                        release_badge(release, self.light_theme)
+                    ]
+                    .spacing(4);
+                    if total.is_none() && !t.upcoming {
+                        fields = fields
+                            .push(cascade(facts, p, false, 0.165))
+                            .push(cascade(state, p, false, 0.165));
+                    } else {
+                        fields = fields.push(cascade(facts.push(state), p, false, 0.165));
+                    }
+                } else {
+                    fields = fields.push(cascade(facts, p, false, 0.165));
+                }
+            }
+            if !c.error.is_empty() {
+                fields = fields.push(self.validation_slot(&c.error))
+            }
+            // Bound the aliases viewport to the actual space left above the footer.
+            // Only compact layouts need an additional outer scroll area.
+            let fields_scroll: Element<'_, Message> = if fill_extras {
+                fields.height(Fill).into()
+            } else {
+                scrollable(fields)
+                    .id("cinema-card-fields")
+                    .width(Fill)
+                    .height(Fill)
+                    .spacing(if editing { 10 } else { 8 })
+                    .into()
+            };
+            // Keep rating, announcement and tabs outside both the slide and the scroll area.
+            let content = column![
+                if editing && editor_tab != 0 {
+                    cascade(fields_scroll, p, true, 0.12)
+                } else {
+                    fields_scroll
+                },
+                progress_footer
+            ]
+            .spacing(6);
+            let mut article = if let Some(header) = editor_header {
+                let tab = if c.extra_settings {
+                    "extras"
+                } else if c.detail_ratings {
+                    "ratings"
+                } else {
+                    "card"
+                };
+                let panel = motion(MotionFx::PanelSwitch(editor_tab, tab.into()), content);
+                column![column![header, panel].spacing(8)].spacing(6)
+            } else {
+                content
+            };
+            if editing {
+                let mut footer = row![].spacing(8).align_y(iced::Alignment::Center);
+                if !header_save {
+                    footer = footer
+                        .push(Space::new().width(Fill))
+                        .push(btn(labels::OTMENA, Action::Close, false))
+                        .push(btn(labels::SOKHRANIT, Action::Save, true));
+                }
+                article = article
+                    .push(
+                        container(cascade(iced::widget::rule::horizontal(1), p, true, 0.28))
+                            .padding(iced::Padding {
+                                top: footer_top_gap,
+                                ..iced::Padding::ZERO
+                            }),
+                    )
+                    .push(cascade(footer, p, true, 0.28));
+            } else {
+                if let Some(bar) = navigation {
+                    // Include the column gap in the animated height.
+                    let height = seasons::NAV_HEIGHT * reveal - 6.;
+                    if height > 0. {
+                        article = article.push(
+                            scrollable(cascade(bar, p, false, 0.08))
+                                .direction(iced::widget::scrollable::Direction::Vertical(
+                                    iced::widget::scrollable::Scrollbar::hidden(),
+                                ))
+                                .width(Fill)
+                                .height(height),
+                        );
+                    }
+                }
+                article = article.push(wave.divider()).push(rating_panel(t, &wave));
+            }
+            let mut body =
+                row![article.width(Fill)].spacing(if editing { 10. } else { 10. * (1. - reveal) });
+            let muted = tokens::muted(self.light_theme);
+            // The off-screen rail can contain a long chronology. Reserve its
+            // exact width for the article without laying out hidden controls.
+            if (editing && p <= 0.51)
+                || (!editing && p >= 0.48 && has_rail && !c.rail_hidden && !c.rail_motion.active())
+            {
+                body = body.push(Space::new().width(148).height(Fill));
+            } else if editing {
+                let name_input = |value: &str, right| {
+                    text_input("", value)
+                        .size(14)
+                        .padding(iced::Padding::from([6, 7]).right(right))
+                        .style(framed_input)
+                };
+                let empty = t.link_name.trim().is_empty();
+                let mut link_name = stack![
+                    name_input(&t.link_name, if empty { 25. } else { 7. })
+                        .on_input(|v| msg(Action::Field(Field::LinkName, v)))
+                ];
+                if empty {
+                    link_name = link_name.push(
+                        container(crate::ui::tooltip::hint(
+                            text("ⓘ").size(15).color(muted),
+                            "В связях будет показано основное название тайтла.",
+                            tooltip::Position::Left,
+                        ))
+                        .align_right(Fill)
+                        .center_y(30)
+                        .padding([0, 7]),
+                    );
+                }
+                // The native picker paints its handle outside its parent's clip.
+                // During the rail slide draw a non-interactive label in the same footprint.
+                let sliding = moving && p < 0.98;
+                let picker_label = |label: String| -> Element<'static, Message> {
+                    container(
+                        row![text(label).size(12).width(Fill), text("▾").size(12)]
+                            .align_y(iced::Alignment::Center),
+                    )
+                    .width(Fill)
+                    .padding([6, 5])
+                    .style(|theme| {
+                        let style = tokens::dropdown(theme, pick_list::Status::Active);
+                        container::Style {
+                            background: Some(style.background),
+                            border: style.border,
+                            text_color: Some(style.text_color),
+                            ..Default::default()
+                        }
+                    })
+                    .into()
+                };
+                let mut rail = column![
+                    column![
+                        text(labels::STIL).size(13),
+                        if sliding {
+                            picker_label(t.project_style().to_string())
+                        } else {
+                            motion(
+                                MotionFx::Menu,
+                                pick_list(ProjectStyle::ALL, Some(t.project_style()), |style| {
+                                    msg(Action::Style(style))
+                                })
+                                .style(tokens::dropdown)
+                                .menu_style(tokens::dropdown_menu)
+                                .width(Fill)
+                                .text_size(12)
+                                .padding([6, 5]),
+                            )
+                        }
+                    ]
+                    .spacing(5),
+                    (!t.film).then(|| {
+                        let options = [
+                            labels::AVTOMATICHESKI,
+                            labels::PRODOLZHAETSYA,
+                            labels::ZAVERSHYON,
+                            labels::PREKRASHCHYON,
+                        ];
+                        let selected = options
+                            .iter()
+                            .copied()
+                            .find(|v| *v == t.release)
+                            .unwrap_or(options[0]);
+                        column![
+                            text(labels::SOSTOYANIE_VYPUSKA).size(12),
+                            if sliding {
+                                picker_label(selected.to_owned())
+                            } else {
+                                motion(
+                                    MotionFx::Menu,
+                                    pick_list(options, Some(selected), |v| {
+                                        msg(Action::Field(Field::Release, v.into()))
+                                    })
+                                    .style(tokens::dropdown)
+                                    .menu_style(tokens::dropdown_menu)
+                                    .width(Fill)
+                                    .text_size(12)
+                                    .padding([6, 5]),
+                                )
+                            }
+                        ]
+                        .spacing(5)
+                        .padding(iced::Padding::ZERO.top(6))
+                    }),
+                    Space::new().height(6),
+                    text(labels::SVYAZI).size(13),
+                    text("Название в связях").size(12).color(muted),
+                    link_name,
+                    text(labels::KOROTKOE_NAZVANIE).size(12).color(muted),
+                    name_input(&c.short_name, 7.).on_input(|value| msg(Action::ShortName(value))),
+                ]
+                .spacing(6)
+                .width(134);
+                if !t.film {
+                    rail = rail.push(seasons::fields(c));
+                }
+                // After cancellation the outgoing rail reads the committed links.
+                let links = if c.draft.is_some() {
+                    &c.draft_links
+                } else {
+                    c.data.links()
+                };
+                if let Some((chronology, work)) = links.find(t.id) {
+                    let positions: Vec<_> = chronology
+                        .ordered_parts(work)
+                        .filter(|id| !c.data.catalog.trash.contains(id))
+                        .collect();
+                    if positions.len() > 1
+                        && let Some(i) = positions.iter().position(|id| *id == t.id)
+                    {
+                        rail = rail.push(
                         text(if t.film {
                             labels::format_label!(FORMAT_IZ_2 [],labels::CHAST,i+1,positions.len())
                         } else {
@@ -6838,212 +6968,238 @@ impl Shell {
                         .size(12)
                         .color(muted),
                     );
-                }
-                let name = if chronology.name.is_empty() {
-                    labels::KHRONOLOGIYA.into()
-                } else {
-                    labels::format_label!(FORMAT_KHRONOLOGIYA_2 [], chronology.name)
-                };
-                rail = rail.push(
-                    text(name)
-                        .size(12)
-                        .color(muted)
-                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-                );
-            }
-            body = body.push(scrollable(rail).width(148).height(Fill).spacing(4));
-        } else if (!c.rail_hidden || c.rail_motion.active())
-            && let Some((chronology, runs, selected)) = chronology_runs(&c.data, t.id)
-        {
-            let rail_width = 134.;
-            let order = || {
-                let mut rail = column![].spacing(8).width(rail_width);
-                let parts = c.data.visible_parts(t.id);
-                if parts.len() > 1 {
-                    let label = if t.film {
-                        labels::CHASTI_2
+                    }
+                    let name = if chronology.name.is_empty() {
+                        labels::KHRONOLOGIYA.into()
                     } else {
-                        labels::SEZONY
+                        labels::format_label!(FORMAT_KHRONOLOGIYA_2 [], chronology.name)
                     };
-                    let seasons = column![
-                        text(label).size(12).color(muted),
-                        container(season_strip(&c.data, t.id, &parts))
-                            .center_y(CARD_CONTROLS_HEIGHT),
-                    ]
-                    .spacing(CARD_HEADER_GAP);
-                    rail = rail.push(seasons).push(iced::widget::rule::horizontal(1));
-                }
-                rail = rail.push(text(labels::KHRONOLOGIYA).size(12).color(muted));
-                if !chronology.name.is_empty() {
                     rail = rail.push(
-                        text(&chronology.name)
-                            .size(13)
+                        text(name)
+                            .size(12)
+                            .color(muted)
                             .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                     );
                 }
-                let mut works = column![].spacing(4).width(Fill);
-                for (i, &(work, first)) in runs.iter().enumerate() {
-                    let active = i == selected;
-                    let name = work.display_name(if active { t } else { &c.data.titles[&first] });
-                    let film = c.data.titles[&first].film;
-                    let parts: Vec<_> = chronology
-                        .ordered_parts(work)
-                        .filter(|id| !c.data.catalog.trash.contains(id))
-                        .collect();
-                    let from = parts.iter().position(|id| *id == first).unwrap();
-                    let next = runs[i + 1..]
-                        .iter()
-                        .find(|(next_work, _)| next_work.id == work.id)
-                        .map(|(_, id)| id);
-                    let to = next
-                        .and_then(|next| parts.iter().position(|part| part == next))
-                        .unwrap_or(parts.len());
-                    let numbers = if !film && parts.len() > 1 {
-                        seasons::labels_for(&c.data, &parts)
-                    } else {
-                        Vec::new()
-                    };
-                    let subtitle = if !film
-                        && parts.len() > 1
-                        && numbers
-                            .iter()
-                            .enumerate()
-                            .any(|(i, n)| n.part.is_some() || n.number != i + 1)
-                    {
-                        if to == from + 1 {
-                            numbers[from].long()
-                        } else {
-                            format!("Сезоны {}–{}", numbers[from].chip(), numbers[to - 1].chip())
-                        }
-                    } else if from == 0 && to == parts.len() {
-                        work_subtitle(film, parts.len(), active, work.unresolved)
-                    } else if to == from + 1 {
-                        let label = if film { labels::CHAST } else { labels::SEZON };
-                        format!("{label} {to}")
-                    } else {
-                        let label = if film {
+                body = body.push(shift(
+                    scrollable(rail).width(148).height(Fill).spacing(4),
+                    148. * (1. - part(p, 0.51, 0.98)),
+                    0.,
+                    1.,
+                ));
+            } else if (!c.rail_hidden || c.rail_motion.active())
+                && let Some((chronology, runs, selected)) = chronology_runs(&c.data, t.id)
+            {
+                let rail_width = 134.;
+                let order = || {
+                    let mut rail = column![].spacing(8).width(rail_width);
+                    let parts = c.data.visible_parts(t.id);
+                    if parts.len() > 1 {
+                        let label = if t.film {
                             labels::CHASTI_2
                         } else {
                             labels::SEZONY
                         };
-                        format!("{label} {}–{to}", from + 1)
-                    };
-                    let item = chronology_row(i + 1, name, subtitle, first, active, muted);
-                    let hint = if active {
-                        labels::TEKUSHCHEE_PROIZVEDENIE.into()
-                    } else {
-                        c.data.titles[&first].name_in_links().to_owned()
-                    };
-                    works = works.push(link_hint(item, hint));
-                }
-                column![
-                    rail,
-                    scrollable(container(works).max_width(rail_width))
-                        .id("cinema-card-links")
-                        .width(Fill)
-                        .height(Fill)
-                        .spacing(scrollbar_gap),
-                ]
-                .spacing(8)
-                .width(rail_width + scrollbar_gutter)
-                .height(Fill)
-            };
-            let projects: Vec<_> = c
-                .data
-                .links()
-                .related(chronology.id)
-                .filter_map(|p| visible_project(&c.data, p))
-                .collect();
-            let rail: Element<'_, Message> = if projects.is_empty() {
-                order().into()
-            } else {
-                let w = rail_width + scrollbar_gutter;
-                let related = || {
-                    let mut rows = column![].spacing(4).width(rail_width);
-                    for (index, (name, id, count)) in projects.iter().enumerate() {
-                        let item = chronology_row(
-                            index + 1,
-                            name,
-                            format!("Карточек: {count}"),
-                            *id,
-                            false,
-                            muted,
+                        let seasons = column![
+                            text(label).size(12).color(muted),
+                            container(season_strip(&c.data, t.id, &parts))
+                                .center_y(CARD_CONTROLS_HEIGHT),
+                        ]
+                        .spacing(CARD_HEADER_GAP);
+                        rail = rail.push(seasons).push(iced::widget::rule::horizontal(1));
+                    }
+                    rail = rail.push(text(labels::KHRONOLOGIYA).size(12).color(muted));
+                    if !chronology.name.is_empty() {
+                        rail = rail.push(
+                            text(&chronology.name)
+                                .size(13)
+                                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                         );
-                        rows = rows.push(item);
+                    }
+                    let mut works = column![].spacing(4).width(Fill);
+                    for (i, &(work, first)) in runs.iter().enumerate() {
+                        let active = i == selected;
+                        let name =
+                            work.display_name(if active { t } else { &c.data.titles[&first] });
+                        let film = c.data.titles[&first].film;
+                        let parts: Vec<_> = chronology
+                            .ordered_parts(work)
+                            .filter(|id| !c.data.catalog.trash.contains(id))
+                            .collect();
+                        let from = parts.iter().position(|id| *id == first).unwrap();
+                        let next = runs[i + 1..]
+                            .iter()
+                            .find(|(next_work, _)| next_work.id == work.id)
+                            .map(|(_, id)| id);
+                        let to = next
+                            .and_then(|next| parts.iter().position(|part| part == next))
+                            .unwrap_or(parts.len());
+                        let numbers = if !film && parts.len() > 1 {
+                            seasons::labels_for(&c.data, &parts)
+                        } else {
+                            Vec::new()
+                        };
+                        let subtitle = if !film
+                            && parts.len() > 1
+                            && numbers
+                                .iter()
+                                .enumerate()
+                                .any(|(i, n)| n.part.is_some() || n.number != i + 1)
+                        {
+                            if to == from + 1 {
+                                numbers[from].long()
+                            } else {
+                                format!(
+                                    "Сезоны {}–{}",
+                                    numbers[from].chip(),
+                                    numbers[to - 1].chip()
+                                )
+                            }
+                        } else if from == 0 && to == parts.len() {
+                            work_subtitle(film, parts.len(), active, work.unresolved)
+                        } else if to == from + 1 {
+                            let label = if film { labels::CHAST } else { labels::SEZON };
+                            format!("{label} {to}")
+                        } else {
+                            let label = if film {
+                                labels::CHASTI_2
+                            } else {
+                                labels::SEZONY
+                            };
+                            format!("{label} {}–{to}", from + 1)
+                        };
+                        let item = chronology_row(i + 1, name, subtitle, first, active, muted);
+                        let hint = if active {
+                            labels::TEKUSHCHEE_PROIZVEDENIE.into()
+                        } else {
+                            c.data.titles[&first].name_in_links().to_owned()
+                        };
+                        works = works.push(link_hint(item, hint));
                     }
                     column![
-                        text("Связанные хронологии").size(12).color(muted),
-                        scrollable(rows).height(Fill).spacing(scrollbar_gap)
+                        rail,
+                        scrollable(container(works).max_width(rail_width))
+                            .id("cinema-card-links")
+                            .width(Fill)
+                            .height(Fill)
+                            .spacing(scrollbar_gap),
                     ]
                     .spacing(8)
-                    .width(w)
+                    .width(rail_width + scrollbar_gutter)
                     .height(Fill)
                 };
-                let viewport: Element<'_, Message> = if !c.related_motion.active() {
-                    if c.related_open {
-                        related().into()
-                    } else {
-                        order().into()
-                    }
+                let projects: Vec<_> = c
+                    .data
+                    .links()
+                    .related(chronology.id)
+                    .filter_map(|p| visible_project(&c.data, p))
+                    .collect();
+                let rail: Element<'_, Message> = if projects.is_empty() {
+                    order().into()
                 } else {
-                    let pages = iced::widget::scrollable(row![order(), related()].width(w * 2.))
-                        .direction(iced::widget::scrollable::Direction::Horizontal(
-                            iced::widget::scrollable::Scrollbar::hidden(),
-                        ));
-                    container(iced::widget::pin(pages).x(-w * c.related_motion.value()))
-                        .clip(true)
+                    let w = rail_width + scrollbar_gutter;
+                    let related = || {
+                        let mut rows = column![].spacing(4).width(rail_width);
+                        for (index, (name, id, count)) in projects.iter().enumerate() {
+                            let item = chronology_row(
+                                index + 1,
+                                name,
+                                format!("Карточек: {count}"),
+                                *id,
+                                false,
+                                muted,
+                            );
+                            rows = rows.push(item);
+                        }
+                        column![
+                            text("Связанные хронологии").size(12).color(muted),
+                            scrollable(rows).height(Fill).spacing(scrollbar_gap)
+                        ]
+                        .spacing(8)
+                        .width(w)
+                        .height(Fill)
+                    };
+                    let viewport: Element<'_, Message> = if !c.related_motion.active() {
+                        if c.related_open {
+                            related().into()
+                        } else {
+                            order().into()
+                        }
+                    } else {
+                        let pages =
+                            iced::widget::scrollable(row![order(), related()].width(w * 2.))
+                                .direction(iced::widget::scrollable::Direction::Horizontal(
+                                    iced::widget::scrollable::Scrollbar::hidden(),
+                                ));
+                        container(iced::widget::pin(pages).x(-w * c.related_motion.value()))
+                            .clip(true)
+                            .into()
+                    };
+                    let switch = button(
+                        container(
+                            row![
+                                text(if c.related_open {
+                                    "Кроссоверы"
+                                } else {
+                                    "Хронология"
+                                })
+                                .size(13),
+                                Icon::Direction
+                                    .view()
+                                    .width(14)
+                                    .height(14)
+                                    .rotation(std::f32::consts::FRAC_PI_2)
+                            ]
+                            .spacing(4)
+                            .align_y(iced::Alignment::Center),
+                        )
+                        .center_x(Fill),
+                    )
+                    .padding([6, 7])
+                    .width(Fill)
+                    .on_press(msg(Action::CrossoverView(!c.related_open)))
+                    .style(|theme, status| {
+                        let mut style = tokens::control(theme, status, true, false);
+                        if status == button::Status::Active {
+                            style.background = None;
+                        }
+                        style
+                    });
+                    column![container(viewport).height(Fill), switch]
+                        .spacing(8)
+                        .width(w)
+                        .height(Fill)
                         .into()
                 };
-                let switch = button(
-                    container(
-                        row![
-                            text(if c.related_open {
-                                "Кроссоверы"
-                            } else {
-                                "Хронология"
-                            })
-                            .size(13),
-                            Icon::Direction
-                                .view()
-                                .width(14)
-                                .height(14)
-                                .rotation(std::f32::consts::FRAC_PI_2)
-                        ]
-                        .spacing(4)
-                        .align_y(iced::Alignment::Center),
-                    )
-                    .center_x(Fill),
-                )
-                .padding([6, 7])
-                .width(Fill)
-                .on_press(msg(Action::CrossoverView(!c.related_open)))
-                .style(|theme, status| {
-                    let mut style = tokens::control(theme, status, true, false);
-                    if status == button::Status::Active {
-                        style.background = None;
-                    }
-                    style
-                });
-                column![container(viewport).height(Fill), switch]
-                    .spacing(8)
-                    .width(w)
-                    .height(Fill)
-                    .into()
-            };
-            if c.rail_motion.active() {
-                let visible = (rail_width + scrollbar_gutter) * (1. - c.rail_motion.value());
-                body = body.push(
-                    scrollable(rail)
-                        .direction(iced::widget::scrollable::Direction::Horizontal(
-                            iced::widget::scrollable::Scrollbar::hidden(),
-                        ))
-                        .width(visible.max(1.))
-                        .height(Fill),
-                );
-            } else {
-                body = body.push(rail);
+                let rail = shift(rail, 148. * part(p, 0., 0.48), 0., 1.);
+                if c.rail_motion.active() {
+                    let visible = (rail_width + scrollbar_gutter) * (1. - c.rail_motion.value());
+                    body = body.push(
+                        scrollable(rail)
+                            .direction(iced::widget::scrollable::Direction::Horizontal(
+                                iced::widget::scrollable::Scrollbar::hidden(),
+                            ))
+                            .width(visible.max(1.))
+                            .height(Fill),
+                    );
+                } else {
+                    body = body.push(rail);
+                }
             }
-        }
+            body.into()
+        };
+        let body = if moving {
+            stack![
+                build_body(false),
+                build_body(true),
+                wave.overlay(),
+                anchors.overlay(p, &t.name, &t.description)
+            ]
+            .into()
+        } else {
+            build_body(p == 1.)
+        };
+        let muted = tokens::muted(self.light_theme);
         let panel = container(
             column![
                 container(column![header, iced::widget::rule::horizontal(1)].spacing(14))
@@ -7056,13 +7212,13 @@ impl Shell {
             right: 22. - scrollbar_gutter,
             ..iced::Padding::new(22.)
         })
-        .width(if has_rail { 742 } else { 704 })
+        .width(742)
         .height(height)
         .style(tokens::panel);
         let h = cover_height;
         let w = h * 2. / 3.;
-        let show_score = editing || t.score().is_some();
-        let show_priority = !editing && t.status == PLANNED && !read_only;
+        let show_score = p >= 0.5 || t.score().is_some();
+        let show_priority = p < 0.5 && t.status == PLANNED && !read_only;
         let priority_top = if show_score {
             COVER_EDGE_INSET + COVER_SCORE_HEIGHT + COVER_BADGE_GAP
         } else {
@@ -7088,14 +7244,7 @@ impl Shell {
             .style(tokens::panel)
             .into()
         } else {
-            let artwork = stack![motion(
-                MotionFx::Photo(format!(
-                    "{}-{:?}",
-                    t.id,
-                    self.selected_cover(t).map(|image| image.id())
-                )),
-                self.poster(t, w, h, tokens::RADIUS)
-            ),];
+            let artwork = stack![self.poster(t, w, h, tokens::RADIUS)];
             let artwork = if show_score {
                 artwork.push(
                     container(
@@ -7123,31 +7272,55 @@ impl Shell {
             } else {
                 artwork
             };
+            let empty = p >= 0.58 && !t.cover;
+            let action = if empty { Action::Attach } else { Action::Cover };
             let cover = button(container(artwork).id("cinema-cover-art"))
                 .padding(0)
                 .width(w)
                 .height(h)
                 .clip(true)
                 .style(tokens::note_card)
-                .on_press(msg(Action::Cover));
-            let zoom =
-                button(container(Icon::ZoomIn.view().width(17).height(17)).center(COVER_ZOOM_SIZE))
-                    .padding(0)
-                    .on_press(msg(Action::Cover))
-                    .style(cover_control);
+                .on_press(msg(action.clone()));
+            let (glyph, size, target, label) = if empty {
+                (Icon::New, 38., 70., labels::VYBRAT_OBLOZHKU)
+            } else {
+                (Icon::ZoomIn, 17., COVER_ZOOM_SIZE, labels::OTKRYT_OBLOZHKU)
+            };
+            let glyph =
+                glyph
+                    .view()
+                    .width(size)
+                    .height(size)
+                    .style(|_, _| iced::widget::svg::Style {
+                        color: Some(iced::Color::WHITE),
+                    });
+            let control = button(container(glyph).center(target))
+                .padding(0)
+                .on_press(msg(action))
+                .style(move |theme, status| {
+                    let mut style = cover_control(theme, status);
+                    if empty {
+                        style.border.radius = (target / 2.).into();
+                    }
+                    style
+                });
+            let hint = container(crate::ui::tooltip::hint(
+                control,
+                label,
+                tooltip::Position::Bottom,
+            ));
             iced::widget::hover(
                 cover,
-                container(crate::ui::tooltip::hint(
-                    zoom,
-                    labels::OTKRYT_OBLOZHKU,
-                    tooltip::Position::Bottom,
-                ))
-                .align_right(w)
-                .align_bottom(h)
-                .padding(COVER_ZOOM_INSET),
+                if empty {
+                    hint.center_x(w).center_y(h)
+                } else {
+                    hint.align_right(w)
+                        .align_bottom(h)
+                        .padding(COVER_ZOOM_INSET)
+                },
             )
         };
-        let cover = if !editing && !read_only {
+        let cover = if p < 0.5 && !read_only {
             let reveal = c.ticket_reveal.value();
             let star = c.ticket_star.value();
             let hit_height = 44.;
@@ -7200,39 +7373,30 @@ impl Shell {
         let mut cover_column = column![Space::new().height(cover_top), cover]
             .spacing(0)
             .width(w);
-        if editing {
-            let mut actions = row![btn(
-                if t.cover {
-                    labels::ZAMENIT_OBLOZHKU
-                } else {
-                    labels::VYBRAT_OBLOZHKU
-                },
-                Action::Attach,
-                false
-            )]
-            .spacing(8)
-            .align_y(iced::Alignment::Center);
-            if t.cover {
-                actions = actions.push(icon(
-                    labels::UBRAT_OBLOZHKU,
-                    Icon::Close,
-                    Action::RemoveCover,
-                ));
-            }
-            cover_column =
-                cover_column.push(container(actions).center_x(w).padding(iced::Padding {
+        if p > 0.43 && t.cover {
+            let actions = row![
+                icon(labels::ZAMENIT_OBLOZHKU, Icon::Picture, Action::Attach),
+                icon(labels::UBRAT_OBLOZHKU, Icon::Discard, Action::RemoveCover),
+            ]
+            .spacing(8);
+            cover_column = cover_column.push(shift(
+                container(actions).center_x(w).padding(iced::Padding {
                     top: cover_actions_top,
                     ..iced::Padding::ZERO
-                }));
+                }),
+                0.,
+                -44. * (1. - part(p, 0.43, 0.94)),
+                1.,
+            ));
         }
         // The stack measures the panel first. Reserve room for the cover
         // actions even when the film form is shorter than the cover column.
         let mut cover_offset = Space::new().width(w - 132.);
-        if editing {
+        if editing || existing {
             cover_offset = cover_offset.height(cover_top + h + cover_actions_top + 32.);
         }
         let mut frame = stack![row![cover_offset, panel], cover_column];
-        if let Some(total) = total {
+        if let Some(total) = total.filter(|_| p < 0.45) {
             let motion = c.episode_motion.value();
             let control = if c.episode_panel || c.episode_motion.active() {
                 // Consume clicks outside the sheet before they reach the cover or the fields.
@@ -7244,22 +7408,31 @@ impl Shell {
                 let article_width = if has_rail {
                     428. + (144. + scrollbar_gutter) * reveal
                 } else {
-                    534.
+                    572.
                 };
                 let width = w + 16. + article_width - COVER_EDGE_INSET;
                 episodes::panel(c, t, total, width, motion, self.light_theme)
             } else {
                 episodes::counter(t, c.replay(t.id).map(|m| m.len()))
             };
-            frame = frame.push(
+            frame = frame.push(shift(
                 container(control).align_bottom(cover_top + h).padding(
                     iced::Padding::ZERO
                         .left(COVER_EDGE_INSET)
                         .bottom(COVER_EDGE_INSET),
                 ),
-            );
+                0.,
+                48. * part(p, 0.02, 0.45),
+                1.,
+            ));
         }
-        let mut layers = stack![self.backdrop_with(frame.into(), close.clone())];
+        // Only the backdrop accepts clicks while actions exchange their identities.
+        let frame = if p != f32::from(editing) {
+            motion(MotionFx::TitleGhost, frame)
+        } else {
+            frame.into()
+        };
+        let mut layers = stack![self.backdrop_with(frame, close.clone())];
         if let Some((field, month)) = c.calendar {
             let calendar = self.date_calendar(
                 field.label(),
@@ -7527,15 +7700,27 @@ mod tests {
             events.remove(0)
         };
         let click = |shell: &Shell, x, y| click_view(shell, shell.cinema_overlay(), x, y);
-        // The counter and the first episode overlap on the cover.
-        let hit = click(&shell, 195., 578.);
+        // Target the counter and the first episode relative to the actual artwork.
+        let mut view = shell.cinema_overlay();
+        let mut tree = Tree::new(view.as_widget());
+        let node =
+            view.as_widget_mut()
+                .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, shell.size));
+        let mut measured = super::super::visual_tests::Bounds::default();
+        view.as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut measured);
+        let art = measured.0["cinema-cover-art"];
+        let x = art.x + 33.;
+        let y = art.y + art.height - 31.;
+        drop(view);
+        let hit = click(&shell, x, y);
         assert!(matches!(hit, Message::Cinema(Action::EpisodePanel(true))));
         let _ = shell.update(hit);
         shell.cinema.tick(0.08);
         let mid = shell.cinema.episode_motion.value();
         assert!(mid > 0. && mid < 1.);
         shell.cinema.tick(1.);
-        let hit = click(&shell, 195., 578.);
+        let hit = click(&shell, x, y);
         assert!(matches!(hit, Message::Cinema(Action::ToggleEpisode(key, 1)) if key == id));
         let _ = shell.update(hit);
         assert!(shell.cinema.episode_panel);
@@ -7549,7 +7734,7 @@ mod tests {
             .unwrap()
             .set_series_progress(10, None);
         for n in [11, 12] {
-            let hit = click(&shell, 889., 578.);
+            let hit = click(&shell, art.x + 802., y);
             assert!(
                 matches!(hit,Message::Cinema(Action::ToggleEpisode(key,ep)) if key==id && ep==n),
                 "{hit:?}"
@@ -7580,8 +7765,8 @@ mod tests {
             .set_series_progress(34, Some(130));
         let _ = shell.update(msg(Action::EpisodePanel(true)));
         shell.cinema.tick(1.);
-        for (x, direction) in [(177., -1.), (926., 1.)] {
-            let arrow = click(&shell, x, 568.);
+        for (x, direction) in [(art.x + 33., -1.), (art.x + 822., 1.)] {
+            let arrow = click(&shell, x, y - 10.);
             assert!(
                 matches!(arrow, Message::Cinema(Action::ScrollEpisodes(dx)) if dx.signum() == direction),
                 "{arrow:?}"
@@ -8167,8 +8352,10 @@ mod tests {
         for mode in ViewMode::ALL {
             shell.cinema_view = mode;
             let _ = shell.reset_cinema_view();
-            let (columns, gap) =
-                mode.grid(shell.size.width - 2. * tokens::PAGE_PADDING, tokens::GAP);
+            let (columns, gap) = mode.grid(
+                shell.size.width - shell.catalog_padding(tokens::PAGE_PADDING).x(),
+                tokens::GAP,
+            );
             let (stride, row_gap) = match mode {
                 ViewMode::Cards => (
                     shell.cinema_tile_height() + tokens::SECTION_GAP,
@@ -9137,6 +9324,7 @@ mod tests {
         let _ = shell.update(msg(Action::Field(Field::Name, "Новая обложка".into())));
         shell.cinema.cover_request = Some(CoverRequest::Loading(request));
 
+        shell.cinema.tick(1.); // Finish the mode switch before checking the local spinner.
         // The spinner is local and must not keep the whole view ticking.
         assert!(!shell.cinema.animating());
         let _ = shell.update(msg(Action::Save));
@@ -9578,6 +9766,61 @@ mod tests {
         let _ = shell.update(msg(Action::Save));
         assert_eq!(shell.cinema.data.titles[&id].status, WATCHED);
         assert!(shell.cinema.data.titles[&id].downloaded);
+    }
+
+    #[test]
+    #[ignore = "render reversible cinema mode change"]
+    fn render_title_transition() {
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::Cinema;
+        shell.reduce = false;
+        shell.system_reduce = false;
+        shell.window_focused = true;
+        let id = Uuid::from_u128(100);
+        let _ = shell.update(msg(Action::Open(id)));
+        for (light, w, h) in [(false, 1280., 850.), (true, 900., 640.)] {
+            shell.size = Size::new(w, h);
+            shell.light_theme = light;
+            let render = |shell: &Shell, n: usize| {
+                super::super::visual_tests::render(shell, &format!("mode-{n}")).0["cinema-cover-art"]
+            };
+            let cover = render(&shell, 0);
+            let _ = shell.update(msg(Action::Edit));
+            for i in 1..=5 {
+                shell.cinema.tick(0.169);
+                assert_eq!(cover, render(&shell, i));
+            }
+            let _ = shell.update(msg(Action::Close));
+            shell.cinema.tick(0.42);
+            assert_eq!(cover, render(&shell, 6));
+            shell.cinema.tick(0.43);
+            assert_eq!(cover, render(&shell, 7));
+        }
+    }
+
+    #[test]
+    fn existing_title_cancel_keeps_the_modal_open() {
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::Cinema;
+        shell.reduce = false;
+        shell.system_reduce = false;
+        shell.window_focused = true;
+        let id = Uuid::from_u128(100);
+        let _ = shell.update(msg(Action::Open(id)));
+        for close in [msg(Action::Close), Message::Dismiss] {
+            let _ = shell.update(msg(Action::Edit));
+            assert!(shell.editing_existing_title());
+            assert_eq!(shell.cinema.mode_progress, Some(0.));
+            shell.cinema.tick(0.35);
+            let halfway = shell.cinema.mode_progress.unwrap();
+            let _ = shell.update(Message::Animate(Box::new(close), false));
+            assert_eq!(shell.cinema.mode_progress, Some(halfway));
+            shell.cinema.tick(0.36);
+            assert!(shell.cinema.mode_progress.is_none());
+            assert!(shell.pending_motion.is_none());
+            assert_eq!(shell.cinema.current, Some(id));
+            assert!(shell.cinema.draft.is_none());
+        }
     }
 
     #[test]

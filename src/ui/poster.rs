@@ -33,7 +33,17 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Poster {
     ) {
         use iced::advanced::Renderer as _;
         let bounds = layout.bounds();
-        let software = matches!(renderer, iced::Renderer::Secondary(_));
+        if !bounds.intersects(viewport) {
+            return;
+        }
+        let preview = super::glass::sampled_poster(&self.handle);
+        let handle = match &preview {
+            Some(Some(small)) => small,
+            Some(None) => return,
+            None => &self.handle,
+        };
+        // At 1/16 scale a rounded corner is smaller than one pixel.
+        let software = preview.is_none() && matches!(renderer, iced::Renderer::Secondary(_));
         let mut draw = |region: Rectangle| {
             let Some(clip) = region.intersection(viewport) else {
                 return;
@@ -42,7 +52,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Poster {
                 iced::widget::image::draw(
                     renderer,
                     layout,
-                    &self.handle,
+                    handle,
                     None,
                     self.radius.into(),
                     self.fit,

@@ -86,6 +86,9 @@ impl iced::advanced::widget::Operation for Bounds {
             "home-planned-date",
             "search-filter-panel",
             "catalog-grip",
+            "catalog-exchange",
+            "catalog-heading",
+            "button:CatalogTop:Наверх",
             "description",
             "description-frame",
             "card-title-view",
@@ -330,6 +333,20 @@ pub(super) fn render_with_scroll_offset(
         .map_or(iced::mouse::Cursor::Unavailable, |rect| {
             iced::mouse::Cursor::Available(rect.center())
         });
+    if name == "cinema-edit-add-cover" {
+        let position = measured.0["cinema-cover-art"].center();
+        cursor = iced::mouse::Cursor::Available(position);
+        element.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }),
+            Layout::new(&node),
+            cursor,
+            &renderer,
+            &mut clipboard,
+            &mut iced::advanced::Shell::new(&mut messages),
+            &bounds,
+        );
+    }
     let stats_row = name
         .strip_prefix("stats-ring-")
         .and_then(|v| v.parse::<usize>().ok());
@@ -1299,6 +1316,7 @@ fn render_cinema_fixtures() {
     let _ = shell.update(Message::Cinema(Action::Open(uuid::Uuid::from_u128(100))));
     render(&shell, "cinema-view");
     let _ = shell.update(Message::Cinema(Action::Edit));
+    shell.cinema.tick(1.);
     render(&shell, "cinema-edit");
 }
 
@@ -1638,6 +1656,7 @@ fn render_cinema_episode_durations() {
     ] {
         let _ = shell.update(Message::Cinema(action));
     }
+    shell.cinema.tick(1.); // Measure the settled editor, after the mode switch.
     for (total, name) in [("24", "cinema-known-total"), ("", "cinema-unknown-total")] {
         let _ = shell.update(Message::Cinema(Action::DetailRatings(false)));
         let _ = shell.update(Message::Cinema(Action::Field(
@@ -1663,7 +1682,12 @@ fn render_cinema_editor_options() {
     let _ = shell.update(Message::Cinema(Action::Open(uuid::Uuid::from_u128(100))));
     render(&shell, "cinema-view-aligned");
     let _ = shell.update(Message::Cinema(Action::Edit));
+    shell.reduce = true;
     render(&shell, "cinema-edit-footer");
+    shell.light_theme = true;
+    render(&shell, "cinema-edit-light");
+    render(&shell, "cinema-edit-add-cover");
+    shell.light_theme = false;
     shell.cinema.header_save_preview = true;
     render(&shell, "cinema-edit-header");
     let _ = shell.update(Message::Cinema(Action::Field(
@@ -2023,6 +2047,11 @@ fn motion_redraw_requests_stop_after_settling() {
         frame(MotionFx::FilterRow(Some(at(13920)), 0), 13920, true),
         Wait
     );
+    assert_eq!(frame(MotionFx::TitleGhost, 13930, false), Wait);
+    assert_eq!(
+        frame(MotionFx::TitleShift(iced::Vector::ZERO, 0.5), 13930, false),
+        Wait
+    );
     let button: fn() -> MotionFx = || MotionFx::Press(true, Default::default());
     for effect in [
         button,
@@ -2199,43 +2228,126 @@ fn render_list_sort_popup() {
 }
 
 #[test]
-#[ignore = "render pinned catalog header and hover states"]
-fn render_catalog_grip() {
-    for (page, section) in [(Page::List, "notes"), (Page::Cinema, "cinema")] {
-        let mut shell = Shell::with_demo(true);
-        shell.reduce = true;
-        shell.window_focused = true;
-        let _ = shell.update(Message::Navigate(Intent::Page(page)));
-        let _ = shell.update(Message::ChangeView(page, ViewMode::List));
-        resize(&mut shell, 1280., 850.);
-        let scroll = |y| {
-            if page == Page::List {
-                Message::Scroll(y, 640.)
-            } else {
-                Message::Cinema(cinema::Action::ListScrolled(y, 24.))
+fn grip_hover_reaches_tabs_and_closes_over_search() {
+    let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+        crate::ui::fonts::FAMILY,
+        iced::Pixels(16.),
+    ));
+    for page in [Page::List, Page::Cinema] {
+        let mut app = Shell::with_demo(true);
+        app.nav.page = page;
+        app.reduce = true;
+        resize(&mut app, 1280., 650.);
+        let _ = app.update(if page == Page::List {
+            Message::Scroll(220., 640.)
+        } else {
+            Message::Cinema(cinema::Action::ListScrolled(220., 184.))
+        });
+        let mut tree = Tree::empty();
+        for (x, y, expected) in [
+            (607., 60., true),
+            (640., 68., true),
+            (460., 92., true),
+            (460., 155., false),
+        ] {
+            let mut messages = vec![];
+            {
+                let mut el = app.view();
+                let w = el.as_widget_mut();
+                tree.diff(&*w);
+                let node = w.layout(&mut tree, &renderer, &Limits::new(Size::ZERO, app.size));
+                let position = iced::Point::new(x, y);
+                w.update(
+                    &mut tree,
+                    &iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }),
+                    Layout::new(&node),
+                    iced::mouse::Cursor::Available(position),
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut iced::advanced::Shell::new(&mut messages),
+                    &iced::Rectangle::with_size(app.size),
+                );
             }
-        };
-        let at_top = render(&shell, &format!("grip-{section}-top")).0;
-        assert!(!at_top.contains_key("catalog-grip"));
-        let _ = shell.update(scroll(140.));
-        let down = render(&shell, &format!("grip-{section}-down")).0;
-        assert_eq!(down["catalog-grip"].center_x(), 640.);
-        assert_eq!(down["search-filter-panel"].y, tokens::HEADER_HEIGHT + 24.);
-        let _ = shell.update(Message::CatalogHover(true));
-        let hover = render(&shell, &format!("grip-{section}-hover")).0;
-        assert_eq!(
-            hover["search-filter-panel"].y,
-            at_top["search-filter-panel"].y
-        );
-        let _ = shell.update(scroll(0.));
-        assert!(
-            !render(&shell, &format!("grip-{section}-back"))
-                .0
-                .contains_key("catalog-grip")
-        );
+            for message in messages {
+                let _ = app.update(message);
+            }
+            assert_eq!(app.catalog_header.hovered, expected, "{page:?} at {x},{y}");
+        }
     }
 }
 
+#[test]
+#[ignore = "render pinned catalog header and hover states"]
+fn render_catalog_grip() {
+    for light in [false, true] {
+        for (page, section) in [(Page::List, "notes"), (Page::Cinema, "cinema")] {
+            let mut shell = Shell::with_demo(true);
+            shell.reduce = true;
+            shell.light_theme = light;
+            let section = if light {
+                format!("{section}-light")
+            } else {
+                section.to_string()
+            };
+            shell.window_focused = true;
+            let _ = shell.update(Message::Navigate(Intent::Page(page)));
+            let _ = shell.update(Message::ChangeView(page, ViewMode::Cards));
+            resize(&mut shell, 1280., 650.);
+            let scroll = |y| {
+                if page == Page::List {
+                    Message::Scroll(y, 640.)
+                } else {
+                    Message::Cinema(cinema::Action::ListScrolled(y, 24.))
+                }
+            };
+            let at_top = render(&shell, &format!("grip-{section}-top")).0;
+            assert!(!at_top.contains_key("catalog-grip"));
+            assert_eq!(at_top["catalog-exchange"].size(), Size::new(40., 40.));
+            let _ = shell.update(scroll(220.));
+            let up = "button:CatalogTop:Наверх";
+            assert!(!at_top.contains_key(up));
+            let offset = || {
+                Some((
+                    iced::widget::Id::new(if page == Page::List {
+                        "list"
+                    } else {
+                        "cinema-list"
+                    }),
+                    iced::widget::operation::AbsoluteOffset {
+                        x: None,
+                        y: Some(220.),
+                    },
+                ))
+            };
+            let down =
+                render_with_scroll_offset(&shell, &format!("grip-{section}-down"), offset()).0;
+            assert!(down["search-filter-panel"].contains(down[up].center()));
+            assert_eq!(down["catalog-grip"].center_x(), 640.);
+            assert_eq!(down["catalog-grip"].center_y(), tokens::HEADER_HEIGHT);
+            assert_eq!(down["catalog-grip"].size(), Size::new(34., 4.));
+            assert_eq!(down["search-filter-panel"].y, tokens::HEADER_HEIGHT + 8.);
+            let _ = shell.update(Message::CatalogHover(shell.nav.page, true));
+            let hover =
+                render_with_scroll_offset(&shell, &format!("grip-{section}-hover"), offset()).0;
+            assert!(!hover.contains_key(up));
+            assert_eq!(at_top["catalog-heading"].height, 40.);
+            let heading = hover["catalog-heading"];
+            assert_eq!(heading.y, tokens::HEADER_HEIGHT + 8.);
+            assert_eq!(heading.height, 52.);
+            assert_eq!(
+                hover["search-filter-panel"].y - heading.y - heading.height,
+                12.
+            );
+            assert_eq!(hover["catalog-grip"].size(), Size::new(50., 4.));
+            let _ = shell.update(scroll(0.));
+            assert!(
+                !render(&shell, &format!("grip-{section}-back"))
+                    .0
+                    .contains_key("catalog-grip")
+            );
+        }
+    }
+}
 #[test]
 fn resizing_until_catalog_fits_restores_tabs_once() {
     let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
@@ -2283,5 +2395,180 @@ fn resizing_until_catalog_fits_restores_tabs_once() {
         }
         assert_eq!(shell.nav.list.scroll_y, 0.);
         assert!(!shell.cinema_scrolled());
+    }
+}
+
+#[test]
+#[ignore = "Profile catalog transitions with a persistent widget tree"]
+fn profile_catalog_motion() {
+    use iced::advanced::Renderer as _;
+    let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+        crate::ui::fonts::FAMILY,
+        iced::Pixels(16.),
+    ));
+    for page in [Page::List, Page::Cinema] {
+        let mut app = Shell::with_demo(true);
+        app.window_focused = true;
+        app.nav.page = page;
+        app.reduce = false;
+        app.system_reduce = false;
+        resize(&mut app, 1280., 760.);
+        let mut tree = Tree::empty();
+        let bounds = iced::Rectangle::with_size(app.size);
+        let theme = app.theme();
+        let start = Instant::now();
+        for phase in 0..4 {
+            match phase {
+                1 => {
+                    let _ = app.update(if page == Page::List {
+                        Message::Scroll(220., 640.)
+                    } else {
+                        Message::Cinema(cinema::Action::ListScrolled(220., 184.))
+                    });
+                }
+                2 => {
+                    let _ = app.update(Message::CatalogHover(page, true));
+                }
+                3 => {
+                    let _ = app.update(Message::Navigate(Intent::Open(Overlay::Settings)));
+                }
+                _ => {}
+            }
+            let mut times = vec![];
+            let mut last_y = None;
+            let mut max_step = 0f32;
+            for i in 0..32 {
+                let now = start + std::time::Duration::from_millis((phase * 32 + i) * 16);
+                let before = Instant::now();
+                let _ = app.update(Message::Tick(now));
+                let mut el = app.view();
+                let w = el.as_widget_mut();
+                tree.diff(&*w);
+                let node = w.layout(&mut tree, &renderer, &Limits::new(Size::ZERO, app.size));
+                let l = Layout::new(&node);
+                if i == 0 && phase == 1 {
+                    let mut op = iced::advanced::widget::operation::scrollable::scroll_to::<()>(
+                        iced::widget::Id::new(if page == Page::List {
+                            "list"
+                        } else {
+                            "cinema-list"
+                        }),
+                        iced::widget::operation::AbsoluteOffset {
+                            x: None,
+                            y: Some(220.),
+                        },
+                    );
+                    w.operate(&mut tree, l, &renderer, &mut op);
+                }
+                let cursor = iced::mouse::Cursor::Unavailable;
+                let mut messages = vec![];
+                w.update(
+                    &mut tree,
+                    &iced::Event::Window(iced::window::Event::RedrawRequested(now)),
+                    l,
+                    cursor,
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut iced::advanced::Shell::new(&mut messages),
+                    &bounds,
+                );
+                renderer.reset(bounds);
+                w.draw(
+                    &tree,
+                    &mut renderer,
+                    &theme,
+                    &Default::default(),
+                    l,
+                    cursor,
+                    &bounds,
+                );
+                times.push(before.elapsed().as_micros());
+                let mut measured = Bounds::default();
+                w.operate(&mut tree, l, &renderer, &mut measured);
+                let y = measured.0["search-filter-panel"].y;
+                if let Some(prev) = last_y {
+                    max_step = max_step.max(f32::abs(y - prev));
+                }
+                last_y = Some(y);
+            }
+            assert!(max_step < 5., "abrupt header displacement {max_step}");
+            times.sort();
+            eprintln!(
+                "{page:?} phase {phase}: median {} p95 {} us max step {max_step}",
+                times[16], times[30]
+            );
+        }
+    }
+}
+
+#[test]
+fn title_mode_reuses_live_tree_and_settles_after_reversal() {
+    use cinema::Action;
+    use iced::advanced::Renderer as _;
+    use iced::window::RedrawRequest;
+    let mut app = Shell::with_demo(true);
+    app.nav.page = Page::Cinema;
+    app.window_focused = true;
+    app.system_reduce = false;
+    app.reduce = false;
+    resize(&mut app, 900., 640.);
+    let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+        crate::ui::fonts::FAMILY,
+        iced::Pixels(16.),
+    ));
+    let mut tree = Tree::empty();
+    let viewport = iced::Rectangle::with_size(app.size);
+    let mut now = Instant::now();
+    let mut first = None;
+    // A new widget tree per screenshot would miss stale state on a quick reversal.
+    for (action, frames) in [
+        (Action::Open(uuid::Uuid::from_u128(100)), 12),
+        (Action::Edit, 4),
+        (Action::Close, 3),
+        (Action::Edit, 18),
+        (Action::ExtraSettings, 8),
+        (Action::Close, 20),
+    ] {
+        let _ = app.update(Message::Cinema(action));
+        for i in 0..frames {
+            now += std::time::Duration::from_millis(80);
+            app.cinema.tick(0.08);
+            let mut view = app.cinema_overlay();
+            let w = view.as_widget_mut();
+            tree.diff(&*w);
+            let node = w.layout(&mut tree, &renderer, &Limits::new(Size::ZERO, app.size));
+            let layout = Layout::new(&node);
+            let mut messages = vec![];
+            let mut events = iced::advanced::Shell::new(&mut messages);
+            let cursor = iced::mouse::Cursor::Unavailable;
+            w.update(
+                &mut tree,
+                &iced::Event::Window(iced::window::Event::RedrawRequested(now)),
+                layout,
+                cursor,
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut events,
+                &viewport,
+            );
+            renderer.reset(viewport);
+            w.draw(
+                &tree,
+                &mut renderer,
+                &app.theme(),
+                &Default::default(),
+                layout,
+                cursor,
+                &viewport,
+            );
+            let mut measured = Bounds::default();
+            w.operate(&mut tree, layout, &renderer, &mut measured);
+            let art = measured.0["cinema-cover-art"];
+            assert_eq!(*first.get_or_insert(art), art);
+            if frames >= 18 && i + 1 == frames {
+                assert!(!app.cinema.animating());
+                assert_eq!(events.redraw_request(), RedrawRequest::Wait);
+            }
+        }
     }
 }

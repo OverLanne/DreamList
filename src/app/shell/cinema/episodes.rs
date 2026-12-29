@@ -570,6 +570,7 @@ pub(super) fn purple(light: bool) -> iced::Color {
         iced::Color::from_rgb8(190, 151, 255)
     }
 }
+#[allow(clippy::too_many_arguments)]
 fn segment(
     t: &Title,
     n: u32,
@@ -578,6 +579,7 @@ fn segment(
     replay: Option<(bool, bool)>,
     edit: Option<u32>,
     readonly: bool,
+    wave: Option<&bridge::Wave>,
 ) -> Element<'static, Message> {
     let extra = extra_label.is_some();
     let label = extra_label.unwrap_or_else(|| n.to_string());
@@ -606,12 +608,14 @@ fn segment(
     } else {
         Action::ToggleEpisode(t.id, n)
     };
-    let button = button(
-        column![mark, text(label).size(12)]
-            .spacing(5)
-            .align_x(iced::Alignment::Center)
-            .width(Fill),
-    )
+    let content = column![mark, text(label).size(12)]
+        .spacing(5)
+        .align_x(iced::Alignment::Center)
+        .width(Fill);
+    let button = button(match wave {
+        Some(wave) => wave.segment(content, watched),
+        None => content.into(),
+    })
     .width(Fill)
     .padding([4, 0])
     .on_press_maybe((!readonly).then(|| msg(action)))
@@ -879,6 +883,18 @@ pub(super) fn strip(
     light: bool,
     available: f32,
 ) -> (Element<'static, Message>, String) {
+    strip_inner(c, t, total, edit, light, available, None)
+}
+
+pub(super) fn strip_inner(
+    c: &State,
+    t: &Title,
+    total: u32,
+    edit: Option<u32>,
+    light: bool,
+    available: f32,
+    wave: Option<&bridge::Wave>,
+) -> (Element<'static, Message>, String) {
     let muted = tokens::muted(light);
     let readonly = c.data.needs_link_upgrade();
     let empty = Extras::default();
@@ -914,7 +930,13 @@ pub(super) fn strip(
         t.next_episode()
     };
     let first = pending.unwrap_or(u32::MAX);
-    let mut offset = edit.unwrap_or(first).saturating_sub(1) as f32 * step;
+    // A partially edited total may temporarily be smaller than the seen
+    // count. Never virtualize past the last segment, including on cancel.
+    let mut offset = edit.unwrap_or(first).min(total).saturating_sub(1) as f32 * step;
+    // A transition snapshot does not receive the sensor's on_show event.
+    // Virtualize around the same episode the live editor will reveal.
+    let snapshot = wave.filter(|_| !fit).map(|_| c.editor_strip.target(offset));
+    let visible_offset = snapshot.map_or(c.episode_offset, |target| target.offset(0.));
     let mut next = None;
     let mut group = None;
     let mut start = 1;
@@ -926,13 +948,13 @@ pub(super) fn strip(
             let skip = if !virtualize {
                 0
             } else {
-                (((c.episode_offset - x) / step).max(0.) as u64)
+                (((visible_offset - x) / step).max(0.) as u64)
                     .saturating_sub(24)
                     .min(length)
             };
             gap += skip as f32 * step;
             x += skip as f32 * step;
-            let stop = if virtualize && x > c.episode_offset + 1150. {
+            let stop = if virtualize && x > visible_offset + 1150. {
                 skip
             } else {
                 length.min(skip + 72)
@@ -955,6 +977,7 @@ pub(super) fn strip(
                     replay.map(|m| (m.contains(&n), light)),
                     edit,
                     readonly,
+                    wave,
                 ));
                 x += step;
             }
@@ -1007,6 +1030,7 @@ pub(super) fn strip(
                     None,
                     None,
                     readonly || replay.is_some() || c.data.titles[&source].status == REWATCHING,
+                    None,
                 ));
             } else {
                 gap += width
@@ -1020,6 +1044,11 @@ pub(super) fn strip(
     let rail: Element<'static, Message> = if fit {
         items.width(Fill).into()
     } else {
+        let items = if edit.is_some() && wave.is_none() && c.draft.is_some() {
+            c.editor_strip.remember(items)
+        } else {
+            items.into()
+        };
         let scroll = scrollable(items)
             .id(STRIP)
             .direction(Direction::Horizontal(
@@ -1105,7 +1134,11 @@ pub(super) fn strip(
         _ if replay.is_some() => "Всё пересмотрено".into(),
         _ => "Всё просмотрено".into(),
     };
-    (body.into(), label)
+    let content = match wave {
+        Some(wave) => wave.frame(body.into(), snapshot),
+        None => body.into(),
+    };
+    (content, label)
 }
 
 pub(super) fn next_label(value: String, available: f32, light: bool) -> Element<'static, Message> {

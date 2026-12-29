@@ -414,11 +414,22 @@ impl Shell {
                 available,
             );
         }
-        button(text("Обмен данными…").size(13))
-            .on_press_maybe(available.then(|| msg(Action::Open(false))))
-            .padding([6, 9])
-            .style(|t, s| tokens::control(t, s, false, false))
-            .into()
+        let action = msg(Action::Open(false));
+        let label = "Обмен данными";
+        let control = button(Icon::Exchange.view())
+            .on_press_maybe(available.then_some(action.clone()))
+            .padding(10)
+            .style(|t, s| tokens::control(t, s, false, false));
+        self.accessible_control(
+            "catalog-exchange".into(),
+            label,
+            available,
+            action,
+            motion(
+                MotionFx::Hover,
+                crate::ui::tooltip::hint(control, label, iced::widget::tooltip::Position::Bottom),
+            ),
+        )
     }
     pub(super) fn exchange_update(&mut self, a: Action) -> Task<Message> {
         if let Action::Open(backup) = a {
