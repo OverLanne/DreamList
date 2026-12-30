@@ -23,6 +23,17 @@ pub(super) fn background(style: Style, light: bool, animate: bool) -> Element<'s
         light,
         animate,
         backdrop: true,
+        cosmos: false,
+    })
+}
+
+pub(super) fn cosmos(light: bool, animate: bool) -> Element<'static, Message> {
+    Element::new(Art {
+        style: Style::Orbit,
+        light,
+        animate,
+        backdrop: true,
+        cosmos: true,
     })
 }
 
@@ -32,6 +43,7 @@ pub(super) fn emblem(style: Style, light: bool, animate: bool) -> Element<'stati
         light,
         animate,
         backdrop: false,
+        cosmos: false,
     })
 }
 
@@ -40,6 +52,7 @@ struct Art {
     light: bool,
     animate: bool,
     backdrop: bool,
+    cosmos: bool,
 }
 
 #[derive(Default)]
@@ -196,6 +209,8 @@ struct Palette {
     blue: Color,
     halo: image::Handle,
     sky: image::Handle,
+    violet: image::Handle,
+    gas: image::Handle,
 }
 
 impl Palette {
@@ -213,6 +228,8 @@ impl Palette {
                 blue,
                 halo: falloff(mint),
                 sky: falloff(blue),
+                violet: falloff(Color::from_rgb8(131, 84, 209)),
+                gas: falloff(Color::from_rgb8(48, 154, 191)),
             }
         })
     }
@@ -229,7 +246,60 @@ impl Art {
         let blue = palette.blue;
         let drift = (0.31 * t).sin();
         let at = |x: f32, y: f32| Point::new(b.x + x * b.width, b.y + y * b.height);
-        if self.style == Style::Aurora {
+        if self.cosmos {
+            let strength = if self.light { 0.45 } else { 1. };
+            if !self.light {
+                r.fill_quad(
+                    renderer::Quad {
+                        bounds: b,
+                        ..Default::default()
+                    },
+                    Color::from_rgb8(7, 11, 18),
+                );
+            }
+            for (x, y, w, h, handle, alpha) in [
+                (0.34 + drift * 0.05, 0.48, 1.24, 0.87, &palette.violet, 0.36),
+                (0.93, 0.23 + drift * 0.05, 1.02, 1.36, &palette.gas, 0.31),
+                (0.48, 0.56 - drift * 0.07, 1.36, 0.52, &palette.gas, 0.18),
+            ] {
+                let rect = centered(at(x, y), b.width * w, b.height * h);
+                r.draw_image(
+                    image::Image::new(handle).opacity(alpha * strength),
+                    rect,
+                    rect,
+                );
+            }
+            let dust = if self.light {
+                Color::from_rgb8(60, 101, 136)
+            } else {
+                Color::from_rgb8(205, 248, 255)
+            };
+            // Fixed artwork, moving satellite. Resizing never changes its orbital phase.
+            static RINGS: LazyLock<Handle> = LazyLock::new(|| {
+                Handle::from_memory(
+                    br#"<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="760">
+              <g fill="none" stroke="white" stroke-width="1" transform="translate(600 380)">
+              <ellipse rx="572" ry="201" transform="rotate(-24)"/>
+              <ellipse rx="465" ry="158" transform="rotate(-17)"/>
+              <ellipse rx="353" ry="120" stroke-dasharray="2 4" transform="rotate(-5)"/>
+              </g></svg>"#
+                        .as_slice(),
+                )
+            });
+            let scale = (b.width / 1200.).min(b.height / 610.);
+            let center = at(0.495, 0.465);
+            let area = centered(center, 1200. * scale, 760. * scale);
+            r.draw_svg(Svg::from(&*RINGS).color(dust).opacity(0.105), area, area);
+            let (sin, cos) = (TAU * t / 38. + 0.87).sin_cos();
+            let (s, c) = (-17_f32).to_radians().sin_cos();
+            let pos = center
+                + iced::Vector::new(
+                    (465. * cos * c - 158. * sin * s) * scale,
+                    (465. * cos * s + 158. * sin * c) * scale,
+                );
+            glow(r, pos, 20., &palette.halo, 0.55);
+            disc(r, pos, 1.9, mint);
+        } else if self.style == Style::Aurora {
             for (angle, color, mid) in [
                 (2.51, mint, 0.36 + 0.08 * drift),
                 (2.83, blue, 0.62 - 0.05 * drift),
@@ -310,15 +380,49 @@ impl Art {
             Style::Lighthouse => centered(at(0.07, 0.5) + iced::Vector::new(228., 0.), 450., 376.),
             _ => centered(b.center(), 550., 420.),
         };
-        for i in 1..=57 {
+        for i in 1..=if self.cosmos { 294 } else { 57 } {
             let x = (i * 47 % 101) as f32 / 101.;
             let y = (i * i * 7 % 113) as f32 / 113.;
-            let mut p = at(x, y);
-            if clear.contains(p) {
+            let mut p = if self.cosmos {
+                let hash = (i as u32).wrapping_mul(2654435761).rotate_left(7);
+                at((hash % 977) as f32 / 977., (hash % 1033) as f32 / 1033.)
+            } else {
+                at(x, y)
+            };
+            if !self.cosmos && clear.contains(p) {
                 continue;
             }
             let wave = (0.67 * t + i as f32 * 2.4).sin();
             p.y += 5. * wave;
+            if self.cosmos {
+                let opacity = if self.light { 0.21 } else { 0.39 };
+                let ink = if self.light {
+                    blue
+                } else {
+                    Color::from_rgb8(184, 226, 250)
+                };
+                if i % 21 == 0 {
+                    static STAR: LazyLock<Handle> = LazyLock::new(|| {
+                        Handle::from_memory(br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><path fill="white" d="M0 5 Q5 5 5 0 Q5 5 10 5 Q5 5 5 10 Q5 5 0 5"/></svg>"#.as_slice())
+                    });
+                    let rect = centered(p, 9., 9.);
+                    r.draw_svg(
+                        Svg::from(&*STAR).color(ink).opacity(opacity + 0.18 * wave),
+                        rect,
+                        rect,
+                    );
+                }
+                if i % 13 == 0 {
+                    glow(r, p, 15., &palette.sky, 0.22 + 0.07 * wave);
+                }
+                disc(
+                    r,
+                    p,
+                    0.5 + 0.22 * (i % 4) as f32,
+                    ink.scale_alpha(opacity * (1. + 0.53 * wave)),
+                );
+                continue;
+            }
             disc(
                 r,
                 p,

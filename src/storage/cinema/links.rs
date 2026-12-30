@@ -124,6 +124,9 @@ impl Links {
         self.episodes.retain(same_chronology);
     }
 
+    pub(crate) fn crossover_pairs(&self) -> impl Iterator<Item = [Uuid; 2]> + '_ {
+        self.crossovers.iter().copied()
+    }
     pub fn related(&self, owner: Uuid) -> impl Iterator<Item = &Chronology> {
         self.crossovers.iter().filter_map(move |pair| {
             let other = if pair[0] == owner {

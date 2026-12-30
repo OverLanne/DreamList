@@ -62,6 +62,7 @@ impl iced::advanced::widget::Operation for Bounds {
             "cinema-mark-watched",
             "cinema-watch-ring",
             "episode-counter",
+            "atlas-star-five",
             "list-sort",
             "view-Cards",
             "view-Compact",
@@ -336,6 +337,44 @@ pub(super) fn render_with_scroll_offset(
         .map_or(iced::mouse::Cursor::Unavailable, |rect| {
             iced::mouse::Cursor::Available(rect.center())
         });
+    if name == "atlas-hover" {
+        let position = measured.0["atlas-star-five"].center();
+        let now = Instant::now();
+        cursor = iced::mouse::Cursor::Available(position);
+        for event in [
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }),
+            iced::Event::Window(iced::window::Event::RedrawRequested(now)),
+            iced::Event::Window(iced::window::Event::RedrawRequested(
+                now + std::time::Duration::from_millis(190),
+            )),
+            press.clone(),
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                iced::mouse::Button::Left,
+            )),
+        ] {
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                cursor,
+                &renderer,
+                &mut clipboard,
+                &mut iced::advanced::Shell::new(&mut messages),
+                &bounds,
+            );
+        }
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| matches!(
+                    m,
+                    Message::Cinema(cinema::Action::Atlas(cinema::atlas::Command::Mark(_, 5)))
+                ))
+                .count(),
+            1,
+            "{messages:?}"
+        );
+    }
     if name == "cinema-edit-add-cover" || name == "quick-detail-watching" {
         let position = measured.0["cinema-cover-art"].center();
         cursor = iced::mouse::Cursor::Available(position);
@@ -420,7 +459,7 @@ pub(super) fn render_with_scroll_offset(
         cursor,
         &bounds,
     );
-    if menu_trigger.is_some() || help.is_some() || shell.sort_open {
+    if menu_trigger.is_some() || help.is_some() || shell.sort_open || shell.atlas_menu_open() {
         let overlay = element
             .as_widget_mut()
             .overlay(
@@ -437,7 +476,7 @@ pub(super) fn render_with_scroll_offset(
             // Render the expanded menu, not its first (fully clipped) frame.
             std::thread::sleep(std::time::Duration::from_millis(206));
         }
-        if shell.sort_open {
+        if shell.sort_open || shell.atlas_menu_open() {
             overlay.update(
                 &iced::Event::Window(iced::window::Event::RedrawRequested(
                     Instant::now() + std::time::Duration::from_millis(220),

@@ -58,7 +58,60 @@ fn decode(source: &Handle) -> Option<Handle> {
     ))
 }
 
-fn worker(shared: Shared) {
+// Universe cards show many small covers at once. Use the native WebP decoder
+// for the app's still covers, preserving the orientation-aware fallback.
+fn miniature(source: &Handle) -> Option<Handle> {
+    let Handle::Path(_, path) = source else {
+        return None;
+    };
+    let native = || {
+        if !path.extension()?.eq_ignore_ascii_case("webp")
+            || path.metadata().ok()?.len() > 16 * 1024 * 1024
+        {
+            return None;
+        }
+        let bytes = std::fs::read(path).ok()?;
+        let features = webp::BitstreamFeatures::new(&bytes)?;
+        if features.width().checked_mul(features.height())? > 16_000_000
+            || (bytes.get(12..16) == Some(b"VP8X")
+                && bytes.get(20).is_some_and(|flags| flags & 8 != 0))
+        {
+            return None;
+        }
+        let decoded = webp::Decoder::new(&bytes).decode()?;
+        let (w, h) = (decoded.width(), decoded.height());
+        if decoded.is_alpha() {
+            Some(image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(
+                w,
+                h,
+                decoded.to_vec(),
+            )?))
+        } else {
+            Some(image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(
+                w,
+                h,
+                decoded.to_vec(),
+            )?))
+        }
+    };
+    let img = native().or_else(|| super::decode_image(path).ok())?;
+    if img.width() == 0 || img.height() == 0 {
+        return None;
+    }
+    let rgba = if img.width() > 184 || img.height() > 276 {
+        img.thumbnail(184, 276)
+    } else {
+        img
+    }
+    .into_rgba8();
+    Some(Handle::from_rgba(
+        rgba.width(),
+        rgba.height(),
+        rgba.into_raw(),
+    ))
+}
+
+fn worker(shared: Shared, small: bool) {
     let (lock, signal) = &*shared;
     loop {
         let source = {
@@ -73,7 +126,11 @@ fn worker(shared: Shared) {
             jobs.busy.insert(source.id());
             source
         };
-        let result = decode(&source);
+        let result = if small {
+            miniature(&source)
+        } else {
+            decode(&source)
+        };
         let mut jobs = lock.lock().unwrap();
         if jobs.closed {
             return;
@@ -89,6 +146,7 @@ fn worker(shared: Shared) {
 struct Cache {
     shared: Shared,
     started: Option<bool>,
+    small: bool,
     entries: VecDeque<Reply>,
     pinned: HashSet<Id>,
     visible: HashSet<Id>,
@@ -136,7 +194,8 @@ impl Cache {
         self.entries
             .retain(|(id, image)| image.is_some() || self.visible.contains(id));
         // Never evict an on-screen entry, even on a very large display.
-        while self.entries.len() > RECENT + TOP {
+        let capacity = if self.small { 240 } else { RECENT + TOP };
+        while self.entries.len() > capacity {
             let Some(i) = self
                 .entries
                 .iter()
@@ -148,11 +207,12 @@ impl Cache {
         }
         if self.started.is_none() && !self.wanted.is_empty() {
             let mut running = false;
-            for _ in 0..2 {
+            let small = self.small;
+            for _ in 0..if small { 4 } else { 2 } {
                 let shared = self.shared.clone();
                 running |= std::thread::Builder::new()
                     .name("catalog-cover".into())
-                    .spawn(move || worker(shared))
+                    .spawn(move || worker(shared, small))
                     .is_ok();
             }
             self.started = Some(running);
@@ -178,6 +238,11 @@ thread_local! {
 #[derive(Default)]
 pub(crate) struct Posters(OnceCell<Rc<RefCell<Cache>>>);
 impl Posters {
+    pub(crate) fn miniatures(&self, top: bool, draw: impl FnOnce()) {
+        let cache = self.0.get_or_init(Default::default);
+        cache.borrow_mut().small = true;
+        self.frame(top, draw);
+    }
     pub(crate) fn frame(&self, top: bool, draw: impl FnOnce()) {
         let cache = self.0.get_or_init(Default::default);
         cache.borrow_mut().begin(top);
@@ -257,6 +322,38 @@ mod tests {
             })
         ));
     }
+    #[test]
+    fn universe_thumbnail_is_bounded_and_cached_between_directory_and_graph() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cover.webp");
+        image::RgbImage::new(800, 1200).save(&path).unwrap();
+        let original = Handle::from_path(path);
+        let posters = Posters::default();
+        let draw = |top| {
+            let mut handle = None;
+            posters.miniatures(top, || handle = resolve(&original));
+            handle
+        };
+        assert!(draw(true).is_none());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let loaded = loop {
+            if let Some(ready) = draw(true) {
+                break ready;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        assert!(matches!(
+            loaded,
+            Handle::Rgba {
+                width: 184,
+                height: 276,
+                ..
+            }
+        ));
+        assert_eq!(draw(false).unwrap().id(), loaded.id());
+    }
+
     #[test]
     fn top_covers_survive_scrolling_past_hundreds_of_images() {
         let dir = tempfile::tempdir().unwrap();

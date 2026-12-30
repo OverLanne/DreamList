@@ -378,6 +378,7 @@ impl Library {
             ".dreamlist/titles-catalog-v1.json",
             super::cinema::PRIORITIES,
             super::cinema::SEASONS,
+            super::cinema::UNIVERSES,
             super::cinema::JOURNAL,
             super::cinema::review::PATH,
         ] {

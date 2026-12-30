@@ -6,6 +6,10 @@ use iced::{
 };
 mod art;
 
+pub(super) fn cosmos(light: bool, animate: bool) -> Element<'static, Message> {
+    art::cosmos(light, animate)
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub path: Option<std::path::PathBuf>,

@@ -1545,6 +1545,12 @@ impl Shell {
             Focus::Theme,
             Focus::Settings,
         ];
+        if self.browsing_universes() {
+            if self.atlas_directory() {
+                targets.push(Focus::Search);
+            }
+            return targets;
+        }
         if self.can_create() {
             targets.push(Focus::New);
         }
@@ -1744,7 +1750,7 @@ impl Shell {
         ])
     }
     fn activate(&mut self) -> Task<Message> {
-        if self.recovering()
+        if (self.recovering() || self.browsing_universes())
             && self
                 .focus
                 .as_ref()
@@ -2574,6 +2580,7 @@ impl Shell {
             })
         ) && self.motion_enabled()
             && self.pending_motion.is_none()
+            && (!self.atlas_popup() || self.nav.overlay.is_some() || self.nav.dialog.is_some())
             && !self.nav.saving
             && !self.storage.copying()
             && (self.nav.overlay.is_some()
@@ -2612,6 +2619,17 @@ impl Shell {
             return Task::none();
         }
         if let Message::Animate(action, nested) = message {
+            if self.atlas_popup() && self.nav.overlay.is_none() && self.nav.dialog.is_none() {
+                return self.update(*action);
+            }
+            if self.browsing_universes()
+                && matches!(
+                    *action,
+                    Message::Cinema(cinema::Action::Category(_) | cinema::Action::Section(_))
+                )
+            {
+                return Task::none();
+            }
             // Returning to the same title only switches the contents of the card.
             if !nested
                 && self.nav.dialog.is_none()
@@ -2739,9 +2757,15 @@ impl Shell {
             );
         let previous = tracks_tabs.then(|| (self.nav.list.tab, self.cinema.category.clone()));
         let page = self.nav.page;
+        let atlas = (self.browsing_universes(), self.atlas_directory());
         let before = self.catalog_reclaimed();
         let mut task = self.update_inner(message, false);
+        if page == self.nav.page && atlas != (self.browsing_universes(), self.atlas_directory()) {
+            self.focus = Some(Focus::Cinema);
+            self.keyboard_focus = false;
+        }
         if self.nav.page != page {
+            self.leave_atlas();
             // A new catalog starts at the top. Overlay changes keep the current anchor.
             self.catalog_header.viewport = None;
             if matches!(self.focus, Some(Focus::Tab(_) | Focus::New)) {
@@ -2925,6 +2949,19 @@ impl Shell {
                         Message::Save
                     };
                 }
+            }
+        }
+        // Resolve global shortcuts before routing input to the topmost sheet.
+        if self.atlas_popup() && self.nav.overlay.is_none() && self.nav.dialog.is_none() {
+            match &message {
+                Message::Dismiss => return self.atlas_dismiss(),
+                Message::Navigate(intent) if *intent != Intent::Quit => {
+                    return self.atlas_dismiss();
+                }
+                Message::Save if !self.atlas_menu_open() => return self.atlas_save(),
+                Message::Save => return Task::none(),
+                Message::Key(_) => return Task::none(),
+                _ => {}
             }
         }
         if let Some(state) = self.exchange.as_deref() {
@@ -4104,6 +4141,13 @@ impl Shell {
                 return self.update(Message::Quality(quality::Action::Back));
             }
             Message::Dismiss if self.migration.is_some() && self.nav.dialog.is_none() => {}
+            Message::Dismiss
+                if self.browsing_universes()
+                    && self.nav.overlay.is_none()
+                    && self.nav.dialog.is_none() =>
+            {
+                return self.cinema_update(cinema::Action::Atlas(cinema::atlas::Command::Back));
+            }
             Message::Dismiss => {
                 if self.nav.dialog == Some(Dialog::Trash) && self.cinema_purge.is_some() {
                     return self.update(Message::CinemaPurgeCancel);
@@ -4202,6 +4246,9 @@ impl Shell {
                 }
             }
             Message::WindowFocus(false) => {
+                if self.atlas_menu_open() {
+                    task = self.atlas_dismiss();
+                }
                 self.window_focused = false;
                 self.card_timestamp_hover = false;
                 self.hover = None;
@@ -4762,6 +4809,7 @@ impl Shell {
                     }
                 }
             }
+            Message::ChangeView(..) if self.browsing_universes() => return Task::none(),
             Message::ChangeView(page, mode) => task = self.change_view(page, mode),
             Message::ViewsSaved(result) => task = self.finish_view_save(result),
             Message::ThemeLoaded(result) => {
@@ -5203,7 +5251,7 @@ impl Shell {
                 }
             }
             Message::CatalogHover(page, hover) => {
-                if page == self.nav.page {
+                if page == self.nav.page && !self.browsing_universes() {
                     self.catalog_header.hovered = hover;
                 }
             }
@@ -8574,6 +8622,10 @@ impl Shell {
         let mut layers = stack![base];
         if self.cinema_present() {
             layers = layers.push(self.cinema_overlay());
+        }
+        if let Some(panel) = self.atlas_overlay() {
+            self.accessible.borrow_mut().clear();
+            layers = layers.push(panel);
         }
         if self.migration.is_none()
             && let Some(dialog) = self.cinema_upgrade_overlay()

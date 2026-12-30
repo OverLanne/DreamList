@@ -47,6 +47,24 @@ impl Shell {
             if c.data.links().find(t.id).is_some() {
                 heading = heading.push(self.rail_toggle());
             }
+            if !read_only
+                && (c.rail_hidden
+                    || c.data.links().find(t.id).is_none()
+                    || c.universe_of(t.id).is_none())
+            {
+                if c.universe_of(t.id).is_some() {
+                    heading = heading.push(icon(
+                        "Вся вселенная",
+                        Icon::Spark,
+                        Action::Atlas(atlas::Command::Enter(t.id)),
+                    ));
+                }
+                heading = heading.push(icon(
+                    "Хронологии тайтла",
+                    Icon::StackLayers,
+                    Action::Atlas(atlas::Command::Membership(t.id)),
+                ));
+            }
             head = head.push(if moving {
                 shift(heading, -55. * exit, 0., 1. - exit)
             } else {

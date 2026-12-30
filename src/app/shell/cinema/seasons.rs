@@ -161,7 +161,7 @@ fn adjacent(data: &Cinema, id: Uuid) -> Option<[Option<Uuid>; 2]> {
     (previous.is_some() || next.is_some()).then_some([previous, next])
 }
 
-fn episode_count(t: &Title) -> String {
+pub(super) fn episode_count(t: &Title) -> String {
     if t.film {
         return "Фильм".into();
     }

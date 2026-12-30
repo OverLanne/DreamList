@@ -1,3 +1,4 @@
+pub mod atlas;
 mod bridge;
 mod title_head;
 mod title_text;
@@ -111,12 +112,14 @@ pub enum TileTicket {
 
 #[derive(Debug, Clone)]
 pub enum Action {
+    Atlas(atlas::Command),
     Journal(journal::Command),
     Premiere(journal::Premiere),
     New,
     Open(Uuid),
     MarkWatched(Uuid),
     Hover(Uuid, bool),
+    HoverQuickWatch(Uuid, bool),
     RevealSeason(Uuid, f32),
     ListScrolled(f32, f32),
     Close,
@@ -578,6 +581,7 @@ impl StatusFilter {
 
 #[derive(Default)]
 pub(super) struct State {
+    atlas: atlas::Atlas,
     panel: Option<journal::Panel>,
     return_panel: Option<journal::Panel>,
     undo: Option<journal::Undo>,
@@ -633,6 +637,7 @@ pub(super) struct State {
     format_motion: Transition,
     mode_progress: Option<f32>,
     tile_motion: std::collections::HashMap<Uuid, Transition>,
+    quick_hover: Option<Uuid>,
     current: Option<Uuid>,
     trail: Vec<Uuid>,
     draft: Option<Title>,
@@ -888,6 +893,7 @@ impl State {
     }
 
     pub(super) fn replace_data(&mut self, data: Cinema) {
+        self.atlas.changed(&data);
         self.announced.take();
         self.home_counts.take();
         self.home_choices.take();
@@ -1568,7 +1574,10 @@ impl State {
             || self.ticket_reveal.active()
             || self.ticket_star.active()
             || self.tile_tickets.values().any(Transition::active)
-            || self.tile_motion.values().any(Transition::active)
+            || self
+                .tile_motion
+                .iter()
+                .any(|(id, t)| self.quick_hover != Some(*id) && t.active())
     }
 
     pub(super) fn tick(&mut self, seconds: f32) {
@@ -1596,18 +1605,24 @@ impl State {
             motion.tick(seconds);
             motion.active() || motion.value() > 0.
         });
-        self.tile_motion.retain(|_, motion| {
-            motion.tick(seconds);
+        self.tile_motion.retain(|id, motion| {
+            if self.quick_hover != Some(*id) {
+                motion.tick(seconds);
+            }
             motion.active() || motion.value() > 0.
         });
     }
 
     pub(super) fn clear_tile_hover(&mut self) {
+        self.quick_hover = None;
         self.tile_motion.clear();
         self.tile_tickets.clear();
     }
 
     fn hover_tile(&mut self, id: Uuid, hovered: bool, reduce: bool) {
+        if self.quick_hover.is_some_and(|key| (key == id) != hovered) {
+            self.quick_hover = None;
+        }
         if hovered {
             self.tile_motion.entry(id).or_default();
         }
@@ -3133,6 +3148,35 @@ impl Shell {
         Task::none()
     }
 
+    // Both the open title and the constellation persist through the same
+    // journal, undo and replay path after validating their own click target.
+    fn save_episode(&mut self, id: Uuid, n: u32, replay: bool) -> Task<Message> {
+        let mut next = self.cinema.data.clone();
+        let Some(t) = next.titles.get_mut(&id) else {
+            return Task::none();
+        };
+        if replay {
+            if !next.journal.entry(id).or_default().mark_replay(t, n) {
+                return Task::none();
+            }
+            return self.persist_cinema(next, None, "Пересмотр обновлён");
+        }
+        if t.status == REWATCHING {
+            return Task::none();
+        }
+        if t.film && n == 1 {
+            t.set_viewing_status(if t.status == WATCHED {
+                PLANNED
+            } else {
+                WATCHED
+            });
+        } else if !t.toggle_episode(n) {
+            return Task::none();
+        }
+        t.updated = chrono::Utc::now();
+        self.persist_cinema(next, None, labels::OTMETKA_OBNOVLENA)
+    }
+
     fn persist_cinema(
         &mut self,
         mut next: Cinema,
@@ -3264,6 +3308,29 @@ impl Shell {
         task
     }
     fn apply_cinema_action(&mut self, a: Action) -> Task<Message> {
+        // A click queued on the previous screen must not edit a hidden tile or
+        // dismiss the title underneath the membership editor. Async completions
+        // still need to release their in-flight state.
+        if self.nav.overlay.is_none()
+            && self.nav.dialog.is_none()
+            && !self.cinema_upgrade_prompt()
+            && !matches!(
+                a,
+                Action::Atlas(_)
+                    | Action::Saved(_)
+                    | Action::Picked(..)
+                    | Action::CoverPrepared(..)
+                    | Action::UpgradeCopy(_)
+                    | Action::UpgradeCopyReady(_)
+                    | Action::ShowLinkUpgrade(_)
+            )
+            && (self.atlas_popup()
+                || (self.browsing_universes()
+                    && !self.cinema_present()
+                    && !matches!(a, Action::Open(_))))
+        {
+            return Task::none();
+        }
         if !self.cinema.saving {
             if let Action::Journal(cmd) = &a {
                 return self.journal_action(cmd.clone());
@@ -3319,6 +3386,7 @@ impl Shell {
                 Action::Saved(_)
                     | Action::ListScrolled(..)
                     | Action::Hover(..)
+                    | Action::HoverQuickWatch(..)
                     | Action::HoverTileTicket(..)
                     | Action::HoverRail(_)
                     | Action::HoverAnnouncement(..)
@@ -3394,8 +3462,11 @@ impl Shell {
             c.clear_tile_hover();
         }
         match a {
+            Action::Atlas(a) => return self.atlas_update(a),
             Action::Journal(_) => return Task::none(),
-            Action::ListScrolled(..) if self.nav.page != Page::Cinema => return Task::none(),
+            Action::ListScrolled(..) if c.atlas.active || self.nav.page != Page::Cinema => {
+                return Task::none();
+            }
             Action::ListScrolled(offset, header) => {
                 c.list_offset = offset;
                 c.list_header_height = header;
@@ -3464,15 +3535,7 @@ impl Shell {
                     && c.replay(main).is_some()
                 {
                     if main == id && c.draft.is_none() {
-                        let mut next = c.data.clone();
-                        if next
-                            .journal
-                            .entry(id)
-                            .or_default()
-                            .mark_replay(&c.data.titles[&id], n)
-                        {
-                            return self.persist_cinema(next, None, "Пересмотр обновлён");
-                        }
+                        return self.save_episode(id, n, true);
                     }
                     return Task::none();
                 }
@@ -3489,20 +3552,7 @@ impl Shell {
                                 .any(|e| e.season == season && e.source == id && e.episode == n)
                     })
                 {
-                    let mut next = c.data.clone();
-                    if let Some(t) = next.titles.get_mut(&id) {
-                        if t.film && n == 1 {
-                            t.set_viewing_status(if t.status == WATCHED {
-                                PLANNED
-                            } else {
-                                WATCHED
-                            });
-                        } else if !t.toggle_episode(n) {
-                            return Task::none();
-                        }
-                        t.updated = chrono::Utc::now();
-                        return self.persist_cinema(next, None, labels::OTMETKA_OBNOVLENA);
-                    }
+                    return self.save_episode(id, n, false);
                 }
             }
             Action::RevealSeason(id, offset) => {
@@ -3510,6 +3560,18 @@ impl Shell {
                     season_strip_id(id),
                     iced::widget::scrollable::AbsoluteOffset { x: offset, y: 0. },
                 );
+            }
+            Action::HoverQuickWatch(id, over) => {
+                if over
+                    && c.current.is_none()
+                    && self.nav.page == Page::Cinema
+                    && self.nav.overlay.is_none()
+                    && self.nav.dialog.is_none()
+                {
+                    c.quick_hover = Some(id);
+                } else if c.quick_hover == Some(id) {
+                    c.quick_hover = None;
+                }
             }
             Action::Hover(id, hovered) => {
                 if self.nav.page == Page::Cinema
@@ -3586,6 +3648,7 @@ impl Shell {
                     }
                     Err(e) => {
                         c.pending_exit = None;
+                        c.atlas.failed();
                         if c.upgrade_prompt {
                             c.upgrade_error = e;
                         } else {
@@ -5039,6 +5102,9 @@ impl Shell {
     }
 
     pub(super) fn cinema_page(&self) -> Element<'_, Message> {
+        if self.cinema.atlas.active {
+            return self.atlas_page();
+        }
         let c = &self.cinema;
         let counts = c.category_counts();
         let total: usize = counts.values().sum();
@@ -5073,7 +5139,11 @@ impl Shell {
         .width(Fill);
         let compact = self.size.width < 1100.;
         let mut heading = row![
-            text(labels::KINOTEKA).size(if compact { 24. } else { tokens::TITLE_SIZE }),
+            self.atlas_menu(
+                atlas::Menu::Mode,
+                labels::KINOTEKA,
+                if compact { 24. } else { tokens::TITLE_SIZE }
+            ),
             categories
         ]
         .spacing(tokens::SECTION_GAP)
@@ -5351,7 +5421,7 @@ impl Shell {
     }
 
     pub(super) fn cinema_scrolled(&self) -> bool {
-        self.cinema.list_offset > 0.
+        !self.cinema.atlas.active && self.cinema.list_offset > 0.
     }
 
     fn quick_status(
@@ -5391,6 +5461,18 @@ impl Shell {
                     "Отметить просмотренным",
                     tooltip::Position::Top,
                 );
+                // Keep the hit target still while a pointer is on the checkmark.
+                let mark: Element<'static, Message> = if self.cinema_view == ViewMode::Cards
+                    && self.cinema.current.is_none()
+                    && !t.description.trim().is_empty()
+                {
+                    mouse_area(mark)
+                        .on_enter(msg(Action::HoverQuickWatch(t.id, true)))
+                        .on_exit(msg(Action::HoverQuickWatch(t.id, false)))
+                        .into()
+                } else {
+                    mark.into()
+                };
                 row![content, mark].align_y(iced::Alignment::Center).into()
             } else {
                 content
@@ -5509,21 +5591,17 @@ impl Shell {
             .into(),
             container(chips).height(38).align_bottom(38).into(),
         ]);
-        // Keep the clickable status at the same position (and widget tree index)
-        // throughout hover. Growing content below it would move the press target.
-        let preview = (hover > 0. && !t.description.trim().is_empty()).then(|| {
-            let excerpt: String = t.description.trim().chars().take(144).collect();
-            container(text(excerpt).size(13))
-                .id("cinema-tile-preview")
-                .width(Fill)
-                .height(tokens::CARD_PREVIEW_HEIGHT * hover)
-                .clip(true)
-        });
-        if can_mark_watched(t) {
-            let gap = if preview.is_some() { 5. * hover } else { 0. };
-            bottom = column![column(preview.into_iter().map(Element::from)), bottom].spacing(gap);
-        } else if let Some(preview) = preview {
-            bottom = bottom.push(preview);
+        // Keep a stable parent for the status control throughout the reveal.
+        let mut bottom = column![bottom].spacing(5. * hover);
+        if hover > 0. && !t.description.trim().is_empty() {
+            let preview: String = t.description.trim().chars().take(144).collect();
+            bottom = bottom.push(
+                container(text(preview).size(13))
+                    .id("cinema-tile-preview")
+                    .width(Fill)
+                    .height(tokens::CARD_PREVIEW_HEIGHT * hover)
+                    .clip(true),
+            );
         }
         let bottom = container(bottom)
             .width(Fill)
@@ -7310,6 +7388,15 @@ impl Shell {
                         .height(Fill)
                         .into()
                 };
+                let rail = if !read_only && c.universe_of(t.id).is_some() {
+                    column![rail, atlas::view::rail(t.id)]
+                        .width(rail_width + scrollbar_gutter)
+                        .height(Fill)
+                        .spacing(7)
+                        .into()
+                } else {
+                    rail
+                };
                 let rail = shift(rail, 148. * part(p, 0., 0.48), 0., 1.);
                 if c.rail_motion.active() {
                     let visible = (rail_width + scrollbar_gutter) * (1. - c.rail_motion.value());
@@ -7856,7 +7943,7 @@ mod tests {
     }
 
     #[test]
-    fn quick_watch_hover_and_long_episode_counts_keep_click_targets_separate() {
+    fn tile_preview_stays_at_the_bottom_and_episode_controls_do_not_overlap() {
         let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
             crate::ui::fonts::FAMILY,
             iced::Pixels(16.),
@@ -7878,19 +7965,44 @@ mod tests {
                 .operate(&mut tree, Layout::new(&node), &renderer, &mut bounds);
             bounds.0
         };
-        let mut center = None;
-        for i in 0..=10 {
+        for status in [PLANNED, WATCHING, WATCHED] {
             shell
                 .cinema
-                .tile_motion
-                .entry(id)
-                .or_default()
-                .target(i as f32 / 10., 0., true);
-            let rects = measure(shell.cinema_tile(&shell.cinema.data.titles[&id]));
-            let point = rects["cinema-mark-watched"].center();
-            let initial = *center.get_or_insert(point);
-            assert!((initial.y - point.y).abs() < 0.01);
+                .data
+                .titles
+                .get_mut(&id)
+                .unwrap()
+                .set_viewing_status(status);
+            for step in 0..=10 {
+                let hover = step as f32 / 10.;
+                shell
+                    .cinema
+                    .tile_motion
+                    .entry(id)
+                    .or_default()
+                    .target(hover, 0., true);
+                let rects = measure(shell.cinema_tile(&shell.cinema.data.titles[&id]));
+                if step == 0 {
+                    assert!(!rects.contains_key("cinema-tile-preview"));
+                    continue;
+                }
+                let preview = rects["cinema-tile-preview"];
+                assert!((preview.height - tokens::CARD_PREVIEW_HEIGHT * hover).abs() < 0.01);
+                assert!(
+                    (preview.y + preview.height + 12. - shell.cinema_tile_height()).abs() < 0.01
+                );
+                if let Some(mark) = rects.get("cinema-mark-watched") {
+                    assert!(mark.y + mark.height < preview.y);
+                }
+            }
         }
+        shell
+            .cinema
+            .data
+            .titles
+            .get_mut(&id)
+            .unwrap()
+            .set_viewing_status(WATCHING);
         let _ = shell.update(msg(Action::Open(id)));
         for n in [12, 12345678, u32::MAX] {
             let t = shell.cinema.data.titles.get_mut(&id).unwrap();
@@ -7902,6 +8014,23 @@ mod tests {
             assert!(count.x + count.width < ring.x);
             assert!(ring.x + ring.width < art.x + art.width - COVER_ZOOM_SIZE - COVER_ZOOM_INSET);
         }
+    }
+
+    #[test]
+    fn hovering_the_quick_control_pauses_only_its_tile_and_resumes_on_exit() {
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::Cinema;
+        let id = Uuid::from_u128(100);
+        shell.cinema.hover_tile(id, true, false);
+        shell.cinema.tick(0.03);
+        let initial = shell.cinema.tile_motion[&id].value();
+        let _ = shell.update(msg(Action::HoverQuickWatch(id, true)));
+        shell.cinema.tick(0.5);
+        assert_eq!(shell.cinema.tile_motion[&id].value(), initial);
+        assert!(!shell.cinema.animating());
+        let _ = shell.update(msg(Action::HoverQuickWatch(id, false)));
+        shell.cinema.tick(0.5);
+        assert_eq!(shell.cinema.tile_motion[&id].value(), 1.);
     }
 
     #[test]
@@ -7962,6 +8091,8 @@ mod tests {
             let t = shell.cinema.data.titles.get_mut(&id).unwrap();
             t.set_series_progress(if status == WATCHING { 4 } else { 0 }, Some(11));
             t.set_viewing_status(status);
+            t.description = "Описание".into();
+            shell.cinema.hover_tile(id, true, true);
             let t = &shell.cinema.data.titles[&id];
             check(&shell, shell.cinema_tile(t), mark);
             check(&shell, shell.cinema_block(t, 340.), mark);
@@ -9256,6 +9387,70 @@ mod tests {
         assert_ne!(shell.cinema.grid_transition_key(), before);
         assert_eq!(shell.cinema.list_offset, 0.);
     }
+    #[test]
+    fn atlas_keyboard_routes_to_visible_controls_only() {
+        use atlas::Command as Cmd;
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::Cinema;
+        shell.focus = Some(Focus::New);
+        let _ = shell.update(msg(Action::Atlas(Cmd::Directory)));
+        assert_eq!(shell.focus, Some(Focus::Cinema));
+        assert!(!shell.targets().contains(&Focus::New));
+        assert!(shell.targets().contains(&Focus::Search));
+        shell.focus = Some(Focus::New);
+        let _ = shell.activate();
+        let _ = shell.update(msg(Action::New));
+        let _ = shell.update(msg(Action::ToggleFilters));
+        assert!(!shell.cinema_present());
+        assert!(!shell.cinema.filters_open);
+        let id = Uuid::from_u128(100);
+        let _ = shell.update(msg(Action::Atlas(Cmd::Enter(id))));
+        assert!(shell.browsing_universes());
+        assert!(!shell.targets().contains(&Focus::Search));
+        let _ = shell.update(Message::Dismiss);
+        assert!(shell.atlas_directory());
+        let _ = shell.update(Message::Dismiss);
+        assert!(!shell.browsing_universes());
+        assert!(shell.targets().contains(&Focus::New));
+    }
+
+    #[test]
+    fn atlas_sheet_handles_shortcuts_before_the_underlying_card() {
+        use atlas::Command as Cmd;
+        use iced::keyboard::{Key, Location, Modifiers, key};
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::Cinema;
+        let id = Uuid::from_u128(100);
+        let _ = shell.update(msg(Action::Open(id)));
+        let _ = shell.update(msg(Action::Atlas(Cmd::Membership(id))));
+        let _ = shell.update(msg(Action::Close));
+        assert_eq!(shell.cinema.current, Some(id));
+        assert!(shell.atlas_popup());
+        let _ = shell.update(Message::Dismiss);
+        assert!(!shell.atlas_popup());
+        assert_eq!(shell.cinema.current, Some(id));
+        let key = shell.cinema.universe_of(id).unwrap().key;
+        for cmd in [
+            Cmd::Enter(id),
+            Cmd::Configure(key),
+            Cmd::Rename("Космос".into()),
+        ] {
+            let _ = shell.update(msg(Action::Atlas(cmd)));
+        }
+        let s = Key::Character("s".into());
+        let _ = shell.update(Message::Key(iced::keyboard::Event::KeyPressed {
+            key: s.clone(),
+            modified_key: s,
+            physical_key: key::Physical::Code(key::Code::KeyS),
+            location: Location::Standard,
+            modifiers: Modifiers::COMMAND,
+            text: None,
+            repeat: false,
+        }));
+        assert!(!shell.atlas_popup());
+        assert_eq!(shell.cinema.universe_of(id).unwrap().name, "Космос");
+    }
+
     #[test]
     fn keyboard_filter_targets_follow_visible_controls() {
         let mut shell = Shell::with_demo(true);

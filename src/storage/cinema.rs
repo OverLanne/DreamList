@@ -13,6 +13,8 @@ use std::{
 use uuid::Uuid;
 mod journal;
 mod links;
+pub(crate) mod universes;
+pub(super) const UNIVERSES: &str = ".dreamlist/universes.json";
 pub use journal::{IssueKind, Profile, Runtime, Visit};
 pub(super) const JOURNAL: &str = ".dreamlist/viewing.json";
 pub mod review;
@@ -413,6 +415,7 @@ impl Default for Catalog {
 }
 #[derive(Default, Debug, Clone)]
 pub struct Cinema {
+    pub(crate) universes: universes::Universes,
     pub catalog: Catalog,
     pub journal: BTreeMap<Uuid, Profile>,
     pub plans: BTreeMap<Uuid, PlanEntry>,
@@ -815,6 +818,13 @@ impl Library {
             data.hashes
                 .insert(JOURNAL.into(), Some(transaction::hash(&bytes)));
         }
+        let universe_path = checked_path(self.root(), UNIVERSES)?;
+        if universe_path.try_exists()? {
+            let bytes = fs::read(universe_path)?;
+            data.universes = serde_json::from_slice(&bytes)?;
+            data.hashes
+                .insert(UNIVERSES.into(), Some(transaction::hash(&bytes)));
+        }
         let plans = checked_path(self.root(), PRIORITIES)?;
         if plans.try_exists()? {
             let bytes = fs::read(plans)?;
@@ -1021,6 +1031,8 @@ impl Library {
         };
         next.sync_replays();
         next.sync_plans(old);
+        next.universes
+            .prune(&old.catalog.links, &next.catalog.links, &next.titles);
         next.journal.retain(|id, _| next.titles.contains_key(id));
         next.season_numbers
             .retain(|id, _| next.titles.get(id).is_some_and(|t| !t.film));
@@ -1040,6 +1052,12 @@ impl Library {
         };
         if Some(transaction::hash(&registry)) != old.hashes.get(review::PATH).cloned().flatten() {
             add(review::PATH.into(), registry);
+        }
+        if old.universes != next.universes {
+            add(
+                UNIVERSES.into(),
+                serde_json::to_vec_pretty(&next.universes)?,
+            );
         }
         if old.plans != next.plans {
             add(PRIORITIES.into(), serde_json::to_vec(&next.plans)?);

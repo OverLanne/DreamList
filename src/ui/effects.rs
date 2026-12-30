@@ -109,6 +109,9 @@ pub enum Effect {
     MeasureInset(super::glass::Inset),
     Spacer(super::glass::Inset),
     Glass(super::glass::Panels),
+    AtlasPosters(bool),
+    AtlasMoon(Vector, bool),
+    AtlasDim(bool),
     VirtualRows(usize, usize),
     HomeValue {
         loading: bool,
@@ -156,6 +159,12 @@ pub enum Effect {
     TitleGhost,
     SectionMarker(f32, f32, u8, u8),
     Hover,
+    EpisodeStar {
+        left: Option<bool>,
+        right: Option<bool>,
+        watched: bool,
+        ink: Color,
+    },
     Episode(u32, bool, bool),
     Timeline {
         base: usize,
@@ -748,7 +757,13 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         }
         if matches!(
             self.effect,
-            VirtualRows(..) | ClipBounds(_) | ScrollFit | MeasureInset(_) | Spacer(_) | Glass(_)
+            VirtualRows(..)
+                | ClipBounds(_)
+                | ScrollFit
+                | MeasureInset(_)
+                | Spacer(_)
+                | Glass(_)
+                | AtlasPosters(_)
         ) {
             return;
         }
@@ -1136,7 +1151,16 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 }
                 return;
             }
-            Hover => {
+            AtlasMoon(_, on) | AtlasDim(on) => {
+                s.target(
+                    if *on { 1. } else { 0. },
+                    now,
+                    self.reduce || s.index.is_none() || !b.intersects(v),
+                );
+                s.index = Some(1);
+                280.
+            }
+            Hover | EpisodeStar { .. } => {
                 s.target(
                     if c.is_over(b) && c.is_over(*v) {
                         1.
@@ -1450,6 +1474,101 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                         .draw(&t.children[0], r, theme, style, l, c, &clip)
                 });
             }
+            return;
+        }
+        if let AtlasMoon(_, on) | AtlasDim(on) = self.effect {
+            let k = if s.index.is_none() || self.reduce {
+                if on { 1. } else { 0. }
+            } else {
+                s.value
+            };
+            if let AtlasMoon(delta, _) = self.effect {
+                if k > 0.01 {
+                    r.with_translation(delta * ((1. - k) * 0.48), |r| zoom(r, b, k, draw));
+                }
+            } else {
+                draw(r);
+                fade(
+                    r,
+                    b,
+                    b.width / 2.,
+                    super::theme::surface(theme).scale_alpha(k * 0.64),
+                );
+            }
+            return;
+        }
+        if let EpisodeStar {
+            left,
+            right,
+            watched,
+            ink,
+        } = self.effect
+        {
+            // Only the halo changes radius. Draw each half of the track at
+            // the same fixed baseline even during rapid pointer reversals.
+            let x = b.center_x();
+            let y = b.y + 11.;
+            let muted = super::theme::muted(super::theme::light(theme));
+            let surface = super::theme::surface(theme);
+            for (link, start) in [(left, b.x), (right, x)] {
+                if let Some(on) = link {
+                    r.fill_quad(
+                        renderer::Quad {
+                            bounds: Rectangle {
+                                x: start,
+                                y: y - 1.,
+                                width: b.width / 2. + 0.25,
+                                height: 2.,
+                            },
+                            ..Default::default()
+                        },
+                        if on { ink } else { muted.scale_alpha(0.27) },
+                    );
+                }
+            }
+            let circle = |radius: f32| renderer::Quad {
+                bounds: Rectangle {
+                    x: x - radius,
+                    y: y - radius,
+                    width: 2. * radius,
+                    height: 2. * radius,
+                },
+                border: iced::Border::default().rounded(radius),
+                ..Default::default()
+            };
+            let k = s.value.clamp(0., 1.);
+            r.fill_quad(circle(6.), surface);
+            if k > 0. {
+                let mut halo = circle(6.5 + 3.5 * k);
+                halo.border = halo.border.width(1.4).color(ink.scale_alpha(k * 0.86));
+                halo.shadow = iced::Shadow {
+                    color: ink.scale_alpha(k * 0.42),
+                    blur_radius: 8. * k,
+                    ..Default::default()
+                };
+                r.fill_quad(halo, surface);
+            }
+            r.fill_quad(
+                circle(6.),
+                if watched {
+                    ink.scale_alpha(0.19)
+                } else {
+                    muted.scale_alpha(0.12)
+                },
+            );
+            let mut point = circle(if watched { 4. } else { 3.5 });
+            if !watched {
+                point.border = point
+                    .border
+                    .width(1.4)
+                    .color(if k > 0. { ink } else { muted });
+            }
+            r.fill_quad(point, if watched { ink } else { surface });
+            draw(r);
+            return;
+        }
+        if let AtlasPosters(top) = self.effect {
+            s.posters.miniatures(top, || draw(r));
             return;
         }
         if let Glass(panels) = &self.effect {

@@ -1,0 +1,864 @@
+//! Universes are a projection of the current catalog, not a second library.
+use super::*;
+use crate::storage::cinema::universes::Branch;
+use iced::{
+    Alignment::Center,
+    Color,
+    widget::{pin, slider},
+};
+use std::{
+    cell::OnceCell,
+    collections::{BTreeSet, HashSet},
+};
+mod graph;
+pub(super) mod model;
+mod planets;
+mod progress;
+pub(super) mod view;
+use model::Universe;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Order {
+    #[default]
+    Story,
+    Release,
+    Manual,
+}
+impl Order {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Story => "По сюжету",
+            Self::Release => "По премьере",
+            Self::Manual => "Мой порядок",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Menu {
+    Mode,
+    Order,
+}
+#[derive(Debug, Clone)]
+pub enum Command {
+    Menu(Option<Menu>),
+    Catalog,
+    Directory,
+    Enter(Uuid),
+    Back,
+    Select(Uuid),
+    AllLinks(Uuid),
+    Mark(Uuid, u32),
+    EpisodePage(Uuid, u32),
+    DirectoryScroll(f32),
+    Find(String),
+    Order(Order),
+    Zoom(i8),
+    Scroll(f32),
+    Center,
+    Slide(bool),
+    Move(bool),
+    Highlight(usize),
+    Covers,
+    Legend(bool, bool),
+    PageLegend(bool),
+    Fold,
+    Branch(usize),
+    Chapter(Uuid),
+    Expand,
+    Configure(Uuid),
+    Membership(Uuid),
+    Tab(usize),
+    Name(String),
+    Rename(String),
+    Paint(usize),
+    Add,
+    Remove,
+    Chain(Uuid),
+    Work(Uuid),
+    Title(Uuid),
+    Join(Uuid),
+    Save,
+    Cancel,
+}
+fn send(c: Command) -> Message {
+    msg(Action::Atlas(c))
+}
+
+enum Sheet {
+    Branches {
+        key: Uuid,
+        scope: BTreeSet<Uuid>,
+        unavailable: Vec<Branch>,
+        name: String,
+        items: Vec<Branch>,
+        tab: usize,
+    },
+    Membership {
+        id: Uuid,
+        extra: BTreeSet<Uuid>,
+    },
+    Fold,
+}
+
+struct Origin {
+    title: Uuid,
+    trail: Vec<Uuid>,
+    panel: Option<journal::Panel>,
+}
+
+#[derive(Default)]
+pub(super) struct Atlas {
+    pub(super) active: bool,
+    cache: OnceCell<Vec<Universe>>,
+    selection: Option<Uuid>,
+    all_links: bool,
+    last_season: HashMap<Uuid, Uuid>,
+    episode_start: Option<u32>,
+    season_labels: OnceCell<HashMap<Uuid, seasons::Label>>,
+    replay_cache: OnceCell<HashMap<Uuid, BTreeSet<u32>>>,
+    origin: Option<Origin>,
+    order: Order,
+    highlight: Option<usize>,
+    hidden: BTreeSet<usize>,
+    folded: BTreeSet<Uuid>,
+    zoom: i8,
+    covers: bool,
+    legend: (bool, bool),
+    // None follows the selected title, also on resize.
+    offset: Option<f32>,
+    menu: Option<Menu>,
+    sheet: Option<Sheet>,
+    directory_offset: f32,
+    query: String,
+    search: String,
+    error: String,
+    pending: bool,
+}
+impl Atlas {
+    fn select(&mut self, data: &Cinema, id: Uuid) {
+        self.all_links = false;
+        if self.selection != Some(id) {
+            self.episode_start = None;
+        }
+        self.selection = Some(id);
+        if !data.titles[&id].film
+            && let Some((_, work)) = data.links().find(id)
+        {
+            self.last_season.insert(work.id, id);
+        }
+    }
+
+    pub(super) fn failed(&mut self) {
+        self.pending = false;
+    }
+    fn reset(&mut self) {
+        self.highlight = None;
+        self.hidden.clear();
+        self.folded.clear();
+        self.offset = None;
+    }
+    pub(super) fn changed(&mut self, data: &Cinema) {
+        self.season_labels.take();
+        self.replay_cache.take();
+        let previous = self.cache.take();
+        // Keep the viewport on unrelated edits (rating, favorite, episode count).
+        let same_map = self.selection.is_some_and(|id| {
+            let Some(old) = previous
+                .as_ref()
+                .and_then(|list| list.iter().find(|u| u.ids.contains(&id)))
+            else {
+                return false;
+            };
+            let current = self
+                .cache
+                .get_or_init(|| model::index(data))
+                .iter()
+                .find(|u| u.ids.contains(&id));
+            current.is_some_and(|u| {
+                u.ids == old.ids
+                    && u.branches == old.branches
+                    && u.chapters
+                        .iter()
+                        .map(|c| c.id)
+                        .eq(old.chapters.iter().map(|c| c.id))
+            })
+        });
+        if self.pending {
+            self.sheet = None;
+            self.pending = false;
+        }
+        if self.selection.is_some_and(|id| {
+            !self
+                .cache
+                .get_or_init(|| model::index(data))
+                .iter()
+                .any(|u| u.ids.contains(&id))
+        }) {
+            self.selection = None;
+            self.origin = None;
+        }
+        if !same_map {
+            self.reset();
+        }
+    }
+}
+impl State {
+    fn reveal_title(&mut self, id: Uuid) {
+        if let Some(u) = self.universe_of(id) {
+            let mut folded = self.atlas.folded.clone();
+            for ch in &u.chapters {
+                if ch.ids.contains(&id) {
+                    folded.remove(&ch.id);
+                }
+            }
+            self.atlas.select(&self.data, id);
+            self.atlas.folded = folded;
+            self.atlas.offset = None;
+        }
+    }
+    fn universes(&self) -> &[Universe] {
+        self.atlas.cache.get_or_init(|| model::index(&self.data))
+    }
+    pub(super) fn universe_of(&self, id: Uuid) -> Option<&Universe> {
+        self.universes().iter().find(|u| u.ids.contains(&id))
+    }
+    fn universe(&self) -> Option<&Universe> {
+        self.universe_of(self.atlas.selection?)
+    }
+}
+fn season_window(len: usize, selected: usize, count: usize) -> std::ops::Range<usize> {
+    let start = selected
+        .saturating_sub(count / 2)
+        .min(len.saturating_sub(count));
+    start..(start + count).min(len)
+}
+
+// Resolve numbers once from the full chronology. Filtering, sorting or
+// hiding a branch must not renumber the remaining seasons.
+impl State {
+    fn atlas_season(&self, id: Uuid) -> Option<seasons::Label> {
+        self.atlas
+            .season_labels
+            .get_or_init(|| {
+                let mut labels = HashMap::new();
+                for ch in &self.data.links().chronologies {
+                    for work in &ch.works {
+                        if work.titles.len() < 2 {
+                            continue;
+                        }
+                        let all: Vec<_> = ch
+                            .ordered_parts(work)
+                            .filter(|id| self.data.titles.contains_key(id))
+                            .collect();
+                        let numbers = seasons::labels_for(&self.data, &all);
+                        labels.extend(all.into_iter().zip(numbers));
+                    }
+                }
+                labels
+            })
+            .get(&id)
+            .copied()
+    }
+}
+
+fn season_chips(c: &State, ids: &[Uuid], pick: Uuid, count: usize) -> Vec<(Uuid, seasons::Label)> {
+    let selected = ids.iter().position(|i| *i == pick).unwrap_or(0);
+    ids[season_window(ids.len(), selected, count)]
+        .iter()
+        .filter_map(|&id| Some((id, c.atlas_season(id)?)))
+        .collect()
+}
+
+fn toggle<T: Ord + Copy>(set: &mut BTreeSet<T>, id: T) {
+    if !set.remove(&id) {
+        set.insert(id);
+    }
+}
+fn restore_scroll(list: &'static str, y: f32) -> Task<Message> {
+    iced::widget::operation::scroll_to(list, iced::widget::scrollable::AbsoluteOffset { x: 0., y })
+}
+
+impl Shell {
+    pub(in crate::app::shell) fn atlas_directory(&self) -> bool {
+        self.browsing_universes() && self.cinema.atlas.selection.is_none()
+    }
+    pub(in crate::app::shell) fn atlas_mode_menu(&self) -> bool {
+        self.nav.page == Page::Cinema
+            && !self.cinema.atlas.active
+            && self.cinema.atlas.menu == Some(Menu::Mode)
+    }
+    pub(in crate::app::shell) fn atlas_menu_open(&self) -> bool {
+        self.cinema.atlas.menu.is_some()
+    }
+    pub(in crate::app::shell) fn atlas_save(&mut self) -> Task<Message> {
+        self.cinema_update(Action::Atlas(Command::Save))
+    }
+    pub(in crate::app::shell) fn browsing_universes(&self) -> bool {
+        self.nav.page == Page::Cinema && self.cinema.atlas.active
+    }
+    pub(in crate::app::shell) fn atlas_popup(&self) -> bool {
+        let a = &self.cinema.atlas;
+        a.sheet.is_some() || a.menu.is_some()
+    }
+    pub(in crate::app::shell) fn atlas_dismiss(&mut self) -> Task<Message> {
+        self.cinema_update(Action::Atlas(Command::Cancel))
+    }
+    pub(in crate::app::shell) fn leave_atlas(&mut self) {
+        let a = &mut self.cinema.atlas;
+        a.menu = None;
+        a.sheet = None;
+        a.active = false;
+        a.selection = None;
+        a.origin = None;
+    }
+    pub(super) fn atlas_update(&mut self, action: Command) -> Task<Message> {
+        use Command::*;
+        let width = self.size.width;
+        let c = &mut self.cinema;
+        if c.saving
+            || c.draft.is_some()
+            || c.panel.is_some()
+            || c.trash_confirmation.is_some()
+            || self.nav.page != Page::Cinema
+            || self.nav.overlay.is_some()
+            || self.nav.dialog.is_some()
+        {
+            return Task::none();
+        }
+        if let Menu(menu) = action {
+            if c.atlas.sheet.is_none()
+                && c.current.is_none()
+                && (menu != Some(self::Menu::Order) || c.universe().is_some())
+            {
+                c.atlas.menu = menu;
+            }
+            return Task::none();
+        }
+        c.atlas.menu = None;
+        if matches!(action, Cancel) {
+            c.atlas.sheet = None;
+            c.atlas.error.clear();
+            return Task::none();
+        }
+        if matches!(
+            action,
+            Membership(_) | Configure(_) | Move(_) | Save | Mark(..)
+        ) && c.data.needs_link_upgrade()
+        {
+            return self.cinema_update(Action::ShowLinkUpgrade(true));
+        }
+        if c.atlas.sheet.is_some() {
+            return self.atlas_sheet_update(action);
+        }
+        if c.current.is_some() && !matches!(action, Membership(_) | Enter(_)) {
+            return Task::none();
+        }
+        let action = match action {
+            Back if c.atlas.active && c.atlas.selection.is_none() => Catalog,
+            Find(_) | DirectoryScroll(_) if !c.atlas.active || c.atlas.selection.is_some() => {
+                return Task::none();
+            }
+            Catalog | Directory | Enter(_) | Find(_) | DirectoryScroll(_) | Membership(_) => action,
+            Configure(_) if c.atlas.active => action,
+            _ if !c.atlas.active || c.universe().is_none() => return Task::none(),
+            _ => action,
+        };
+        let mut save = None;
+        match action {
+            Catalog | Directory => {
+                c.atlas.active = matches!(action, Directory);
+                c.atlas.selection = None;
+                c.atlas.origin = None;
+                c.atlas.reset();
+                c.clear_tile_hover();
+                let task = if c.atlas.active {
+                    restore_scroll("universes", c.atlas.directory_offset)
+                } else {
+                    restore_scroll("cinema-list", c.list_offset)
+                };
+                self.close_sort_menu();
+                return task;
+            }
+            Enter(id) if c.universe_of(id).is_some() => {
+                if let Some(from) = c.current {
+                    if from != id {
+                        return Task::none();
+                    }
+                    if !c.atlas.active || c.atlas.selection.is_none() {
+                        c.atlas.origin = Some(Origin {
+                            title: from,
+                            trail: std::mem::take(&mut c.trail),
+                            panel: c.return_panel.take(),
+                        })
+                    }
+                    c.close();
+                }
+                c.atlas.active = true;
+                c.atlas.select(&c.data, id);
+                c.atlas.legend = (false, false);
+                c.atlas.reset();
+                c.clear_tile_hover();
+            }
+            Back => {
+                c.atlas.selection = None;
+                if let Some(mut origin) = c.atlas.origin.take() {
+                    let id = origin.title;
+                    let live = |i: &Uuid| {
+                        c.data.titles.contains_key(i) && !c.data.catalog.trash.contains(i)
+                    };
+                    if !live(&id) {
+                        return restore_scroll("universes", c.atlas.directory_offset);
+                    }
+                    origin.trail.retain(live);
+                    c.trail = origin.trail;
+                    if let Some(p) = &mut origin.panel {
+                        p.invalidate_views();
+                    }
+                    c.return_panel = origin.panel;
+                    c.atlas.active = false;
+                    return Task::batch([
+                        restore_scroll("cinema-list", c.list_offset),
+                        self.cinema_update(Action::Open(id)),
+                    ]);
+                }
+                return restore_scroll("universes", c.atlas.directory_offset);
+            }
+            DirectoryScroll(y) if y.is_finite() => c.atlas.directory_offset = y.max(0.),
+            Find(q) => {
+                c.atlas.query = q;
+                c.atlas.directory_offset = 0.;
+                return restore_scroll("universes", 0.);
+            }
+            EpisodePage(id, first) if c.atlas.selection == Some(id) => {
+                c.atlas.episode_start = Some(first.max(1));
+            }
+            Mark(id, n)
+                if c.atlas.selection == Some(id)
+                    && !c.upgrade_prompt
+                    && !c.data.catalog.trash.contains(&id) =>
+            {
+                let Some(p) = progress::Progress::new(c, &c.data.titles[&id]) else {
+                    return Task::none();
+                };
+                let (first, last) = p.window(width, c.atlas.episode_start);
+                if !(first..=last).contains(&n) {
+                    return Task::none();
+                }
+                let replay = p.is_replay();
+                if !self.reserve_optimization_item(OptimizationItem::Title(id)) {
+                    return Task::none();
+                }
+                self.cinema.atlas.episode_start = Some(first);
+                return self.save_episode(id, n, replay);
+            }
+            AllLinks(id) if c.atlas.selection == Some(id) => {
+                c.atlas.all_links = !c.atlas.all_links;
+            }
+            Select(i) if c.universe().is_some_and(|u| u.ids.contains(&i)) => {
+                let off = c.universe().and_then(|u| {
+                    let layout = graph::Layout::new(c, u, width);
+                    layout.selection_offset(i, width)
+                });
+                let groups = c.universe().and_then(|u| u.memberships.get(&i));
+                if groups
+                    .is_some_and(|g| !g.is_empty() && g.iter().all(|k| c.atlas.hidden.contains(k)))
+                {
+                    return Task::none();
+                }
+                if c.atlas
+                    .highlight
+                    .is_some_and(|k| !groups.is_some_and(|g| g.contains(&k)))
+                {
+                    c.atlas.highlight = None;
+                }
+                c.atlas.select(&c.data, i);
+                c.atlas.offset = off;
+            }
+            Order(order) => {
+                c.atlas.order = order;
+                c.atlas.offset = None;
+            }
+            Center => {
+                if let Some(id) = c.atlas.selection {
+                    c.reveal_title(id);
+                }
+            }
+            Zoom(d) => {
+                if let Some(u) = c.universe() {
+                    let l = graph::Layout::new(c, u, width);
+                    let z = if d == 0 {
+                        0
+                    } else {
+                        (c.atlas.zoom + d).clamp(-1, 3)
+                    };
+                    let next = (l.offset + width / 2.) * graph::scale(z)
+                        / graph::scale(c.atlas.zoom)
+                        - width / 2.;
+                    c.atlas.zoom = z;
+                    if c.atlas.offset.is_some() {
+                        c.atlas.offset = Some(next.max(0.))
+                    }
+                }
+            }
+            Scroll(x) if x.is_finite() => c.atlas.offset = Some(x.max(0.)),
+            Slide(right) => {
+                if let Some(u) = c.universe() {
+                    let l = graph::Layout::new(c, u, width);
+                    c.atlas.offset = Some(
+                        (l.offset + if right { width * 0.65 } else { -width * 0.65 })
+                            .clamp(0., l.max),
+                    )
+                }
+            }
+            Move(later) if c.atlas.order == self::Order::Manual => {
+                if let (Some(u), Some(id)) = (c.universe(), c.atlas.selection) {
+                    let mut order = u.ordered(&c.data, c.atlas.order);
+                    if let Some(j) = order.iter().position(|x| *x == id)
+                        && let Some(k) = j
+                            .checked_add_signed(if later { 1 } else { -1 })
+                            .filter(|n| *n < order.len())
+                    {
+                        order.swap(j, k);
+                        let mut next = c.data.clone();
+                        let saved = &mut next.universes.views.entry(u.key).or_default().order;
+                        let live: HashSet<_> = order.iter().copied().collect();
+                        // Leave positions of trashed or temporarily detached titles intact.
+                        let mut replacement = order.into_iter();
+                        for slot in saved.iter_mut().filter(|i| live.contains(*i)) {
+                            if let Some(i) = replacement.next() {
+                                *slot = i;
+                            }
+                        }
+                        saved.extend(replacement);
+                        c.atlas.offset = None;
+                        save = Some(next);
+                    }
+                }
+            }
+            Covers => c.atlas.covers = !c.atlas.covers,
+            Legend(left, right) => c.atlas.legend = (left, right),
+            PageLegend(right) => {
+                return iced::widget::operation::scroll_by(
+                    "atlas-legend",
+                    iced::widget::scrollable::AbsoluteOffset {
+                        x: (width - 210.).max(120.) * if right { 1. } else { -1. },
+                        y: 0.,
+                    },
+                );
+            }
+            Highlight(k) => {
+                if let Some(u) = c.universe()
+                    && let Some(b) = u.branches.get(k)
+                {
+                    let members = u.members(b);
+                    let active = c.atlas.highlight != Some(k);
+                    let position = u
+                        .ids
+                        .iter()
+                        .position(|id| Some(*id) == c.atlas.selection)
+                        .unwrap_or(0);
+                    let pick = u
+                        .ids
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, id)| members.contains(id))
+                        .min_by_key(|(n, _)| n.abs_diff(position))
+                        .map(|(_, id)| *id);
+                    c.atlas.highlight = active.then_some(k);
+                    c.atlas.hidden.remove(&k);
+                    if active && let Some(i) = pick {
+                        c.reveal_title(i);
+                    }
+                }
+            }
+            Fold => c.atlas.sheet = Some(Sheet::Fold),
+            Chapter(id) => {
+                c.atlas.folded.remove(&id);
+                c.atlas.offset = None;
+            }
+            Configure(key) => {
+                if let Some(u) = c.universes().iter().find(|u| u.key == key) {
+                    let mut items = u.branches.clone();
+                    let mut used = HashSet::new();
+                    for b in &mut items {
+                        let base = b.name.trim().to_owned();
+                        let mut n = 1;
+                        while !used.insert(b.name.trim().to_lowercase()) {
+                            n += 1;
+                            b.name = format!("{base} · {n}");
+                        }
+                    }
+                    c.atlas.sheet = Some(Sheet::Branches {
+                        key,
+                        scope: u.chapters.iter().map(|ch| ch.id).collect(),
+                        unavailable: u.unavailable.clone(),
+                        name: u.name.clone(),
+                        items,
+                        tab: 0,
+                    });
+                    c.atlas.search.clear();
+                }
+            }
+            Membership(id) if c.current == Some(id) => {
+                c.atlas.sheet = Some(Sheet::Membership {
+                    id,
+                    extra: c
+                        .data
+                        .universes
+                        .extra
+                        .iter()
+                        .filter_map(|(key, ids)| ids.contains(&id).then_some(*key))
+                        .collect(),
+                });
+                c.atlas.search.clear();
+            }
+            _ => {}
+        }
+        if let Some(next) = save {
+            return self.persist_cinema(next, None, "Порядок сохранён");
+        }
+        Task::none()
+    }
+    fn atlas_sheet_update(&mut self, a: Command) -> Task<Message> {
+        use Command::*;
+        let c = &mut self.cinema;
+        if matches!(c.atlas.sheet, Some(Sheet::Fold)) {
+            let Some(u) = c.universe() else {
+                return self.atlas_dismiss();
+            };
+            let mut hidden = c.atlas.hidden.clone();
+            let mut folded = c.atlas.folded.clone();
+            match a {
+                Branch(k) if k < u.branches.len() => toggle(&mut hidden, k),
+                Chapter(id) if u.chapters.iter().any(|ch| ch.id == id) => toggle(&mut folded, id),
+                Expand => {
+                    folded.clear();
+                    hidden.clear();
+                }
+                _ => return Task::none(),
+            }
+            let current = u
+                .ids
+                .iter()
+                .position(|i| Some(*i) == c.atlas.selection)
+                .unwrap_or(0);
+            let visible = |id: &Uuid| {
+                u.memberships
+                    .get(id)
+                    .is_none_or(|v| v.is_empty() || v.iter().any(|k| !hidden.contains(k)))
+            };
+            let next = u
+                .ids
+                .iter()
+                .enumerate()
+                .filter(|(_, i)| visible(i))
+                .min_by_key(|(j, _)| j.abs_diff(current))
+                .map(|(_, i)| *i);
+            if next.is_none() || hidden.len() == u.branches.len() {
+                c.atlas.error = "Оставьте видимой хотя бы одну ветку".into();
+            } else {
+                c.atlas.error.clear();
+                if let Some(id) = next {
+                    c.atlas.select(&c.data, id);
+                } else {
+                    c.atlas.selection = None;
+                }
+                c.atlas.highlight = None;
+                c.atlas.hidden = hidden;
+                c.atlas.folded = folded;
+                c.atlas.offset = None;
+            }
+            return Task::none();
+        }
+        if let Some(Sheet::Branches {
+            key, items, tab, ..
+        }) = &c.atlas.sheet
+            && matches!(a, Chain(_) | Work(_) | Title(_))
+        {
+            let Some(u) = c.universes().iter().find(|u| u.key == *key) else {
+                return Task::none();
+            };
+            let mut branch = items[*tab].clone();
+            // The map excludes the trash. Expand whole works using canonical IDs,
+            // so unchecking a visible season does not forget temporarily hidden ones.
+            let expand = |branch: &mut self::Branch, selected: &BTreeSet<Uuid>| {
+                for work in c.data.links().chronologies.iter().flat_map(|ch| &ch.works) {
+                    if branch.works.contains(&work.id)
+                        && work.titles.iter().any(|id| selected.contains(id))
+                    {
+                        branch.works.remove(&work.id);
+                        branch.titles.extend(&work.titles);
+                    }
+                }
+            };
+            match a {
+                Chain(id) => {
+                    let Some(ch) = u.chapters.iter().find(|ch| ch.id == id) else {
+                        return Task::none();
+                    };
+                    let members = u.members(&branch);
+                    let remove = ch.ids.iter().all(|i| members.contains(i));
+                    let mut rest: BTreeSet<_> = ch.ids.iter().copied().collect();
+                    if remove {
+                        expand(&mut branch, &rest);
+                    }
+                    for (work, _, parts) in &ch.works {
+                        branch.works.remove(work);
+                        if !remove {
+                            branch.works.insert(*work);
+                        }
+                        for i in parts {
+                            rest.remove(i);
+                        }
+                    }
+                    for i in &ch.ids {
+                        branch.titles.remove(i);
+                    }
+                    if !remove {
+                        branch.titles.extend(rest);
+                    }
+                }
+                Work(id) => {
+                    let Some((_, _, parts)) = u
+                        .chapters
+                        .iter()
+                        .flat_map(|ch| &ch.works)
+                        .find(|w| w.0 == id)
+                    else {
+                        return Task::none();
+                    };
+                    let remove = branch.works.contains(&id)
+                        || parts.iter().all(|i| branch.titles.contains(i));
+                    if remove {
+                        expand(&mut branch, &parts.iter().copied().collect());
+                    }
+                    for i in parts {
+                        branch.titles.remove(i);
+                    }
+                    if !remove {
+                        branch.works.insert(id);
+                    }
+                }
+                Title(id) if u.ids.contains(&id) => {
+                    expand(&mut branch, &BTreeSet::from([id]));
+                    toggle(&mut branch.titles, id);
+                }
+                _ => return Task::none(),
+            }
+            if let Some(Sheet::Branches { items, tab, .. }) = &mut c.atlas.sheet {
+                items[*tab] = branch;
+            }
+            c.atlas.error.clear();
+            return Task::none();
+        }
+        let state = &mut c.atlas;
+        state.error.clear();
+        let Some(sheet) = &mut state.sheet else {
+            return Task::none();
+        };
+        if let Find(value) = a {
+            state.search = value;
+            return Task::none();
+        }
+        match sheet {
+            Sheet::Fold => return Task::none(),
+            Sheet::Membership { id, extra } => {
+                if let Join(key) = a
+                    && c.data
+                        .links()
+                        .chronologies
+                        .iter()
+                        .any(|ch| ch.id == key && !ch.order.contains(id))
+                {
+                    toggle(extra, key)
+                }
+                if !matches!(a, Save) {
+                    return Task::none();
+                }
+                let mut next = c.data.clone();
+                for ids in next.universes.extra.values_mut() {
+                    ids.remove(id);
+                }
+                for &key in extra.iter() {
+                    next.universes.extra.entry(key).or_default().insert(*id);
+                }
+                next.universes.extra.retain(|_, v| !v.is_empty());
+                state.pending = true;
+                return self.persist_cinema(next, None, "Хронологии обновлены");
+            }
+            Sheet::Branches {
+                key,
+                scope,
+                unavailable,
+                name,
+                items,
+                tab,
+            } => {
+                let len = items.len();
+                let b = &mut items[*tab];
+                match a {
+                    Rename(v) => *name = v.chars().take(100).collect(),
+                    Tab(n) if n < len => {
+                        *tab = n;
+                        state.search.clear();
+                    }
+                    Name(v) => b.name = v.chars().take(100).collect(),
+                    Paint(k) => b.color = k,
+
+                    Add => {
+                        *tab = items.len();
+                        items.push(self::Branch {
+                            name: format!("Ветка {}", *tab + 1),
+                            color: *tab,
+                            ..Default::default()
+                        });
+                        state.search.clear();
+                        return iced::widget::operation::snap_to(
+                            "atlas-tabs",
+                            iced::widget::scrollable::RelativeOffset { x: 1., y: 0. },
+                        );
+                    }
+                    Remove if len > 1 => {
+                        items.remove(*tab);
+                        *tab = (*tab).min(items.len() - 1)
+                    }
+                    Save => {
+                        if name.trim().is_empty() {
+                            state.error = "Введите название вселенной".into();
+                            return Task::none();
+                        }
+                        let mut names = HashSet::new();
+                        if let Some(n) = items.iter().position(|b| {
+                            !names.insert(b.name.trim().to_lowercase())
+                                || b.name.trim().is_empty()
+                                || b.works.is_empty() && b.titles.is_empty()
+                        }) {
+                            *tab = n;
+                            state.error =
+                                "Укажите уникальное название и выберите хотя бы один тайтл".into();
+                            return Task::none();
+                        }
+                        let mut next = c.data.clone();
+                        let view = next.universes.views.entry(*key).or_default();
+                        // A temporarily detached chapter may still have branches in
+                        // unavailable. Keep their scope so rejoining cannot duplicate them.
+                        view.scope.extend(scope.iter().copied());
+                        view.name = name.trim().to_owned();
+                        view.branches = items.clone();
+                        for branch in &mut view.branches {
+                            branch.name = branch.name.trim().to_owned();
+                        }
+                        view.branches.extend(unavailable.iter().cloned());
+                        state.pending = true;
+                        return self.persist_cinema(next, None, "Ветки сохранены");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Task::none()
+    }
+}
+
+#[cfg(test)]
+mod tests;

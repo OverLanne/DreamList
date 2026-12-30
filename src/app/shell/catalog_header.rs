@@ -36,13 +36,13 @@ impl CatalogHeader {
         }
     }
 
-    fn target(&mut self, down: bool, keyboard: bool, reduce: bool) {
+    fn target(&mut self, down: bool, keep_open: bool, reduce: bool) {
         if !down {
             self.hovered = false;
         }
         self.grip
             .target_symmetric(if down { 1. } else { 0. }, 0.40, reduce);
-        let hide = down && !self.hovered && !keyboard;
+        let hide = down && !self.hovered && !keep_open;
         self.collapse
             .target_symmetric(if hide { 1. } else { 0. }, 0.40, reduce);
     }
@@ -85,8 +85,14 @@ impl Shell {
         let keyboard =
             self.keyboard_focus && matches!(self.focus, Some(Focus::Tab(_) | Focus::New));
         let idle = !self.animating();
-        self.catalog_header
-            .target(down, keyboard, page_changed || !self.motion_enabled());
+        // The mode menu extends below the hover target. Its anchor must stay
+        // visible until the menu has handled the selection or dismissal.
+        let menu = self.atlas_mode_menu();
+        self.catalog_header.target(
+            down,
+            keyboard || menu,
+            page_changed || !self.motion_enabled(),
+        );
         if self.focus == Some(Focus::CatalogTop) && (page_changed || !self.show_catalog_top()) {
             self.focus = match self.nav.page {
                 Page::Home => Some(Focus::Home),
@@ -357,6 +363,29 @@ mod tests {
                 assert_eq!(app.catalog_header.hovered, expected, "{page:?} {x} {y}");
                 app.catalog_header.tick(0.016);
             }
+        }
+    }
+
+    #[test]
+    fn cinema_mode_menu_holds_the_grip_until_dismissed() {
+        use cinema::atlas::{Command, Menu};
+        let mut app = Shell::with_demo(true);
+        app.nav.page = Page::Cinema;
+        app.window_focused = true;
+        app.reduce = true;
+        let _ = app.update(Message::Cinema(cinema::Action::ListScrolled(220., 184.)));
+        assert!(app.show_catalog_top());
+        for close in [Message::Dismiss, Message::WindowFocus(false)] {
+            let _ = app.update(Message::CatalogHover(Page::Cinema, true));
+            let _ = app.update(Message::Cinema(cinema::Action::Atlas(Command::Menu(Some(
+                Menu::Mode,
+            )))));
+            let _ = app.update(Message::CatalogHover(Page::Cinema, false));
+            assert!(app.atlas_mode_menu());
+            assert_eq!(app.catalog_header.collapse.value(), 0.);
+            let _ = app.update(close);
+            assert!(!app.atlas_popup());
+            assert!(app.show_catalog_top());
         }
     }
 

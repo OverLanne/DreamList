@@ -21,6 +21,8 @@ impl Shell {
             && !self.nav.saving
             && !self.recovering()
             && !self.cinema_present()
+            && !self.browsing_universes()
+            && !self.atlas_popup()
             && !self
                 .exchange
                 .as_ref()
