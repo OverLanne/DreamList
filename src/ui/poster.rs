@@ -1,8 +1,28 @@
 //! Clip cover artwork to the same viewport with the GPU and software renderers.
+pub(crate) mod loading;
 use iced::{
     ContentFit, Element, Length, Rectangle, Size,
     advanced::{Layout, Widget, image, layout, mouse, renderer, widget::Tree},
 };
+pub(crate) fn decode_image(path: &std::path::Path) -> Result<::image::DynamicImage, String> {
+    use ::image::ImageDecoder;
+    let mut decoder = ::image::ImageReader::open(path)
+        .map_err(|e| e.to_string())?
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?
+        .into_decoder()
+        .map_err(|e| e.to_string())?;
+    // ImageReader::into_decoder leaves the decoded buffer budget to the caller.
+    let mut limits = ::image::Limits::default();
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(|e| e.to_string())?;
+    decoder.set_limits(limits).map_err(|e| e.to_string())?;
+    let orientation = decoder.orientation().map_err(|e| e.to_string())?;
+    let mut image = ::image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    image.apply_orientation(orientation);
+    Ok(image)
+}
 pub struct Poster {
     pub handle: image::Handle,
     pub size: Size,
@@ -25,7 +45,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Poster {
         &self,
         _: &Tree,
         renderer: &mut iced::Renderer,
-        _: &iced::Theme,
+        theme: &iced::Theme,
         _: &renderer::Style,
         layout: Layout<'_>,
         _: mouse::Cursor,
@@ -36,11 +56,25 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Poster {
         if !bounds.intersects(viewport) {
             return;
         }
-        let preview = super::glass::sampled_poster(&self.handle);
+        let Some(source) = loading::resolve(&self.handle) else {
+            // No per-card timers while scrolling. A worker wakes the window on completion.
+            if let Some(fill) = super::theme::empty_card_gradient(theme, 0.).background {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds,
+                        border: iced::Border::default().rounded(self.radius),
+                        ..Default::default()
+                    },
+                    fill,
+                );
+            }
+            return;
+        };
+        let preview = super::glass::sampled_poster(&source);
         let handle = match &preview {
             Some(Some(small)) => small,
             Some(None) => return,
-            None => &self.handle,
+            None => &source,
         };
         // At 1/16 scale a rounded corner is smaller than one pixel.
         let software = preview.is_none() && matches!(renderer, iced::Renderer::Secondary(_));

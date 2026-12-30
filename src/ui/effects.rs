@@ -229,6 +229,7 @@ struct State {
     initial_width: f32,
     phase: f32,
     closing: Option<MenuClose>,
+    posters: super::poster::loading::Posters,
     glass: std::cell::RefCell<Option<Box<super::glass::Cache>>>,
 }
 impl State {
@@ -1452,17 +1453,19 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             return;
         }
         if let Glass(panels) = &self.effect {
-            draw(r);
-            panels.paint(&s.glass, r, theme, b, |sample, strip| {
-                self.content.as_widget().draw(
-                    &t.children[0],
-                    sample,
-                    theme,
-                    style,
-                    l,
-                    mouse::Cursor::Unavailable,
-                    &strip,
-                )
+            s.posters.frame(panels.at_top, || {
+                draw(r);
+                panels.paint(&s.glass, r, theme, b, |sample, strip| {
+                    self.content.as_widget().draw(
+                        &t.children[0],
+                        sample,
+                        theme,
+                        style,
+                        l,
+                        mouse::Cursor::Unavailable,
+                        &strip,
+                    )
+                });
             });
             return;
         }

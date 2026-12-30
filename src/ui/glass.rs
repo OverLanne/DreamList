@@ -10,7 +10,7 @@ use iced::{
     },
     widget::{Space, column},
 };
-pub(crate) use previews::{preview_updates, sampled_poster};
+pub(crate) use previews::{preview_updates, sampled_poster, wake};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -60,6 +60,7 @@ pub struct Panels {
     pub gap: f32,
     pub visible: f32,
     pub enabled: bool,
+    pub at_top: bool,
 }
 pub struct Cache {
     previews: Rc<RefCell<previews::Previews>>,

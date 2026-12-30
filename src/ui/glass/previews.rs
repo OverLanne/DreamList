@@ -22,6 +22,15 @@ pub fn preview_updates() -> Receiver<()> {
     rx
 }
 
+pub(crate) fn wake() {
+    if let Ok(mut guard) = WAKE.lock()
+        && let Some(tx) = guard.as_mut()
+    {
+        // Coalesce completions. A single frame drains all replies.
+        let _ = tx.try_send(());
+    }
+}
+
 fn thumbnail(source: &Handle) -> Option<Handle> {
     let rgba = iced_tiny_skia::graphics::image::load(source).ok()?;
     let (w, h) = rgba.dimensions();
@@ -59,12 +68,7 @@ impl Previews {
                     if done.send((source.id(), thumbnail(&source))).is_err() {
                         break;
                     }
-                    if let Ok(mut guard) = WAKE.lock()
-                        && let Some(tx) = guard.as_mut()
-                    {
-                        // Coalesce completions. A single frame drains all replies.
-                        let _ = tx.try_send(());
-                    }
+                    wake();
                 }
             });
         Self {

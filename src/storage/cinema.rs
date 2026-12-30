@@ -271,7 +271,8 @@ impl Title {
             self.upcoming = false;
         }
         self.status = status;
-        if self.film || status == WATCHED {
+        // Without a known total we cannot replace individual marks by a complete prefix.
+        if self.film || (status == WATCHED && self.episodes.is_some()) {
             self.episode_exceptions.clear();
         }
         if self.film {
@@ -450,14 +451,11 @@ impl Cinema {
                     .get(&t.id)
                     .is_none_or(|prev| prev.status != PLANNED)
             {
-                // An earlier planning period must not supply a priority on re-entry.
-                self.plans.insert(
-                    t.id,
-                    PlanEntry {
-                        priority: None,
-                        added: now,
-                    },
-                );
+                // Leaving plans removes the entry. Undo can explicitly restore it.
+                self.plans.entry(t.id).or_insert(PlanEntry {
+                    priority: None,
+                    added: now,
+                });
             }
         }
     }

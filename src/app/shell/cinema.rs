@@ -115,6 +115,7 @@ pub enum Action {
     Premiere(journal::Premiere),
     New,
     Open(Uuid),
+    MarkWatched(Uuid),
     Hover(Uuid, bool),
     RevealSeason(Uuid, f32),
     ListScrolled(f32, f32),
@@ -2819,6 +2820,10 @@ fn status_icon(i: usize, color: iced::Color) -> iced::widget::Svg<'static> {
         .style(move |_, _| iced::widget::svg::Style { color: Some(color) })
 }
 
+fn can_mark_watched(t: &Title) -> bool {
+    matches!(t.status, PLANNED | WATCHING)
+}
+
 fn status_badge(i: usize) -> Element<'static, Message> {
     let (fg, bg) = status_colors(i);
     container(
@@ -3272,13 +3277,29 @@ impl Shell {
                 }
             }
         }
+        // Validate stale clicks before reserving an item from the optimization queue.
+        if let Action::MarkWatched(id) = a {
+            let c = &self.cinema;
+            if c.saving
+                || c.trash_confirmation.is_some()
+                || c.draft.is_some()
+                || c.current.is_some_and(|open| open != id)
+                || (c.current.is_none() && self.nav.page != Page::Cinema)
+                || c.data.needs_link_upgrade()
+                || c.data.catalog.trash.contains(&id)
+                || !c.data.titles.get(&id).is_some_and(can_mark_watched)
+            {
+                return Task::none();
+            }
+        }
         let editing_title = match &a {
             Action::ToggleReplay
             | Action::Edit
             | Action::Downloaded(_)
             | Action::Status(_)
             | Action::Rate(..) => self.cinema.current,
-            Action::ToggleEpisode(id, _)
+            Action::MarkWatched(id)
+            | Action::ToggleEpisode(id, _)
             | Action::SetPriority(id, _)
             | Action::Favorite(id, _)
             | Action::RequestTrash(id)
@@ -3296,6 +3317,9 @@ impl Shell {
             && !matches!(
                 a,
                 Action::Saved(_)
+                    | Action::ListScrolled(..)
+                    | Action::Hover(..)
+                    | Action::HoverTileTicket(..)
                     | Action::HoverRail(_)
                     | Action::HoverAnnouncement(..)
                     | Action::HoverTicket(..)
@@ -3528,6 +3552,9 @@ impl Shell {
                             (before != after).then_some((after, c.ticket_reveal, c.ticket_star))
                         });
                         c.replace_data(*next);
+                        if c.current.is_none() {
+                            c.clear_tile_hover();
+                        }
                         if !undoing {
                             c.undo = undo;
                         }
@@ -4284,14 +4311,19 @@ impl Shell {
                     }
                 }
             }
-            Action::Status(_) | Action::ToggleReplay => {
+            Action::Status(_) | Action::ToggleReplay | Action::MarkWatched(_) => {
+                let selected = match a {
+                    Action::MarkWatched(id) => Some(id),
+                    _ => c.current,
+                };
                 if c.draft.is_none()
-                    && let Some(id) = c.current
+                    && let Some(id) = selected
                 {
                     let mut next = c.data.clone();
                     if let Some(t) = next.titles.get_mut(&id) {
                         let previous = t.status;
                         let v = match a {
+                            Action::MarkWatched(_) => WATCHED,
                             Action::Status(v) if v == previous => return Task::none(),
                             Action::Status(v) => v,
                             _ if !c.episode_panel || !t.replay_ready() => return Task::none(),
@@ -4302,7 +4334,9 @@ impl Shell {
                         if t.status != v || t == &c.data.titles[&id] {
                             return Task::none();
                         }
-                        let notice = if v == REWATCHING || previous == REWATCHING {
+                        let notice = if matches!(a, Action::MarkWatched(_)) {
+                            "Отмечено как просмотренное"
+                        } else if v == REWATCHING || previous == REWATCHING {
                             if v == REWATCHING {
                                 "Пересмотр включён"
                             } else {
@@ -5320,6 +5354,99 @@ impl Shell {
         self.cinema.list_offset > 0.
     }
 
+    fn quick_status(
+        &self,
+        t: &Title,
+        content: Element<'static, Message>,
+        (fg, bg): (iced::Color, iced::Color),
+    ) -> Element<'static, Message> {
+        let badge =
+            if can_mark_watched(t) && !self.cinema.data.needs_link_upgrade() {
+                let divider =
+                    container(Space::new())
+                        .width(1)
+                        .height(14)
+                        .style(move |_| container::Style {
+                            background: Some(fg.scale_alpha(0.32).into()),
+                            ..Default::default()
+                        });
+                let mark = Icon::DoubleCheck
+                    .view()
+                    .width(16)
+                    .height(16)
+                    .style(move |_, _| iced::widget::svg::Style { color: Some(fg) });
+                let control = button(
+                    row![divider, container(mark).center(28)].align_y(iced::Alignment::Center),
+                )
+                .padding(0)
+                .on_press_maybe((!self.cinema.saving).then(|| msg(Action::MarkWatched(t.id))))
+                .style(move |_, status| button::Style {
+                    background: matches!(status, button::Status::Hovered | button::Status::Pressed)
+                        .then(|| fg.scale_alpha(0.16).into()),
+                    border: iced::Border::default().rounded(iced::border::right(16)),
+                    ..Default::default()
+                });
+                let mark = crate::ui::tooltip::hint(
+                    container(control).id("cinema-mark-watched"),
+                    "Отметить просмотренным",
+                    tooltip::Position::Top,
+                );
+                row![content, mark].align_y(iced::Alignment::Center).into()
+            } else {
+                content
+            };
+        container(badge)
+            .style(move |_| container::Style {
+                background: Some(bg.into()),
+                border: iced::Border::default().rounded(16),
+                ..Default::default()
+            })
+            .into()
+    }
+
+    fn quick_watch_ring(&self, t: &Title) -> Option<Element<'static, Message>> {
+        if !can_mark_watched(t) || self.cinema.data.needs_link_upgrade() {
+            return None;
+        }
+        let (seen, total) = self.cinema.viewing_counts(t);
+        let fraction = match total {
+            Some(total) if seen > 0 && seen < total => {
+                (seen as f32 / total as f32).clamp(0.01, 0.99)
+            }
+            Some(_) if seen > 0 => 1.,
+            _ => 0.,
+        };
+        let ink = tokens::accent(false);
+        let check = Icon::Check
+            .view()
+            .width(16)
+            .height(16)
+            .style(move |_, _| iced::widget::svg::Style { color: Some(ink) });
+        let ring = motion(
+            MotionFx::LiveRing(fraction, ink, iced::Color::WHITE),
+            container(check).center(25),
+        );
+        let control = button(container(ring).center(38))
+            .padding(0)
+            .on_press_maybe((!self.cinema.saving).then(|| msg(Action::MarkWatched(t.id))))
+            .style(|theme, status| {
+                let mut style = cover_control(theme, status);
+                style.border.radius = 19.into();
+                if status == button::Status::Active {
+                    style.background = Some(iced::Color::from_rgba(0.03, 0.05, 0.07, 0.94).into());
+                }
+                style
+            });
+        Some(
+            crate::ui::tooltip::hint(
+                container(control).id("cinema-watch-ring"),
+                "Отметить просмотренным",
+                tooltip::Position::Top,
+            )
+            .into(),
+        )
+    }
+
     fn cinema_tile_height(&self) -> f32 {
         crate::ui::card_layout::CARD_WIDTH * (2.5 - 0.9 * self.density.value())
     }
@@ -5331,10 +5458,14 @@ impl Shell {
             .tile_motion
             .get(&t.id)
             .map_or(0., Transition::value);
-        let mut badges =
-            row![status_badge(t.status), Space::new().width(Fill)].align_y(iced::Alignment::Center);
+        let mut badges = row![
+            self.quick_status(t, status_badge(t.status), status_colors(t.status)),
+            Space::new().width(Fill)
+        ]
+        .align_y(iced::Alignment::Center);
         if t.downloaded {
-            badges = badges.push(downloaded_badge());
+            badges =
+                badges.push(container(downloaded_badge()).padding(iced::Padding::ZERO.left(4)));
         }
         let ticket_reveal = |kind| {
             self.cinema
@@ -5378,15 +5509,21 @@ impl Shell {
             .into(),
             container(chips).height(38).align_bottom(38).into(),
         ]);
-        if hover > 0. && !t.description.trim().is_empty() {
-            let preview: String = t.description.trim().chars().take(144).collect();
-            bottom = bottom.push(
-                container(text(preview).size(13))
-                    .id("cinema-tile-preview")
-                    .width(Fill)
-                    .height(tokens::CARD_PREVIEW_HEIGHT * hover)
-                    .clip(true),
-            );
+        // Keep the clickable status at the same position (and widget tree index)
+        // throughout hover. Growing content below it would move the press target.
+        let preview = (hover > 0. && !t.description.trim().is_empty()).then(|| {
+            let excerpt: String = t.description.trim().chars().take(144).collect();
+            container(text(excerpt).size(13))
+                .id("cinema-tile-preview")
+                .width(Fill)
+                .height(tokens::CARD_PREVIEW_HEIGHT * hover)
+                .clip(true)
+        });
+        if can_mark_watched(t) {
+            let gap = if preview.is_some() { 5. * hover } else { 0. };
+            bottom = column![column(preview.into_iter().map(Element::from)), bottom].spacing(gap);
+        } else if let Some(preview) = preview {
+            bottom = bottom.push(preview);
         }
         let bottom = container(bottom)
             .width(Fill)
@@ -5473,7 +5610,7 @@ impl Shell {
             .height(h)
             .padding(0)
             .clip(true)
-            .on_press(msg(Action::Open(t.id)))
+            .on_press_maybe((!self.cinema.saving).then(|| msg(Action::Open(t.id))))
             .style(move |theme, status| {
                 let mut style = tokens::note_card(theme, status);
                 if light {
@@ -6678,17 +6815,19 @@ impl Shell {
                     false,
                     selectable_text(&c.viewed_title, ViewText::Title),
                 ));
+                badges = badges.push(if read_only {
+                    status_badge(t.status)
+                } else {
+                    self.quick_status(
+                        t,
+                        container(status_picker(t.status, t.replay_ready()))
+                            .id("view-status")
+                            .into(),
+                        status_colors(t.status),
+                    )
+                });
                 fields = fields.push(cascade(
-                    badges
-                        .push(if read_only {
-                            status_badge(t.status)
-                        } else {
-                            container(status_picker(t.status, t.replay_ready()))
-                                .id("view-status")
-                                .into()
-                        })
-                        .spacing(10)
-                        .align_y(iced::Alignment::Center),
+                    badges.spacing(10).align_y(iced::Alignment::Center).wrap(),
                     p,
                     false,
                     0.055,
@@ -7396,9 +7535,11 @@ impl Shell {
             cover_offset = cover_offset.height(cover_top + h + cover_actions_top + 32.);
         }
         let mut frame = stack![row![cover_offset, panel], cover_column];
-        if let Some(total) = total.filter(|_| p < 0.45) {
+        if p < 0.45 && (total.is_some() || (existing && !read_only && can_mark_watched(t))) {
             let motion = c.episode_motion.value();
-            let control = if c.episode_panel || c.episode_motion.active() {
+            let control = if let Some(total) =
+                total.filter(|_| c.episode_panel || c.episode_motion.active())
+            {
                 // Consume clicks outside the sheet before they reach the cover or the fields.
                 frame = frame.push(opaque(
                     mouse_area(Space::new().width(Fill).height(Fill))
@@ -7413,7 +7554,26 @@ impl Shell {
                 let width = w + 16. + article_width - COVER_EDGE_INSET;
                 episodes::panel(c, t, total, width, motion, self.light_theme)
             } else {
-                episodes::counter(t, c.replay(t.id).map(|m| m.len()))
+                let ring = existing.then(|| self.quick_watch_ring(t)).flatten();
+                let mut controls = row![].spacing(8).align_y(iced::Alignment::Center);
+                if total.is_some() {
+                    let available = w
+                        - COVER_EDGE_INSET
+                        - COVER_ZOOM_INSET
+                        - COVER_ZOOM_SIZE
+                        - 6.
+                        - if ring.is_some() { 38. + 8. } else { 0. };
+                    let counter = episodes::counter(t, c.replay(t.id).map(|m| m.len()));
+                    controls = controls.push(
+                        container(counter)
+                            .max_width(available)
+                            .id("episode-counter"),
+                    );
+                }
+                if let Some(ring) = ring {
+                    controls = controls.push(ring);
+                }
+                controls.into()
             };
             frame = frame.push(shift(
                 container(control).align_bottom(cover_top + h).padding(
@@ -7651,6 +7811,203 @@ mod tests {
         assert_eq!(reveals.len(), 1);
         assert!((reveals[0] - (87. * 34. - 619. * 0.42)).abs() < 1.);
         assert!(offsets <= 1, "{offsets} scroll events without user input");
+    }
+
+    #[test]
+    fn quick_watch_undo_keeps_priority_and_the_original_planning_date() {
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::Cinema;
+        let id = Uuid::from_u128(103);
+        let t = shell.cinema.data.titles.get_mut(&id).unwrap();
+        t.set_viewing_status(PLANNED);
+        let plan = PlanEntry {
+            priority: Some(Priority::High),
+            added: t.updated - chrono::Duration::days(3),
+        };
+        shell.cinema.data.plans.insert(id, plan);
+        let old = shell.cinema.data.titles[&id].clone();
+        let _ = shell.update(msg(Action::Hover(id, true)));
+        shell.cinema.tick(1.);
+        assert!(shell.cinema.tile_motion.contains_key(&id));
+        let _ = shell.update(msg(Action::MarkWatched(id)));
+        assert!(!shell.cinema.data.plans.contains_key(&id));
+        assert!(shell.cinema.tile_motion.is_empty());
+        let _ = shell.update(msg(Action::Journal(journal::Command::Undo)));
+        assert_eq!(shell.cinema.data.titles[&id], old);
+        assert_eq!(shell.cinema.data.plans[&id], plan);
+        shell.cinema.data.plans.remove(&id);
+        let _ = shell.update(msg(Action::MarkWatched(id)));
+        let _ = shell.update(msg(Action::Journal(journal::Command::Undo)));
+        assert_eq!(shell.cinema.data.plans[&id].added, old.updated);
+        assert_eq!(shell.cinema.data.priority(id), None);
+    }
+
+    #[test]
+    fn quick_watch_keeps_scrolling_live_while_saving() {
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::Cinema;
+        shell.cinema.saving = true;
+        let id = Uuid::from_u128(100);
+        let _ = shell.update(msg(Action::ListScrolled(4000., 200.)));
+        let _ = shell.update(msg(Action::MarkWatched(id)));
+        assert_eq!(shell.cinema.list_offset, 4000.);
+        assert_eq!(shell.cinema.list_header_height, 200.);
+        assert_eq!(shell.cinema.data.titles[&id].status, WATCHING);
+    }
+
+    #[test]
+    fn quick_watch_hover_and_long_episode_counts_keep_click_targets_separate() {
+        let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            crate::ui::fonts::FAMILY,
+            iced::Pixels(16.),
+        ));
+        let mut shell = Shell::with_demo(true);
+        shell.nav.page = Page::Cinema;
+        shell.size = Size::new(900., 640.);
+        shell.reduce = true;
+        let id = Uuid::from_u128(100);
+        let measure = |mut view: Element<'_, Message>| {
+            let mut tree = Tree::new(view.as_widget());
+            let node = view.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &Limits::new(Size::ZERO, Size::new(900., 640.)),
+            );
+            let mut bounds = super::super::visual_tests::Bounds::default();
+            view.as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut bounds);
+            bounds.0
+        };
+        let mut center = None;
+        for i in 0..=10 {
+            shell
+                .cinema
+                .tile_motion
+                .entry(id)
+                .or_default()
+                .target(i as f32 / 10., 0., true);
+            let rects = measure(shell.cinema_tile(&shell.cinema.data.titles[&id]));
+            let point = rects["cinema-mark-watched"].center();
+            let initial = *center.get_or_insert(point);
+            assert!((initial.y - point.y).abs() < 0.01);
+        }
+        let _ = shell.update(msg(Action::Open(id)));
+        for n in [12, 12345678, u32::MAX] {
+            let t = shell.cinema.data.titles.get_mut(&id).unwrap();
+            t.set_series_progress(n - 1, Some(n));
+            let rects = measure(shell.cinema_overlay());
+            let art = rects["cinema-cover-art"];
+            let ring = rects["cinema-watch-ring"];
+            let count = rects["episode-counter"];
+            assert!(count.x + count.width < ring.x);
+            assert!(ring.x + ring.width < art.x + art.width - COVER_ZOOM_SIZE - COVER_ZOOM_INSET);
+        }
+    }
+
+    #[test]
+    fn quick_watch_targets_complete_planned_and_in_progress_titles() {
+        use iced::mouse::{Button, Cursor, Event};
+        let mut shell = Shell::with_demo(true);
+        shell.size = Size::new(1120., 760.);
+        shell.nav.page = Page::Cinema;
+        shell.reduce = true;
+        shell.system_reduce = false;
+        let mut t = Title::new("Аниме".into());
+        t.name = "Сезон".into();
+        t.film = false;
+        t.set_series_progress(0, Some(11));
+        t.set_viewing_status(PLANNED);
+        let id = t.id;
+        shell.cinema.data.titles.insert(id, t);
+        shell.cinema.data.catalog.ids.push(id);
+
+        let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            crate::ui::fonts::FAMILY,
+            iced::Pixels(16.),
+        ));
+        let check = |shell: &Shell, mut view: Element<'_, Message>, target: &str| {
+            let mut tree = Tree::new(view.as_widget());
+            let node = view.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &Limits::new(Size::ZERO, shell.size),
+            );
+            let mut measured = super::super::visual_tests::Bounds::default();
+            view.as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut measured);
+            let center = measured.0[target].center();
+            let mut events = vec![];
+            for event in [
+                Event::ButtonPressed(Button::Left),
+                Event::ButtonReleased(Button::Left),
+            ] {
+                view.as_widget_mut().update(
+                    &mut tree,
+                    &iced::Event::Mouse(event),
+                    Layout::new(&node),
+                    Cursor::Available(center),
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut iced::advanced::Shell::new(&mut events),
+                    &iced::Rectangle::with_size(shell.size),
+                );
+            }
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert!(matches!(events[0], Message::Cinema(Action::MarkWatched(key)) if key==id));
+        };
+
+        let mark = "cinema-mark-watched";
+        let ring = "cinema-watch-ring";
+        for status in [PLANNED, WATCHING] {
+            let t = shell.cinema.data.titles.get_mut(&id).unwrap();
+            t.set_series_progress(if status == WATCHING { 4 } else { 0 }, Some(11));
+            t.set_viewing_status(status);
+            let t = &shell.cinema.data.titles[&id];
+            check(&shell, shell.cinema_tile(t), mark);
+            check(&shell, shell.cinema_block(t, 340.), mark);
+            check(&shell, shell.cinema_entry(t, 840., true, true), mark);
+            let _ = shell.update(msg(Action::Open(id)));
+            check(&shell, shell.cinema_overlay(), mark);
+            check(&shell, shell.cinema_overlay(), ring);
+            if status == PLANNED {
+                let _ = shell.update(msg(Action::Close));
+            }
+            let _ = shell.update(msg(Action::MarkWatched(id)));
+            assert_eq!(shell.cinema.current, (status == WATCHING).then_some(id));
+            let t = &shell.cinema.data.titles[&id];
+            assert_eq!((t.status, t.seen), (WATCHED, 11));
+            assert!(shell.quick_watch_ring(t).is_none());
+        }
+        let _ = shell.update(msg(Action::Status(3)));
+        let _ = shell.update(msg(Action::MarkWatched(id)));
+        assert_eq!(shell.cinema.data.titles[&id].status, 3);
+    }
+
+    #[test]
+    fn quick_watch_does_not_invent_episode_totals() {
+        for film in [true, false] {
+            let mut shell = Shell::with_demo(true);
+            shell.nav.page = Page::Cinema;
+            let id = Uuid::from_u128(100);
+            let t = shell.cinema.data.titles.get_mut(&id).unwrap();
+            t.film = film;
+            t.set_viewing_status(WATCHING);
+            if !film {
+                t.set_series_progress(5, None);
+                assert!(t.toggle_episode(2));
+            }
+            let _ = shell.update(msg(Action::MarkWatched(id)));
+            let t = &shell.cinema.data.titles[&id];
+            assert_eq!(t.status, WATCHED);
+            assert_eq!(
+                (t.seen, t.episodes),
+                if film { (1, Some(1)) } else { (4, None) }
+            );
+            if !film {
+                assert!(!t.watched_episode(2));
+                assert!(t.watched_episode(5));
+            }
+        }
     }
 
     #[test]

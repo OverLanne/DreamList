@@ -292,6 +292,7 @@ impl Shell {
                     // At offset zero the strip only contains the spacer. Avoid
                     // a second pass for the entire return-to-top animation.
                     enabled: grip > 0. && self.catalog_scrolled(),
+                    at_top: !self.catalog_scrolled(),
                 }),
                 results,
             ))

@@ -658,6 +658,7 @@ pub(super) struct Undo {
     pub(super) owner: Uuid,
     title: Title,
     profile: Option<Profile>,
+    plan: Option<PlanEntry>,
 }
 pub(super) fn undo_button(c: &State, size: u16) -> Element<'static, Message> {
     let name = &c.undo.as_ref().unwrap().title.name;
@@ -705,6 +706,13 @@ impl State {
                     owner: self.current.unwrap_or(id),
                     title: old.clone(),
                     profile: self.data.journal.get(&id).cloned(),
+                    plan: self.data.plans.get(&id).copied().or_else(|| {
+                        // Legacy plans use the previous edit timestamp as their sort key.
+                        (old.status == PLANNED && t.status != PLANNED).then_some(PlanEntry {
+                            added: old.updated,
+                            priority: None,
+                        })
+                    }),
                 });
             }
         }
@@ -773,6 +781,11 @@ impl Shell {
                     next.journal.insert(id, p.clone());
                 } else {
                     next.journal.remove(&id);
+                }
+                if let Some(plan) = u.plan {
+                    next.plans.insert(id, plan);
+                } else {
+                    next.plans.remove(&id);
                 }
                 c.undoing = true;
                 return self.persist_cinema(next, None, "Последнее изменение отменено");

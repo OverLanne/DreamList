@@ -78,19 +78,7 @@ fn decode(path: &std::path::Path) -> Result<Handle, String> {
     ))
 }
 
-pub(super) fn decode_image(path: &std::path::Path) -> Result<image::DynamicImage, String> {
-    use image::ImageDecoder;
-    let mut decoder = image::ImageReader::open(path)
-        .map_err(|e| e.to_string())?
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?
-        .into_decoder()
-        .map_err(|e| e.to_string())?;
-    let orientation = decoder.orientation().map_err(|e| e.to_string())?;
-    let mut image = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
-    image.apply_orientation(orientation);
-    Ok(image)
-}
+pub(super) use crate::ui::poster::decode_image;
 pub fn load(
     root: PathBuf,
     path: PathBuf,

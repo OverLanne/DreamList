@@ -59,6 +59,9 @@ impl iced::advanced::widget::Operation for Bounds {
             "cover-announcement",
             "cover-score",
             "cinema-cover-art",
+            "cinema-mark-watched",
+            "cinema-watch-ring",
+            "episode-counter",
             "list-sort",
             "view-Cards",
             "view-Compact",
@@ -333,7 +336,7 @@ pub(super) fn render_with_scroll_offset(
         .map_or(iced::mouse::Cursor::Unavailable, |rect| {
             iced::mouse::Cursor::Available(rect.center())
         });
-    if name == "cinema-edit-add-cover" {
+    if name == "cinema-edit-add-cover" || name == "quick-detail-watching" {
         let position = measured.0["cinema-cover-art"].center();
         cursor = iced::mouse::Cursor::Available(position);
         element.as_widget_mut().update(
@@ -2570,5 +2573,51 @@ fn title_mode_reuses_live_tree_and_settles_after_reversal() {
                 assert_eq!(events.redraw_request(), RedrawRequest::Wait);
             }
         }
+    }
+}
+
+#[test]
+#[ignore = "render planned title actions in both themes"]
+fn render_quick_watch() {
+    let mut shell = Shell::with_demo(true);
+    shell.reduce = true;
+    let _ = shell.update(Message::Navigate(Intent::Page(Page::Cinema)));
+    for action in [
+        cinema::Action::Open(uuid::Uuid::from_u128(100)),
+        cinema::Action::Status(crate::storage::cinema::PLANNED),
+        cinema::Action::Downloaded(true),
+        cinema::Action::Close,
+    ] {
+        let _ = shell.update(Message::Cinema(action));
+    }
+    for width in [900., 1120., 1280.] {
+        shell.activity_notice = None;
+        resize(&mut shell, width, 720.);
+        shell.light_theme = width == 900.;
+        for mode in [ViewMode::Cards, ViewMode::Compact, ViewMode::List] {
+            let _ = shell.update(Message::ChangeView(Page::Cinema, mode));
+            let b = render(&shell, &format!("quick-{mode:?}")).0["cinema-mark-watched"];
+            assert_eq!(b.size(), Size::new(29., 28.));
+        }
+        let _ = shell.update(Message::Cinema(cinema::Action::Open(
+            uuid::Uuid::from_u128(100),
+        )));
+        for (status, name) in [
+            (crate::storage::cinema::PLANNED, "planned"),
+            (crate::storage::cinema::WATCHING, "watching"),
+        ] {
+            let _ = shell.update(Message::Cinema(cinema::Action::Status(status)));
+            shell.activity_notice = None;
+            let rects = render(&shell, &format!("quick-detail-{name}")).0;
+            let art = rects["cinema-cover-art"];
+            let ring = rects["cinema-watch-ring"];
+            let picker = rects["view-status"];
+            assert!(ring.x > art.x && ring.x + ring.width < art.x + art.width - 40.);
+            assert_eq!(picker.x + picker.width, rects["cinema-mark-watched"].x);
+        }
+        let _ = shell.update(Message::Cinema(cinema::Action::Status(
+            crate::storage::cinema::PLANNED,
+        )));
+        let _ = shell.update(Message::Cinema(cinema::Action::Close));
     }
 }

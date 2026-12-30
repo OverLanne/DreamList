@@ -119,24 +119,6 @@ fn tone(status: usize, light: bool) -> Color {
     }
 }
 
-fn badge(status: usize, color: Color) -> Element<'static, Message> {
-    container(
-        row![
-            status_icon(status, color).width(12).height(12),
-            text(STATUSES[status]).size(12).color(color)
-        ]
-        .spacing(5)
-        .align_y(Alignment::Center),
-    )
-    .padding([3, 9])
-    .style(move |_| container::Style {
-        background: Some(color.scale_alpha(0.12).into()),
-        border: iced::border::rounded(20),
-        ..Default::default()
-    })
-    .into()
-}
-
 fn rating(score: Option<u16>, light: bool, sorted: bool) -> Element<'static, Message> {
     let gold = tone(3, light);
     let Some(n) = score else {
@@ -562,6 +544,19 @@ impl Shell {
 }
 
 impl Shell {
+    fn catalog_status(&self, t: &Title) -> Element<'static, Message> {
+        let color = tone(t.status, self.light_theme);
+        let label = container(
+            row![
+                status_icon(t.status, color),
+                text(STATUSES[t.status]).size(12).color(color)
+            ]
+            .spacing(STATUS_ICON_GAP)
+            .align_y(Alignment::Center),
+        )
+        .padding([3, 8]);
+        self.quick_status(t, label.into(), (color, color.scale_alpha(0.12)))
+    }
     fn catalog_button(
         &self,
         t: &Title,
@@ -579,7 +574,7 @@ impl Shell {
             .height(if list { 76. } else { 118. })
             .padding(0)
             .clip(true)
-            .on_press(msg(Action::Open(t.id)))
+            .on_press_maybe((!self.cinema.saving).then(|| msg(Action::Open(t.id))))
             .style(move |theme, _| {
                 let accent = tokens::highlight(theme);
                 let mut style = button::Style {
@@ -626,7 +621,7 @@ impl Shell {
         };
         let info = column![
             row![
-                badge(t.status, tone(t.status, light)),
+                self.catalog_status(t),
                 Space::new().width(Fill),
                 rating(t.score(), light, false)
             ]
@@ -674,7 +669,7 @@ impl Shell {
         let content_width = width - datum - Self::RAIL_WIDTH - 2. * gap;
         let marker = catalog_marks(t.favorite, self.cinema.data.priority(t.id), light);
         let show_rating = sort != CinemaSort::Rating;
-        let badge_width = 145.;
+        let badge_width = 158.;
         let title_width = content_width
             - 14.
             - cover
@@ -693,7 +688,7 @@ impl Shell {
         let mut content = row![
             Self::catalog_picture(Some(&self.poster_handle(t)), cover, 54., false),
             info,
-            container(badge(t.status, tone(t.status, light))).align_right(badge_width),
+            container(self.catalog_status(t)).align_right(badge_width),
             self.list_progress(t, stats)
         ]
         .align_y(Alignment::Center)
