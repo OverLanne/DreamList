@@ -14,6 +14,7 @@ struct Step {
 pub(super) struct Plan {
     pub root: usize,
     steps: Vec<Step>,
+    bridges: HashSet<(Uuid, Uuid, Uuid)>,
     slots: HashMap<usize, usize>,
 }
 
@@ -62,11 +63,25 @@ impl Plan {
     ) -> Self {
         let mut steps = Vec::new();
         let mut known = HashSet::new();
+        let mut bridges = HashSet::new();
         let mut neighbors = Vec::new();
         let ranks: HashMap<_, _> = ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
         for ch in &u.chapters {
             if folded.contains(&ch.id) {
                 continue;
+            }
+            // Only bridge consecutive triples in the same source chronology.
+            // A shared special in another chapter must not imply a sequel.
+            for trio in ch.ids.windows(3) {
+                let (a, extra, b) = (trio[0], trio[1], trio[2]);
+                if a != b
+                    && ranks.contains_key(&a)
+                    && ranks.contains_key(&b)
+                    && indices.get(&extra).is_some_and(|&i| i != root)
+                {
+                    bridges.insert((a, extra, b));
+                    bridges.insert((b, a, extra));
+                }
             }
             for pair in ch.ids.windows(2) {
                 let [from, to] = [pair[0], pair[1]];
@@ -107,7 +122,12 @@ impl Plan {
                 slots.insert(n, rank);
             }
         }
-        Self { root, steps, slots }
+        Self {
+            root,
+            steps,
+            slots,
+            bridges,
+        }
     }
     pub fn arrange(&self, nodes: &mut [Node], width: f32, zoom: i8) -> (f32, f32) {
         // Fit the direct neighbors in one viewport. The rest of the universe
@@ -125,7 +145,15 @@ impl Plan {
                 center
             } else if let Some(&slot) = self.slots.get(&n) {
                 if let Some(&(dx, _)) = SLOTS.get(slot) {
-                    center + (dx * span).round()
+                    // Keep both upper-left covers clear of the season buttons
+                    // even with the inspector open at minimum window width.
+                    let offset = (dx * span).round();
+                    center
+                        + match slot {
+                            2 => offset.min(-205.),
+                            3 => offset.min(-123.),
+                            _ => offset,
+                        }
                 } else {
                     node.lane = (slot - SLOTS.len()) % 3;
                     center + span / 2. + stride * (0.5 + ((slot - SLOTS.len()) / 3) as f32)
@@ -183,18 +211,28 @@ impl Plan {
         };
         let mut labels = vec![];
         if let Some(s) = self.steps.iter().find(|s| s.to == pick) {
+            if let Some(prev) = self.steps.iter().find(|other| {
+                other.to == s.from && self.bridges.contains(&(pick, other.from, s.from))
+            }) {
+                labels.push(label(prev.from));
+            }
             labels.push(label(s.from));
         }
         labels.push(label(pick));
         if let Some(s) = self.steps.iter().find(|s| s.from == pick) {
             labels.push(label(s.to));
+            if let Some(next) = self.steps.iter().find(|other| {
+                other.from == s.to && self.bridges.contains(&(pick, other.from, other.to))
+            }) {
+                labels.push(label(next.to));
+            }
         }
         labels.join(" → ")
     }
 }
 
 fn span(width: f32, zoom: i8) -> f32 {
-    (width.min(1220.) * scale(zoom)).max(900.)
+    (width.min(1220.) * scale(zoom)).max(600.)
 }
 
 #[derive(Clone, Copy)]
@@ -501,7 +539,10 @@ impl Scene {
             } else {
                 tokens::accent(shell.light_theme)
             };
-            let live = a.all_links || step.from == pick || step.to == pick;
+            let live = a.all_links
+                || step.from == pick
+                || step.to == pick
+                || plan.bridges.contains(&(pick, step.from, step.to));
             tracks.push(Track {
                 step,
                 live,
@@ -622,6 +663,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn direct_neighbors_clear_the_season_buttons_in_a_narrow_window() {
+        let plan = Plan {
+            root: 0,
+            steps: vec![],
+            bridges: HashSet::new(),
+            slots: (0..SLOTS.len()).map(|i| (i + 1, i)).collect(),
+        };
+        let mut nodes = [Node {
+            id: Uuid::nil(),
+            x: 0.,
+            sway: 0.,
+            lane: 0,
+            tint: None,
+            dim: false,
+            hub: false,
+            chapter: false,
+        }; SLOTS.len() + 1];
+        for zoom in -1..=3 {
+            let (x, _) = plan.arrange(&mut nodes, Inspector::available_width(900.), zoom);
+            for h in [map_height(640.), 444., 520., 740.] {
+                let orbit = orbit::Orbit::new(h, x, zoom);
+                for order in [Order::Release, Order::Story] {
+                    let g = Geometry::new(h, zoom, order);
+                    let mut covers = Vec::new();
+                    for (i, node) in nodes.iter().enumerate().skip(1) {
+                        let (p, size) = plan.pose(i, node, &g, h, zoom, orbit);
+                        let cover = square(p, size / 2. + 2.);
+                        for count in 2..=5 {
+                            for m in 0..count {
+                                assert!(
+                                    cover
+                                        .intersection(&square(orbit.point(m, count), 17.))
+                                        .is_none(),
+                                    "slot {i}, {h}, {zoom}, {count}, {m}"
+                                );
+                            }
+                        }
+                        assert!(
+                            covers
+                                .iter()
+                                .all(|other| cover.intersection(other).is_none())
+                        );
+                        covers.push(cover);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn adjacent_seasons_follow_the_orbit_outside_the_poster() {
         for h in [304., 519.] {
             let o = orbit::Orbit::new(h, 450., 0);
@@ -668,6 +759,7 @@ mod tests {
         let [a, b, x, y] = [105, 100, 101, 102].map(Uuid::from_u128);
         let plan = Plan {
             root: 0,
+            bridges: HashSet::new(),
             slots: HashMap::new(),
             steps: vec![
                 Step {
@@ -718,13 +810,15 @@ mod tests {
                 .filter(|t| t.live)
                 .map(|t| (t.step.from, t.step.to))
                 .collect::<Vec<_>>();
+            assert_eq!(live, [(first, special), (special, last)]);
             assert_eq!(
-                live,
-                [if pick == first {
-                    (first, special)
-                } else {
-                    (special, last)
-                }]
+                f.route(&shell.cinema, pick),
+                format!(
+                    "Сезон {} → {} → Сезон {}",
+                    shell.cinema.atlas_season(first).unwrap().chip(),
+                    view::short(&shell.cinema.data.titles[&special].name, 19),
+                    shell.cinema.atlas_season(last).unwrap().chip()
+                )
             );
             let pos = (s.positions, s.captions);
             if let Some(prev) = previous.replace(pos.clone()) {

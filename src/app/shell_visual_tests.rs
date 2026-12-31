@@ -63,6 +63,7 @@ impl iced::advanced::widget::Operation for Bounds {
             "cinema-watch-ring",
             "episode-counter",
             "atlas-star-five",
+            "atlas-inspector",
             "list-sort",
             "view-Cards",
             "view-Compact",
@@ -338,6 +339,30 @@ pub(super) fn render_with_scroll_offset(
             iced::mouse::Cursor::Available(rect.center())
         });
     if name == "atlas-hover" {
+        let panel = measured.0["atlas-inspector"];
+        for y in [panel.y + 3., panel.center_y(), panel.y + panel.height - 18.] {
+            for delta in [-60., 60.] {
+                let mut emitted = Vec::new();
+                let mut ui = iced::advanced::Shell::new(&mut emitted);
+                element.as_widget_mut().update(
+                    &mut tree,
+                    &iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+                        delta: iced::mouse::ScrollDelta::Pixels { x: delta, y: 0. },
+                    }),
+                    Layout::new(&node),
+                    iced::mouse::Cursor::Available(iced::Point::new(panel.center_x(), y)),
+                    &renderer,
+                    &mut clipboard,
+                    &mut ui,
+                    &bounds,
+                );
+                assert!(ui.is_event_captured());
+                assert!(!emitted.iter().any(|m| matches!(
+                    m,
+                    Message::Cinema(cinema::Action::Atlas(cinema::atlas::Command::Scroll(_)))
+                )));
+            }
+        }
         let position = measured.0["atlas-star-five"].center();
         let now = Instant::now();
         cursor = iced::mouse::Cursor::Available(position);

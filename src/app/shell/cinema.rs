@@ -3308,6 +3308,9 @@ impl Shell {
         task
     }
     fn apply_cinema_action(&mut self, a: Action) -> Task<Message> {
+        if let Action::Atlas(cmd @ atlas::Command::ModeSettled(_)) = a {
+            return self.atlas_update(cmd);
+        }
         // A click queued on the previous screen must not edit a hidden tile or
         // dismiss the title underneath the membership editor. Async completions
         // still need to release their in-flight state.
@@ -5101,25 +5104,39 @@ impl Shell {
         )
     }
 
-    fn cinema_catalog(&self) -> Element<'_, Message> {
+    fn cinema_catalog(&self, split: bool) -> Element<'_, Message> {
+        use crate::ui::effects::atlas::Piece;
         let c = &self.cinema;
         let counts = c.category_counts();
         let total: usize = counts.values().sum();
-        let mut cats = row![self.action(
-            &format!("{} · {total}", labels::VSE),
-            Focus::Tab(0),
-            msg(Action::Category(None)),
-            c.category.is_none()
-        )]
-        .spacing(8);
-        for (index, name) in c.data.catalog.categories.iter().enumerate() {
-            let count = counts.get(name.as_str()).copied().unwrap_or_default();
-            cats = cats.push(self.action(
-                &format!("{name} · {count}"),
-                Focus::Tab(index + 1),
-                msg(Action::Category(Some(name.clone()))),
-                c.category.as_ref() == Some(name),
-            ));
+        let categories = &c.data.catalog.categories;
+        let mut cats = row![].spacing(8);
+        for (index, category) in std::iter::once(None)
+            .chain(categories.iter().map(Some))
+            .enumerate()
+        {
+            let (name, count) = category.map_or((labels::VSE, total), |name| {
+                (
+                    name.as_str(),
+                    counts.get(name.as_str()).copied().unwrap_or_default(),
+                )
+            });
+            let label = format!("{name} · {count}");
+            let selected = c.category.as_ref() == category;
+            let tab = if split {
+                motion(
+                    MotionFx::AtlasPiece(Piece::Tab { selected }),
+                    container(text(label).size(14)).padding([8, 12]),
+                )
+            } else {
+                self.action(
+                    &label,
+                    Focus::Tab(index),
+                    msg(Action::Category(category.cloned())),
+                    selected,
+                )
+            };
+            cats = cats.push(tab);
         }
         let collection_index = c
             .data
@@ -5128,41 +5145,48 @@ impl Shell {
             .iter()
             .position(|n| Some(n) == c.category.as_ref())
             .map_or(0, |i| i + 1);
-        let categories = scrollable(motion(
-            MotionFx::Rail(crate::ui::effects::selected(false, collection_index)),
-            cats,
-        ))
-        .direction(iced::widget::scrollable::Direction::Horizontal(scrollbar()))
-        .width(Fill);
+        let rail = if split {
+            MotionFx::AtlasPiece(Piece::Tabs)
+        } else {
+            MotionFx::Rail(crate::ui::effects::selected(false, collection_index))
+        };
+        let categories = scrollable(motion(rail, cats))
+            .style(crate::ui::effects::atlas::scrollbar)
+            .direction(iced::widget::scrollable::Direction::Horizontal(scrollbar()))
+            .width(Fill);
         let compact = self.size.width < 1100.;
-        let mut heading = row![
-            self.atlas_heading("Режим просмотра", labels::KINOTEKA),
-            categories
-        ]
-        .spacing(tokens::SECTION_GAP)
-        .align_y(iced::Alignment::Center);
+        let mut heading = row![self.atlas_heading(None, labels::KINOTEKA), categories]
+            .spacing(tokens::SECTION_GAP)
+            .align_y(iced::Alignment::Center);
         const TOOL_SIZE: u16 = 40;
+        let tool = |kind, child| motion(MotionFx::AtlasPiece(Piece::Tool(kind)), child);
         let mut tools = row![
-            self.exchange_button(false),
-            toolbar_icon(
-                "Статистика просмотров",
+            tool(Icon::Exchange, self.exchange_button(false)),
+            tool(
                 Icon::Clock,
-                journal::Command::Stats.into(),
-                false,
-                TOOL_SIZE,
+                toolbar_icon(
+                    "Статистика просмотров",
+                    Icon::Clock,
+                    journal::Command::Stats.into(),
+                    false,
+                    TOOL_SIZE,
+                )
             )
         ]
         .spacing(4);
         if c.undo.is_some() {
-            tools = tools.push(journal::undo_button(c, TOOL_SIZE));
+            tools = tools.push(tool(Icon::Undo, journal::undo_button(c, TOOL_SIZE)));
         }
         if self.can_create() && c.load_error.is_empty() && !c.data.needs_link_upgrade() {
-            tools = tools.push(toolbar_icon(
-                labels::DOBAVIT_TAYTL,
+            tools = tools.push(tool(
                 Icon::New,
-                Action::New,
-                self.focus == Some(Focus::New),
-                TOOL_SIZE,
+                toolbar_icon(
+                    labels::DOBAVIT_TAYTL,
+                    Icon::New,
+                    Action::New,
+                    self.focus == Some(Focus::New),
+                    TOOL_SIZE,
+                ),
             ));
         }
         heading = heading.push(tools);
@@ -5384,6 +5408,7 @@ impl Shell {
         let inset = crate::ui::glass::Inset::default();
         let results = scrollable(inset.content(container(page).width(Fill).padding(padding)))
             .id("cinema-list")
+            .style(crate::ui::effects::atlas::scrollbar)
             .on_scroll(move |viewport| {
                 let header =
                     (viewport.content_bounds().height - padding.bottom - grid_height).max(0.);

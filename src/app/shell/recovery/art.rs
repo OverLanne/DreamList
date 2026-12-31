@@ -204,6 +204,39 @@ fn falloff(color: Color) -> image::Handle {
     image::Handle::from_rgba(N, N, pixels)
 }
 
+// The three orbits never change shape. A bounded texture avoids a fresh
+// window-sized SVG raster and GPU upload on every resize of the atlas.
+fn rings(light: bool) -> &'static image::Handle {
+    use resvg::{tiny_skia, usvg};
+    static RINGS: [OnceLock<image::Handle>; 2] = [const { OnceLock::new() }; 2];
+    RINGS[usize::from(light)].get_or_init(|| {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="760">
+              <g fill="none" stroke="white" stroke-width="1" transform="translate(600 380)">
+              <ellipse rx="572" ry="201" transform="rotate(-24)"/>
+              <ellipse rx="465" ry="158" transform="rotate(-17)"/>
+              <ellipse rx="353" ry="120" stroke-dasharray="2 4" transform="rotate(-5)"/>
+              </g></svg>"#;
+        let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).expect("orbit template");
+        let mut pixmap = tiny_skia::Pixmap::new(1500, 950).expect("fixed orbit texture");
+        resvg::render(
+            &tree,
+            tiny_skia::Transform::from_scale(1.25, 1.25),
+            &mut pixmap.as_mut(),
+        );
+        let mut pixels = pixmap.take();
+        // Only coverage comes from the SVG. Image handles expect straight alpha.
+        let ink = if light {
+            [60, 101, 136]
+        } else {
+            [205, 248, 255]
+        };
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel[..3].copy_from_slice(&ink);
+        }
+        image::Handle::from_rgba(1500, 950, pixels)
+    })
+}
+
 struct Palette {
     mint: Color,
     blue: Color,
@@ -269,27 +302,14 @@ impl Art {
                     rect,
                 );
             }
-            let dust = if self.light {
-                Color::from_rgb8(60, 101, 136)
-            } else {
-                Color::from_rgb8(205, 248, 255)
-            };
-            // Fixed artwork, moving satellite. Resizing never changes its orbital phase.
-            static RINGS: LazyLock<Handle> = LazyLock::new(|| {
-                Handle::from_memory(
-                    br#"<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="760">
-              <g fill="none" stroke="white" stroke-width="1" transform="translate(600 380)">
-              <ellipse rx="572" ry="201" transform="rotate(-24)"/>
-              <ellipse rx="465" ry="158" transform="rotate(-17)"/>
-              <ellipse rx="353" ry="120" stroke-dasharray="2 4" transform="rotate(-5)"/>
-              </g></svg>"#
-                        .as_slice(),
-                )
-            });
             let scale = (b.width / 1200.).min(b.height / 610.);
             let center = at(0.495, 0.465);
             let area = centered(center, 1200. * scale, 760. * scale);
-            r.draw_svg(Svg::from(&*RINGS).color(dust).opacity(0.105), area, area);
+            r.draw_image(
+                image::Image::new(rings(self.light)).opacity(0.105),
+                area,
+                area,
+            );
             let (sin, cos) = (TAU * t / 38. + 0.87).sin_cos();
             let (s, c) = (-17_f32).to_radians().sin_cos();
             let pos = center

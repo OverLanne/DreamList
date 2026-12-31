@@ -358,8 +358,14 @@ fn render_episode_hover() {
     let id = Uuid::from_u128(100);
     let _ = shell.update(send(Command::Enter(id)));
     let render = super::super::super::visual_tests::render;
+    // The inspector opens on the page containing the next unwatched episode.
+    // Explicitly navigate to the page with the hover target.
+    let _ = shell.update(send(Command::EpisodePage(id, 5)));
     let before = render(&shell, "atlas-rest");
     let after = render(&shell, "atlas-hover");
+    let panel = before.0["atlas-inspector"];
+    assert!(panel.contains(before.0["atlas-star-five"].center()));
+    assert!((panel.x + panel.width + Inspector::GAP - shell.size.width).abs() < 1.);
     assert_eq!(before.0["atlas-star-five"], after.0["atlas-star-five"]);
 }
 
@@ -571,9 +577,9 @@ fn mode_heading_is_one_click_target_and_fits_the_catalog_drawer() {
     ));
     let mut shell = fixture();
     for (context, label) in [
-        ("Режим просмотра", "Кинотека"),
-        ("Режим просмотра", "Вселенные"),
-        ("Вселенные", "Квартет попаданцев"),
+        (None, "Кинотека"),
+        (None, "Вселенные"),
+        (Some("Вселенные"), "Квартет попаданцев"),
     ] {
         for (x, y) in [(12., 6.), (14., 27.), (-18., 20.), (22., -3.), (22., 43.)] {
             let mut el = shell.atlas_heading(context, label);
@@ -661,6 +667,10 @@ fn render_atlas_directory() {
     render(&shell, "universe-detail");
     let _ = shell.update(send(Command::Overview(Uuid::from_u128(100))));
     render(&shell, "universe-overview");
+    shell.size = Size::new(1280., 850.);
+    shell.cinema.atlas.cache.get_mut().unwrap()[0].name = "Орбита тишины".to_owned();
+    let _ = shell.update(send(Command::Select(Uuid::from_u128(100))));
+    render(&shell, "universe-guide");
 }
 
 #[test]
@@ -830,6 +840,10 @@ fn render_grouped_story() {
     shell.reduce = true;
     let render = super::super::super::visual_tests::render;
     for (title, name) in [
+        ("Леди Баг", "ladybug"),
+        ("My Little Pony", "pony"),
+        ("Бен 10", "ben"),
+        ("Вакфу", "wakfu"),
         ("Квартет попаданцев", "quartet"),
         ("Мстители", "marvel"),
         ("Мастера меча онлайн", "sao"),
@@ -850,6 +864,13 @@ fn render_grouped_story() {
             shell.size = Size::new(w, h);
             shell.light_theme = light;
             render(&shell, name);
+            if name == "pony" {
+                let c = &shell.cinema;
+                let l = graph::Layout::new(c, c.universe().unwrap(), w);
+                let _ = shell.update(send(Command::Scroll(l.max)));
+                render(&shell, "pony-extras");
+                shell.cinema.atlas.offset = None;
+            }
         }
     }
 }
@@ -884,7 +905,7 @@ fn season_map_redraws_both_ways_and_background_really_dismisses_it() {
         let start = c.atlas.expansion.as_ref().unwrap().timeline().start;
         let u = c.universe().unwrap();
         let layout = graph::Layout::new(c, u, shell.size.width);
-        let h = graph::map_height(shell.size.height, overview);
+        let h = graph::map_height(shell.size.height);
         let size = Size::new(shell.size.width, h);
         let mut el = graph::map(&shell, u, &layout, h, true);
         let mut tree = Tree::new(el.as_widget());
@@ -932,11 +953,6 @@ fn season_map_redraws_both_ways_and_background_really_dismisses_it() {
 #[test]
 #[ignore = "sample both directions of the season animation on an isolated library copy"]
 fn render_season_transition() {
-    use crate::ui::effects::atlas::EXPAND;
-    use iced::advanced::{
-        Layout, Renderer as _, Shell as Events, clipboard::Null, layout::Limits, widget::Tree,
-    };
-    use iced::{Event, Rectangle, mouse, window::Event::RedrawRequested};
     let Some(path) = std::env::var_os("DREAMLIST_ATLAS_FIXTURE") else {
         return;
     };
@@ -963,7 +979,32 @@ fn render_season_transition() {
     let first = u.ids[0];
     let _ = shell.update(send(Command::Directory));
     let _ = shell.update(send(Command::Enter(first)));
+    render_transition_frames(shell, Some(id));
+}
+
+#[test]
+#[ignore = "Offscreen mode switch in both directions"]
+fn render_header_transition() {
+    for light in [false, true] {
+        let mut shell = fixture();
+        shell.window_focused = true;
+        shell.reduce = false;
+        shell.system_reduce = false;
+        shell.light_theme = light;
+        if light {
+            shell.size = Size::new(900., 640.);
+            shell.cinema.atlas.query = "Орбита".into();
+        }
+        render_transition_frames(shell, None);
+    }
+}
+
+fn render_transition_frames(mut shell: Shell, season: Option<Uuid>) {
     use iced::advanced::renderer::Headless;
+    use iced::advanced::{
+        Layout, Renderer as _, Shell as Events, clipboard::Null, layout::Limits, widget::Tree,
+    };
+    use iced::{Event, Rectangle, mouse, window::Event::RedrawRequested};
     let profile = std::env::var_os("DREAMLIST_ATLAS_GPU").is_some();
     let mut renderer = if profile {
         async_io::block_on(iced::Renderer::new(
@@ -980,32 +1021,52 @@ fn render_season_transition() {
     };
     let mut tree = Tree::empty();
     let size = shell.size;
+    let (w, h) = (size.width as u32, size.height as u32);
+    let suffix = if shell.light_theme { "-light" } else { "" };
     let bounds = Rectangle::with_size(size);
     let dir = std::path::Path::new("target/p12-visual");
     std::fs::create_dir_all(dir).unwrap();
     // Finish the page slide first. Simulated redraw timestamps do not
     // advance the wall clock used when capturing an interrupted transition.
     shell.cinema.atlas.slide = None;
+    let (forward, back, duration) = if let Some(id) = season {
+        (
+            (Command::Select(id), "expand"),
+            (Command::Overview(id), "return"),
+            crate::ui::effects::atlas::EXPAND,
+        )
+    } else {
+        (
+            (Command::Directory, "directory"),
+            (Command::Catalog, "cinema"),
+            crate::ui::effects::atlas::SLIDE,
+        )
+    };
     for (action, name) in [
         (None, "warmup"),
-        (Some(Command::Select(id)), "expand"),
-        (Some(Command::Overview(id)), "return"),
+        (Some(forward.0), forward.1),
+        (Some(back.0), back.1),
     ] {
         shell.cinema.atlas.expansion = None;
+        shell.cinema.atlas.slide = None;
         let start = if let Some(action) = action {
             let _ = shell.update(send(action));
-            shell
-                .cinema
-                .atlas
-                .expansion
-                .as_ref()
-                .unwrap()
-                .timeline()
-                .start
-        } else if profile {
-            Instant::now()
+            if season.is_some() {
+                shell
+                    .cinema
+                    .atlas
+                    .expansion
+                    .as_ref()
+                    .unwrap()
+                    .timeline()
+                    .start
+            } else {
+                let s = shell.cinema.atlas.slide.unwrap();
+                assert!(s.split);
+                s.start
+            }
         } else {
-            continue;
+            Instant::now()
         };
         let mut el = if profile {
             // Restore the normal thumbnail cache bypassed by one-shot demo renders.
@@ -1022,9 +1083,11 @@ fn render_season_transition() {
             text_color: theme.palette().text,
         };
         let steps = if name == "warmup" {
-            vec![0; 6]
+            vec![0; if profile { 6 } else { 1 }]
         } else if profile {
             (0..=100).step_by(4).collect()
+        } else if season.is_none() {
+            vec![0, 18, 34, 47, 60, 78, 90, 100]
         } else {
             vec![0, 35, 65, 100]
         };
@@ -1034,7 +1097,7 @@ fn render_season_transition() {
             let cursor = mouse::Cursor::Unavailable;
             widget.update(
                 &mut tree,
-                &Event::Window(RedrawRequested(start + EXPAND * step / 100)),
+                &Event::Window(RedrawRequested(start + duration * step / 100)),
                 layout,
                 cursor,
                 &renderer,
@@ -1055,18 +1118,18 @@ fn render_season_transition() {
             if profile {
                 // Synchronous GPU readback measures full offscreen cost, not display FPS.
                 let frame =
-                    renderer.screenshot(Size::new(2560, 1700), 2., theme.palette().background);
+                    renderer.screenshot(Size::new(w * 2, h * 2), 2., theme.palette().background);
                 samples.push(tick.elapsed().as_micros());
-                assert_eq!(frame.len(), 2560 * 1700 * 4);
+                assert_eq!(frame.len(), (w * h * 16) as usize);
                 continue;
             }
             let iced::Renderer::Secondary(r) = &mut renderer else {
                 unreachable!()
             };
-            let mut pixels = tiny_skia::Pixmap::new(1280, 850).unwrap();
-            let mut mask = tiny_skia::Mask::new(1280, 850).unwrap();
+            let mut pixels = tiny_skia::Pixmap::new(w, h).unwrap();
+            let mut mask = tiny_skia::Mask::new(w, h).unwrap();
             let viewport =
-                iced_tiny_skia::graphics::Viewport::with_physical_size(Size::new(1280, 850), 1.);
+                iced_tiny_skia::graphics::Viewport::with_physical_size(Size::new(w, h), 1.);
             r.draw(
                 &mut pixels.as_mut(),
                 &mut mask,
@@ -1078,11 +1141,50 @@ fn render_season_transition() {
                 pixel.swap(0, 2);
             }
             pixels
-                .save_png(dir.join(format!("atlas-{name}-{step}.png")))
+                .save_png(dir.join(format!("atlas-{name}-{step}{suffix}.png")))
                 .unwrap();
         }
         if profile {
             eprintln!("Atlas {name}, frame + readback (µs): {samples:?}");
         }
     }
+}
+
+#[test]
+fn mode_motion_settles_on_focus_loss_and_during_save() {
+    let mut shell = fixture();
+    shell.window_focused = true;
+    shell.reduce = false;
+    shell.system_reduce = false;
+    let _ = shell.update(send(Command::Directory));
+    assert!(shell.cinema.atlas.slide.is_some());
+    let _ = shell.update(Message::WindowFocus(false));
+    let _ = shell.update(Message::WindowFocus(true));
+    assert!(shell.browsing_universes() && shell.cinema.atlas.slide.is_none());
+    let _ = shell.update(send(Command::Catalog));
+    let start = shell.cinema.atlas.slide.unwrap().start;
+    shell.cinema.saving = true;
+    let _ = shell.update(send(Command::ModeSettled(start)));
+    assert!(shell.cinema.atlas.slide.is_none());
+}
+
+#[test]
+fn returning_to_scrolled_cinema_folds_only_after_the_header_arrives() {
+    let mut shell = fixture();
+    shell.window_focused = true;
+    shell.reduce = false;
+    shell.system_reduce = false;
+    let _ = shell.update(msg(Action::ListScrolled(220., 184.)));
+    for cmd in [Command::Directory, Command::Catalog] {
+        let _ = shell.update(send(cmd));
+        let slide = shell.cinema.atlas.slide.unwrap();
+        shell.catalog_header.tick(1.);
+        assert!(slide.split);
+        assert!(!shell.show_catalog_top());
+        let _ = shell.update(send(Command::ModeSettled(slide.start)));
+    }
+    shell.catalog_header.tick(1.);
+    assert!(shell.cinema_scrolled());
+    assert!(shell.show_catalog_top());
+    assert!(!shell.returning_to_catalog());
 }

@@ -111,8 +111,10 @@ pub enum Effect {
     Spacer(super::glass::Inset),
     Glass(super::glass::Panels),
     AtlasPlane(atlas::Plane, Option<atlas::Slide>),
+    AtlasPiece(atlas::Piece),
     AtlasExpand(atlas::Flight, atlas::Part),
     AtlasPosters(bool),
+    AtlasGlass(Option<(atlas::Inspector, Option<atlas::Flight>)>),
     AtlasMoon(Vector, bool),
     AtlasDim(bool),
     VirtualRows(usize, usize),
@@ -449,8 +451,13 @@ impl<M> Motion<'_, M> {
     fn in_flight(&self, s: &State) -> bool {
         !self.reduce
             && match self.effect {
-                AtlasPlane(_, Some(slide)) => slide.start.elapsed() < atlas::SLIDE,
-                AtlasExpand(_, atlas::Part::Retract(..) | atlas::Part::Depart) => true,
+                AtlasPlane(_, Some(slide)) => slide.start.elapsed() < slide.duration(),
+                AtlasExpand(
+                    _,
+                    atlas::Part::Retract(..)
+                    | atlas::Part::Depart
+                    | atlas::Part::Inspector(atlas::Inspector { closing: true, .. }),
+                ) => true,
                 AtlasExpand(..) => s.phase < 0.96,
                 _ => false,
             }
@@ -682,13 +689,28 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         sh: &mut Shell<'_, M>,
         v: &Rectangle,
     ) {
+        if let AtlasGlass(Some((panel, flight))) = self.effect
+            && matches!(e, Event::Mouse(mouse::Event::WheelScrolled { .. }))
+        {
+            let phase = if flight.is_some() && !self.reduce {
+                t.state.downcast_ref::<State>().phase
+            } else {
+                1.
+            };
+            if c.land().is_over(panel.bounds(l.bounds(), phase)) {
+                sh.capture_event();
+                return;
+            }
+        }
         // Both sliding pages use exactly the same redraw timestamp. A hidden
         // page must never process input or open a popup above the new one.
         let s = t.state.downcast_mut::<State>();
         if let Event::Window(iced::window::Event::RedrawRequested(now)) = e {
             match self.effect {
                 AtlasPlane(_, Some(slide)) => s.phase = slide.position(*now),
-                AtlasExpand(flight, _) => s.phase = flight.fraction(*now),
+                AtlasExpand(flight, _) | AtlasGlass(Some((_, Some(flight)))) => {
+                    s.phase = flight.fraction(*now)
+                }
                 _ => {}
             }
         } else if self.in_flight(s) {
@@ -707,6 +729,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                     atlas::Part::Sphere | atlas::Part::Moon(_) => {
                         cursor.distance(b.center() + delta) <= b.width * scale * 0.5
                     }
+                    atlas::Part::Title | atlas::Part::Inspector(_) => (b + delta).contains(cursor),
                     atlas::Part::Label => atlas::plaque(b, delta, scale).1.contains(cursor),
                     _ => false,
                 };
@@ -819,6 +842,8 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 | Spacer(_)
                 | Glass(_)
                 | AtlasPosters(_)
+                | AtlasPiece(_)
+                | AtlasGlass(_)
         ) {
             return;
         }
@@ -900,7 +925,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             AtlasPlane(_, slide) => {
                 if let Some(slide) = slide
                     && !self.reduce
-                    && now.saturating_duration_since(slide.start) < atlas::SLIDE
+                    && now.saturating_duration_since(slide.start) < slide.duration()
                 {
                     sh.request_redraw();
                 }
@@ -1533,6 +1558,33 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             }
             return;
         }
+        // The list is already travelling with the page. A frozen entrance
+        // animation on the outgoing layer must not hide a newly visible row.
+        if matches!(self.effect, Item(_) | Switch(..)) && atlas::header::current().is_some() {
+            draw(r);
+            return;
+        }
+        if let AtlasPiece(piece) = self.effect {
+            if let Some(frame) = atlas::header::current() {
+                frame.draw(piece, r, theme, l, *v, |r, color| {
+                    let style = renderer::Style {
+                        text_color: color.unwrap_or(style.text_color),
+                    };
+                    self.content.as_widget().draw(
+                        &t.children[0],
+                        r,
+                        theme,
+                        &style,
+                        l,
+                        mouse::Cursor::Unavailable,
+                        v,
+                    )
+                });
+            } else {
+                draw(r);
+            }
+            return;
+        }
         if let AtlasPlane(plane, slide) = self.effect {
             if slide.is_none() || self.reduce {
                 draw(r);
@@ -1541,10 +1593,26 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             let k = s.phase;
             match plane {
                 atlas::Plane::Sky => {
+                    let k = if slide.is_some_and(|s| s.split) {
+                        atlas::header::ease(k, 0.03, 0.96)
+                    } else {
+                        k
+                    };
                     if k > 0. {
                         draw(r);
                         fade(r, b, 0., theme.palette().background.scale_alpha(1. - k));
                     }
+                }
+                _ if slide.is_some_and(|s| s.split) => {
+                    atlas::header::scoped(
+                        atlas::header::Frame {
+                            p: k,
+                            directory: plane == atlas::Plane::Atlas,
+                            page: b,
+                            tabs: b,
+                        },
+                        || draw(r),
+                    );
                 }
                 _ => {
                     let x = if plane == atlas::Plane::Atlas {
@@ -1694,6 +1762,39 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         }
         if let AtlasPosters(top) = self.effect {
             s.posters.miniatures(top, || draw(r));
+            return;
+        }
+        if let AtlasGlass(inspector) = self.effect {
+            draw(r);
+            if let Some((panel, flight)) = inspector {
+                let phase = if flight.is_some() && !self.reduce {
+                    s.phase
+                } else {
+                    1.
+                };
+                let rect = panel.bounds(b, phase);
+                if let Some(clip) = rect.intersection(&b).and_then(|c| c.intersection(v)) {
+                    // Sample only the patch of sky and map under the moving sheet.
+                    super::glass::paint(
+                        &s.glass,
+                        r,
+                        theme.palette().background,
+                        super::glass::sample_bounds(rect),
+                        &[clip],
+                        |sample, strip| {
+                            self.content.as_widget().draw(
+                                &t.children[0],
+                                sample,
+                                theme,
+                                style,
+                                l,
+                                mouse::Cursor::Unavailable,
+                                &strip,
+                            )
+                        },
+                    );
+                }
+            }
             return;
         }
         if let Glass(panels) = &self.effect {

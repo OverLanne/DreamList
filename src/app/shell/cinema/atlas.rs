@@ -16,7 +16,7 @@ pub(super) mod model;
 mod planets;
 mod progress;
 pub(super) mod view;
-use crate::ui::effects::atlas::{SLIDE, Slide as ModeSlide};
+use crate::ui::effects::atlas::{Inspector, Slide as ModeSlide};
 use model::Universe;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -156,6 +156,13 @@ pub(super) struct Atlas {
     pending: bool,
 }
 impl Atlas {
+    fn map_width(&self, width: f32) -> f32 {
+        if self.detail().is_some() {
+            Inspector::available_width(width)
+        } else {
+            width
+        }
+    }
     fn detail(&self) -> Option<Uuid> {
         self.selection.filter(|_| !self.overview)
     }
@@ -312,6 +319,14 @@ impl Shell {
     pub(in crate::app::shell) fn atlas_directory(&self) -> bool {
         self.browsing_universes() && self.cinema.atlas.selection.is_none()
     }
+    pub(in crate::app::shell) fn returning_to_catalog(&self) -> bool {
+        self.nav.page == Page::Cinema
+            && self
+                .cinema
+                .atlas
+                .slide
+                .is_some_and(|s| s.split && !s.to_atlas)
+    }
     pub(in crate::app::shell) fn atlas_mode_menu(&self) -> bool {
         self.nav.page == Page::Cinema
             && !self.cinema.atlas.active
@@ -341,6 +356,14 @@ impl Shell {
         a.slide = None;
         a.selection = None;
         a.origin = None;
+    }
+    pub(in crate::app::shell) fn settle_atlas_motion(&mut self) {
+        let a = &mut self.cinema.atlas;
+        if a.slide.take().is_some() && !a.active {
+            a.selection = None;
+            a.reset();
+        }
+        a.expansion = None;
     }
     pub(super) fn atlas_update(&mut self, action: Command) -> Task<Message> {
         use Command::*;
@@ -410,8 +433,14 @@ impl Shell {
         match action {
             Catalog | Directory => {
                 let to_atlas = matches!(action, Directory);
-                let slide = (animate && c.atlas.active != to_atlas)
-                    .then(|| ModeSlide::new(c.atlas.slide, to_atlas, Instant::now()));
+                let slide = (animate && c.atlas.active != to_atlas).then(|| {
+                    ModeSlide::new(
+                        c.atlas.slide,
+                        to_atlas,
+                        to_atlas || c.atlas.selection.is_none(),
+                        Instant::now(),
+                    )
+                });
                 c.atlas.slide = slide;
                 c.atlas.active = to_atlas;
                 // Keep the actual constellation visible while it slides away.
@@ -431,7 +460,7 @@ impl Shell {
                     // Discard the outgoing widget tree once. The renderer drives all intermediate frames.
                     let finish = Task::perform(
                         async move {
-                            async_io::Timer::at(slide.start + SLIDE).await;
+                            async_io::Timer::at(slide.start + slide.duration()).await;
                             slide.start
                         },
                         |start| send(ModeSettled(start)),
@@ -504,7 +533,7 @@ impl Shell {
                     let layout = graph::Layout::new(c, u, width);
                     c.atlas.expansion = animate
                         .then(|| graph::Transition::capture(c, &layout, self.size, id, None, true));
-                    if layout.seasons(id).is_some() {
+                    if c.atlas.overview_offset.is_some() || layout.seasons(id).is_some() {
                         c.atlas.offset = c
                             .atlas
                             .overview_offset
@@ -528,7 +557,7 @@ impl Shell {
                 let Some(p) = progress::Progress::new(c, &c.data.titles[&id]) else {
                     return Task::none();
                 };
-                let (first, last) = p.window(width, c.atlas.episode_start);
+                let (first, last) = p.window(Inspector::width(width), c.atlas.episode_start);
                 if !(first..=last).contains(&n) {
                     return Task::none();
                 }
@@ -550,7 +579,7 @@ impl Shell {
                     return Task::none();
                 };
                 let layout = graph::Layout::new(c, u, width);
-                let off = layout.selection_offset(i, width);
+                let off = layout.selection_offset(i, Inspector::available_width(width));
                 let groups = u.memberships.get(&i);
                 if groups
                     .is_some_and(|g| !g.is_empty() && g.iter().all(|k| c.atlas.hidden.contains(k)))
@@ -571,8 +600,11 @@ impl Shell {
                 let same =
                     series.is_some_and(|ids| c.atlas.detail().is_some_and(|id| ids.contains(&id)));
                 if !same {
-                    c.atlas.overview_offset =
-                        (series.is_some() && c.atlas.overview).then_some((width, layout.offset));
+                    c.atlas.overview_offset = if c.atlas.overview {
+                        Some((width, layout.offset))
+                    } else {
+                        None
+                    };
                 }
                 let transition = (animate
                     && !same
@@ -605,6 +637,7 @@ impl Shell {
                     } else {
                         (c.atlas.zoom + d).clamp(-1, 3)
                     };
+                    let width = c.atlas.map_width(width);
                     let next = (l.offset + width / 2.) * graph::scale(z)
                         / graph::scale(c.atlas.zoom)
                         - width / 2.;
@@ -618,6 +651,7 @@ impl Shell {
             Slide(right) => {
                 if let Some(u) = c.universe() {
                     let l = graph::Layout::new(c, u, width);
+                    let width = c.atlas.map_width(width);
                     c.atlas.offset = Some(
                         (l.offset + if right { width * 0.65 } else { -width * 0.65 })
                             .clamp(0., l.max),

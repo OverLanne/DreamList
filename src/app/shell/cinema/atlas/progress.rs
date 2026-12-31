@@ -91,7 +91,7 @@ impl<'a> Progress<'a> {
             16. + 8. * (1 + self.total.ilog10()) as f32
         };
         // Balance the pages so the last one isn't a single giant target.
-        let limit = ((width - 144.) / step).floor().clamp(5., 32.) as u32;
+        let limit = ((width - 104.) / step).floor().clamp(1., 32.) as u32;
         self.total.div_ceil(self.total.div_ceil(limit))
     }
     pub fn window(&self, width: f32, start: Option<u32>) -> (u32, u32) {
@@ -211,10 +211,10 @@ impl<'a> Progress<'a> {
         .center_x(graph::LABEL_WIDTH)
         .into()
     }
-    pub fn strip(&self, shell: &Shell) -> Element<'static, Message> {
+    pub fn strip(&self, shell: &Shell, page: Option<u32>) -> Element<'static, Message> {
         let id = self.t.id;
-        let width = shell.size.width;
-        let (first, last) = self.window(width, shell.cinema.atlas.episode_start);
+        let width = Inspector::width(shell.size.width);
+        let (first, last) = self.window(width, page);
         let ink = if self.is_replay() {
             episodes::purple(shell.light_theme)
         } else {
@@ -299,11 +299,11 @@ mod tests {
         for total in [22, 26, 49, 100, 1350, u32::MAX] {
             t.set_series_progress(total - 1, Some(total));
             let p = Progress::new(&c, &t).unwrap();
-            for width in [900., 1280., 1920.] {
+            for width in [284., 346., 352., 900., 1280., 1920.] {
                 let (first, last) = p.window(width, None);
                 assert_eq!(last, total);
                 assert!(last - first < 32);
-                if total == 22 {
+                if total == 22 && width >= 900. {
                     assert_eq!(first, 1);
                 }
                 if first > 1 {

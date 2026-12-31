@@ -48,7 +48,7 @@ impl CatalogHeader {
     }
 }
 
-fn glass_panel(theme: &iced::Theme, alpha: f32) -> container::Style {
+pub(super) fn glass_panel(theme: &iced::Theme, alpha: f32) -> container::Style {
     let mut panel = tokens::panel(theme);
     panel.background = Some(tokens::surface(theme).scale_alpha(1. - 0.22 * alpha).into());
     panel
@@ -87,7 +87,9 @@ impl Shell {
         let idle = !self.animating();
         // The mode menu extends below the hover target. Its anchor must stay
         // visible until the menu has handled the selection or dismissal.
-        let menu = self.atlas_mode_menu();
+        // On a scrolled list, let the incoming title finish before folding
+        // the drawer back into the grip.
+        let menu = self.atlas_mode_menu() || self.returning_to_catalog();
         self.catalog_header.target(
             down,
             keyboard || menu,
@@ -191,6 +193,14 @@ impl Shell {
         pad + (GRIP_GAP - pad) * self.catalog_header.grip.value()
     }
 
+    pub(super) fn catalog_heading_origin(&self, pad: f32) -> iced::Vector {
+        let grip = self.catalog_header.grip.value();
+        iced::Vector::new(
+            pad + 12. * grip,
+            self.header_gap(pad) + 6. * grip - 9. * self.catalog_header.collapse.value(),
+        )
+    }
+
     pub(super) fn catalog_padding(&self, pad: f32) -> iced::Padding {
         // Keep the scroll range stable while the header retracts, even if
         // the last row only just overflows the expanded viewport.
@@ -285,13 +295,25 @@ impl Shell {
             .height(reach)
             .y(-GRIP_OVERLAP)
         });
+        let list_part = |item: Element<'a, Message>| {
+            if self.nav.page == Page::Cinema {
+                motion(
+                    MotionFx::AtlasPiece(crate::ui::effects::atlas::Piece::List),
+                    item,
+                )
+            } else {
+                item
+            }
+        };
         let panels = stack![
             column![
                 handle,
                 drawer,
-                container(mouse_area(search).interaction(iced::mouse::Interaction::Idle))
-                    .padding([0., pad])
-                    .width(Fill),
+                container(
+                    mouse_area(list_part(search)).interaction(iced::mouse::Interaction::Idle)
+                )
+                .padding([0., pad])
+                .width(Fill),
             ]
             .width(Fill),
             hit
@@ -299,7 +321,7 @@ impl Shell {
         // Stack lays out its base first, so even wrapped filters reserve exactly
         // their measured height in the scrollable underneath, in the same frame.
         stack![motion(MotionFx::MeasureInset(inset.clone()), panels)]
-            .push_under(motion(
+            .push_under(list_part(motion(
                 MotionFx::Glass(crate::ui::glass::Panels {
                     inset,
                     reveal,
@@ -311,7 +333,7 @@ impl Shell {
                     at_top: !self.catalog_scrolled(),
                 }),
                 results,
-            ))
+            )))
             .width(Fill)
             .height(Fill)
             .into()

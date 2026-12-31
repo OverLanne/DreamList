@@ -1,30 +1,50 @@
 //! Timelines shared by the layers of a cinema mode change.
+pub(super) mod header;
 use super::Instant;
+pub use header::{Piece, scrollbar};
 use std::time::Duration;
 
-pub(crate) const SLIDE: Duration = Duration::from_millis(460);
+pub(crate) const SLIDE: Duration = Duration::from_millis(790);
 pub(crate) const EXPAND: Duration = Duration::from_millis(460);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Slide {
     pub start: Instant,
     pub to_atlas: bool,
+    pub(crate) split: bool,
     from: f32,
 }
 impl Slide {
-    pub(crate) fn new(previous: Option<Self>, to_atlas: bool, start: Instant) -> Self {
+    pub(crate) fn new(previous: Option<Self>, to_atlas: bool, split: bool, start: Instant) -> Self {
         let from = previous.map_or(if to_atlas { 0. } else { 1. }, |s| s.position(start));
         Self {
             start,
             to_atlas,
+            split,
             from,
         }
     }
+    fn target(self) -> f32 {
+        if self.to_atlas { 1. } else { 0. }
+    }
+    pub(crate) fn duration(self) -> Duration {
+        if self.split {
+            SLIDE.mul_f64(f64::from((self.target() - self.from).abs()))
+        } else {
+            Duration::from_millis(460)
+        }
+    }
     pub(crate) fn position(self, now: Instant) -> f32 {
-        let x =
-            (now.saturating_duration_since(self.start).as_secs_f32() / SLIDE.as_secs_f32()).min(1.);
-        let to = if self.to_atlas { 1. } else { 0. };
-        to + (self.from - to) * (1. - x).powi(3)
+        let elapsed = now.saturating_duration_since(self.start);
+        let duration = self.duration();
+        if elapsed >= duration {
+            return self.target();
+        }
+        let x = elapsed.as_secs_f32() / duration.as_secs_f32();
+        // The directory header has its own easing for each element. Returning
+        // directly from a map keeps the original single-plane slide.
+        let k = if self.split { x } else { 1. - (1. - x).powi(3) };
+        self.from + (self.target() - self.from) * k
     }
 }
 
@@ -65,14 +85,47 @@ pub fn smooth(t: f32) -> f32 {
     let k = t.clamp(0., 1.);
     k * k * (3. - 2. * k)
 }
+/// One geometry and clock for the blurred region and the interactive surface.
+#[derive(Clone, Copy)]
+pub struct Inspector {
+    pub rect: iced::Rectangle,
+    pub from: f32,
+    pub closing: bool,
+}
+
+impl Inspector {
+    pub const GAP: f32 = 16.;
+    pub fn width(window: f32) -> f32 {
+        (window * 0.27).round().clamp(284., 352.)
+    }
+    pub fn available_width(window: f32) -> f32 {
+        (window - Self::width(window) - 2. * Self::GAP).max(1.)
+    }
+    pub fn progress(from: f32, closing: bool, t: f32) -> f32 {
+        let end = if closing { 0. } else { 1. };
+        from + (end - from) * smooth(t / 0.86)
+    }
+    pub fn bounds(self, origin: iced::Rectangle, t: f32) -> iced::Rectangle {
+        self.rect + iced::Vector::new(origin.x, origin.y) + self.shift(t)
+    }
+    pub fn shift(self, t: f32) -> iced::Vector {
+        iced::Vector::new(
+            ((1. - Self::progress(self.from, self.closing, t)) * (self.rect.width + Self::GAP))
+                .round(),
+            0.,
+        )
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Part {
     Sphere,
     Depart,
     Moon(iced::Vector),
     Retract(iced::Vector, f32),
-    Controls(f32),
+    Inspector(Inspector),
     Label,
+    Title,
 }
 impl Part {
     pub fn frame(self, flight: Flight, t: f32) -> (iced::Vector, f32) {
@@ -91,7 +144,14 @@ impl Part {
                     smooth(k * 1.4),
                 )
             }
-            Part::Controls(y) => (iced::Vector::new(0., y * (1. - smooth(t / 0.88))), 1.),
+            Part::Inspector(panel) => (panel.shift(t), 1.),
+            Part::Title => {
+                let k = smooth((t - 0.38) / 0.56);
+                (
+                    shift + iced::Vector::new(0., 5. * (1. - k)),
+                    if k > 0. { 1. } else { 0. },
+                )
+            }
             Part::Label => (shift, smooth((t - 0.43) / 0.57)),
         }
     }
@@ -128,6 +188,31 @@ pub(super) fn local_viewport(
 mod tests {
     use super::*;
     #[test]
+    fn inspector_reverses_in_place_and_slides_fully_offscreen() {
+        for window in [900., 1280., 1920.] {
+            let w = Inspector::width(window);
+            let panel = Inspector {
+                rect: iced::Rectangle::with_size(iced::Size::new(w, 414.)),
+                from: 0.,
+                closing: false,
+            };
+            assert_eq!(panel.shift(0.).x, w + Inspector::GAP);
+            assert_eq!(panel.shift(1.).x, 0.);
+            let reverse = Inspector {
+                from: Inspector::progress(0., false, 0.36),
+                closing: true,
+                ..panel
+            };
+            assert_eq!(reverse.shift(0.), panel.shift(0.36));
+            assert_eq!(reverse.shift(1.), panel.shift(0.));
+            for step in 1..=100 {
+                let t = step as f32 / 100.;
+                assert!(panel.shift(t).x <= panel.shift(t - 0.01).x);
+                assert!(reverse.shift(t).x >= reverse.shift(t - 0.01).x);
+            }
+        }
+    }
+    #[test]
     fn poster_moving_past_left_edge_remains_visible_until_it_leaves() {
         let view = iced::Rectangle::with_size(iced::Size::new(600., 300.));
         let center = iced::Point::new(-45., 100.);
@@ -142,13 +227,18 @@ mod tests {
     #[test]
     fn modes_reverse_without_jumping_and_settle_at_the_deadline() {
         let start = Instant::now();
-        let slide = Slide::new(None, true, start);
+        let slide = Slide::new(None, true, true, start);
         let now = start + SLIDE / 4;
-        let back = Slide::new(Some(slide), false, now);
+        let back = Slide::new(Some(slide), false, true, now);
         assert_eq!(slide.position(start), 0.);
         assert_eq!(slide.position(start + SLIDE), 1.);
         assert_eq!(slide.position(now), back.position(now));
-        assert_eq!(back.position(now + SLIDE), 0.);
+        assert_eq!(back.duration(), SLIDE / 4);
+        assert_eq!(back.position(now + back.duration()), 0.);
+        assert_eq!(
+            Slide::new(None, false, false, start).duration(),
+            Duration::from_millis(460)
+        );
         assert!(Plane::Atlas.outgoing(Some(back)));
         assert!(!Plane::Sky.outgoing(Some(back)));
     }
@@ -173,10 +263,6 @@ mod tests {
         }
         assert_eq!(moon.frame(flight, 1.).1, 0.);
         assert_eq!(flight.frame(1.), (iced::Vector::ZERO, 1.));
-        assert_eq!(
-            Part::Controls(-106.).frame(flight, 1.).0,
-            iced::Vector::ZERO
-        );
     }
 
     #[test]
@@ -197,7 +283,7 @@ mod tests {
             assert!(size >= previous && size <= 1.);
             previous = size;
         }
-        for part in [moon, Part::Label, Part::Sphere] {
+        for part in [moon, Part::Label, Part::Title, Part::Sphere] {
             assert_eq!(part.frame(flight, 1.), (iced::Vector::ZERO, 1.));
         }
     }

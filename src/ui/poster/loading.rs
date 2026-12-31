@@ -61,9 +61,28 @@ fn decode(source: &Handle) -> Option<Handle> {
 // Universe cards show many small covers at once. Use the native WebP decoder
 // for the app's still covers, preserving the orientation-aware fallback.
 fn miniature(source: &Handle) -> Option<Handle> {
-    let Handle::Path(_, path) = source else {
-        return None;
+    let img = match source {
+        Handle::Bytes(_, bytes) => image::load_from_memory(bytes).ok()?,
+        Handle::Path(_, path) => decode_miniature(path)?,
+        Handle::Rgba { .. } => return Some(source.clone()),
     };
+    if img.width() == 0 || img.height() == 0 {
+        return None;
+    }
+    let rgba = if img.width() > 184 || img.height() > 276 {
+        img.thumbnail(184, 276)
+    } else {
+        img
+    }
+    .into_rgba8();
+    Some(Handle::from_rgba(
+        rgba.width(),
+        rgba.height(),
+        rgba.into_raw(),
+    ))
+}
+
+fn decode_miniature(path: &std::path::Path) -> Option<image::DynamicImage> {
     let native = || {
         if !path.extension()?.eq_ignore_ascii_case("webp")
             || path.metadata().ok()?.len() > 16 * 1024 * 1024
@@ -94,21 +113,7 @@ fn miniature(source: &Handle) -> Option<Handle> {
             )?))
         }
     };
-    let img = native().or_else(|| super::decode_image(path).ok())?;
-    if img.width() == 0 || img.height() == 0 {
-        return None;
-    }
-    let rgba = if img.width() > 184 || img.height() > 276 {
-        img.thumbnail(184, 276)
-    } else {
-        img
-    }
-    .into_rgba8();
-    Some(Handle::from_rgba(
-        rgba.width(),
-        rgba.height(),
-        rgba.into_raw(),
-    ))
+    native().or_else(|| super::decode_image(path).ok())
 }
 
 fn worker(shared: Shared, small: bool) {
@@ -160,22 +165,48 @@ fn crop_for_fan(source: &Handle) -> Handle {
     let height = ((*w as f32 * super::FAN_ASPECT).round() as u32)
         .max(1)
         .min(*h);
-    let top = (*h - height) / 2;
-    if width == *w {
-        if height == *h {
-            return source.clone();
-        }
-        let stride = width as usize * 4;
-        return Handle::from_rgba(
-            width,
-            height,
-            pixels.slice(top as usize * stride..(top + height) as usize * stride),
-        );
-    }
+    let top = ((*h - height) / 2) as usize;
     let offset = ((*w - width) / 2) as usize * 4;
     let mut crop = Vec::with_capacity(width as usize * height as usize * 4);
-    for row in pixels.chunks_exact(*w as usize * 4) {
+    for row in pixels
+        .chunks_exact(*w as usize * 4)
+        .skip(top)
+        .take(height as usize)
+    {
         crop.extend_from_slice(&row[offset..offset + width as usize * 4]);
+    }
+    // The GPU clips the unrotated screen rectangle, so bake the smooth
+    // corners and a narrow contrasting edge into the cached fan only.
+    if width >= 12 {
+        let radius = width as f32 * 0.14;
+        let edge = (width as f32 / 65.).max(1.);
+        let band = (radius + edge).ceil() as u32;
+        for y in 0..height {
+            let dy = y.min(height - 1 - y) as f32 + 0.5;
+            let range = if dy <= edge { width } else { band };
+            let row = &mut crop[(y * width * 4) as usize..];
+            for x in 0..range {
+                let dx = x.min(width - 1 - x) as f32 + 0.5;
+                let d = if dx.max(dy) >= radius {
+                    dx.min(dy)
+                } else {
+                    radius - ((radius - dx).powi(2) + (radius - dy).powi(2)).sqrt()
+                };
+                let alpha = (d + 0.5).clamp(0., 1.);
+                let rim = ((edge - d) * 2. / edge).clamp(0., 1.);
+                let tone = if d < edge * 0.52 { 23. } else { 230. };
+                let decorate = |px: &mut [u8]| {
+                    for c in &mut px[..3] {
+                        *c = (*c as f32 + (tone - *c as f32) * rim * 0.65) as u8;
+                    }
+                    px[3] = (px[3] as f32 * alpha) as u8;
+                };
+                decorate(&mut row[(x * 4) as usize..]);
+                if range != width {
+                    decorate(&mut row[((width - 1 - x) * 4) as usize..]);
+                }
+            }
+        }
     }
     Handle::from_rgba(width, height, crop)
 }
@@ -314,10 +345,16 @@ pub(super) fn resolve(source: &Handle) -> Option<Handle> {
     resolve_as(source, false)
 }
 pub(super) fn resolve_fan(source: &Handle) -> Option<Handle> {
-    resolve_as(source, true)
+    let image = resolve_as(source, true)?;
+    // Single-frame previews do not run the background worker.
+    #[cfg(test)]
+    if matches!(image, Handle::Path(..) | Handle::Bytes(..)) {
+        return miniature(&image).as_ref().map(crop_for_fan);
+    }
+    Some(image)
 }
 fn resolve_as(source: &Handle, fan: bool) -> Option<Handle> {
-    if matches!(source, Handle::Path(..)) {
+    if matches!(source, Handle::Path(..)) || (fan && matches!(source, Handle::Bytes(..))) {
         ACTIVE.with_borrow(|active| match active {
             Some((cache, top)) => cache.borrow_mut().lookup(source, *top, fan),
             None => Some(source.clone()),
@@ -372,6 +409,41 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn built_in_fan_cover_has_the_same_rounded_crop_as_files() {
+        let source = Handle::from_bytes(
+            include_bytes!("../../../assets/cinema/backgrounds/orbit.png").as_slice(),
+        );
+        let Handle::Rgba { pixels, width, .. } = resolve_fan(&source).unwrap() else {
+            panic!("expected masked thumbnail")
+        };
+        assert_eq!(pixels[3], 0);
+        assert!((12..=184).contains(&width));
+        assert_eq!(resolve(&source).unwrap().id(), source.id());
+    }
+
+    #[test]
+    fn corners_and_outline_rotate_with_the_fan_only() {
+        let raw = Handle::from_rgba(140, 200, vec![255; 140 * 200 * 4]);
+        let Handle::Rgba {
+            width,
+            height,
+            pixels,
+            ..
+        } = crop_for_fan(&raw)
+        else {
+            unreachable!()
+        };
+        let at = |x, y| &pixels[((y * width + x) * 4u32) as usize..][..4];
+        for x in [0, width - 1] {
+            for y in [0, height - 1] {
+                assert_eq!(at(x, y)[3], 0);
+            }
+        }
+        assert!(at(0, height / 2)[0] < 255);
+        assert_eq!(at(width / 2, height / 2), &[255; 4]);
+    }
+
     #[test]
     fn jumping_replaces_pending_and_skips_inflight_and_ready() {
         let mut jobs = Jobs::default();

@@ -15,6 +15,14 @@ pub(super) struct Groups {
     pub center: usize,
 }
 
+// Two unequal wavelengths give a repeatable path without alternating
+// between two fixed rows. Leave room for a badge at minimum window height.
+fn free_height(index: usize, branch: usize) -> f32 {
+    let t = index as f32;
+    let phase = branch as f32 * 0.91;
+    0.5 + 0.221 * (t * 1.34 + phase).sin() + 0.067 * (t * 0.73 - phase).cos()
+}
+
 impl Groups {
     pub fn arrange(
         nodes: &mut [Node],
@@ -127,6 +135,7 @@ impl Groups {
         let scale = scale(zoom);
         let gap = (width.clamp(900., 1350.) * 0.178 * scale).max(LABEL_WIDTH + 23.);
         let mut reach = [gap * 1.11; 4];
+        let mut arms = Vec::new();
         for (k, members) in groups
             .iter()
             .enumerate()
@@ -139,30 +148,55 @@ impl Groups {
             let arm = (0..4)
                 .min_by(|&i, &j| reach[i].total_cmp(&reach[j]))
                 .unwrap();
+            arms.push((arm, k, members));
+            reach[arm] += gap * ((members.len() / 2) as f32 + 1.27);
+        }
+        // Plan both halves before placing anything. Past the last opposing
+        // cluster the branch can use the whole height, even after a long pan.
+        let opposite_end = reach.map(|end| end - gap * 1.27);
+        reach.fill(gap * 1.11);
+        for (arm, k, members) in arms {
             let side = if arm % 2 == 0 { -1. } else { 1. };
             let base = if arm < 2 { 0.25 } else { 0.75 };
-            let x = reach[arm];
-            let mut outer = x;
-            for (j, &n) in members.iter().enumerate() {
-                let col = j.div_ceil(2);
-                let pair = j > 0 && (j % 2 == 0 || j + 1 < members.len());
-                let sign = if j % 2 == 1 { -1. } else { 1. };
-                let y = if pair {
-                    base + sign * 0.125
-                } else {
-                    base + if arm < 2 { -0.018 } else { 0.018 }
-                };
-                let distance = x + col as f32 * gap + if pair { sign * gap * 0.04 } else { 0. };
-                nodes[n].x = side * distance.round();
-                outer = outer.max(distance);
-                slots[n] = Slot {
-                    y,
-                    group: k,
-                    major: j == 0 && k != 0,
-                    paired: pair,
-                };
+            let mut x = reach[arm];
+            let mut j = 0;
+            while j < members.len() {
+                // Keep compact clusters intact, spread only longer sequences.
+                let free = members.len() > 3 && x - opposite_end[arm ^ 2] >= LABEL_WIDTH + 16.;
+                let pair = !free && j > 0 && j + 1 < members.len();
+                let phase = j as f32 * 1.61 + (k + arm) as f32 * 0.91;
+                for lane in 0..=usize::from(pair) {
+                    let n = members[j + lane];
+                    let y = if free {
+                        free_height(j, k + arm)
+                    } else if pair {
+                        base + if lane == 0 { -0.125 } else { 0.125 }
+                    } else {
+                        base + if arm < 2 { -0.018 } else { 0.018 }
+                    };
+                    let stagger = if pair {
+                        (lane as f32 - 0.5) * gap * 0.08
+                    } else {
+                        0.
+                    };
+                    nodes[n].x = side * (x + stagger).round();
+                    slots[n] = Slot {
+                        y,
+                        group: k,
+                        major: j + lane == 0 && k != 0,
+                        paired: pair,
+                    };
+                }
+                j += 1 + usize::from(pair);
+                if j < members.len() {
+                    x += if free {
+                        (gap * (0.88 + 0.1 * phase.cos())).max(LABEL_WIDTH + 18.)
+                    } else {
+                        gap
+                    };
+                }
             }
-            reach[arm] = outer + gap * 1.27;
+            reach[arm] = x + gap * 1.27;
         }
         let left = nodes.iter().map(|n| -n.x).fold(0., f32::max) + 111.;
         for node in nodes {
@@ -324,6 +358,11 @@ impl Scene {
         } else {
             if dy.abs() < 38. {
                 options.push(arc(dx * 0.33, -34.));
+            }
+            if dy.abs() >= 38. {
+                // Exit sideways before turning down, clear of the caption.
+                let bend = (dy.abs() * 0.27).min(61.);
+                options.push(arc(dx * 0.48, -bend));
             }
             options.push(arc(dx * 0.48, 0.));
             options.push(arc(dx * 0.38, -56.));
@@ -489,6 +528,21 @@ mod tests {
                     assert!(curve.0.windows(2).all(|p| (p[1].x - p[0].x) * x > 0.));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn long_free_branch_uses_both_halves_without_repeating_a_pair() {
+        for branch in 0..12 {
+            let levels: Vec<_> = (0..12).map(|i| free_height(i, branch)).collect();
+            assert!(levels.iter().any(|&y| y < 0.36));
+            assert!(levels.iter().any(|&y| y > 0.64));
+            assert!(levels.iter().all(|&y| (0.21..0.79).contains(&y)));
+            assert!(
+                levels
+                    .windows(4)
+                    .all(|v| (v[0] - v[2]).abs() + (v[1] - v[3]).abs() > 0.05)
+            );
         }
     }
 

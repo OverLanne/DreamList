@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::effects::atlas::Piece;
 use Command as Cmd;
 use iced::widget::column;
 use iced::widget::scrollable::Direction as Scroll;
@@ -85,21 +86,28 @@ impl Shell {
     // baseline and hit area on the directory and on individual maps.
     pub(in crate::app::shell::cinema) fn atlas_heading(
         &self,
-        context: &'static str,
+        context: Option<&'static str>,
         label: &str,
     ) -> Element<'static, Message> {
         let open = self.cinema.atlas.menu == Some(Menu::Mode);
-        let title = column![
-            text(context)
-                .size(12)
-                .line_height(iced::Pixels(13.))
-                .color(tokens::accent(self.light_theme)),
-            text(label.to_owned())
-                .size(24)
-                .line_height(iced::Pixels(26.))
-                .wrapping(text::Wrapping::None),
-        ]
-        .spacing(1);
+        let mut title = column![].align_x(iced::Alignment::Start).spacing(1);
+        if let Some(context) = context {
+            title = title.push(
+                text(context)
+                    .size(12)
+                    .line_height(iced::Pixels(13.))
+                    .color(tokens::accent(self.light_theme)),
+            );
+        }
+        let title = container(
+            title.push(
+                text(label.to_owned())
+                    .size(24)
+                    .line_height(iced::Pixels(26.))
+                    .wrapping(text::Wrapping::None),
+            ),
+        )
+        .center_y(40);
         let arrow = if open {
             Icon::ChevronUp
         } else {
@@ -128,6 +136,22 @@ impl Shell {
             border: iced::border::rounded(12),
             ..Default::default()
         });
+        let title = motion(MotionFx::AtlasPiece(Piece::Title), title);
+        let offset =
+            if context.is_none() && label == "Вселенные" && self.cinema.atlas.slide.is_some()
+            {
+                let pad = if self.size.width < 1100. {
+                    tokens::COMPACT_PADDING
+                } else {
+                    tokens::PAGE_PADDING
+                };
+                let font = crate::ui::fonts::FAMILY;
+                let delta = font_width(labels::KINOTEKA, 24., font) - font_width(label, 24., font);
+                self.catalog_heading_origin(pad) + iced::Vector::new(delta - 22., -22.)
+            } else {
+                iced::Vector::ZERO
+            };
+        let chevron = motion(MotionFx::AtlasPiece(Piece::Arrow(offset)), chevron);
         let extra = tokens::MODE_HEADING_OUTSET;
         let trigger = button(row![title, chevron].align_y(Center).spacing(9))
             .padding([extra, 6. + extra])
@@ -219,10 +243,9 @@ impl Shell {
         use crate::ui::effects::atlas::Plane;
         let c = &self.cinema;
         let active = c.atlas.active;
-        let slide = c
-            .atlas
-            .slide
-            .filter(|s| self.motion_enabled() && s.to_atlas == active && s.start.elapsed() < SLIDE);
+        let slide = c.atlas.slide.filter(|s| {
+            self.motion_enabled() && s.to_atlas == active && s.start.elapsed() < s.duration()
+        });
         let animated = self.motion_enabled()
             && self.window_focused
             && !self.cinema_present()
@@ -231,13 +254,13 @@ impl Shell {
             && c.atlas.sheet.is_none();
         // Keep each scrollable in its own slot through both directions of the slide.
         let blank = || -> Element<'_, Message> { Space::new().width(Fill).height(Fill).into() };
-        let sky = if active || slide.is_some() {
+        let sky = if (active && c.universe().is_none()) || slide.is_some() {
             recovery::cosmos(self.light_theme, animated)
         } else {
             blank()
         };
         let catalog = if !active || slide.is_some() {
-            self.cinema_catalog()
+            self.cinema_catalog(slide.is_some_and(|s| s.split))
         } else {
             blank()
         };
@@ -283,9 +306,12 @@ impl Shell {
             .filter(|u| a.scope.matches(u, &c.data, &needle))
             .collect();
         let title = row![
-            self.atlas_heading("Режим просмотра", "Вселенные"),
+            self.atlas_heading(None, "Вселенные"),
             Space::new().width(Fill),
-            directory::search(self, filtered.len())
+            motion(
+                MotionFx::AtlasPiece(Piece::Search),
+                directory::search(self, filtered.len())
+            )
         ]
         .align_y(Center);
         let cols = if self.size.width < 1020. { 2 } else { 3 };
@@ -322,8 +348,9 @@ impl Shell {
         let results = scrollable(list)
             .height(Fill)
             .id("universes")
+            .style(crate::ui::effects::atlas::scrollbar)
             .on_scroll(|v| send(Cmd::DirectoryScroll(v.absolute_offset().y)));
-        container(column![title, results].spacing(18))
+        container(column![title, motion(MotionFx::AtlasPiece(Piece::List), results)].spacing(18))
             .padding(22)
             .height(Fill)
             .width(Fill)
@@ -362,7 +389,7 @@ impl Shell {
                 },
                 Cmd::Back
             ),
-            self.atlas_heading("Вселенные", heading.as_deref().unwrap_or(&u.name)),
+            self.atlas_heading(Some("Вселенные"), heading.as_deref().unwrap_or(&u.name)),
             iced::widget::rule::vertical(1),
             progress,
             column![
@@ -514,124 +541,228 @@ impl Shell {
         .height(38)
         .align_y(Center);
         let inset = |e: Element<'a, Message>| container(e).padding([0, 22]).width(Fill);
-        let h = graph::map_height(self.size.height, a.overview);
-        let slide = |el: Element<'a, Message>| {
-            if let Some(t) = a.expansion.as_ref().filter(|t| animated && t.active()) {
+        let h = graph::map_height(self.size.height);
+        let travel = a.expansion.as_ref().filter(|t| animated && t.active());
+        let show = !a.overview || travel.is_some();
+        let has_episodes = progress::Progress::new(c, &c.data.titles[&pick]).is_some();
+        let desired = 292.
+            + if has_episodes { 78. } else { 0. }
+            + if l.seasons(pick).is_some() { 44. } else { 0. };
+        let size = Size::new(Inspector::width(self.size.width), (h - 16.).min(desired));
+        let panel = Inspector {
+            rect: iced::Rectangle {
+                x: self.size.width - size.width - Inspector::GAP,
+                y: 64. + ((h - size.height) / 2.).round(),
+                width: size.width,
+                height: size.height,
+            },
+            from: travel.map_or(1., |t| t.inspector_from),
+            closing: a.overview,
+        };
+        let clock = travel.map(graph::Transition::timeline);
+        let page = container(
+            column![
+                inset(head.into()),
+                graph::map(self, u, &l, h, animated),
+                container(legend).center_x(Fill).height(48),
+                inset(bar.into())
+            ]
+            .spacing(9),
+        )
+        .padding([10, 0])
+        .width(Fill)
+        .height(Fill);
+        // The normal map and the blur sample share the very same sky and graph.
+        // During a mode change the outer plane owns the sky and its fade.
+        let sky: Element<'_, Message> = if a
+            .slide
+            .is_some_and(|s| self.motion_enabled() && s.start.elapsed() < s.duration())
+        {
+            Space::new().width(Fill).height(Fill).into()
+        } else {
+            recovery::cosmos(light, animated)
+        };
+        let map = motion(
+            MotionFx::AtlasGlass(show.then_some((panel, clock))),
+            stack![sky, page].width(Fill).height(Fill),
+        );
+        let mut scene = stack![map].width(Fill).height(Fill).clip(true);
+        if show {
+            let info = self.inspector(u, &l, pick, size);
+            let info = if let Some(f) = clock {
                 motion(
-                    MotionFx::AtlasExpand(
-                        t.timeline(),
-                        crate::ui::effects::atlas::Part::Controls(t.controls),
-                    ),
-                    el,
+                    MotionFx::AtlasExpand(f, crate::ui::effects::atlas::Part::Inspector(panel)),
+                    info,
                 )
             } else {
-                el
-            }
-        };
-        if a.overview {
-            return container(
-                column![
-                    inset(head.into()),
-                    graph::map(self, u, &l, h, animated),
-                    slide(container(legend).center_x(Fill).height(48).into()),
-                    slide(inset(bar.into()).into())
-                ]
-                .spacing(9),
-            )
-            .padding([10, 0])
-            .width(Fill)
-            .height(Fill)
-            .into();
+                info
+            };
+            scene = scene.push(pin(info).x(panel.rect.x).y(panel.rect.y));
         }
+        scene.into()
+    }
+
+    fn inspector<'a>(
+        &'a self,
+        u: &Universe,
+        l: &graph::Layout,
+        pick: Uuid,
+        size: Size,
+    ) -> Element<'a, Message> {
+        let c = &self.cinema;
+        let a = &c.atlas;
         let t = &c.data.titles[&pick];
+        let light = self.light_theme;
+        let muted = tokens::muted(light);
+        let accent = tokens::accent(light);
+        let width = size.width - 32.;
+        let progress = progress::Progress::new(c, t);
+        let small = size.height < 390. && progress.is_some();
+        let poster = if small { 52. } else { 64. };
+        let name = c
+            .atlas_season(pick)
+            .filter(|_| l.seasons(pick).is_some())
+            .map_or_else(
+                || t.name.clone(),
+                |label| season_heading(&t.name, label, 64),
+            );
+        let font = iced::Font {
+            weight: iced::font::Weight::Bold,
+            ..crate::ui::fonts::FAMILY
+        };
+        let label = directory::two_lines(&name, width - poster - 15., 15., font);
         let branch = match u.memberships.get(&pick).map(Vec::as_slice) {
-            Some([k]) => short(&u.branches[*k].name, 26),
+            Some([k]) => u.branches[*k].name.clone(),
             Some(ids) if !ids.is_empty() => format!("Веток {}", ids.len()),
             _ => "Без ветки".into(),
         };
-        let progress = progress::Progress::new(c, t);
-        let episodic = progress.is_some();
-        let compact = self.size.width < 1100. || a.order == Order::Manual;
-        let limit = if compact { 28 } else { 48 };
-        let mut heading = short(&t.name, limit);
-        let mut meta = STATUSES[t.status].to_owned();
-        if let Some(p) = &progress {
-            if let Some(label) = c.atlas_season(pick) {
-                heading = season_heading(&t.name, label, limit);
-            }
-            if (t.status == WATCHING || p.is_replay())
-                && let Some(n) = p.next()
-            {
-                meta.push_str(&format!("   ·   Далее серия {n}"));
-            }
-        } else {
-            let date = if t.premiere.is_empty() {
-                &t.category
-            } else {
-                &t.premiere
-            };
-            meta = format!("{date}   ·   {meta}   ·   {branch}");
-        }
-        if !compact
-            && !a.all_links
-            && let Some(route) = l.route(c, pick)
-        {
-            meta.push_str(&format!("   ·   {route}"));
-        }
-        let mut info = row![
-            self.poster(t, 39., 53., 7.),
-            container(
-                column![
-                    text(heading)
-                        .size(16)
-                        .height(24)
+        let meta = progress
+            .as_ref()
+            .and_then(|p| {
+                (t.status == WATCHING || p.is_replay())
+                    .then(|| p.next())
+                    .flatten()
+            })
+            .map_or_else(
+                || {
+                    if t.premiere.is_empty() {
+                        t.category.clone()
+                    } else {
+                        t.premiere.clone()
+                    }
+                },
+                |n| format!("Далее серия {n}"),
+            );
+        let bar = row![
+            icon(Icon::StackLayers),
+            text("Текущий тайтл").size(13).color(muted),
+            Space::new().width(Fill),
+            tool(Icon::Close, "Общий вид", Cmd::Overview(pick))
+        ]
+        .spacing(9)
+        .align_y(Center);
+        let summary = row![
+            self.poster(t, poster, (poster * 1.35_f32).round(), 8.),
+            column![
+                text(STATUSES[t.status]).size(12).color(accent),
+                link_hint(
+                    text(label)
+                        .size(15)
+                        .line_height(iced::Pixels(18.))
+                        .font(font)
                         .wrapping(text::Wrapping::None),
-                    text(meta)
-                        .size(12)
-                        .color(muted)
-                        .wrapping(text::Wrapping::None)
-                ]
-                .width(Fill)
-                .spacing(3)
-            )
-            .clip(true)
+                    name
+                ),
+                text(shorten_at(&meta, width - poster - 15., 12.).unwrap_or(meta))
+                    .size(12)
+                    .color(muted)
+            ]
+            .spacing(4)
             .width(Fill)
         ]
-        .align_y(Center)
-        .spacing(12);
+        .spacing(12)
+        .align_y(Center);
+        let mut body = column![bar, summary]
+            .spacing(if small { 7 } else { 12 })
+            .width(Fill);
+        let mut next = None;
         if let Some(parts) = l.seasons(pick) {
             let selected = parts.iter().position(|i| *i == pick).unwrap_or(0);
-            let count = if compact { 3 } else { 5 };
-            let std::ops::Range { start, end } = season_window(parts.len(), selected, count);
-            let mut chips = row![text("Сезоны").size(12).color(muted)]
-                .spacing(4)
-                .align_y(Center);
-            if start > 0 {
-                chips = chips.push(tool(
+            let mut count = 5;
+            let (chips, range) = loop {
+                let chips = season_chips(c, parts, pick, count);
+                let range = season_window(parts.len(), selected, count);
+                let arrows = usize::from(range.start > 0) + usize::from(range.end < parts.len());
+                let needed = chips
+                    .iter()
+                    .map(|(_, label)| label.width().max(32.) + 5.)
+                    .sum::<f32>()
+                    + arrows as f32 * 37.;
+                if count == 1 || needed <= width {
+                    break (chips, range);
+                }
+                count -= 1;
+            };
+            let mut buttons = row![].spacing(5).align_y(Center);
+            if range.start > 0 {
+                buttons = buttons.push(tool(
                     Icon::Earlier,
                     "Предыдущий сезон",
-                    Cmd::Select(parts[start - 1]),
+                    Cmd::Select(parts[range.start - 1]),
                 ));
             }
-            for (id, label) in season_chips(c, parts, pick, count) {
+            for (id, label) in chips {
                 let on = id == pick;
                 let chip = button(
                     container(text(label.chip()).size(13))
-                        .center_x(label.width().max(28.))
-                        .center_y(29),
+                        .center_x(Fill)
+                        .center_y(30),
                 )
                 .padding(0)
+                .width(Fill)
                 .style(move |t, s| style(t, s, on))
                 .on_press(send(Cmd::Select(id)));
-                chips = chips.push(link_hint(
+                buttons = buttons.push(link_hint(
                     chip,
                     format!("{} · {}", label.long(), STATUSES[c.data.titles[&id].status]),
                 ));
             }
-            if end < parts.len() {
-                chips = chips.push(tool(Icon::Next, "Следующий сезон", Cmd::Select(parts[end])));
+            if range.end < parts.len() {
+                buttons = buttons.push(tool(
+                    Icon::Next,
+                    "Следующий сезон",
+                    Cmd::Select(parts[range.end]),
+                ));
             }
-            info = info.push(chips);
+            next = parts.get(selected + 1).copied();
+            body = body.push(buttons);
+        }
+        if let Some(p) = progress {
+            body = body.push(
+                column![
+                    row![
+                        text(if p.is_replay() {
+                            "Пересмотрено"
+                        } else {
+                            "Просмотрено"
+                        })
+                        .size(12)
+                        .color(muted),
+                        Space::new().width(Fill),
+                        p.counter(light, true)
+                    ]
+                    .align_y(Center),
+                    p.strip(
+                        self,
+                        if a.overview {
+                            a.expansion.as_ref().and_then(|t| t.leaving_page)
+                        } else {
+                            a.episode_start
+                        }
+                    )
+                ]
+                .spacing(3),
+            );
         }
         if a.order == Order::Manual {
             let position = u
@@ -640,48 +771,72 @@ impl Shell {
                 .position(|i| *i == pick)
                 .unwrap_or(0)
                 + 1;
-            info = info
-                .push(tool(Icon::Earlier, "Раньше", Cmd::Move(false)))
-                .push(text(position.to_string()).size(14))
-                .push(tool(Icon::Next, "Позже", Cmd::Move(true)));
+            body = body.push(
+                row![
+                    text("Мой порядок").size(12).color(muted),
+                    Space::new().width(Fill),
+                    tool(Icon::Earlier, "Раньше", Cmd::Move(false)),
+                    text(position.to_string()).size(14),
+                    tool(Icon::Next, "Позже", Cmd::Move(true))
+                ]
+                .align_y(Center)
+                .spacing(6),
+            );
+        } else {
+            let route = if a.overview {
+                a.expansion.as_ref().and_then(|t| t.leaving_route.clone())
+            } else {
+                l.route(c, pick).filter(|_| !a.all_links)
+            };
+            let caption = if route.is_some() {
+                "По сюжету"
+            } else {
+                "Ветка"
+            };
+            let info = route.unwrap_or(branch);
+            let brief = directory::two_lines(&info, width - 2., 12., crate::ui::fonts::FAMILY);
+            body = body.push(
+                column![
+                    text(caption).size(11).color(muted),
+                    link_hint(text(brief).size(12).wrapping(text::Wrapping::None), info)
+                ]
+                .spacing(3),
+            );
         }
-        if let Some(p) = &progress {
-            info = info.push(p.counter(self.light_theme, compact));
+        let mut actions = row![].spacing(7).align_y(Center);
+        if let Some(id) = next {
+            let caption = c
+                .atlas_season(id)
+                .map(|s| s.chip())
+                .filter(|s| s.chars().count() <= 4)
+                .map_or_else(|| "Далее".to_owned(), |s| format!("К сезону {s}"));
+            actions = actions.push(pill(Icon::Next, &caption, Cmd::Select(id), false));
         }
-        info = info.push(
-            button(
-                row![text("Карточка").size(14), icon(Icon::ChevronRight)]
-                    .spacing(6)
-                    .align_y(Center),
-            )
-            .padding([9, 13])
-            .style(|t, s| style(t, s, true))
-            .on_press(msg(Action::Open(pick))),
-        );
-        let mut body = column![info];
-        if let Some(p) = progress {
-            body = body.push(p.strip(self));
-        }
-        let foot = container(body)
-            .padding([if episodic { 6 } else { 10 }, 14])
-            .style(tokens::panel)
-            .width(Fill);
-        // Reserve the same map bounds when selecting a film or a season.
-
-        container(
-            column![
-                inset(head.into()),
-                graph::map(self, u, &l, h, animated),
-                slide(container(legend).center_x(Fill).height(48).into()),
-                slide(inset(bar.into()).into()),
-                slide(inset(foot.into()).into())
+        let card = button(
+            row![
+                text("Карточка").size(14),
+                Space::new().width(Fill),
+                icon(Icon::ChevronRight)
             ]
-            .spacing(if episodic { 3 } else { 9 }),
+            .align_y(Center),
         )
-        .padding([if episodic { 6 } else { 10 }, 0])
         .width(Fill)
-        .height(Fill)
-        .into()
+        .padding([9, 13])
+        .style(|t, s| style(t, s, true))
+        .on_press(msg(Action::Open(pick)));
+        let content = column![
+            iced::widget::scrollable(body).width(Fill).height(Fill),
+            actions.push(card)
+        ]
+        .spacing(9);
+        iced::widget::opaque(
+            container(content)
+                .id("atlas-inspector")
+                .padding([12, 16])
+                .width(size.width)
+                .height(size.height)
+                .style(|t| crate::app::shell::catalog_header::glass_panel(t, 1.)),
+        )
     }
     pub(in crate::app::shell) fn atlas_overlay(&self) -> Option<Element<'_, Message>> {
         let c = &self.cinema;

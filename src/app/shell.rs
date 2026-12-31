@@ -2760,6 +2760,9 @@ impl Shell {
         let atlas = (self.browsing_universes(), self.atlas_directory());
         let before = self.catalog_reclaimed();
         let mut task = self.update_inner(message, false);
+        if !self.motion_enabled() {
+            self.settle_atlas_motion();
+        }
         if page == self.nav.page && atlas != (self.browsing_universes(), self.atlas_directory()) {
             self.focus = Some(Focus::Cinema);
             self.keyboard_focus = false;

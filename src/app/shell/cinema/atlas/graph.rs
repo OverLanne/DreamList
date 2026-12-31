@@ -10,6 +10,7 @@ use iced::{
         widget::{Tree, tree},
     },
 };
+use std::{cell::Cell, rc::Rc};
 
 mod focus;
 mod groups;
@@ -78,7 +79,10 @@ impl Layout {
             }
             return None;
         }
-        self.seasons(pick).is_none().then_some(self.offset)
+        let node = self.nodes.iter().find(|n| n.id == pick)?;
+        let x = node.x;
+        // Keep a selected film clear of the right-hand inspector.
+        (self.seasons(pick).is_none() && x >= 90. && x <= width - 95.).then_some(self.offset)
     }
     pub fn new(c: &State, u: &Universe, width: f32) -> Self {
         let a = &c.atlas;
@@ -370,6 +374,7 @@ impl Layout {
                 link(i, j, true)
             }
         }
+        let width = a.map_width(width);
         let extent = if let Some(plan) = &focus {
             let (x, extent) = plan.arrange(&mut nodes, width, a.zoom);
             anchor = x;
@@ -395,8 +400,8 @@ impl Layout {
     }
 }
 
-pub(super) fn map_height(height: f32, overview: bool) -> f32 {
-    (height - tokens::HEADER_HEIGHT - if overview { 178. } else { 267. }).max(304.)
+pub(super) fn map_height(height: f32) -> f32 {
+    (height - tokens::HEADER_HEIGHT - 178.).max(304.)
 }
 
 // Keep just the visible poses, never another widget tree or decoded images.
@@ -405,7 +410,9 @@ pub(super) struct Transition {
     start: Instant,
     poses: HashMap<Uuid, (Point, f32)>,
     returning: Option<orbit::Orbit>,
-    pub(super) controls: f32,
+    pub(super) inspector_from: f32,
+    pub(super) leaving_route: Option<String>,
+    pub(super) leaving_page: Option<u32>,
     moon_phase: f32,
 }
 
@@ -440,7 +447,7 @@ impl Transition {
         overview: bool,
     ) -> Self {
         let a = &c.atlas;
-        let h = map_height(window.height, a.overview);
+        let h = map_height(window.height);
         let g = Geometry::new(h, a.zoom, a.order);
         let groups = l
             .groups
@@ -450,17 +457,6 @@ impl Transition {
             .focus
             .as_ref()
             .map(|plan| orbit::Orbit::new(h, l.nodes[plan.root].x, a.zoom));
-        // Episode controls use tighter header padding and item spacing.
-        let inset = |id: Option<Uuid>| {
-            if id.is_some_and(|id| progress::Progress::new(c, &c.data.titles[&id]).is_some()) {
-                10.
-            } else {
-                0.
-            }
-        };
-        let old = inset(a.detail());
-        let new = inset((!overview).then_some(target));
-        let shift = iced::Vector::new(0., new - old);
         let start = Instant::now();
         let previous = a.expansion.as_ref().filter(|t| t.active());
         let mut poses = HashMap::new();
@@ -470,7 +466,7 @@ impl Transition {
             let k = Part::Depart.frame(f, f.fraction(start)).1;
             if k > 0. {
                 for (&id, &(pos, size)) in &prev.poses {
-                    poses.insert(id, (pos + shift, (size + 8.) * k - 8.));
+                    poses.insert(id, (pos, (size + 8.) * k - 8.));
                 }
             }
         }
@@ -501,7 +497,7 @@ impl Transition {
                 pos += delta;
                 size = (size + 8.) * k - 8.;
             }
-            poses.insert(node.id, (pos + shift, size));
+            poses.insert(node.id, (pos, size));
         }
         let returning = orbit.filter(|_| overview && !a.all_links).map(|mut o| {
             // A background press can reverse the flight before the orbit settles.
@@ -509,21 +505,24 @@ impl Transition {
                 .focus
                 .as_ref()
                 .and_then(|plan| poses.get(&l.nodes[plan.root].id))
-                .map_or(o.center + shift, |p| p.0);
+                .map_or(o.center, |p| p.0);
             o
         });
-        let remaining = previous.map_or(0., |t| {
-            let f = t.timeline();
-            Part::Controls(t.controls).frame(f, f.fraction(start)).0.y
+        // A quick background press reverses from the current drawer position.
+        let inspector_from = previous.map_or(if a.overview { 0. } else { 1. }, |t| {
+            Inspector::progress(t.inspector_from, a.overview, t.timeline().fraction(start))
         });
-        let controls = h - map_height(window.height, overview) + (new - old) * 1.6 + remaining;
         let moon_phase =
             previous.map_or(1., |t| smooth((t.timeline().fraction(start) - 0.18) / 0.82));
         Self {
             start,
             poses,
             returning,
-            controls,
+            inspector_from,
+            leaving_route: (overview && !a.all_links)
+                .then(|| l.route(c, target))
+                .flatten(),
+            leaving_page: a.episode_start,
             moon_phase,
         }
     }
@@ -543,14 +542,117 @@ struct Field {
     detail: Option<Uuid>,
     opening: Option<orbit::Opening>,
     timeline: Option<Flight>,
-    tracks: Vec<focus::Track>,
+    links: Rc<Links>,
+    moving: Vec<MovingLink>,
+    labels: Rc<Cell<f32>>,
+    selected_label: Rc<Cell<f32>>,
     animate: bool,
-    lines: Vec<(Svg, Rectangle)>,
     offset: f32,
     max: f32,
 }
+// While the two layouts exchange places the path endpoints follow the
+// same flight as the spheres. Small quads batch without resizing SVGs.
+struct MovingLink {
+    start: Point,
+    end: Point,
+    from: iced::Vector,
+    to: iced::Vector,
+    tint: Color,
+}
+
+impl MovingLink {
+    fn draw(
+        &self,
+        r: &mut iced::Renderer,
+        b: Rectangle,
+        clip: Rectangle,
+        phase: f32,
+        strength: f32,
+    ) {
+        let k = 1. - smooth(phase / 0.88);
+        let origin = iced::Vector::new(b.x, b.y);
+        let start = self.start + self.from * k + origin;
+        let end = self.end + self.to * k + origin;
+        let clip = clip.expand(1.);
+        if start.x.max(end.x) < clip.x || start.x.min(end.x) > clip.x + clip.width {
+            return;
+        }
+        let d = end - start;
+        let bend = (d.x.abs() * 0.13).min(32.);
+        let count = ((d.x.abs() + d.y.abs()) / 5.).ceil().clamp(1., 280.) as usize;
+        for i in 1..count {
+            let t = i as f32 / count as f32;
+            let p = start + iced::Vector::new(d.x * t, d.y * smooth(t) - 4. * bend * t * (1. - t));
+            if clip.contains(p) {
+                r.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: p.x - 1.,
+                            y: p.y - 1.,
+                            width: 2.,
+                            height: 2.,
+                        },
+                        border: iced::border::rounded(1.),
+                        ..Default::default()
+                    },
+                    self.tint.scale_alpha(strength),
+                );
+            }
+        }
+    }
+}
+
+struct Links {
+    universe: Uuid,
+    lines: Vec<(Svg, Rectangle)>,
+    rings_start: usize,
+    tracks: Vec<focus::Track>,
+}
+
+struct LayerFade {
+    opacity: f32,
+    rings: f32,
+    ready: f32,
+}
+
+impl Links {
+    fn paint(
+        &self,
+        r: &mut iced::Renderer,
+        clip: Rectangle,
+        b: Rectangle,
+        motion: &focus::Motion,
+        fade: LayerFade,
+    ) {
+        let count = |len: usize| (len as f32 * fade.ready) as usize;
+        for (i, (curve, relative)) in self.lines[..count(self.lines.len())].iter().enumerate() {
+            let area = *relative + iced::Vector::new(b.x, b.y);
+            if area.intersects(&clip) {
+                let opacity = if i >= self.rings_start {
+                    fade.rings
+                } else {
+                    fade.opacity
+                };
+                r.draw_svg(curve.clone().opacity(curve.opacity * opacity), area, area);
+            }
+        }
+        motion.draw(&self.tracks[..count(self.tracks.len())], r, b, fade.opacity);
+    }
+}
 #[derive(Default)]
-struct Drag(Option<Press>, focus::Motion, f32);
+struct FieldState {
+    press: Option<Press>,
+    motion: focus::Motion,
+    phase: f32,
+    // Keep one layer of paths, never the previous view or poster cache.
+    settled: Option<(Rc<Links>, Rectangle)>,
+    selection: Option<Uuid>,
+    changed: Option<Instant>,
+}
+
+fn link_mix(t: f32) -> f32 {
+    smooth((t - 0.55) / 0.37)
+}
 
 struct Press {
     origin: Point,
@@ -573,10 +675,10 @@ impl Press {
 
 impl Widget<Message, iced::Theme, iced::Renderer> for Field {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<Drag>()
+        tree::Tag::of::<FieldState>()
     }
     fn state(&self) -> tree::State {
-        tree::State::new(Drag::default())
+        tree::State::new(FieldState::default())
     }
     fn size(&self) -> Size<Length> {
         Size::new(Fill, Fill)
@@ -601,14 +703,39 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Field {
         _: &Rectangle,
     ) {
         if let iced::Event::Window(iced::window::Event::RedrawRequested(now)) = event {
-            let state = tree.state.downcast_mut::<Drag>();
-            state.2 = self.timeline.map_or(1., |f| f.fraction(*now));
-            if state.1.tick(&self.tracks, *now, self.animate) || state.2 < 1. {
+            let state = tree.state.downcast_mut::<FieldState>();
+            state.phase = self.timeline.map_or(1., |f| f.fraction(*now));
+            if state.selection != self.detail {
+                state.changed =
+                    (self.animate && state.selection.is_some() && self.timeline.is_none())
+                        .then_some(*now);
+                state.selection = self.detail;
+            }
+            let fade = if self.animate {
+                state.changed.map_or(1., |start| {
+                    smooth(now.saturating_duration_since(start).as_secs_f32() / 0.19)
+                })
+            } else {
+                1.
+            };
+            if fade >= 1. {
+                state.changed = None;
+            }
+            let entering = smooth((state.phase - 0.38) / 0.56);
+            self.labels.set(entering);
+            self.selected_label.set(entering * (0.3 + 0.7 * fade));
+            if state.phase >= 1. {
+                state.settled = Some((self.links.clone(), l.bounds()));
+            }
+            if state.motion.tick(&self.links.tracks, *now, self.animate)
+                || state.phase < 1.
+                || fade < 1.
+            {
                 sh.request_redraw();
             }
             return;
         }
-        let drag = &mut tree.state.downcast_mut::<Drag>().0;
+        let drag = &mut tree.state.downcast_mut::<FieldState>().press;
         let over = cursor.is_over(l.bounds());
         let to = match event {
             iced::Event::Mouse(mouse::Event::WheelScrolled { delta })
@@ -672,7 +799,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Field {
         _: &Rectangle,
         _: &iced::Renderer,
     ) -> mouse::Interaction {
-        if self.max > 0. && t.state.downcast_ref::<Drag>().0.is_some() {
+        if self.max > 0. && t.state.downcast_ref::<FieldState>().press.is_some() {
             mouse::Interaction::Grabbing
         } else if self.max > 0. && c.is_over(l.bounds()) {
             mouse::Interaction::Grab
@@ -695,36 +822,66 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Field {
             return;
         };
         r.with_layer(clip, |r| {
-            let state = tree.state.downcast_ref::<Drag>();
-            let opacity = if self.timeline.is_some() {
-                smooth((state.2 - 0.66) / 0.34)
+            let state = tree.state.downcast_ref::<FieldState>();
+            let phase = if self.timeline.is_some() {
+                state.phase
             } else {
                 1.
             };
-            // The GPU rasterizes SVGs on first use. Prime a few more paths
-            // per frame before the visible fade instead of uploading the
-            // whole overview on the same frame. Software needs no warmup.
-            let ready = |len: usize| {
-                if opacity > 0. {
-                    len
-                } else if matches!(r, iced::Renderer::Primary(_)) {
-                    ((state.2 / 0.60).min(1.) * len as f32).floor() as usize
-                } else {
-                    0
-                }
+            let previous = state
+                .settled
+                .as_ref()
+                .filter(|(old, _)| old.universe == self.links.universe);
+            let mix = if previous.is_some() {
+                link_mix(phase)
+            } else {
+                smooth(phase / 0.65)
             };
-            let lines = ready(self.lines.len());
-            let tracks = ready(self.tracks.len());
-            for (curve, relative) in &self.lines[..lines] {
-                let area = *relative + iced::Vector::new(b.x, b.y);
-                if area.intersects(&clip) {
-                    r.draw_svg(curve.clone().opacity(curve.opacity * opacity), area, area);
+            let moving = !self.moving.is_empty();
+            let leave = if moving { smooth(phase / 0.28) } else { mix };
+            if leave < 1.
+                && let Some((old, bounds)) = previous
+            {
+                old.paint(
+                    r,
+                    clip,
+                    *bounds,
+                    &focus::Motion::default(),
+                    LayerFade {
+                        opacity: 1. - leave,
+                        rings: 1. - smooth(phase / 0.12),
+                        ready: 1.,
+                    },
+                );
+            }
+            if moving && mix < 1. && leave > 0. {
+                for link in &self.moving {
+                    link.draw(r, b, clip, phase, leave * (1. - mix));
                 }
             }
+            // Prime destination SVGs incrementally while the old map is visible.
+            let ready = if mix > 0. {
+                1.
+            } else if matches!(r, iced::Renderer::Primary(_)) {
+                (phase / 0.53).min(1.)
+            } else {
+                0.
+            };
             if let Some(o) = &self.opening {
-                o.draw(r, b, state.2);
+                o.draw(r, b, phase);
             }
-            state.1.draw(&self.tracks[..tracks], r, b, opacity);
+            // Static rings only coincide with the moving covers at the ends of a flight.
+            self.links.paint(
+                r,
+                clip,
+                b,
+                &state.motion,
+                LayerFade {
+                    opacity: mix,
+                    rings: smooth((phase - 0.81) / 0.17),
+                    ready,
+                },
+            );
         })
     }
 }
@@ -947,8 +1104,30 @@ pub(super) fn map(
             .map_or_else(|| geometry.center(&l.nodes[i]), |s| s.positions[i])
     };
     let mut lines = vec![];
+    let mut moving = vec![];
     for &(i, j, kind) in &l.edges {
         let dash = kind == EdgeKind::Secondary;
+        if let Some(t) = transition
+            && moving.len() < 48
+            && [i, j]
+                .iter()
+                .all(|&n| (-LABEL_WIDTH..=w + LABEL_WIDTH).contains(&l.nodes[n].x))
+        {
+            let start = center(i);
+            let end = center(j);
+            let offset = |n: usize, target: Point| {
+                t.poses
+                    .get(&l.nodes[n].id)
+                    .map_or(iced::Vector::ZERO, |(p, _)| *p - target)
+            };
+            moving.push(MovingLink {
+                start,
+                end,
+                from: offset(i, start),
+                to: offset(j, end),
+                tint: ink(&l.nodes[i]).scale_alpha(if dash { 0.32 } else { 0.86 }),
+            });
+        }
         if !dash && focus.is_some_and(|f| i == f.root || j == f.root) {
             continue;
         }
@@ -1006,6 +1185,9 @@ pub(super) fn map(
             w,
         );
     }
+    let rings_start = lines.len();
+    let label_opacity = Rc::new(Cell::new(1.));
+    let selected_opacity = Rc::new(Cell::new(1.));
     let mut contents = stack![Space::new().width(Fill).height(Fill)];
     // The moving selection must pass over its neighbours.
     let foreground = transition.and(a.selection).and_then(|id| {
@@ -1248,6 +1430,18 @@ pub(super) fn map(
             episode_caption = None;
         }
         let cap = caption(&label, compact || episode_caption.is_some());
+        let alpha = if active {
+            &selected_opacity
+        } else {
+            &label_opacity
+        };
+        let muted = tokens::muted(shell.light_theme);
+        let faded = |ink: Color| {
+            let alpha = alpha.clone();
+            move |_: &iced::Theme| text::Style {
+                color: Some(ink.scale_alpha(alpha.get())),
+            }
+        };
         let mut labels = column![
             text(cap)
                 .font(LABEL_FONT)
@@ -1263,11 +1457,11 @@ pub(super) fn map(
                     .size(11)
                     .line_height(iced::Pixels(14.))
                     .wrapping(text::Wrapping::None)
-                    .color(if !active && direct.is_some() {
+                    .style(faded(if !active && direct.is_some() {
                         tint
                     } else {
-                        tokens::muted(shell.light_theme)
-                    }),
+                        muted
+                    })),
             );
         }
         if let Some(date) = premiere {
@@ -1275,9 +1469,10 @@ pub(super) fn map(
                 text(date.year().to_string())
                     .size(11)
                     .line_height(iced::Pixels(14.))
-                    .color(tokens::muted(shell.light_theme)),
+                    .style(faded(muted)),
             );
         }
+        let paper = alpha.clone();
         let caption = container(labels)
             .padding([1, 5])
             .max_width(LABEL_WIDTH)
@@ -1288,7 +1483,7 @@ pub(super) fn map(
                     theme
                         .palette()
                         .background
-                        .scale_alpha(if dim { 0.45 } else { 0.86 })
+                        .scale_alpha(paper.get() * if dim { 0.45 } else { 0.86 })
                         .into(),
                 ),
                 border: iced::Border::default().rounded(6),
@@ -1346,10 +1541,18 @@ pub(super) fn map(
             )),
         };
         if let Some((x, y)) = placement {
-            let name_button = button(caption).padding(0).style(style).on_press(send(cmd));
+            let opacity = alpha.clone();
+            let name_button = button(caption)
+                .padding(0)
+                .style(move |theme, status| {
+                    let mut st = style(theme, status);
+                    st.text_color = st.text_color.scale_alpha(opacity.get());
+                    st
+                })
+                .on_press(send(cmd));
             let plaque = link_hint(name_button, hint);
             contents = contents.push(
-                pin(container(expand(node_flight, Part::Label, plaque)).center_x(LABEL_WIDTH))
+                pin(container(expand(node_flight, Part::Title, plaque)).center_x(LABEL_WIDTH))
                     .x(x)
                     .y(y),
             );
@@ -1378,13 +1581,11 @@ pub(super) fn map(
             moons = moons.push(moon);
         }
     }
-    // Pin limits its child to the remaining space. Keep the old map height
-    // available while bottom-row posters travel above the episode panel.
+    // Allow a caption to straddle the right edge of the viewport.
     let layer = |children| {
         container(children)
             .padding(iced::Padding {
                 right: -LABEL_WIDTH,
-                bottom: -transition.map_or(0., |t| t.controls.max(0.)),
                 ..Default::default()
             })
             .width(Fill)
@@ -1394,9 +1595,16 @@ pub(super) fn map(
             detail: a.detail(),
             opening,
             timeline: transition.map(Transition::timeline),
-            tracks: scene.map_or_else(Vec::new, |s| s.tracks),
+            moving,
+            links: Rc::new(Links {
+                universe: u.key,
+                rings_start,
+                tracks: scene.map_or_else(Vec::new, |s| s.tracks),
+                lines
+            }),
+            labels: label_opacity,
+            selected_label: selected_opacity,
             animate,
-            lines,
             offset: l.offset,
             max: l.max
         }),
@@ -1430,7 +1638,7 @@ mod tests {
         let detail = Layout::new(&c, u, size.width);
         let back = Transition::capture(&c, &detail, size, id, None, true);
         let node = detail.nodes[detail.focus.as_ref().unwrap().root];
-        let orbit = orbit::Orbit::new(map_height(size.height, false), node.x, 0);
+        let orbit = orbit::Orbit::new(map_height(size.height), node.x, 0);
         let flight = c
             .atlas
             .expansion

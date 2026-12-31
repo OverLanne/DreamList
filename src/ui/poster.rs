@@ -133,6 +133,23 @@ pub(crate) struct CoverFan(pub Vec<image::Handle>);
 
 const FAN_ASPECT: f32 = 1.34;
 
+// One soft mask shared by every card, rotated together with the cover.
+fn fan_shadow() -> image::Handle {
+    static MASK: std::sync::LazyLock<image::Handle> = std::sync::LazyLock::new(|| {
+        let mut pixels = Vec::with_capacity(80 * 102 * 4);
+        for y in 0..102 {
+            for x in 0..80 {
+                let dx = ((x as f32 - 39.5).abs() - 23.).max(0.);
+                let dy = ((y as f32 - 50.5).abs() - 34.).max(0.);
+                let edge = ((dx.hypot(dy) - 7.) / 9.).clamp(0., 1.);
+                pixels.extend_from_slice(&[0, 0, 0, (125. * (1. - edge).powi(2)) as u8]);
+            }
+        }
+        image::Handle::from_rgba(80, 102, pixels)
+    });
+    MASK.clone()
+}
+
 impl<Message> Widget<Message, iced::Theme, iced::Renderer> for CoverFan {
     fn size(&self) -> Size<Length> {
         Size::new(Length::Fill, Length::Fill)
@@ -160,14 +177,14 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for CoverFan {
         let Some(clip) = b.intersection(viewport) else {
             return;
         };
-        let w = (b.width / 2.1).min(66.);
+        let w = (b.width / 2.16).min(63.);
         let h = w * FAN_ASPECT;
         renderer.with_layer(clip, |r| {
             for (j, handle) in self.0.iter().enumerate() {
                 let k = j as f32 - (self.0.len() as f32 - 1.) / 2.;
                 let card = Rectangle {
-                    x: b.center_x() + w * (0.307 * k - 0.5),
-                    y: b.center_y() - h / 2. + k.abs() * 5. - 4.,
+                    x: b.center_x() + w * (0.32 * k - 0.5),
+                    y: b.center_y() - h / 2. + k.abs() * 8. - 8.,
                     width: w,
                     height: h,
                 };
@@ -204,9 +221,18 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for CoverFan {
                     width: fitted.width,
                     height: fitted.height,
                 };
-                let mut art = image::Image::new(handle).rotation(iced::Radians(k * 0.105));
-                art.border_radius = 7.into();
-                r.draw_image(art, bounds, card.expand(8.));
+                let angle = iced::Radians(k * 0.094);
+                let shade = bounds.expand(w * 0.125) + iced::Vector::new(-1.5, 2.);
+                r.draw_image(
+                    image::Image::new(fan_shadow()).rotation(angle),
+                    shade,
+                    shade.expand(10.),
+                );
+                r.draw_image(
+                    image::Image::new(handle).rotation(angle),
+                    bounds,
+                    card.expand(8.),
+                );
             }
         });
     }
