@@ -29,6 +29,30 @@ const SLOTS: [(f32, f32); 7] = [
 ];
 
 impl Plan {
+    pub(super) fn pose(
+        &self,
+        i: usize,
+        node: &Node,
+        g: &Geometry,
+        h: f32,
+        zoom: i8,
+        orbit: orbit::Orbit,
+    ) -> (Point, f32) {
+        if i == self.root {
+            (orbit.center, orbit.size)
+        } else if let Some(&(_, y)) = self.slots.get(&i).and_then(|&s| SLOTS.get(s)) {
+            let size = ((h * 0.14).clamp(36., 60.) * scale(zoom).min(1.15) * 0.5).floor() * 2.;
+            let top = if y < 0.25 {
+                size / 2. + g.caption + 8.
+            } else {
+                0.
+            };
+            (Point::new(node.x, (h * y).round().max(top)), size)
+        } else {
+            (g.center(node), g.size(node.hub))
+        }
+    }
+
     pub fn new(
         root: usize,
         ids: &[Uuid],
@@ -143,7 +167,7 @@ impl Plan {
         })
     }
 
-    pub fn route(&self, c: &State, pick: Uuid, universe: &str) -> String {
+    pub fn route(&self, c: &State, pick: Uuid) -> String {
         let label = |id: Uuid| {
             if (id == pick
                 || self.steps.iter().any(|s| {
@@ -154,7 +178,7 @@ impl Plan {
                 format!("Сезон {}", label.chip())
             } else {
                 let title = &c.data.titles[&id];
-                short_title(&title.name, universe)
+                view::short(&title.name, 19)
             }
         };
         let mut labels = vec![];
@@ -169,56 +193,12 @@ impl Plan {
     }
 }
 
-// Keep a differentiating subtitle instead of repeating the franchise name
-// on every special. The tooltip still exposes the complete title.
-pub(super) fn short_title(name: &str, universe: &str) -> String {
-    let suffix = name
-        .strip_prefix(universe)
-        .unwrap_or(name)
-        .trim_start_matches([' ', ':', '—', '-', '.']);
-    let tail = if suffix.is_empty() { name } else { suffix };
-    let mut segments = tail.split(" — ");
-    let first = segments.next().unwrap_or(tail);
-    let last = segments.last().unwrap_or(first);
-    let detail = last.split_once(". ").map_or(last, |(_, s)| s);
-    let generic = matches!(
-        detail
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .to_lowercase()
-            .as_str(),
-        "сезон"
-            | "том"
-            | "часть"
-            | "фильм"
-            | "сериал"
-            | "эпизод"
-            | "season"
-            | "part"
-            | "volume"
-            | "movie"
-    );
-    let choice = if first != last && !generic && (4..=18).contains(&detail.chars().count()) {
-        detail
-    } else {
-        first
-    };
-    let mut chars = choice.chars();
-    let value = if let Some(ch) = chars.next() {
-        format!("{}{}", ch.to_uppercase(), chars.as_str())
-    } else {
-        choice.to_owned()
-    };
-    view::short(&value, 19)
-}
-
 fn span(width: f32, zoom: i8) -> f32 {
     (width.min(1220.) * scale(zoom)).max(900.)
 }
 
 #[derive(Clone, Copy)]
-struct Curve([Point; 4]);
+pub(super) struct Curve(pub(super) [Point; 4]);
 impl Curve {
     fn between_moons(start: Point, end: Point, center: Point) -> Self {
         let a = start - center;
@@ -240,7 +220,7 @@ impl Curve {
     }
     // A cubic stays inside its control hull. Subdivide ambiguous bounds
     // rather than sampling a few points that could miss a corner of a label.
-    fn crosses(self, rect: Rectangle, depth: u8) -> bool {
+    pub(super) fn crosses(self, rect: Rectangle, depth: u8) -> bool {
         let [a, b, c, d] = self.0;
         if self.0.iter().all(|p| p.x < rect.x)
             || self.0.iter().all(|p| p.x > rect.x + rect.width)
@@ -259,22 +239,35 @@ impl Curve {
         Self([a, ab, e, m]).crosses(rect, depth - 1) || Self([m, f, cd, d]).crosses(rect, depth - 1)
     }
 
-    fn svg(self, active: bool) -> (Svg, Rectangle) {
-        let [a, b, c, d] = self.0;
-        let x = self.0.iter().map(|p| p.x).fold(f32::INFINITY, f32::min) - 8.;
-        let y = self.0.iter().map(|p| p.y).fold(f32::INFINITY, f32::min) - 8.;
-        let w = (self.0.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max) - x + 8.).round();
-        let h = (self.0.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max) - y + 8.).round();
+    pub(super) fn path(
+        curves: &[Self],
+        active: bool,
+        arrow: Option<(usize, f32)>,
+    ) -> (Svg, Rectangle) {
+        use std::fmt::Write;
+        let points = || curves.iter().flat_map(|curve| curve.0);
+        let x = points().map(|p| p.x).fold(f32::INFINITY, f32::min) - 8.;
+        let y = points().map(|p| p.y).fold(f32::INFINITY, f32::min) - 8.;
+        let w = (points().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max) - x + 8.).ceil();
+        let h = (points().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max) - y + 8.).ceil();
         let pt = |p: Point| format!("{:.1} {:.1}", p.x - x, p.y - y);
-        let path = format!("M{} C{} {} {}", pt(a), pt(b), pt(c), pt(d));
+        let mut path = format!("M{}", pt(curves[0].0[0]));
+        for Self([_, b, c, d]) in curves {
+            write!(path, " C{} {} {}", pt(*b), pt(*c), pt(*d)).unwrap();
+        }
         let body = if active {
-            let tip = self.at(0.52);
-            let v = tip - self.at(0.50);
-            let angle = v.y.atan2(v.x).to_degrees();
-            format!(
-                "<path d='{path}' stroke-width='9' opacity='.15'/><path d='{path}' stroke-width='2'/><path d='M-5 -4 L0 0 -5 4' transform='translate({}) rotate({angle:.1})' stroke-width='2'/>",
-                pt(tip)
-            )
+            let mut body = format!(
+                "<path d='{path}' stroke-width='9' opacity='.15'/><path d='{path}' stroke-width='2'/>"
+            );
+            if let Some((index, t)) = arrow
+                && let Some(piece) = curves.get(index)
+            {
+                let tip = piece.at(t);
+                let v = piece.at(t + 0.01) - piece.at(t - 0.01);
+                let angle = v.y.atan2(v.x).to_degrees();
+                write!(body,"<path d='M-5 -4 L0 0 -5 4' transform='translate({}) rotate({angle:.1})' stroke-width='2'/>",pt(tip)).unwrap();
+            }
+            body
         } else {
             format!("<path d='{path}' stroke-width='1.35' stroke-dasharray='3 6'/>")
         };
@@ -302,6 +295,18 @@ pub(super) struct Track {
 
 impl Curve {
     fn visible(self, width: f32, pieces: &mut Vec<(Svg, Svg, Rectangle)>) {
+        self.visit(width, Some(0.52), &mut |curve, mark| {
+            let (lit, area) = Self::path(&[curve], true, mark.map(|t| (0, t)));
+            pieces.push((Self::path(&[curve], false, None).0, lit, area));
+        })
+    }
+
+    pub(super) fn visit(
+        self,
+        width: f32,
+        mark: Option<f32>,
+        emit: &mut impl FnMut(Self, Option<f32>),
+    ) {
         let lo = self.0.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
         let hi = self.0.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
         if hi < -8. || lo > width + 8. {
@@ -313,11 +318,18 @@ impl Curve {
             let ab = a + (b - a) * 0.5;
             let cd = c + (d - c) * 0.5;
             let bc = b + (c - b) * 0.5;
-            Self([a, ab, ab + (bc - ab) * 0.5, mid]).visible(width, pieces);
-            Self([mid, cd + (bc - cd) * 0.5, cd, d]).visible(width, pieces);
+            Self([a, ab, ab + (bc - ab) * 0.5, mid]).visit(
+                width,
+                mark.filter(|&t| t < 0.5).map(|t| 2. * t),
+                emit,
+            );
+            Self([mid, cd + (bc - cd) * 0.5, cd, d]).visit(
+                width,
+                mark.filter(|&t| t >= 0.5).map(|t| 2. * t - 1.),
+                emit,
+            );
         } else {
-            let (lit, area) = self.svg(true);
-            pieces.push((self.svg(false).0, lit, area));
+            emit(self, mark);
         }
     }
 }
@@ -350,7 +362,7 @@ impl Motion {
         }
         moving
     }
-    pub fn draw(&self, tracks: &[Track], r: &mut iced::Renderer, b: Rectangle) {
+    pub fn draw(&self, tracks: &[Track], r: &mut iced::Renderer, b: Rectangle, strength: f32) {
         for bright in [false, true] {
             for t in tracks {
                 let k = self
@@ -359,10 +371,11 @@ impl Motion {
                     .map_or(if t.live { 1. } else { 0. }, |(now, a)| {
                         a.interpolate(0., 1., now)
                     });
-                let opacity = if bright { k } else { (1. - k) * 0.47 };
-                if opacity < 0.005 {
+                let visible = if bright { k } else { (1. - k) * 0.47 };
+                if visible < 0.005 {
                     continue;
                 }
+                let opacity = strength * visible;
                 for (dashed, solid, area) in &t.pieces {
                     let rect = *area + iced::Vector::new(b.x, b.y);
                     let svg = if bright {
@@ -408,20 +421,7 @@ impl Scene {
         let mut positions = Vec::new();
         let mut sizes = Vec::new();
         for (i, node) in l.nodes.iter().enumerate() {
-            let (p, size) = if i == root {
-                (orbit.center, orbit.size)
-            } else if let Some(&(_, y)) = plan.slots.get(&i).and_then(|&s| SLOTS.get(s)) {
-                let size =
-                    ((h * 0.14).clamp(36., 60.) * scale(a.zoom).min(1.15) * 0.5).floor() * 2.;
-                let top = if y < 0.25 {
-                    size / 2. + g.caption + 8.
-                } else {
-                    0.
-                };
-                (Point::new(node.x, (h * y).round().max(top)), size)
-            } else {
-                (g.center(node), g.size(node.hub))
-            };
+            let (p, size) = plan.pose(i, node, g, h, a.zoom, orbit);
             positions.push(p);
             sizes.push(size);
             if p.x > -200. && p.x < w + 200. {
@@ -620,20 +620,6 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_caption_keeps_the_distinctive_title() {
-        assert_eq!(short_title("Сага: Путь — сезон 3", "Сага"), "Путь");
-        assert_eq!(short_title("Сага: Путь — Фильм", "Сага"), "Путь");
-        assert_eq!(
-            short_title("Сага: Путь — Эпизод 0. Отражение", "Сага"),
-            "Отражение"
-        );
-        assert_eq!(
-            short_title("Сага — Ответвление — бонусы С2", "Сага"),
-            "Бонусы С2"
-        );
-    }
 
     #[test]
     fn adjacent_seasons_follow_the_orbit_outside_the_poster() {

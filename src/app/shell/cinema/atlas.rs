@@ -10,11 +10,13 @@ use std::{
     cell::OnceCell,
     collections::{BTreeSet, HashSet},
 };
+mod directory;
 mod graph;
 pub(super) mod model;
 mod planets;
 mod progress;
 pub(super) mod view;
+use crate::ui::effects::atlas::{SLIDE, Slide as ModeSlide};
 use model::Universe;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -37,20 +39,32 @@ impl Order {
 pub enum Menu {
     Mode,
     Order,
+    Scope,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SearchScope {
+    #[default]
+    All,
+    Universes,
+    Titles,
 }
 #[derive(Debug, Clone)]
 pub enum Command {
     Menu(Option<Menu>),
     Catalog,
+    ModeSettled(Instant),
     Directory,
     Enter(Uuid),
+    Overview(Uuid),
     Back,
     Select(Uuid),
+    ExpandSeries(Uuid, iced::Point, f32),
     AllLinks(Uuid),
     Mark(Uuid, u32),
     EpisodePage(Uuid, u32),
     DirectoryScroll(f32),
     Find(String),
+    Scope(SearchScope),
     Order(Order),
     Zoom(i8),
     Scroll(f32),
@@ -109,8 +123,14 @@ struct Origin {
 #[derive(Default)]
 pub(super) struct Atlas {
     pub(super) active: bool,
+    slide: Option<ModeSlide>,
+    expansion: Option<graph::Transition>,
+    // Only restore a pan in the same overview geometry (width, offset).
+    overview_offset: Option<(f32, f32)>,
     cache: OnceCell<Vec<Universe>>,
     selection: Option<Uuid>,
+    // Keep the anchor for universe identity and navigation after dismissing details.
+    overview: bool,
     all_links: bool,
     last_season: HashMap<Uuid, Uuid>,
     episode_start: Option<u32>,
@@ -122,7 +142,7 @@ pub(super) struct Atlas {
     hidden: BTreeSet<usize>,
     folded: BTreeSet<Uuid>,
     zoom: i8,
-    covers: bool,
+    hide_covers: bool,
     legend: (bool, bool),
     // None follows the selected title, also on resize.
     offset: Option<f32>,
@@ -130,13 +150,18 @@ pub(super) struct Atlas {
     sheet: Option<Sheet>,
     directory_offset: f32,
     query: String,
+    scope: SearchScope,
     search: String,
     error: String,
     pending: bool,
 }
 impl Atlas {
+    fn detail(&self) -> Option<Uuid> {
+        self.selection.filter(|_| !self.overview)
+    }
     fn select(&mut self, data: &Cinema, id: Uuid) {
         self.all_links = false;
+        self.expansion = None;
         if self.selection != Some(id) {
             self.episode_start = None;
         }
@@ -155,7 +180,12 @@ impl Atlas {
         self.highlight = None;
         self.hidden.clear();
         self.folded.clear();
+        self.recenter();
+    }
+    fn recenter(&mut self) {
         self.offset = None;
+        self.overview_offset = None;
+        self.expansion = None;
     }
     pub(super) fn changed(&mut self, data: &Cinema) {
         self.season_labels.take();
@@ -213,7 +243,7 @@ impl State {
             }
             self.atlas.select(&self.data, id);
             self.atlas.folded = folded;
-            self.atlas.offset = None;
+            self.atlas.recenter();
         }
     }
     fn universes(&self) -> &[Universe] {
@@ -308,13 +338,25 @@ impl Shell {
         a.menu = None;
         a.sheet = None;
         a.active = false;
+        a.slide = None;
         a.selection = None;
         a.origin = None;
     }
     pub(super) fn atlas_update(&mut self, action: Command) -> Task<Message> {
         use Command::*;
+        let animate = self.motion_enabled();
         let width = self.size.width;
         let c = &mut self.cinema;
+        if let ModeSettled(start) = action {
+            if c.atlas.slide.is_some_and(|s| s.start == start) {
+                c.atlas.slide = None;
+                if !c.atlas.active {
+                    c.atlas.selection = None;
+                    c.atlas.reset();
+                }
+            }
+            return Task::none();
+        }
         if c.saving
             || c.draft.is_some()
             || c.panel.is_some()
@@ -325,10 +367,12 @@ impl Shell {
         {
             return Task::none();
         }
+        let directory = c.atlas.active && c.atlas.selection.is_none();
         if let Menu(menu) = action {
             if c.atlas.sheet.is_none()
                 && c.current.is_none()
                 && (menu != Some(self::Menu::Order) || c.universe().is_some())
+                && (menu != Some(self::Menu::Scope) || directory)
             {
                 c.atlas.menu = menu;
             }
@@ -355,10 +399,9 @@ impl Shell {
         }
         let action = match action {
             Back if c.atlas.active && c.atlas.selection.is_none() => Catalog,
-            Find(_) | DirectoryScroll(_) if !c.atlas.active || c.atlas.selection.is_some() => {
-                return Task::none();
-            }
-            Catalog | Directory | Enter(_) | Find(_) | DirectoryScroll(_) | Membership(_) => action,
+            Find(_) | Scope(_) | DirectoryScroll(_) if !directory => return Task::none(),
+            Catalog | Directory | Enter(_) | Find(_) | Scope(_) | DirectoryScroll(_)
+            | Membership(_) => action,
             Configure(_) if c.atlas.active => action,
             _ if !c.atlas.active || c.universe().is_none() => return Task::none(),
             _ => action,
@@ -366,10 +409,17 @@ impl Shell {
         let mut save = None;
         match action {
             Catalog | Directory => {
-                c.atlas.active = matches!(action, Directory);
-                c.atlas.selection = None;
+                let to_atlas = matches!(action, Directory);
+                let slide = (animate && c.atlas.active != to_atlas)
+                    .then(|| ModeSlide::new(c.atlas.slide, to_atlas, Instant::now()));
+                c.atlas.slide = slide;
+                c.atlas.active = to_atlas;
+                // Keep the actual constellation visible while it slides away.
+                if to_atlas || slide.is_none() {
+                    c.atlas.selection = None;
+                    c.atlas.reset();
+                }
                 c.atlas.origin = None;
-                c.atlas.reset();
                 c.clear_tile_hover();
                 let task = if c.atlas.active {
                     restore_scroll("universes", c.atlas.directory_offset)
@@ -377,13 +427,24 @@ impl Shell {
                     restore_scroll("cinema-list", c.list_offset)
                 };
                 self.close_sort_menu();
+                if let Some(slide) = slide {
+                    // Discard the outgoing widget tree once. The renderer drives all intermediate frames.
+                    let finish = Task::perform(
+                        async move {
+                            async_io::Timer::at(slide.start + SLIDE).await;
+                            slide.start
+                        },
+                        |start| send(ModeSettled(start)),
+                    );
+                    return Task::batch([task, finish]);
+                }
                 return task;
             }
-            Enter(id) if c.universe_of(id).is_some() => {
+            Enter(id) if c.current.is_none_or(|from| from == id) && c.universe_of(id).is_some() => {
+                c.atlas.overview = directory && c.current.is_none();
+                c.atlas.hide_covers = false;
+                c.atlas.slide = None;
                 if let Some(from) = c.current {
-                    if from != id {
-                        return Task::none();
-                    }
                     if !c.atlas.active || c.atlas.selection.is_none() {
                         c.atlas.origin = Some(Origin {
                             title: from,
@@ -424,16 +485,43 @@ impl Shell {
                 return restore_scroll("universes", c.atlas.directory_offset);
             }
             DirectoryScroll(y) if y.is_finite() => c.atlas.directory_offset = y.max(0.),
+            Scope(scope) => {
+                let focus = iced::widget::operation::focus("search");
+                if c.atlas.scope == scope {
+                    return focus;
+                }
+                c.atlas.scope = scope;
+                c.atlas.directory_offset = 0.;
+                return Task::batch([restore_scroll("universes", 0.), focus]);
+            }
             Find(q) => {
                 c.atlas.query = q;
                 c.atlas.directory_offset = 0.;
                 return restore_scroll("universes", 0.);
             }
-            EpisodePage(id, first) if c.atlas.selection == Some(id) => {
+            Overview(id) if c.atlas.detail() == Some(id) => {
+                if let Some(u) = c.universe() {
+                    let layout = graph::Layout::new(c, u, width);
+                    c.atlas.expansion = animate
+                        .then(|| graph::Transition::capture(c, &layout, self.size, id, None, true));
+                    if layout.seasons(id).is_some() {
+                        c.atlas.offset = c
+                            .atlas
+                            .overview_offset
+                            .take()
+                            .and_then(|(w, x)| (w == width).then_some(x));
+                    }
+                }
+                c.atlas.overview = true;
+                c.atlas.highlight = None;
+                c.atlas.all_links = false;
+                c.atlas.episode_start = None;
+            }
+            EpisodePage(id, first) if c.atlas.detail() == Some(id) => {
                 c.atlas.episode_start = Some(first.max(1));
             }
             Mark(id, n)
-                if c.atlas.selection == Some(id)
+                if c.atlas.detail() == Some(id)
                     && !c.upgrade_prompt
                     && !c.data.catalog.trash.contains(&id) =>
             {
@@ -451,15 +539,19 @@ impl Shell {
                 self.cinema.atlas.episode_start = Some(first);
                 return self.save_episode(id, n, replay);
             }
-            AllLinks(id) if c.atlas.selection == Some(id) => {
+            AllLinks(id) if c.atlas.detail() == Some(id) => {
+                c.atlas.expansion = None;
                 c.atlas.all_links = !c.atlas.all_links;
             }
-            Select(i) if c.universe().is_some_and(|u| u.ids.contains(&i)) => {
-                let off = c.universe().and_then(|u| {
-                    let layout = graph::Layout::new(c, u, width);
-                    layout.selection_offset(i, width)
-                });
-                let groups = c.universe().and_then(|u| u.memberships.get(&i));
+            Select(i) | ExpandSeries(i, _, _)
+                if c.universe().is_some_and(|u| u.ids.contains(&i)) =>
+            {
+                let Some(u) = c.universe() else {
+                    return Task::none();
+                };
+                let layout = graph::Layout::new(c, u, width);
+                let off = layout.selection_offset(i, width);
+                let groups = u.memberships.get(&i);
                 if groups
                     .is_some_and(|g| !g.is_empty() && g.iter().all(|k| c.atlas.hidden.contains(k)))
                 {
@@ -471,12 +563,32 @@ impl Shell {
                 {
                     c.atlas.highlight = None;
                 }
+                let click = match action {
+                    ExpandSeries(_, p, d) => Some((p, d)),
+                    _ => None,
+                };
+                let series = layout.seasons(i);
+                let same =
+                    series.is_some_and(|ids| c.atlas.detail().is_some_and(|id| ids.contains(&id)));
+                if !same {
+                    c.atlas.overview_offset =
+                        (series.is_some() && c.atlas.overview).then_some((width, layout.offset));
+                }
+                let transition = (animate
+                    && !same
+                    && (click.is_some()
+                        || series.is_some()
+                        || c.atlas.overview
+                        || c.atlas.detail().and_then(|id| layout.seasons(id)).is_some()))
+                .then(|| graph::Transition::capture(c, &layout, self.size, i, click, false));
+                c.atlas.overview = false;
                 c.atlas.select(&c.data, i);
+                c.atlas.expansion = transition;
                 c.atlas.offset = off;
             }
             Order(order) => {
+                c.atlas.recenter();
                 c.atlas.order = order;
-                c.atlas.offset = None;
             }
             Center => {
                 if let Some(id) = c.atlas.selection {
@@ -484,6 +596,8 @@ impl Shell {
                 }
             }
             Zoom(d) => {
+                c.atlas.overview_offset = None;
+                c.atlas.expansion = None;
                 if let Some(u) = c.universe() {
                     let l = graph::Layout::new(c, u, width);
                     let z = if d == 0 {
@@ -510,7 +624,7 @@ impl Shell {
                     )
                 }
             }
-            Move(later) if c.atlas.order == self::Order::Manual => {
+            Move(later) if !c.atlas.overview && c.atlas.order == self::Order::Manual => {
                 if let (Some(u), Some(id)) = (c.universe(), c.atlas.selection) {
                     let mut order = u.ordered(&c.data, c.atlas.order);
                     if let Some(j) = order.iter().position(|x| *x == id)
@@ -530,12 +644,12 @@ impl Shell {
                             }
                         }
                         saved.extend(replacement);
-                        c.atlas.offset = None;
+                        c.atlas.recenter();
                         save = Some(next);
                     }
                 }
             }
-            Covers => c.atlas.covers = !c.atlas.covers,
+            Covers => c.atlas.hide_covers = !c.atlas.hide_covers,
             Legend(left, right) => c.atlas.legend = (left, right),
             PageLegend(right) => {
                 return iced::widget::operation::scroll_by(
@@ -574,7 +688,7 @@ impl Shell {
             Fold => c.atlas.sheet = Some(Sheet::Fold),
             Chapter(id) => {
                 c.atlas.folded.remove(&id);
-                c.atlas.offset = None;
+                c.atlas.recenter();
             }
             Configure(key) => {
                 if let Some(u) = c.universes().iter().find(|u| u.key == key) {
@@ -666,7 +780,7 @@ impl Shell {
                 c.atlas.highlight = None;
                 c.atlas.hidden = hidden;
                 c.atlas.folded = folded;
-                c.atlas.offset = None;
+                c.atlas.recenter();
             }
             return Task::none();
         }

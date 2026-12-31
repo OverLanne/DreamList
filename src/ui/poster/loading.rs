@@ -142,12 +142,56 @@ fn worker(shared: Shared, small: bool) {
     }
 }
 
+// Iced clips on screen axes after rotating. Crop the directory variant before
+// rotation, once per cached thumbnail. Keep the full image for graph spheres.
+fn crop_for_fan(source: &Handle) -> Handle {
+    let Handle::Rgba {
+        width: w,
+        height: h,
+        pixels,
+        ..
+    } = source
+    else {
+        return source.clone();
+    };
+    let width = ((*h as f32 / super::FAN_ASPECT).round() as u32)
+        .max(1)
+        .min(*w);
+    let height = ((*w as f32 * super::FAN_ASPECT).round() as u32)
+        .max(1)
+        .min(*h);
+    let top = (*h - height) / 2;
+    if width == *w {
+        if height == *h {
+            return source.clone();
+        }
+        let stride = width as usize * 4;
+        return Handle::from_rgba(
+            width,
+            height,
+            pixels.slice(top as usize * stride..(top + height) as usize * stride),
+        );
+    }
+    let offset = ((*w - width) / 2) as usize * 4;
+    let mut crop = Vec::with_capacity(width as usize * height as usize * 4);
+    for row in pixels.chunks_exact(*w as usize * 4) {
+        crop.extend_from_slice(&row[offset..offset + width as usize * 4]);
+    }
+    Handle::from_rgba(width, height, crop)
+}
+
+struct Entry {
+    id: Id,
+    cover: Option<Handle>,
+    fan: Option<Handle>,
+}
+
 #[derive(Default)]
 struct Cache {
     shared: Shared,
     started: Option<bool>,
     small: bool,
-    entries: VecDeque<Reply>,
+    entries: VecDeque<Entry>,
     pinned: HashSet<Id>,
     visible: HashSet<Id>,
     wanted: Vec<Handle>,
@@ -165,10 +209,21 @@ impl Cache {
         if top {
             self.pinned.clear();
         }
-        self.entries
-            .extend(self.shared.0.lock().unwrap().done.drain(..));
+        self.entries.extend(
+            self.shared
+                .0
+                .lock()
+                .unwrap()
+                .done
+                .drain(..)
+                .map(|(id, cover)| Entry {
+                    id,
+                    cover,
+                    fan: None,
+                }),
+        );
     }
-    fn lookup(&mut self, source: &Handle, top: bool) -> Option<Handle> {
+    fn lookup(&mut self, source: &Handle, top: bool, fan: bool) -> Option<Handle> {
         if self.started == Some(false) {
             return Some(source.clone());
         }
@@ -177,9 +232,13 @@ impl Cache {
             self.pinned.insert(key);
         }
         let first = self.visible.insert(key);
-        if let Some(i) = self.entries.iter().position(|(id, _)| *id == key) {
-            let entry = self.entries.remove(i)?;
-            let handle = entry.1.clone();
+        if let Some(i) = self.entries.iter().position(|entry| entry.id == key) {
+            let mut entry = self.entries.remove(i)?;
+            let handle = if fan && let Some(cover) = &entry.cover {
+                Some(entry.fan.get_or_insert_with(|| crop_for_fan(cover)).clone())
+            } else {
+                entry.cover.clone()
+            };
             self.entries.push_back(entry);
             return handle;
         }
@@ -192,15 +251,13 @@ impl Cache {
         // Do not retry a broken file on every redraw. After leaving the viewport
         // a restored file at the same path should be eligible for another read.
         self.entries
-            .retain(|(id, image)| image.is_some() || self.visible.contains(id));
+            .retain(|entry| entry.cover.is_some() || self.visible.contains(&entry.id));
         // Never evict an on-screen entry, even on a very large display.
         let capacity = if self.small { 240 } else { RECENT + TOP };
         while self.entries.len() > capacity {
-            let Some(i) = self
-                .entries
-                .iter()
-                .position(|(id, _)| !self.pinned.contains(id) && !self.visible.contains(id))
-            else {
+            let Some(i) = self.entries.iter().position(|entry| {
+                !self.pinned.contains(&entry.id) && !self.visible.contains(&entry.id)
+            }) else {
                 break;
             };
             self.entries.remove(i);
@@ -254,9 +311,15 @@ impl Posters {
 }
 // Non-catalog images and the five shared built-in backgrounds stay native.
 pub(super) fn resolve(source: &Handle) -> Option<Handle> {
+    resolve_as(source, false)
+}
+pub(super) fn resolve_fan(source: &Handle) -> Option<Handle> {
+    resolve_as(source, true)
+}
+fn resolve_as(source: &Handle, fan: bool) -> Option<Handle> {
     if matches!(source, Handle::Path(..)) {
         ACTIVE.with_borrow(|active| match active {
-            Some((cache, top)) => cache.borrow_mut().lookup(source, *top),
+            Some((cache, top)) => cache.borrow_mut().lookup(source, *top, fan),
             None => Some(source.clone()),
         })
     } else {
@@ -267,6 +330,48 @@ pub(super) fn resolve(source: &Handle) -> Option<Handle> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fan_centers_crops_and_reuses_them_without_modifying_graph_covers() {
+        for (w, h, expected) in [
+            (10, 4, (3, 4)),
+            (6, 6, (4, 6)),
+            (3, 10, (3, 4)),
+            (1, 1, (1, 1)),
+        ] {
+            let path = Handle::from_path("fan.webp");
+            let mut cache = Cache::default();
+            let image =
+                image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([x as u8, y as u8, 0, 255]));
+            let source = Handle::from_rgba(w, h, image.into_raw());
+            cache
+                .shared
+                .0
+                .lock()
+                .unwrap()
+                .done
+                .push((path.id(), Some(source.clone())));
+            cache.begin(true);
+            let fan = cache.lookup(&path, true, true).unwrap();
+            assert_eq!(cache.lookup(&path, true, true).unwrap().id(), fan.id());
+            assert_eq!(cache.lookup(&path, false, false).unwrap().id(), source.id());
+            let Handle::Rgba {
+                width,
+                height,
+                pixels,
+                ..
+            } = fan
+            else {
+                unreachable!()
+            };
+            assert_eq!((width, height), expected);
+            assert_eq!(pixels.len(), (width * height * 4) as usize);
+            for (index, p) in pixels.chunks_exact(4).enumerate() {
+                let x = (w - width) / 2 + index as u32 % width;
+                let y = (h - height) / 2 + index as u32 / width;
+                assert_eq!(p, [x as u8, y as u8, 0, 255]);
+            }
+        }
+    }
     #[test]
     fn jumping_replaces_pending_and_skips_inflight_and_ready() {
         let mut jobs = Jobs::default();
@@ -302,7 +407,7 @@ mod tests {
             .push((source.id(), decode(&source)));
         for _ in 0..3 {
             cache.begin(true);
-            assert!(cache.lookup(&source, true).is_none());
+            assert!(cache.lookup(&source, true, false).is_none());
             assert!(cache.wanted.is_empty());
             cache.finish();
         }
@@ -310,7 +415,7 @@ mod tests {
         cache.finish();
         image::RgbaImage::new(880, 1280).save(&path).unwrap();
         cache.begin(true);
-        assert!(cache.lookup(&source, true).is_none());
+        assert!(cache.lookup(&source, true, false).is_none());
         assert_eq!(cache.wanted.len(), 1);
         let restored = decode(&cache.wanted[0]);
         assert!(matches!(

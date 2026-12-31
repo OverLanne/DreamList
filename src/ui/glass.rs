@@ -41,6 +41,7 @@ pub struct Reveal {
     pub progress: f32,
     pub pad: f32,
     pub origin_width: f32,
+    pub outset: f32,
 }
 impl Reveal {
     pub fn clip(self, bounds: Rectangle) -> Rectangle {
@@ -52,6 +53,7 @@ impl Reveal {
             width,
             height: self.panel_height * self.progress,
         }
+        .expand(self.outset * self.progress)
     }
 }
 pub struct Panels {
@@ -167,6 +169,7 @@ fn aperture_expands_from_center_without_reflow() {
             pad: 24.,
             origin_width: 68.,
             panel_height: 52.,
+            outset: 0.,
         }
         .clip(b);
         assert_eq!(clip.center_x(), b.center_x());

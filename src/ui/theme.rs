@@ -27,6 +27,7 @@ pub const ACTION_GAP: f32 = 8.;
 pub const COMPACT_ACTION_GAP: f32 = 4.;
 pub const GAP: f32 = 16.;
 pub const SECTION_GAP: f32 = 24.;
+pub const MODE_HEADING_OUTSET: f32 = 5.;
 pub const RADIUS: f32 = 12.;
 pub const FILTER_PADDING: f32 = 8.;
 pub const FILTER_ITEM_RADIUS: f32 = RADIUS - FILTER_PADDING;

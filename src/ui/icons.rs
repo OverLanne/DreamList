@@ -109,6 +109,9 @@ pub enum Icon {
     Pages,
     MatchAll,
     AnyTag,
+    Orbit,
+    Search,
+    Branch,
     ZoomOut,
 }
 impl Icon {
@@ -292,6 +295,13 @@ impl Icon {
             Self::Pages => r#"<path d="M7 3h13v14H7ZM4 7v14h12"/>"#,
             Self::MatchAll => r#"<path d="m2 12 5 5L17 7m-6 8 2 2L23 7"/>"#,
             Self::AnyTag => r#"<path d="M4 6h16M4 12h9M4 18h6m4-2 2 2 5-6"/>"#,
+            Self::Orbit => {
+                r#"<g transform="rotate(-32 12 12)"><ellipse cx="12" cy="12" rx="11.4" ry="4.3"/><path d="M4 8a9 9 0 0 1 16 0M4 16a9 9 0 0 0 16 0"/><circle cx="12" cy="12" r="1"/></g>"#
+            }
+            Self::Search => r#"<circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/>"#,
+            Self::Branch => {
+                r#"<circle cx="6" cy="5" r="2.4"/><circle cx="6" cy="19" r="2.4"/><circle cx="18" cy="5" r="2.4"/><path d="M6 7.4v9.2M18 7.4C18 15 6 9 6 16"/>"#
+            }
             Self::ZoomOut => r#"<circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M6 10h8"/>"#,
             Self::Up => r#"<path d="M12 20V4m-6 6 6-6 6 6"/>"#,
             Self::Down => r#"<path d="M12 4v16m-6-6 6 6 6-6"/>"#,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::effects::atlas::{Flight, Part, smooth};
 use chrono::Datelike;
 use iced::advanced::svg::{Handle, Renderer as _, Svg};
 use iced::widget::column;
@@ -11,6 +12,7 @@ use iced::{
 };
 
 mod focus;
+mod groups;
 pub(super) mod orbit;
 
 pub(super) const LABEL_WIDTH: f32 = 144.;
@@ -38,11 +40,19 @@ struct Node {
     hub: bool,
     chapter: bool,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EdgeKind {
+    Secondary,
+    Forward,
+    Both,
+}
+
 pub(super) struct Layout {
     nodes: Vec<Node>,
     series: HashMap<Uuid, Vec<Uuid>>,
-    edges: Vec<(usize, usize, bool)>,
+    edges: Vec<(usize, usize, EdgeKind)>,
     focus: Option<focus::Plan>,
+    groups: Option<groups::Groups>,
     pub offset: f32,
     pub max: f32,
 }
@@ -53,8 +63,8 @@ impl Layout {
             .find(|parts| parts.contains(&selected))
             .map(Vec::as_slice)
     }
-    pub fn route(&self, c: &State, id: Uuid, universe: &str) -> Option<String> {
-        Some(self.focus.as_ref()?.route(c, id, universe))
+    pub fn route(&self, c: &State, id: Uuid) -> Option<String> {
+        Some(self.focus.as_ref()?.route(c, id))
     }
     pub fn selection_offset(&self, pick: Uuid, width: f32) -> Option<f32> {
         // A different series gets its own local orbit. Changing seasons keeps the viewport.
@@ -267,21 +277,29 @@ impl Layout {
                 dim: !chapter
                     && a.highlight.is_some()
                     && selected.is_none()
-                    && !a.selection.is_some_and(|i| parts.contains(&i)),
+                    && !a.detail().is_some_and(|i| parts.contains(&i)),
                 hub,
                 chapter,
             });
         }
-        let mut edges: Vec<(usize, usize, bool)> = Vec::new();
+        let mut edges = Vec::new();
         let mut seen = HashMap::new();
-        let mut link = |i: usize, j: usize, dashed| {
+        let mut link = |i: usize, j: usize, dashed: bool| {
             if i != j {
                 let index = seen.entry((i.min(j), i.max(j))).or_insert_with(|| {
-                    edges.push((i, j, dashed));
+                    edges.push((i, j, EdgeKind::Secondary));
                     edges.len() - 1
                 });
-                // A chronological edge takes precedence over a secondary link.
-                edges[*index].2 &= dashed;
+                if !dashed {
+                    let edge = &mut edges[*index];
+                    // A secondary link has no direction. Once seasons share a
+                    // sphere, A1 → special → A2 has no single direction either.
+                    if edge.2 == EdgeKind::Secondary {
+                        *edge = (i, j, EdgeKind::Forward);
+                    } else if edge.0 != i {
+                        edge.2 = EdgeKind::Both;
+                    }
+                }
             }
         };
         let mut ends = HashMap::new();
@@ -321,16 +339,37 @@ impl Layout {
                 }
             }
         }
+        let focus = a.detail().and_then(|pick| {
+            let root = *indices.get(&pick)?;
+            let ids = series.get(&nodes[root].id)?;
+            Some(focus::Plan::new(root, ids, &indices, u, &a.folded))
+        });
+        let groups = if focus.is_none() && a.order == Order::Story {
+            groups::Groups::arrange(
+                &mut nodes, u, &indices, &collapsed, &mut ends, width, a.zoom,
+            )
+        } else {
+            None
+        };
+        if let Some(g) = &groups {
+            let index = a
+                .selection
+                .and_then(|id| {
+                    indices.get(&id).copied().or_else(|| {
+                        folded_owner
+                            .get(&id)?
+                            .iter()
+                            .find_map(|key| collapsed.get(key).copied())
+                    })
+                })
+                .unwrap_or(g.center);
+            anchor = nodes[index].x;
+        }
         for [left, right] in &u.crossings {
             if let (Some(&i), Some(&j)) = (ends.get(left), ends.get(right)) {
                 link(i, j, true)
             }
         }
-        let focus = a.selection.and_then(|pick| {
-            let root = *indices.get(&pick)?;
-            let ids = series.get(&nodes[root].id)?;
-            Some(focus::Plan::new(root, ids, &indices, u, &a.folded))
-        });
         let extent = if let Some(plan) = &focus {
             let (x, extent) = plan.arrange(&mut nodes, width, a.zoom);
             anchor = x;
@@ -349,13 +388,161 @@ impl Layout {
             series,
             edges,
             focus,
+            groups,
             offset,
             max,
         }
     }
 }
 
+pub(super) fn map_height(height: f32, overview: bool) -> f32 {
+    (height - tokens::HEADER_HEIGHT - if overview { 178. } else { 267. }).max(304.)
+}
+
+// Keep just the visible poses, never another widget tree or decoded images.
+// Redraws interpolate from these coordinates without re-running the layout.
+pub(super) struct Transition {
+    start: Instant,
+    poses: HashMap<Uuid, (Point, f32)>,
+    returning: Option<orbit::Orbit>,
+    pub(super) controls: f32,
+    moon_phase: f32,
+}
+
+impl Transition {
+    pub(super) fn active(&self) -> bool {
+        self.start.elapsed() < crate::ui::effects::atlas::EXPAND
+    }
+
+    pub(super) fn timeline(&self) -> Flight {
+        Flight {
+            start: self.start,
+            offset: iced::Vector::ZERO,
+            scale: 1.,
+        }
+    }
+
+    fn to(&self, id: Uuid, pos: Point, size: f32) -> Flight {
+        let (origin, diameter) = self.poses.get(&id).copied().unwrap_or((pos, -8.));
+        Flight {
+            start: self.start,
+            offset: origin - pos,
+            scale: (diameter + 8.) / (size + 8.),
+        }
+    }
+
+    pub(super) fn capture(
+        c: &State,
+        l: &Layout,
+        window: Size,
+        target: Uuid,
+        click: Option<(Point, f32)>,
+        overview: bool,
+    ) -> Self {
+        let a = &c.atlas;
+        let h = map_height(window.height, a.overview);
+        let g = Geometry::new(h, a.zoom, a.order);
+        let groups = l
+            .groups
+            .as_ref()
+            .map(|v| v.scene(&l.nodes, h, a.zoom, a.detail(), &l.series));
+        let orbit = l
+            .focus
+            .as_ref()
+            .map(|plan| orbit::Orbit::new(h, l.nodes[plan.root].x, a.zoom));
+        // Episode controls use tighter header padding and item spacing.
+        let inset = |id: Option<Uuid>| {
+            if id.is_some_and(|id| progress::Progress::new(c, &c.data.titles[&id]).is_some()) {
+                10.
+            } else {
+                0.
+            }
+        };
+        let old = inset(a.detail());
+        let new = inset((!overview).then_some(target));
+        let shift = iced::Vector::new(0., new - old);
+        let start = Instant::now();
+        let previous = a.expansion.as_ref().filter(|t| t.active());
+        let mut poses = HashMap::new();
+        // Preserve any covers still leaving the viewport on a quick reversal.
+        if let Some(prev) = previous {
+            let f = prev.timeline();
+            let k = Part::Depart.frame(f, f.fraction(start)).1;
+            if k > 0. {
+                for (&id, &(pos, size)) in &prev.poses {
+                    poses.insert(id, (pos + shift, (size + 8.) * k - 8.));
+                }
+            }
+        }
+        for (i, node) in l.nodes.iter().enumerate() {
+            if node.x < -LABEL_WIDTH / 2. || node.x > window.width + LABEL_WIDTH / 2. {
+                continue;
+            }
+            let (mut pos, mut size) = if let (Some(plan), Some(o)) = (&l.focus, orbit) {
+                plan.pose(i, node, &g, h, a.zoom, o)
+            } else if let Some(s) = &groups {
+                (s.positions[i], s.sizes[i])
+            } else {
+                (
+                    g.center(node),
+                    g.size(node.hub || a.detail() == Some(node.id)),
+                )
+            };
+            if let Some(clicked) = click
+                && l.series
+                    .get(&node.id)
+                    .is_some_and(|ids| ids.contains(&target))
+            {
+                (pos, size) = clicked;
+            }
+            if let Some(prev) = previous {
+                let f = prev.to(node.id, pos, size);
+                let (delta, k) = f.frame(f.fraction(start));
+                pos += delta;
+                size = (size + 8.) * k - 8.;
+            }
+            poses.insert(node.id, (pos + shift, size));
+        }
+        let returning = orbit.filter(|_| overview && !a.all_links).map(|mut o| {
+            // A background press can reverse the flight before the orbit settles.
+            o.center = l
+                .focus
+                .as_ref()
+                .and_then(|plan| poses.get(&l.nodes[plan.root].id))
+                .map_or(o.center + shift, |p| p.0);
+            o
+        });
+        let remaining = previous.map_or(0., |t| {
+            let f = t.timeline();
+            Part::Controls(t.controls).frame(f, f.fraction(start)).0.y
+        });
+        let controls = h - map_height(window.height, overview) + (new - old) * 1.6 + remaining;
+        let moon_phase =
+            previous.map_or(1., |t| smooth((t.timeline().fraction(start) - 0.18) / 0.82));
+        Self {
+            start,
+            poses,
+            returning,
+            controls,
+            moon_phase,
+        }
+    }
+}
+
+fn expand(
+    flight: Option<Flight>,
+    part: Part,
+    child: impl Into<Element<'static, Message>>,
+) -> Element<'static, Message> {
+    match flight {
+        Some(f) => motion(MotionFx::AtlasExpand(f, part), child),
+        None => child.into(),
+    }
+}
 struct Field {
+    detail: Option<Uuid>,
+    opening: Option<orbit::Opening>,
+    timeline: Option<Flight>,
     tracks: Vec<focus::Track>,
     animate: bool,
     lines: Vec<(Svg, Rectangle)>,
@@ -363,7 +550,26 @@ struct Field {
     max: f32,
 }
 #[derive(Default)]
-struct Drag(Option<(f32, f32)>, focus::Motion);
+struct Drag(Option<Press>, focus::Motion, f32);
+
+struct Press {
+    origin: Point,
+    offset: f32,
+    detail: Option<Uuid>,
+    moved: bool,
+}
+impl Press {
+    fn pan(&mut self, position: Point) -> Option<f32> {
+        self.moved |= self.origin.distance(position) > 4.;
+        self.moved
+            .then_some(self.offset + self.origin.x - position.x)
+    }
+
+    fn click(self, position: Point, detail: Option<Uuid>) -> Option<Uuid> {
+        self.detail
+            .filter(|id| Some(*id) == detail && !self.moved && self.origin.distance(position) <= 4.)
+    }
+}
 
 impl Widget<Message, iced::Theme, iced::Renderer> for Field {
     fn tag(&self) -> tree::Tag {
@@ -395,12 +601,9 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Field {
         _: &Rectangle,
     ) {
         if let iced::Event::Window(iced::window::Event::RedrawRequested(now)) = event {
-            if tree
-                .state
-                .downcast_mut::<Drag>()
-                .1
-                .tick(&self.tracks, *now, self.animate)
-            {
+            let state = tree.state.downcast_mut::<Drag>();
+            state.2 = self.timeline.map_or(1., |f| f.fraction(*now));
+            if state.1.tick(&self.tracks, *now, self.animate) || state.2 < 1. {
                 sh.request_redraw();
             }
             return;
@@ -411,6 +614,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Field {
             iced::Event::Mouse(mouse::Event::WheelScrolled { delta })
                 if cursor.land().is_over(l.bounds()) =>
             {
+                *drag = None;
                 let (x, y) = match *delta {
                     mouse::ScrollDelta::Pixels { x, y } => (x, y),
                     mouse::ScrollDelta::Lines { x, y } => (x * 48., y * 48.),
@@ -418,15 +622,34 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Field {
                 self.offset - if x.abs() > y.abs() { x } else { y }
             }
             iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-                if over && self.max > 0. =>
+                if over && (self.max > 0. || self.detail.is_some()) =>
             {
-                *drag = cursor.position().map(|p| (p.x, self.offset));
+                *drag = cursor.position().map(|origin| Press {
+                    origin,
+                    offset: self.offset,
+                    detail: self.detail,
+                    moved: false,
+                });
                 sh.capture_event();
                 return;
             }
-            iced::Event::Mouse(mouse::Event::CursorMoved { position }) if drag.is_some() => {
-                let (x, start) = drag.unwrap();
-                start + x - position.x
+            iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                let Some(to) = drag.as_mut().and_then(|press| press.pan(*position)) else {
+                    return;
+                };
+                to
+            }
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                if let Some(press) = drag.take() {
+                    if over
+                        && let Some(p) = cursor.position()
+                        && let Some(id) = press.click(p, self.detail)
+                    {
+                        sh.publish(send(Command::Overview(id)));
+                    }
+                    sh.capture_event();
+                }
+                return;
             }
             iced::Event::Mouse(mouse::Event::ButtonReleased(_) | mouse::Event::CursorLeft)
             | iced::Event::Window(iced::window::Event::Unfocused) => {
@@ -449,7 +672,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Field {
         _: &Rectangle,
         _: &iced::Renderer,
     ) -> mouse::Interaction {
-        if t.state.downcast_ref::<Drag>().0.is_some() {
+        if self.max > 0. && t.state.downcast_ref::<Drag>().0.is_some() {
             mouse::Interaction::Grabbing
         } else if self.max > 0. && c.is_over(l.bounds()) {
             mouse::Interaction::Grab
@@ -472,11 +695,36 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Field {
             return;
         };
         r.with_layer(clip, |r| {
-            for (curve, relative) in &self.lines {
+            let state = tree.state.downcast_ref::<Drag>();
+            let opacity = if self.timeline.is_some() {
+                smooth((state.2 - 0.66) / 0.34)
+            } else {
+                1.
+            };
+            // The GPU rasterizes SVGs on first use. Prime a few more paths
+            // per frame before the visible fade instead of uploading the
+            // whole overview on the same frame. Software needs no warmup.
+            let ready = |len: usize| {
+                if opacity > 0. {
+                    len
+                } else if matches!(r, iced::Renderer::Primary(_)) {
+                    ((state.2 / 0.60).min(1.) * len as f32).floor() as usize
+                } else {
+                    0
+                }
+            };
+            let lines = ready(self.lines.len());
+            let tracks = ready(self.tracks.len());
+            for (curve, relative) in &self.lines[..lines] {
                 let area = *relative + iced::Vector::new(b.x, b.y);
-                r.draw_svg(curve.clone(), area, area);
+                if area.intersects(&clip) {
+                    r.draw_svg(curve.clone().opacity(curve.opacity * opacity), area, area);
+                }
             }
-            tree.state.downcast_ref::<Drag>().1.draw(&self.tracks, r, b);
+            if let Some(o) = &self.opening {
+                o.draw(r, b, state.2);
+            }
+            state.1.draw(&self.tracks[..tracks], r, b, opacity);
         })
     }
 }
@@ -625,41 +873,39 @@ impl Geometry {
     }
 }
 
-fn caption(label: &str, name: &str) -> String {
-    let short = label
-        .strip_prefix(name.trim())
-        .filter(|rest| rest.starts_with([' ', ':', '—', '–', '-', '·']))
-        .map(|rest| rest.trim_start_matches([' ', ':', '—', '–', '-', '·']))
-        .filter(|rest| !rest.is_empty() && !rest.chars().all(|c| c.is_ascii_digit()))
-        .unwrap_or(label);
-    if let Some((part, season)) = short.rsplit_once(" — сезон ")
-        && !season.is_empty()
-        && season.chars().all(|c| c.is_ascii_digit())
-    {
-        let stem = part
-            .rsplit_once(" (")
-            .filter(|(_, year)| {
-                year.len() == 5
-                    && year.ends_with(')')
-                    && year.chars().take(4).all(|c| c.is_ascii_digit())
-            })
-            .map_or(part, |(prefix, _)| prefix);
-        return format!("{}\nСезон {season}", view::short(stem, 16));
+const LABEL_FONT: iced::Font = iced::Font {
+    weight: iced::font::Weight::Bold,
+    ..crate::ui::fonts::FAMILY
+};
+const TEXT_WIDTH: f32 = LABEL_WIDTH - 11.;
+
+// The same visible nodes are rebuilt on every pan. Measure each distinct
+// title once per layout type, including the real bold face and ellipsis.
+fn caption(label: &str, one_line: bool) -> String {
+    thread_local! {
+        static CAPTIONS: [std::cell::RefCell<HashMap<String, String>>; 2] =
+            std::array::from_fn(|_| Default::default());
     }
-    if short.chars().count() <= 26 {
-        return short.to_owned();
-    }
-    let tail = short.chars().rev().take(10).collect::<Vec<_>>();
-    if tail.iter().any(char::is_ascii_digit) {
-        format!(
-            "{}…{}",
-            short.chars().take(14).collect::<String>().trim_end(),
-            tail.into_iter().rev().collect::<String>()
-        )
-    } else {
-        view::short(short, 26)
-    }
+    CAPTIONS.with(|caches| {
+        let mut cache = caches[usize::from(one_line)].borrow_mut();
+        if let Some(value) = cache.get(label) {
+            return value.clone();
+        }
+        let value = if one_line {
+            let title = label.split_whitespace().collect::<Vec<_>>().join(" ");
+            shorten_to_fit(&title, |s| font_width(s, 12., LABEL_FONT) <= TEXT_WIDTH)
+                .unwrap_or(title)
+        } else {
+            directory::two_lines(label, TEXT_WIDTH, 12., LABEL_FONT)
+        };
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(label.to_owned(), value.clone());
+        value
+    })
 }
+
 pub(super) fn map(
     shell: &Shell,
     u: &Universe,
@@ -675,18 +921,66 @@ pub(super) fn map(
     let geometry = Geometry::new(h, a.zoom, a.order);
     let focus = l.focus.as_ref();
     let scene = focus.map(|plan| focus::Scene::new(plan, l, shell, &geometry, h));
+    let grouped = l
+        .groups
+        .as_ref()
+        .map(|g| g.scene(&l.nodes, h, a.zoom, a.detail(), &l.series));
+    let transition = a.expansion.as_ref().filter(|t| animate && t.active());
+    let opening = scene.as_ref().and_then(|s| {
+        let parts = l.seasons(a.selection?)?;
+        let orbit = s.orbit;
+        let flight = transition?.to(l.nodes[focus?.root].id, orbit.center, orbit.size);
+        Some(orbit::Opening {
+            flight,
+            orbit,
+            colors: orbit::inks(c, parts, shell.light_theme),
+        })
+    });
+    let flight = opening.as_ref().map(|o| o.flight);
+    let mut returning = None;
     let center = |i: usize| {
+        if let Some(g) = &grouped {
+            return g.positions[i];
+        }
         scene
             .as_ref()
             .map_or_else(|| geometry.center(&l.nodes[i]), |s| s.positions[i])
     };
     let mut lines = vec![];
-    for &(i, j, dash) in &l.edges {
+    for &(i, j, kind) in &l.edges {
+        let dash = kind == EdgeKind::Secondary;
         if !dash && focus.is_some_and(|f| i == f.root || j == f.root) {
             continue;
         }
         let p = &l.nodes[i];
         let q = &l.nodes[j];
+        if let (Some(g), Some(layout)) = (&grouped, &l.groups) {
+            if p.x.min(q.x) <= w + 130. && p.x.max(q.x) >= -130. {
+                let tint = if dash && layout.branch(i) == 0 {
+                    ink(q)
+                } else {
+                    ink(p)
+                };
+                let dim = p.dim || q.dim || g.dim(layout, i) || g.dim(layout, j);
+                g.connect(
+                    &mut lines,
+                    (i, j),
+                    tint.scale_alpha(if dim {
+                        0.15
+                    } else if (p.x - q.x).abs() > w * 0.36 {
+                        if dash { 0.30 } else { 0.49 }
+                    } else if dash {
+                        0.64
+                    } else {
+                        0.93
+                    }),
+                    kind,
+                    w,
+                    h,
+                );
+            }
+            continue;
+        }
         if p.x.min(q.x) > w + 60. || p.x.max(q.x) < -42. {
             continue;
         }
@@ -712,24 +1006,52 @@ pub(super) fn map(
             w,
         );
     }
-    let mut contents = stack![Space::new().width(Fill).height(h)];
-    for (index, node) in l.nodes.iter().enumerate() {
-        if node.x < -LABEL_WIDTH / 2. || node.x > w + LABEL_WIDTH / 2. {
-            continue;
-        }
+    let mut contents = stack![Space::new().width(Fill).height(Fill)];
+    // The moving selection must pass over its neighbours.
+    let foreground = transition.and(a.selection).and_then(|id| {
+        l.nodes.iter().position(|node| {
+            node.id == id
+                || l.series
+                    .get(&node.id)
+                    .is_some_and(|parts| parts.contains(&id))
+        })
+    });
+    for index in (0..l.nodes.len())
+        .filter(|&i| Some(i) != foreground)
+        .chain(foreground)
+    {
+        let node = &l.nodes[index];
+        let departing = if node.x < -LABEL_WIDTH / 2. || node.x > w + LABEL_WIDTH / 2. {
+            let Some(&pose) = transition.and_then(|t| t.poses.get(&node.id)) else {
+                continue;
+            };
+            if pose.1 < 2. {
+                continue;
+            }
+            Some(pose)
+        } else {
+            None
+        };
         let parts = l.series.get(&node.id);
-        let active = Some(node.id) == a.selection
-            || parts.is_some_and(|ids| a.selection.is_some_and(|id| ids.contains(&id)));
+        let active = a
+            .detail()
+            .is_some_and(|id| node.id == id || parts.is_some_and(|ids| ids.contains(&id)));
         let orbit = scene.as_ref().filter(|_| active).map(|s| s.orbit);
-        let size = scene
-            .as_ref()
-            .map_or_else(|| geometry.size(node.hub || active), |s| s.sizes[index]);
-        let pos = center(index);
+        let size = if let Some(g) = &grouped {
+            g.sizes[index]
+        } else {
+            scene
+                .as_ref()
+                .map_or_else(|| geometry.size(node.hub || active), |s| s.sizes[index])
+        };
+        let (pos, size) = departing.unwrap_or((center(index), size));
         let direct = focus.and_then(|f| f.neighbor(index, a.selection?));
         let mut count_badge = None;
         let mut episode_caption = None;
         let mut premiere = None;
-        let dim = if focus.is_some() && !a.all_links {
+        let dim = if let (Some(g), Some(layout)) = (&grouped, &l.groups) {
+            node.dim || g.dim(layout, index)
+        } else if focus.is_some() && !a.all_links {
             !active && direct.is_none()
         } else {
             node.dim
@@ -743,7 +1065,9 @@ pub(super) fn map(
         } else {
             ink(node)
         };
-        if let Some(orbit) = orbit.filter(|_| !a.all_links) {
+        if departing.is_some() {
+            // Only the cover exits. No offscreen labels, paths or hit targets.
+        } else if let Some(orbit) = orbit.filter(|_| !a.all_links) {
             lines.push(orbit.line(selected));
         } else if let Some(parts) = parts {
             let (svg, done) = orbit::segments(c, parts, shell.light_theme);
@@ -812,7 +1136,7 @@ pub(super) fn map(
             if geometry.year {
                 premiere = t.premiere_date();
             }
-            if a.covers && t.cover {
+            if !a.hide_covers && t.cover {
                 dot = dot.push(shell.poster(t, size, size, size / 2.));
             } else {
                 dot = dot.push(super::planets::world(node.tint.unwrap_or(3), target, size));
@@ -880,6 +1204,8 @@ pub(super) fn map(
                 },
                 if active && parts.is_some() {
                     Command::AllLinks(target)
+                } else if parts.is_some() {
+                    Command::ExpandSeries(target, pos, size)
                 } else {
                     Command::Select(target)
                 },
@@ -905,28 +1231,30 @@ pub(super) fn map(
                 },
                 ..Default::default()
             });
-        let mut cap = caption(&label, &u.name);
-        if focus.is_some() && episode_caption.is_some() {
-            cap = focus::short_title(&label, &u.name);
-        } else if episode_caption.is_some() {
-            let single = cap.replace('\n', " ");
-            let stem = single.split_once(" · ").map_or(single.as_str(), |(s, _)| s);
-            cap = view::short(stem, 16);
+        if departing.is_some() {
+            contents = contents.push(
+                pin(expand(
+                    transition.map(Transition::timeline),
+                    Part::Depart,
+                    ring,
+                ))
+                .x(pos.x - size / 2. - 4.)
+                .y(pos.y - size / 2. - 4.),
+            );
+            continue;
         }
+        let compact = grouped.as_ref().is_some_and(|g| g.compact);
+        if compact || (grouped.is_some() && caption(&label, true).ends_with('…')) {
+            episode_caption = None;
+        }
+        let cap = caption(&label, compact || episode_caption.is_some());
         let mut labels = column![
             text(cap)
-                .font(iced::Font {
-                    weight: iced::font::Weight::Bold,
-                    ..crate::ui::fonts::FAMILY
-                })
+                .font(LABEL_FONT)
                 .size(12)
                 .line_height(iced::Pixels(14.))
                 .align_x(Center)
-                .wrapping(if episode_caption.is_some() {
-                    text::Wrapping::None
-                } else {
-                    text::Wrapping::WordOrGlyph
-                })
+                .wrapping(text::Wrapping::None)
         ]
         .align_x(Center);
         if let Some(summary) = episode_caption {
@@ -991,7 +1319,20 @@ pub(super) fn map(
         } else {
             label
         };
-        let node_view = link_hint(node_button, hint.clone());
+        let node_flight = transition.map(|t| t.to(node.id, pos, size));
+        if let Some(t) = transition
+            && let Some(o) = t.returning
+            && let Some(f) = node_flight
+            && let Some(pick) = a.selection
+            && let Some(ids) = parts.filter(|ids| ids.contains(&pick))
+        {
+            returning = Some((o, ids, pick, f, t.moon_phase));
+        }
+        let node_view = expand(
+            node_flight,
+            Part::Sphere,
+            link_hint(node_button, hint.clone()),
+        );
         contents = contents.push(
             pin(node_view)
                 .x(pos.x - size / 2. - 4.)
@@ -1007,11 +1348,15 @@ pub(super) fn map(
         if let Some((x, y)) = placement {
             let name_button = button(caption).padding(0).style(style).on_press(send(cmd));
             let plaque = link_hint(name_button, hint);
-            contents = contents.push(pin(container(plaque).center_x(LABEL_WIDTH)).x(x).y(y));
+            contents = contents.push(
+                pin(container(expand(node_flight, Part::Label, plaque)).center_x(LABEL_WIDTH))
+                    .x(x)
+                    .y(y),
+            );
         }
         if let Some(badge) = count_badge {
             contents = contents.push(
-                pin(badge)
+                pin(expand(node_flight, Part::Label, badge))
                     .x(pos.x - LABEL_WIDTH / 2.)
                     .y(pos.y + size / 2. - if active { 2. } else { 1. }),
             );
@@ -1024,22 +1369,31 @@ pub(super) fn map(
         && s.orbit.center.x > -160.
         && s.orbit.center.x < w + 160.
     {
-        for moon in s.orbit.moons(c, ids, pick) {
+        for moon in s.orbit.moons(c, ids, pick, flight, None) {
             moons = moons.push(moon);
         }
     }
-    // Pin lays out each child in the space remaining to its right. Give
-    // entering labels their full width before clipping to the outer viewport.
+    if let Some((orbit, ids, pick, f, phase)) = returning {
+        for moon in orbit.moons(c, ids, pick, Some(f), Some(phase)) {
+            moons = moons.push(moon);
+        }
+    }
+    // Pin limits its child to the remaining space. Keep the old map height
+    // available while bottom-row posters travel above the episode panel.
     let layer = |children| {
         container(children)
             .padding(iced::Padding {
                 right: -LABEL_WIDTH,
+                bottom: -transition.map_or(0., |t| t.controls.max(0.)),
                 ..Default::default()
             })
             .width(Fill)
     };
     stack![
         Element::new(Field {
+            detail: a.detail(),
+            opening,
+            timeline: transition.map(Transition::timeline),
             tracks: scene.map_or_else(Vec::new, |s| s.tracks),
             animate,
             lines,
@@ -1051,13 +1405,64 @@ pub(super) fn map(
     ]
     .width(Fill)
     .height(h)
-    .clip(true)
+    .clip(transition.is_none())
     .into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_during_expansion_returns_from_the_visible_pose() {
+        let mut c = State::demo();
+        let id = Uuid::from_u128(105);
+        let u = &model::index(&c.data)[0];
+        let size = Size::new(1280., 850.);
+        c.atlas.selection = Some(id);
+        c.atlas.overview = true;
+        let l = Layout::new(&c, u, size.width);
+        let mut first =
+            Transition::capture(&c, &l, size, id, Some((Point::new(120., 164.), 48.)), false);
+        first.start -= crate::ui::effects::atlas::EXPAND / 2;
+        c.atlas.overview = false;
+        c.atlas.expansion = Some(first);
+        let detail = Layout::new(&c, u, size.width);
+        let back = Transition::capture(&c, &detail, size, id, None, true);
+        let node = detail.nodes[detail.focus.as_ref().unwrap().root];
+        let orbit = orbit::Orbit::new(map_height(size.height, false), node.x, 0);
+        let flight = c
+            .atlas
+            .expansion
+            .as_ref()
+            .unwrap()
+            .to(node.id, orbit.center, orbit.size);
+        let (shift, scale) = flight.frame(flight.fraction(back.start));
+        let (start, diameter) = back.poses[&node.id];
+        assert!((start.x - orbit.center.x - shift.x).abs() < 0.001);
+        assert!((diameter + 8. - (orbit.size + 8.) * scale).abs() < 0.001);
+        assert_eq!(back.returning.unwrap().center, start);
+        assert!(back.moon_phase > 0. && back.moon_phase < 1.);
+    }
+
+    #[test]
+    fn background_press_ignores_drag_return_and_changed_selection() {
+        let id = Some(Uuid::from_u128(100));
+        let origin = Point::new(20., 25.);
+        let press = || Press {
+            origin,
+            offset: 40.,
+            detail: id,
+            moved: false,
+        };
+        assert_eq!(press().click(Point::new(21., 26.), id), id);
+        assert!(press().click(origin, None).is_none());
+        assert!(press().click(Point::new(20., 38.), id).is_none());
+        let mut drag = press();
+        assert_eq!(drag.pan(Point::new(40., 24.)), Some(20.));
+        assert_eq!(drag.pan(origin), Some(40.));
+        assert!(drag.click(origin, id).is_none());
+    }
 
     #[test]
     fn one_sphere_per_series_keeps_season_targets_and_separate_films() {
@@ -1090,17 +1495,22 @@ mod tests {
     }
 
     #[test]
-    fn branch_labels_keep_season_and_drop_repeated_prefix() {
-        assert_eq!(caption("Сага — Путешествие 2", "Сага"), "Путешествие 2");
-        assert_eq!(caption("Сага 3", "Сага"), "Сага 3");
-        assert_eq!(caption("Сагачи", "Сага"), "Сагачи");
-        assert!(
-            caption(
-                "Сага: Очень длинная история далёких планет, сезон 12",
-                "Сага"
-            )
-            .ends_with("сезон 12")
-        );
+    fn captions_keep_the_beginning_and_only_ellipsize_the_end() {
+        let name = "Шан-Чи и легенда десяти колец";
+        assert_eq!(caption("Сага — Путь", true), "Сага — Путь");
+        assert!(caption(name, true).starts_with("Шан-Чи"));
+        for one_line in [true, false] {
+            let long = format!("{name} — {} 12", "Ш".repeat(50));
+            let short = caption(&long, one_line);
+            assert!(
+                short.starts_with("Шан-Чи") && short.ends_with('…'),
+                "{short}"
+            );
+            assert!(short.lines().count() <= if one_line { 1 } else { 2 });
+            for line in short.lines() {
+                assert!(font_width(line, 12., LABEL_FONT) <= TEXT_WIDTH);
+            }
+        }
     }
 
     #[test]

@@ -126,3 +126,88 @@ impl<'a, Message: 'a> From<Poster> for Element<'a, Message> {
         Element::new(poster)
     }
 }
+
+/// Overlap miniatures in paint order. The directory's viewport cache still
+/// owns all image requests, including after a long jump in the scroll list.
+pub(crate) struct CoverFan(pub Vec<image::Handle>);
+
+const FAN_ASPECT: f32 = 1.34;
+
+impl<Message> Widget<Message, iced::Theme, iced::Renderer> for CoverFan {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+    fn layout(
+        &mut self,
+        _: &mut Tree,
+        _: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(limits.max())
+    }
+    fn draw(
+        &self,
+        _: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        _: &renderer::Style,
+        layout: Layout<'_>,
+        _: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use iced::advanced::{Renderer as _, image::Renderer as _};
+        let b = layout.bounds();
+        let Some(clip) = b.intersection(viewport) else {
+            return;
+        };
+        let w = (b.width / 2.1).min(66.);
+        let h = w * FAN_ASPECT;
+        renderer.with_layer(clip, |r| {
+            for (j, handle) in self.0.iter().enumerate() {
+                let k = j as f32 - (self.0.len() as f32 - 1.) / 2.;
+                let card = Rectangle {
+                    x: b.center_x() + w * (0.307 * k - 0.5),
+                    y: b.center_y() - h / 2. + k.abs() * 5. - 4.,
+                    width: w,
+                    height: h,
+                };
+                let Some(handle) = loading::resolve_fan(handle) else {
+                    r.fill_quad(
+                        renderer::Quad {
+                            bounds: card,
+                            border: iced::border::rounded(7.),
+                            ..Default::default()
+                        },
+                        super::theme::muted(super::theme::light(theme)).scale_alpha(0.16),
+                    );
+                    continue;
+                };
+                // Native fallback artwork and rounded pixel crops may have a
+                // different aspect ratio. Keep the rotation around the card center.
+                let size = match &handle {
+                    image::Handle::Rgba { width, height, .. } => Size::new(*width, *height),
+                    _ => match r.measure_image(&handle) {
+                        Some(size) => size,
+                        None => continue,
+                    },
+                };
+                if size.width == 0 || size.height == 0 {
+                    continue;
+                }
+                let fitted = ContentFit::Contain.fit(
+                    Size::new(size.width as f32, size.height as f32),
+                    card.size(),
+                );
+                let bounds = Rectangle {
+                    x: card.center_x() - fitted.width / 2.,
+                    y: card.center_y() - fitted.height / 2.,
+                    width: fitted.width,
+                    height: fitted.height,
+                };
+                let mut art = image::Image::new(handle).rotation(iced::Radians(k * 0.105));
+                art.border_radius = 7.into();
+                r.draw_image(art, bounds, card.expand(8.));
+            }
+        });
+    }
+}

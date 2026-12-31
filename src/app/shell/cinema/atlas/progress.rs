@@ -1,7 +1,7 @@
 //! Episode feedback belongs to the current season. The outer ring still
 //! represents the complete work, including titles with no episode counts.
 use super::*;
-use iced::widget::{column, svg};
+use iced::widget::{column, image};
 use std::fmt::Write;
 
 pub(super) struct Progress<'a> {
@@ -118,10 +118,34 @@ impl<'a> Progress<'a> {
         })
     }
     pub fn notches(&self, size: f32) -> Element<'static, Message> {
+        // The geometry depends only on the visible markers and replay tint.
+        // Keep the cache bounded even for a very large catalog.
+        type Key = (u32, u32, bool);
+        thread_local! {
+            static RINGS: std::cell::RefCell<HashMap<Key, image::Handle>> = Default::default();
+        }
+        let count = self.total.min((size * 0.54).clamp(12., 32.) as u32);
+        let bits = self
+            .marks(count)
+            .fold(0u32, |bits, on| (bits << 1) | u32::from(on));
+        let key = (count, bits, self.is_replay());
+        let handle = RINGS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= 96 && !cache.contains_key(&key) {
+                cache.clear();
+            }
+            cache
+                .entry(key)
+                .or_insert_with(|| self.ring_texture(count))
+                .clone()
+        });
+        image(handle).width(size).height(size).into()
+    }
+
+    fn ring_texture(&self, cap: u32) -> image::Handle {
         let mut image = String::from(
             "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' fill='none'><circle cx='50' cy='50' r='44' stroke='#040a17' stroke-width='11' opacity='.84'/>",
         );
-        let cap = (size * 0.54).clamp(12., 32.) as u32;
         let stride = std::f32::consts::TAU / self.total.min(cap) as f32;
         let mint = if self.is_replay() {
             "#dfb6ff"
@@ -141,10 +165,7 @@ impl<'a> Progress<'a> {
             );
         }
         image.push_str("</svg>");
-        svg(svg::Handle::from_memory(image.into_bytes()))
-            .width(size)
-            .height(size)
-            .into()
+        planets::texture(&image, 192)
     }
     pub fn dots(&self, light: bool, size: f32) -> Element<'static, Message> {
         let ink = if self.is_replay() {

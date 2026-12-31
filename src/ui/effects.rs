@@ -1,4 +1,5 @@
 //! Local, redraw-only motion. Layout, focus, hit testing and overlays belong to the child.
+pub mod atlas;
 use iced::{
     Color, Element, Event, Length, Rectangle, Renderer, Size, Theme, Transformation, Vector,
     advanced::{
@@ -109,6 +110,8 @@ pub enum Effect {
     MeasureInset(super::glass::Inset),
     Spacer(super::glass::Inset),
     Glass(super::glass::Panels),
+    AtlasPlane(atlas::Plane, Option<atlas::Slide>),
+    AtlasExpand(atlas::Flight, atlas::Part),
     AtlasPosters(bool),
     AtlasMoon(Vector, bool),
     AtlasDim(bool),
@@ -139,6 +142,7 @@ pub enum Effect {
     Photo(String),
     Item(usize),
     Fill(f32, Color),
+    BottomEdge(f32, f32),
     Ring(f32, Color, Color),
     // Collapsing a live notification remounts its ring at the current progress.
     LiveRing(f32, Color, Color),
@@ -442,6 +446,18 @@ impl GridFrame {
 }
 
 impl<M> Motion<'_, M> {
+    fn in_flight(&self, s: &State) -> bool {
+        !self.reduce
+            && match self.effect {
+                AtlasPlane(_, Some(slide)) => slide.start.elapsed() < atlas::SLIDE,
+                AtlasExpand(_, atlas::Part::Retract(..) | atlas::Part::Depart) => true,
+                AtlasExpand(..) => s.phase < 0.96,
+                _ => false,
+            }
+    }
+    fn outgoing_atlas_layer(&self) -> bool {
+        matches!(self.effect, AtlasPlane(plane,slide) if plane.outgoing(slide))
+    }
     fn leaving_panel(&self) -> bool {
         matches!(&self.effect, Depth(count, level, Some(_)) if count.get() == *level + 1)
     }
@@ -496,6 +512,9 @@ impl<M> Motion<'_, M> {
         bounds: Rectangle,
         viewport: &Rectangle,
     ) -> mouse::Cursor {
+        if self.in_flight(state) {
+            return mouse::Cursor::Unavailable;
+        }
         if let ClipBounds(reveal) = self.effect
             && !cursor.is_over(reveal.map_or(bounds, |reveal| reveal.clip(bounds)))
         {
@@ -643,7 +662,9 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             .layout(&mut t.children[0], r, l)
     }
     fn operate(&mut self, t: &mut Tree, l: Layout<'_>, r: &Renderer, o: &mut dyn Operation) {
-        if matches!(self.effect, ClipBounds(_)) && l.bounds().height <= 0. {
+        if self.outgoing_atlas_layer()
+            || matches!(self.effect, ClipBounds(_)) && l.bounds().height <= 0.
+        {
             return;
         }
         self.content
@@ -661,12 +682,46 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         sh: &mut Shell<'_, M>,
         v: &Rectangle,
     ) {
-        if matches!(self.effect, TitleGhost)
+        // Both sliding pages use exactly the same redraw timestamp. A hidden
+        // page must never process input or open a popup above the new one.
+        let s = t.state.downcast_mut::<State>();
+        if let Event::Window(iced::window::Event::RedrawRequested(now)) = e {
+            match self.effect {
+                AtlasPlane(_, Some(slide)) => s.phase = slide.position(*now),
+                AtlasExpand(flight, _) => s.phase = flight.fraction(*now),
+                _ => {}
+            }
+        } else if self.in_flight(s) {
+            // A moving target is not clickable yet, but pressing it must not
+            // count as a background click. Empty space can still reverse a flight.
+            if let AtlasExpand(flight, part) = self.effect
+                && matches!(
+                    e,
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                )
+                && let Some(cursor) = c.position()
+            {
+                let (delta, scale) = part.frame(flight, s.phase);
+                let b = l.bounds();
+                let hit = match part {
+                    atlas::Part::Sphere | atlas::Part::Moon(_) => {
+                        cursor.distance(b.center() + delta) <= b.width * scale * 0.5
+                    }
+                    atlas::Part::Label => atlas::plaque(b, delta, scale).1.contains(cursor),
+                    _ => false,
+                };
+                if scale > 0.005 && hit {
+                    sh.capture_event();
+                }
+            }
+            return;
+        }
+        if self.outgoing_atlas_layer()
+            || matches!(self.effect, TitleGhost)
             || matches!(self.effect, ClipBounds(_)) && l.bounds().height <= 0.
         {
             return;
         }
-        let s = t.state.downcast_mut::<State>();
         if matches!(self.effect, HomeValue { loading: true, .. })
             && !matches!(e, Event::Window(iced::window::Event::RedrawRequested(_)))
         {
@@ -842,8 +897,17 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         };
         let now = *now;
         let ms = match &self.effect {
-            TitleShift(..) | TitleGhost | Cascade(..) | SectionMarker(..) | Menu | IconMenu(_)
-            | InlineMenu => return,
+            AtlasPlane(_, slide) => {
+                if let Some(slide) = slide
+                    && !self.reduce
+                    && now.saturating_duration_since(slide.start) < atlas::SLIDE
+                {
+                    sh.request_redraw();
+                }
+                return;
+            }
+            BottomEdge(..) | AtlasExpand(..) | TitleShift(..) | TitleGhost | Cascade(..)
+            | SectionMarker(..) | Menu | IconMenu(_) | InlineMenu => return,
             HomeValue { loading, order, .. } => {
                 let visible = b.intersects(v) && !self.reduce;
                 if *loading {
@@ -1317,7 +1381,9 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         v: &Rectangle,
         r: &Renderer,
     ) -> mouse::Interaction {
-        if matches!(self.effect, TitleGhost)
+        if self.outgoing_atlas_layer()
+            || self.in_flight(t.state.downcast_ref::<State>())
+            || matches!(self.effect, TitleGhost)
             || self.leaving_panel()
             || matches!(self.effect, ClipBounds(_)) && l.bounds().height <= 0.
         {
@@ -1336,7 +1402,9 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         v: &Rectangle,
         tr: Vector,
     ) -> Option<overlay::Element<'b, M, Theme, Renderer>> {
-        if matches!(self.effect, TitleGhost)
+        if self.outgoing_atlas_layer()
+            || self.in_flight(t.state.downcast_ref::<State>())
+            || matches!(self.effect, TitleGhost)
             || self.leaving_panel()
             || matches!(self.effect, ClipBounds(_)) && l.bounds().height <= 0.
         {
@@ -1408,7 +1476,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         let b = l.bounds();
         let s = t.state.downcast_ref::<State>();
         let grid = self.grid_frame(s, b, v);
-        let c = if matches!(self.effect, TitleGhost) || self.leaving_panel() {
+        let c = if matches!(self.effect, TitleGhost) || self.leaving_panel() || self.in_flight(s) {
             mouse::Cursor::Unavailable
         } else if matches!(self.effect, Depth(..)) {
             self.cursor(s, c, b, v)
@@ -1438,6 +1506,63 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 });
             }
         };
+        if let AtlasExpand(flight, part) = self.effect {
+            let (delta, scale) = part.frame(flight, if self.reduce { 1. } else { s.phase });
+            if scale <= 0.005 {
+                return;
+            }
+            let paint = |r: &mut Renderer, visible: Rectangle| {
+                self.content
+                    .as_widget()
+                    .draw(&t.children[0], r, theme, style, l, c, &visible)
+            };
+            if matches!(part, atlas::Part::Label) {
+                // Reveal the plaque at its native font size. Zooming text
+                // would populate the glyph cache with a new size every frame.
+                let (shift, reveal) = atlas::plaque(b, delta, scale);
+                if scale == 1. && shift == Vector::ZERO {
+                    draw(r);
+                } else if let Some(clip) = reveal.intersection(v) {
+                    r.with_layer(clip, |r| {
+                        r.with_translation(shift, |r| paint(r, *v - shift))
+                    });
+                }
+            } else {
+                let visible = atlas::local_viewport(*v, b.center(), delta, scale);
+                r.with_translation(delta, |r| zoom(r, b, scale, |r| paint(r, visible)));
+            }
+            return;
+        }
+        if let AtlasPlane(plane, slide) = self.effect {
+            if slide.is_none() || self.reduce {
+                draw(r);
+                return;
+            }
+            let k = s.phase;
+            match plane {
+                atlas::Plane::Sky => {
+                    if k > 0. {
+                        draw(r);
+                        fade(r, b, 0., theme.palette().background.scale_alpha(1. - k));
+                    }
+                }
+                _ => {
+                    let x = if plane == atlas::Plane::Atlas {
+                        1. - k
+                    } else {
+                        -k
+                    };
+                    let offset = Vector::new((x * b.width).round(), 0.);
+                    if let Some(clip) = (b + offset)
+                        .intersection(&b)
+                        .and_then(|rect| rect.intersection(v))
+                    {
+                        r.with_layer(clip, |r| r.with_translation(offset, draw));
+                    }
+                }
+            }
+            return;
+        }
         if let TitleShift(offset, opacity) = self.effect {
             if opacity > 0.
                 && let Some(clip) = b.intersection(v)
@@ -1953,6 +2078,35 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                     0.85 + 0.15 * ((t - 0.48) / 0.28).min(1.)
                 };
                 zoom(r, b, k, draw);
+                return;
+            }
+            BottomEdge(fraction, radius) => {
+                draw(r);
+                // Slice the card's rounded silhouette, keeping both lower corners intact.
+                let edge = Rectangle {
+                    y: b.y + b.height - 4.,
+                    height: 4.,
+                    ..b
+                };
+                let light = super::theme::light(theme);
+                let track = super::theme::muted(light).scale_alpha(0.22);
+                let paint = |r: &mut Renderer, width, color| {
+                    if let Some(clip) = (Rectangle { width, ..edge }).intersection(v) {
+                        r.with_layer(clip, |r| quad(r, b, radius, color, Default::default()));
+                    }
+                };
+                if fraction < 1. {
+                    paint(r, b.width, track);
+                }
+                if fraction > 0. {
+                    let inset = radius * 0.5;
+                    let width = if fraction >= 1. {
+                        b.width
+                    } else {
+                        inset + (b.width - 2. * inset) * fraction
+                    };
+                    paint(r, width, primary);
+                }
                 return;
             }
             Fill(p, color) | Ring(p, color, _) | LiveRing(p, color, _) => {

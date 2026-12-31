@@ -460,7 +460,6 @@ fn render_season_focus() {
     };
     let render = super::super::super::visual_tests::render;
     let _ = shell.update(send(Command::Enter(second)));
-    shell.cinema.atlas.covers = true;
     render(&shell, "atlas-sao");
     let _ = shell.update(send(Command::AllLinks(second)));
     render(&shell, "atlas-sao-all");
@@ -534,4 +533,556 @@ fn editing_a_temporarily_split_universe_does_not_duplicate_branches_on_rejoin() 
     let reunited = model::index(&data);
     assert_eq!(reunited[0].branches.len(), 2);
     assert!(reunited[0].branches.iter().any(|b| b.name == "Новая"));
+}
+
+#[test]
+fn series_flight_is_only_for_selecting_a_new_sphere() {
+    let mut shell = fixture();
+    shell.window_focused = true;
+    shell.reduce = false;
+    shell.system_reduce = false;
+    let [a, b] = [105, 100].map(Uuid::from_u128);
+    let _ = shell.update(send(Command::Directory));
+    let _ = shell.update(send(Command::Enter(a)));
+    let expand = Command::ExpandSeries(a, iced::Point::new(100., 150.), 48.);
+    let _ = shell.update(send(expand.clone()));
+    assert!(shell.cinema.atlas.expansion.is_some());
+    let _ = shell.update(send(Command::Select(b)));
+    assert!(shell.cinema.atlas.expansion.is_none());
+    let _ = shell.update(send(Command::Overview(b)));
+    assert!(shell.cinema.atlas.expansion.is_some());
+    assert!(shell.cinema.atlas.offset.is_some());
+    shell.reduce = true;
+    let _ = shell.update(send(expand));
+    assert!(shell.cinema.atlas.expansion.is_none());
+    let _ = shell.update(send(Command::Overview(a)));
+    assert!(shell.cinema.atlas.expansion.is_none());
+    let _ = shell.update(send(Command::Catalog));
+    assert!(shell.cinema.atlas.slide.is_none());
+}
+
+#[test]
+fn mode_heading_is_one_click_target_and_fits_the_catalog_drawer() {
+    use iced::advanced::{Layout, layout::Limits, widget::Tree};
+    use iced::mouse::{Button, Cursor, Event};
+    let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+        crate::ui::fonts::FAMILY,
+        iced::Pixels(16.),
+    ));
+    let mut shell = fixture();
+    for (context, label) in [
+        ("Режим просмотра", "Кинотека"),
+        ("Режим просмотра", "Вселенные"),
+        ("Вселенные", "Квартет попаданцев"),
+    ] {
+        for (x, y) in [(12., 6.), (14., 27.), (-18., 20.), (22., -3.), (22., 43.)] {
+            let mut el = shell.atlas_heading(context, label);
+            let mut tree = Tree::new(el.as_widget());
+            let node = el.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &Limits::new(Size::ZERO, shell.size),
+            );
+            let bounds = node.bounds();
+            assert_eq!(bounds.height, 40.);
+            assert_eq!(
+                node.children()[0].bounds(),
+                bounds.expand(tokens::MODE_HEADING_OUTSET)
+            );
+            let x = if x < 0. { bounds.width + x } else { x };
+            let mut messages = Vec::new();
+            for event in [
+                Event::ButtonPressed(Button::Left),
+                Event::ButtonReleased(Button::Left),
+            ] {
+                el.as_widget_mut().update(
+                    &mut tree,
+                    &iced::Event::Mouse(event),
+                    Layout::new(&node),
+                    Cursor::Available(iced::Point::new(x, y)),
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut iced::advanced::Shell::new(&mut messages),
+                    &bounds.expand(tokens::MODE_HEADING_OUTSET),
+                );
+            }
+            assert_eq!(messages.len(), 1);
+            let _ = shell.update(messages.pop().unwrap());
+            assert_eq!(shell.cinema.atlas.menu, Some(Menu::Mode));
+            let _ = shell.update(send(Command::Cancel));
+        }
+    }
+}
+
+#[test]
+#[ignore = "offscreen atlas at minimum and regular window sizes"]
+fn render_atlas_directory() {
+    let mut shell = fixture();
+    shell.reduce = true;
+    let mut data = shell.cinema.data.clone();
+    for title in data.titles.values_mut() {
+        title.cover = true;
+    }
+    for b in [101, 102, 103, 104] {
+        data.join(Uuid::from_u128(100), Uuid::from_u128(b))
+    }
+    shell.cinema.replace_data(data);
+    let _ = shell.update(send(Command::Directory));
+    let render = super::super::super::visual_tests::render;
+    for (w, h, light) in [
+        (900., 640., true),
+        (1020., 720., false),
+        (1280., 850., false),
+    ] {
+        shell.light_theme = light;
+        shell.size = Size::new(w, h);
+        let _ = shell.update(send(Command::Catalog));
+        render(&shell, "cinema-mode-heading");
+        let _ = shell.update(send(Command::Menu(Some(Menu::Mode))));
+        render(&shell, "cinema-mode-open");
+        let _ = shell.update(send(Command::Cancel));
+        let _ = shell.update(send(Command::Directory));
+        let _ = shell.update(send(Command::Scope(SearchScope::Universes)));
+        let _ = shell.update(send(Command::Find("Орбита".to_owned())));
+        render(&shell, "universe-grid");
+        let _ = shell.update(send(Command::Menu(Some(Menu::Scope))));
+        render(&shell, "universe-scope");
+        let _ = shell.update(send(Command::Cancel));
+    }
+    let _ = shell.update(send(Command::Enter(Uuid::from_u128(100))));
+    shell.size = Shell::MIN_WINDOW_SIZE;
+    render(&shell, "universe-minimum");
+    shell.cinema.atlas.cache.get_mut().unwrap()[0].name =
+        "Квартет попаданцев и другие герои параллельных миров".to_owned();
+    let _ = shell.update(send(Command::Select(Uuid::from_u128(100))));
+    let _ = shell.update(send(Command::Menu(Some(Menu::Mode))));
+    render(&shell, "universe-mode-open");
+    let _ = shell.update(send(Command::Cancel));
+    render(&shell, "universe-detail");
+    let _ = shell.update(send(Command::Overview(Uuid::from_u128(100))));
+    render(&shell, "universe-overview");
+}
+
+#[test]
+fn leaving_a_series_for_a_film_animates_the_new_layout() {
+    use Command::*;
+    let mut shell = fixture();
+    shell.window_focused = true;
+    shell.reduce = false;
+    shell.system_reduce = false;
+    let [series, film] = [105, 100].map(Uuid::from_u128);
+    let mut data = shell.cinema.data.clone();
+    data.titles.get_mut(&film).unwrap().film = true;
+    shell.cinema.replace_data(data);
+    for action in [Directory, Enter(series), Select(series), Select(film)] {
+        let _ = shell.update(send(action));
+    }
+    let atlas = &shell.cinema.atlas;
+    assert_eq!(atlas.detail(), Some(film));
+    assert!(atlas.expansion.is_some());
+    assert!(atlas.overview_offset.is_none());
+}
+
+#[test]
+fn overview_pan_only_survives_an_unchanged_layout() {
+    use Command::*;
+    let mut shell = fixture();
+    let id = Uuid::from_u128(105);
+    let key = shell.cinema.data.links().chronologies[0].id;
+    for action in [Directory, Enter(id), Select(id), Overview(id)] {
+        let _ = shell.update(send(action));
+    }
+    assert_eq!(shell.cinema.atlas.offset, Some(0.));
+    let _ = shell.update(send(Select(id)));
+    shell.size.width -= 200.;
+    let _ = shell.update(send(Overview(id)));
+    assert!(shell.cinema.atlas.offset.is_none());
+    for action in [Select(id), Highlight(0), Overview(id)] {
+        let _ = shell.update(send(action));
+    }
+    assert!(shell.cinema.atlas.offset.is_none());
+    for action in [Select(id), Fold, Chapter(key), Cancel] {
+        let _ = shell.update(send(action));
+    }
+    assert!(shell.cinema.atlas.overview_offset.is_none());
+    let _ = shell.update(send(Chapter(key)));
+    assert!(shell.cinema.atlas.folded.is_empty());
+    let _ = shell.update(send(Overview(id)));
+    assert!(shell.cinema.atlas.offset.is_none());
+}
+
+#[test]
+fn background_restores_map_and_keeps_season_navigation_local() {
+    use Command::*;
+    let mut shell = fixture();
+    shell.window_focused = true;
+    shell.reduce = false;
+    shell.system_reduce = false;
+    let [a, b] = [105, 100].map(Uuid::from_u128);
+    for action in [Directory, Enter(a)] {
+        let _ = shell.update(send(action));
+    }
+    assert!(shell.cinema.atlas.overview);
+    assert!(!shell.cinema.atlas.hide_covers);
+    for action in [Covers, Zoom(1), Select(a), Select(b), Overview(a)] {
+        let _ = shell.update(send(action));
+    }
+    assert_eq!(shell.cinema.atlas.detail(), Some(b));
+    for action in [AllLinks(b), Overview(b), AllLinks(b), EpisodePage(b, 10)] {
+        let _ = shell.update(send(action));
+    }
+    let atlas = &shell.cinema.atlas;
+    assert!(atlas.overview && !atlas.all_links && atlas.hide_covers);
+    assert!(atlas.episode_start.is_none());
+    assert!(atlas.expansion.is_some());
+    assert_eq!(atlas.zoom, 1);
+    assert_eq!(atlas.selection, Some(b));
+    assert!(shell.cinema.universe().is_some());
+    for action in [Back, Enter(b)] {
+        let _ = shell.update(send(action));
+    }
+    assert!(!shell.cinema.atlas.hide_covers);
+}
+
+#[test]
+fn stale_slide_completion_cannot_close_a_new_universe() {
+    let mut shell = fixture();
+    shell.window_focused = true;
+    shell.reduce = false;
+    shell.system_reduce = false;
+    let title = Uuid::from_u128(100);
+    let _ = shell.update(send(Command::Enter(title)));
+    let _ = shell.update(send(Command::Catalog));
+    let old = shell.cinema.atlas.slide.unwrap().start;
+    assert_eq!(shell.cinema.atlas.selection, Some(title));
+    let _ = shell.update(send(Command::Directory));
+    let _ = shell.update(send(Command::Enter(title)));
+    let _ = shell.update(send(Command::ModeSettled(old)));
+    assert!(shell.browsing_universes());
+    assert_eq!(shell.cinema.atlas.selection, Some(title));
+    let _ = shell.update(send(Command::Catalog));
+    let start = shell.cinema.atlas.slide.unwrap().start;
+    let _ = shell.update(send(Command::ModeSettled(start)));
+    assert!(shell.cinema.atlas.slide.is_none());
+    assert!(shell.cinema.atlas.selection.is_none());
+}
+
+#[test]
+fn directory_search_resets_only_universe_scroll() {
+    let mut shell = fixture();
+    shell.cinema.list_offset = 547.;
+    let _ = shell.update(send(Command::Directory));
+    let _ = shell.update(send(Command::DirectoryScroll(690.)));
+    let _ = shell.update(send(Command::Find("Орбита".to_owned())));
+    assert_eq!(shell.cinema.atlas.directory_offset, 0.);
+    assert_eq!(shell.cinema.atlas.query, "Орбита");
+    let _ = shell.update(send(Command::DirectoryScroll(270.)));
+    let _ = shell.update(send(Command::Menu(Some(Menu::Scope))));
+    assert!(shell.atlas_menu_open());
+    let _ = shell.update(send(Command::Scope(SearchScope::Titles)));
+    assert!(!shell.atlas_menu_open());
+    assert_eq!(shell.cinema.atlas.directory_offset, 0.);
+    assert_eq!(shell.cinema.atlas.query, "Орбита");
+    let _ = shell.update(send(Command::Enter(Uuid::from_u128(100))));
+    let _ = shell.update(send(Command::Menu(Some(Menu::Scope))));
+    let _ = shell.update(send(Command::Scope(SearchScope::All)));
+    assert!(!shell.atlas_menu_open());
+    let _ = shell.update(send(Command::Back));
+    assert!(shell.atlas_directory());
+    assert_eq!(shell.cinema.atlas.scope, SearchScope::Titles);
+    assert_eq!(shell.cinema.atlas.query, "Орбита");
+    let _ = shell.update(send(Command::Find(String::new())));
+    assert!(shell.cinema.atlas.query.is_empty());
+    assert_eq!(shell.cinema.atlas.scope, SearchScope::Titles);
+    assert_eq!(shell.cinema.list_offset, 547.);
+}
+
+#[test]
+fn directory_scopes_separate_names_and_keep_chronologies_in_all() {
+    use SearchScope::*;
+    let mut data = State::demo().data;
+    let mut u = model::index(&data).remove(0);
+    u.name = "Галактика".into();
+    u.chapters[0].name = "Пролог".into();
+    data.titles.get_mut(&u.ids[0]).unwrap().name = "Путешествие".into();
+    for (needle, universe, title) in [
+        ("галактика", true, false),
+        ("пролог", false, false),
+        ("путешествие", false, true),
+        ("", true, true),
+    ] {
+        assert!(All.matches(&u, &data, needle));
+        assert_eq!(Universes.matches(&u, &data, needle), universe);
+        assert_eq!(Titles.matches(&u, &data, needle), title);
+    }
+    assert!(!All.matches(&u, &data, "нет совпадений"));
+}
+
+#[test]
+#[ignore = "offscreen grouped overview on an isolated library copy"]
+fn render_grouped_story() {
+    let Some(path) = std::env::var_os("DREAMLIST_ATLAS_FIXTURE") else {
+        return;
+    };
+    let lib = Library::open_for_ui(std::path::Path::new(&path)).unwrap();
+    let mut shell = fixture();
+    shell.cinema.replace_data(lib.cinema().unwrap());
+    shell.reduce = true;
+    let render = super::super::super::visual_tests::render;
+    for (title, name) in [
+        ("Квартет попаданцев", "quartet"),
+        ("Мстители", "marvel"),
+        ("Мастера меча онлайн", "sao"),
+        ("Звёздные войны", "galaxy"),
+    ] {
+        let Some(id) = shell
+            .cinema
+            .universes()
+            .iter()
+            .find(|u| u.name.starts_with(title))
+            .map(|u| u.ids[0])
+        else {
+            continue;
+        };
+        let _ = shell.update(send(Command::Directory));
+        let _ = shell.update(send(Command::Enter(id)));
+        for (w, h, light) in [(1280., 850., false), (900., 640., true)] {
+            shell.size = Size::new(w, h);
+            shell.light_theme = light;
+            render(&shell, name);
+        }
+    }
+}
+
+#[test]
+fn season_map_redraws_both_ways_and_background_really_dismisses_it() {
+    use crate::ui::effects::atlas::EXPAND;
+    use iced::advanced::{Layout, Shell as Events, clipboard::Null, layout::Limits, widget::Tree};
+    use iced::{
+        Event, Rectangle, mouse,
+        window::{Event::RedrawRequested, RedrawRequest},
+    };
+    let mut shell = fixture();
+    shell.window_focused = true;
+    shell.reduce = false;
+    shell.system_reduce = false;
+    let a = Uuid::from_u128(105);
+    for action in [
+        Command::Directory,
+        Command::Enter(a),
+        Command::ExpandSeries(a, iced::Point::new(180., 225.), 48.),
+    ] {
+        let _ = shell.update(send(action));
+    }
+    let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+        crate::ui::fonts::FAMILY,
+        iced::Pixels(16.),
+    ));
+    for overview in [false, true] {
+        let c = &shell.cinema;
+        assert_eq!(c.atlas.overview, overview);
+        let start = c.atlas.expansion.as_ref().unwrap().timeline().start;
+        let u = c.universe().unwrap();
+        let layout = graph::Layout::new(c, u, shell.size.width);
+        let h = graph::map_height(shell.size.height, overview);
+        let size = Size::new(shell.size.width, h);
+        let mut el = graph::map(&shell, u, &layout, h, true);
+        let mut tree = Tree::new(el.as_widget());
+        let node = el
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));
+        let mut messages = vec![];
+        let mut event = |e: Event| {
+            let mut events = Events::new(&mut messages);
+            el.as_widget_mut().update(
+                &mut tree,
+                &e,
+                Layout::new(&node),
+                mouse::Cursor::Available(iced::Point::new(4., 4.)),
+                &renderer,
+                &mut Null,
+                &mut events,
+                &Rectangle::with_size(size),
+            );
+            events.redraw_request()
+        };
+        for t in [0, 25, 50, 75] {
+            assert_eq!(
+                event(Event::Window(RedrawRequested(start + EXPAND * t / 100))),
+                RedrawRequest::NextFrame
+            );
+        }
+        assert_eq!(
+            event(Event::Window(RedrawRequested(start + EXPAND * 2))),
+            RedrawRequest::Wait
+        );
+        event(Event::Mouse(mouse::Event::ButtonPressed(
+            mouse::Button::Left,
+        )));
+        event(Event::Mouse(mouse::Event::ButtonReleased(
+            mouse::Button::Left,
+        )));
+        assert_eq!(messages.len(), usize::from(!overview));
+        for m in messages {
+            let _ = shell.update(m);
+        }
+    }
+}
+
+#[test]
+#[ignore = "sample both directions of the season animation on an isolated library copy"]
+fn render_season_transition() {
+    use crate::ui::effects::atlas::EXPAND;
+    use iced::advanced::{
+        Layout, Renderer as _, Shell as Events, clipboard::Null, layout::Limits, widget::Tree,
+    };
+    use iced::{Event, Rectangle, mouse, window::Event::RedrawRequested};
+    let Some(path) = std::env::var_os("DREAMLIST_ATLAS_FIXTURE") else {
+        return;
+    };
+    let lib = Library::open_for_ui(std::path::Path::new(&path)).unwrap();
+    let mut shell = fixture();
+    shell.cinema.replace_data(lib.cinema().unwrap());
+    shell.window_focused = true;
+    shell.reduce = false;
+    shell.system_reduce = false;
+    let Some(u) = shell
+        .cinema
+        .universes()
+        .iter()
+        .find(|u| u.name.starts_with("Квартет попаданцев"))
+    else {
+        return;
+    };
+    let l = graph::Layout::new(&shell.cinema, u, shell.size.width);
+    let Some(&id) = u.ids.iter().find(|id| {
+        shell.cinema.data.titles[id].name.starts_with("Повелитель") && l.seasons(**id).is_some()
+    }) else {
+        return;
+    };
+    let first = u.ids[0];
+    let _ = shell.update(send(Command::Directory));
+    let _ = shell.update(send(Command::Enter(first)));
+    use iced::advanced::renderer::Headless;
+    let profile = std::env::var_os("DREAMLIST_ATLAS_GPU").is_some();
+    let mut renderer = if profile {
+        async_io::block_on(iced::Renderer::new(
+            crate::ui::fonts::FAMILY,
+            iced::Pixels(16.),
+            Some("wgpu"),
+        ))
+        .expect("WGPU adapter for the optional GPU test")
+    } else {
+        iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            crate::ui::fonts::FAMILY,
+            iced::Pixels(16.),
+        ))
+    };
+    let mut tree = Tree::empty();
+    let size = shell.size;
+    let bounds = Rectangle::with_size(size);
+    let dir = std::path::Path::new("target/p12-visual");
+    std::fs::create_dir_all(dir).unwrap();
+    // Finish the page slide first. Simulated redraw timestamps do not
+    // advance the wall clock used when capturing an interrupted transition.
+    shell.cinema.atlas.slide = None;
+    for (action, name) in [
+        (None, "warmup"),
+        (Some(Command::Select(id)), "expand"),
+        (Some(Command::Overview(id)), "return"),
+    ] {
+        shell.cinema.atlas.expansion = None;
+        let start = if let Some(action) = action {
+            let _ = shell.update(send(action));
+            shell
+                .cinema
+                .atlas
+                .expansion
+                .as_ref()
+                .unwrap()
+                .timeline()
+                .start
+        } else if profile {
+            Instant::now()
+        } else {
+            continue;
+        };
+        let mut el = if profile {
+            // Restore the normal thumbnail cache bypassed by one-shot demo renders.
+            motion(MotionFx::AtlasPosters(false), shell.view())
+        } else {
+            shell.view()
+        };
+        let widget = el.as_widget_mut();
+        tree.diff(&*widget);
+        let node = widget.layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));
+        let layout = Layout::new(&node);
+        let theme = shell.theme();
+        let style = iced::advanced::renderer::Style {
+            text_color: theme.palette().text,
+        };
+        let steps = if name == "warmup" {
+            vec![0; 6]
+        } else if profile {
+            (0..=100).step_by(4).collect()
+        } else {
+            vec![0, 35, 65, 100]
+        };
+        let mut samples = vec![];
+        for step in steps {
+            let tick = Instant::now();
+            let cursor = mouse::Cursor::Unavailable;
+            widget.update(
+                &mut tree,
+                &Event::Window(RedrawRequested(start + EXPAND * step / 100)),
+                layout,
+                cursor,
+                &renderer,
+                &mut Null,
+                &mut Events::new(&mut vec![]),
+                &bounds,
+            );
+            renderer.reset(bounds);
+            widget.draw(
+                &tree,
+                &mut renderer,
+                &theme,
+                &style,
+                layout,
+                cursor,
+                &bounds,
+            );
+            if profile {
+                // Synchronous GPU readback measures full offscreen cost, not display FPS.
+                let frame =
+                    renderer.screenshot(Size::new(2560, 1700), 2., theme.palette().background);
+                samples.push(tick.elapsed().as_micros());
+                assert_eq!(frame.len(), 2560 * 1700 * 4);
+                continue;
+            }
+            let iced::Renderer::Secondary(r) = &mut renderer else {
+                unreachable!()
+            };
+            let mut pixels = tiny_skia::Pixmap::new(1280, 850).unwrap();
+            let mut mask = tiny_skia::Mask::new(1280, 850).unwrap();
+            let viewport =
+                iced_tiny_skia::graphics::Viewport::with_physical_size(Size::new(1280, 850), 1.);
+            r.draw(
+                &mut pixels.as_mut(),
+                &mut mask,
+                &viewport,
+                &[bounds],
+                theme.palette().background,
+            );
+            for pixel in pixels.data_mut().chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+            pixels
+                .save_png(dir.join(format!("atlas-{name}-{step}.png")))
+                .unwrap();
+        }
+        if profile {
+            eprintln!("Atlas {name}, frame + readback (µs): {samples:?}");
+        }
+    }
 }

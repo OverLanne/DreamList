@@ -220,13 +220,23 @@ impl Shell {
             progress,
             pad,
             origin_width: GRIP_WIDTH,
+            outset: 0.,
         };
         let gap = self.header_gap(pad);
         let handle = Space::new().height(gap);
         // Retain horizontal tab scroll and selection while the strip is hidden.
         let drawer = {
             motion(
-                MotionFx::ClipBounds(Some(reveal)),
+                // The floating panel already has room around the mode button.
+                // At the top only the control clip needs the extra space.
+                MotionFx::ClipBounds(Some(crate::ui::glass::Reveal {
+                    outset: if self.nav.page == Page::Cinema {
+                        (tokens::MODE_HEADING_OUTSET - inset_y).max(0.)
+                    } else {
+                        0.
+                    },
+                    ..reveal
+                })),
                 pin(container(
                     mouse_area(
                         container(heading)

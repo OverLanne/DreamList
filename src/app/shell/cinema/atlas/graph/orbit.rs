@@ -6,6 +6,85 @@ fn watched(t: &Title) -> bool {
     matches!(t.status, WATCHED | REWATCHING)
 }
 
+fn segment_ink(c: &State, part: &[Uuid], light: bool) -> (Color, f32, bool) {
+    let playing = part.iter().any(|i| c.data.titles[i].status == WATCHING);
+    let finished = part.iter().filter(|i| watched(&c.data.titles[i])).count();
+    let (ink, alpha) = if playing {
+        (color(2, light), 1.)
+    } else if finished > 0 {
+        (
+            tokens::accent(light),
+            0.45 + 0.55 * finished as f32 / part.len() as f32,
+        )
+    } else {
+        (tokens::muted(light), 0.56)
+    };
+    (ink, alpha, playing)
+}
+pub(super) fn inks(c: &State, ids: &[Uuid], light: bool) -> Vec<Color> {
+    let count = ids.len().min(36);
+    (0..count)
+        .map(|i| {
+            let (ink, alpha, _) = segment_ink(
+                c,
+                &ids[i * ids.len() / count..(i + 1) * ids.len() / count],
+                light,
+            );
+            ink.scale_alpha(alpha)
+        })
+        .collect()
+}
+
+/// Shrink the existing rim pieces into the season buttons without generating
+/// a new SVG or decoding artwork at every intermediate radius.
+pub(super) struct Opening {
+    pub flight: Flight,
+    pub orbit: Orbit,
+    pub colors: Vec<Color>,
+}
+impl Opening {
+    pub fn draw(&self, r: &mut iced::Renderer, b: Rectangle, t: f32) {
+        if t >= 0.68 {
+            return;
+        }
+        let (shift, scale) = self.flight.frame(t);
+        let center = self.orbit.center + shift + iced::Vector::new(b.x, b.y);
+        let count = self.colors.len();
+        let step = TAU / count as f32;
+        let span = step - (step * 0.36).min(0.19);
+        let k = smooth(t / 0.56);
+        let alpha = 1. - smooth((t - 0.4) / 0.28);
+        let radius = (self.orbit.size + 8.) * scale / 2. + 3.;
+        for (i, color) in self.colors.iter().enumerate() {
+            let target = self.orbit.point(i, count) - self.orbit.center;
+            let angle = target.y.atan2(target.x);
+            let start = (i as f32 + 0.5) * step - TAU / 4.;
+            let delta = (angle - start + TAU / 2.).rem_euclid(TAU) - TAU / 2.;
+            let arc = span * (1. - k);
+            let reach = radius + (self.orbit.radius - radius) * smooth((t - 0.26) / 0.66);
+            let samples = (arc * reach / 1.3).ceil().max(1.) as usize;
+            for j in 0..=samples {
+                let a = start + delta * k + arc * (j as f32 / samples as f32 - 0.5);
+                let p = center + iced::Vector::new(a.cos() * reach, a.sin() * reach);
+                let w = (radius * 0.09).clamp(2., 4.);
+                r.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: p.x - w / 2.,
+                            y: p.y - w / 2.,
+                            width: w,
+                            height: w,
+                        },
+                        border: iced::border::rounded(w),
+                        ..Default::default()
+                    },
+                    color.scale_alpha(alpha),
+                );
+            }
+        }
+    }
+}
+
 pub(super) fn segments(c: &State, ids: &[Uuid], light: bool) -> (Svg, usize) {
     let done = ids.iter().filter(|i| watched(&c.data.titles[i])).count();
     let mut svg = String::from(
@@ -18,18 +97,7 @@ pub(super) fn segments(c: &State, ids: &[Uuid], light: bool) -> (Svg, usize) {
     let gap = (stride * 0.36).min(0.19);
     for j in 0..count {
         let part = &ids[j * ids.len() / count..(j + 1) * ids.len() / count];
-        let playing = part.iter().any(|i| c.data.titles[i].status == WATCHING);
-        let finished = part.iter().filter(|i| watched(&c.data.titles[i])).count();
-        let (ink, alpha) = if playing {
-            (color(2, light), 1.)
-        } else if finished > 0 {
-            (
-                tokens::accent(light),
-                0.45 + 0.55 * finished as f32 / part.len() as f32,
-            )
-        } else {
-            (tokens::muted(light), 0.56)
-        };
+        let (ink, alpha, playing) = segment_ink(c, part, light);
         let [r, g, b, _] = ink.into_rgba8();
         let width = (if playing { 8.0_f32 } else { 5. }).min(54. * gap * 0.7);
         let point = |angle: f32| (60. + 54. * angle.sin(), 60. - 54. * angle.cos());
@@ -125,7 +193,14 @@ impl Orbit {
             },
         )
     }
-    pub fn moons(&self, c: &State, ids: &[Uuid], pick: Uuid) -> Vec<Element<'static, Message>> {
+    pub fn moons(
+        &self,
+        c: &State,
+        ids: &[Uuid],
+        pick: Uuid,
+        flight: Option<Flight>,
+        returning: Option<f32>,
+    ) -> Vec<Element<'static, Message>> {
         let labels = super::super::season_chips(c, ids, pick, 5);
         let count = labels.len();
         if count < 2 {
@@ -232,7 +307,12 @@ impl Orbit {
                         link_hint(moon, hint)
                     },
                 );
-                pin(moon).x(point.x - half).y(point.y - half).into()
+                let delta = self.center - point;
+                let part = returning.map_or(Part::Moon(delta), |k| Part::Retract(delta, k));
+                pin(expand(flight, part, moon))
+                    .x(point.x - half)
+                    .y(point.y - half)
+                    .into()
             })
             .collect()
     }

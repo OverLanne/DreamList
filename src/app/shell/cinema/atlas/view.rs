@@ -81,32 +81,99 @@ fn strip<'a>(r: iced::widget::Row<'a, Message>, id: &'static str) -> Element<'a,
         .into()
 }
 impl Shell {
-    pub(in crate::app::shell::cinema) fn atlas_menu(
+    // The catalog drawer gives the heading exactly 40 px. Keep the same
+    // baseline and hit area on the directory and on individual maps.
+    pub(in crate::app::shell::cinema) fn atlas_heading(
+        &self,
+        context: &'static str,
+        label: &str,
+    ) -> Element<'static, Message> {
+        let open = self.cinema.atlas.menu == Some(Menu::Mode);
+        let title = column![
+            text(context)
+                .size(12)
+                .line_height(iced::Pixels(13.))
+                .color(tokens::accent(self.light_theme)),
+            text(label.to_owned())
+                .size(24)
+                .line_height(iced::Pixels(26.))
+                .wrapping(text::Wrapping::None),
+        ]
+        .spacing(1);
+        let arrow = if open {
+            Icon::ChevronUp
+        } else {
+            Icon::ChevronDown
+        };
+        let chevron = container(icon(arrow).style(move |theme, _| {
+            let light = tokens::light(theme);
+            iced::widget::svg::Style {
+                color: Some(if open {
+                    tokens::accent(light)
+                } else {
+                    tokens::muted(light)
+                }),
+            }
+        }))
+        .center(24)
+        .style(move |theme| container::Style {
+            background: Some(
+                if open {
+                    tokens::selected_fill(theme, false, 0.18)
+                } else {
+                    tokens::muted(tokens::light(theme)).scale_alpha(0.15)
+                }
+                .into(),
+            ),
+            border: iced::border::rounded(12),
+            ..Default::default()
+        });
+        let extra = tokens::MODE_HEADING_OUTSET;
+        let trigger = button(row![title, chevron].align_y(Center).spacing(9))
+            .padding([extra, 6. + extra])
+            .style(move |theme, status| button::Style {
+                background: (open
+                    || matches!(status, button::Status::Hovered | button::Status::Pressed))
+                .then(|| tokens::muted(tokens::light(theme)).scale_alpha(0.12).into()),
+                text_color: theme.palette().text,
+                border: iced::border::rounded(11),
+                ..Default::default()
+            })
+            .on_press(send(Cmd::Menu((!open).then_some(Menu::Mode))));
+        // Let the hit area and menu anchor grow into the surrounding gap
+        // without moving the text, category tabs or adjacent actions.
+        container(self.atlas_popover(Menu::Mode, trigger.into()))
+            .padding(-extra)
+            .into()
+    }
+    pub(super) fn atlas_menu(&self, m: Menu, label: &str, size: f32) -> Element<'static, Message> {
+        let open = self.cinema.atlas.menu == Some(m);
+        let content = row![]
+            .align_y(Center)
+            .spacing(7)
+            .extend((m == Menu::Order).then(|| icon(Icon::Sort).into()))
+            .push(
+                text(label.to_owned())
+                    .size(size)
+                    .wrapping(text::Wrapping::None),
+            )
+            .push(icon(Icon::ChevronDown));
+        let trigger = button(content)
+            .on_press(send(Cmd::Menu((!open).then_some(m))))
+            .padding(if m == Menu::Scope { [5, 8] } else { [2, 4] })
+            .style(move |t, s| style(t, s, open || m == Menu::Scope));
+        self.atlas_popover(m, trigger.into())
+    }
+    fn atlas_popover(
         &self,
         m: Menu,
-        label: &str,
-        size: f32,
+        trigger: Element<'static, Message>,
     ) -> Element<'static, Message> {
         let a = &self.cinema.atlas;
         let open = a.menu == Some(m);
-        let mut trigger = row![].align_y(Center).spacing(7);
-        if m == Menu::Order {
-            trigger = trigger.push(icon(Icon::Sort))
-        }
-        let trigger = button(
-            trigger
-                .push(
-                    text(label.to_owned())
-                        .size(size)
-                        .wrapping(text::Wrapping::None),
-                )
-                .push(icon(Icon::ChevronDown)),
-        )
-        .on_press(send(Cmd::Menu((!open).then_some(m))))
-        .padding([2, 4])
-        .style(move |t, s| style(t, s, open));
         let active = a.active;
         let order = a.order;
+        let scope = a.scope;
         let panel: crate::ui::sort_popup::Content<'static, Message> = Box::new(move || {
             let options = match m {
                 Menu::Mode => column![
@@ -117,6 +184,17 @@ impl Shell {
                     [Order::Story, Order::Release, Order::Manual]
                         .into_iter()
                         .map(|o| choice(o.label(), Icon::Sort, Cmd::Order(o), order == o)),
+                ),
+                Menu::Scope => iced::widget::Column::with_children(
+                    [
+                        (SearchScope::All, Icon::Search),
+                        (SearchScope::Universes, Icon::Orbit),
+                        (SearchScope::Titles, Icon::Film),
+                    ]
+                    .into_iter()
+                    .map(|(item, icon)| {
+                        choice(item.label(), icon, Cmd::Scope(item), scope == item)
+                    }),
                 ),
             };
             container(options.spacing(3))
@@ -130,32 +208,64 @@ impl Shell {
             && self.nav.dialog.is_none()
             && a.sheet.is_none();
         crate::ui::sort_popup::anchored(
-            trigger.into(),
+            trigger,
             enabled.then_some(panel),
             open,
             send(Cmd::Menu(None)),
             !self.motion_enabled(),
         )
     }
-    pub(in crate::app::shell::cinema) fn atlas_page(&self) -> Element<'_, Message> {
+    pub(in crate::app::shell) fn cinema_page(&self) -> Element<'_, Message> {
+        use crate::ui::effects::atlas::Plane;
         let c = &self.cinema;
+        let active = c.atlas.active;
+        let slide = c
+            .atlas
+            .slide
+            .filter(|s| self.motion_enabled() && s.to_atlas == active && s.start.elapsed() < SLIDE);
         let animated = self.motion_enabled()
             && self.window_focused
             && !self.cinema_present()
             && self.nav.dialog.is_none()
             && self.nav.overlay.is_none()
             && c.atlas.sheet.is_none();
-        let page = match c.universe() {
+        // Keep each scrollable in its own slot through both directions of the slide.
+        let blank = || -> Element<'_, Message> { Space::new().width(Fill).height(Fill).into() };
+        let sky = if active || slide.is_some() {
+            recovery::cosmos(self.light_theme, animated)
+        } else {
+            blank()
+        };
+        let catalog = if !active || slide.is_some() {
+            self.cinema_catalog()
+        } else {
+            blank()
+        };
+        let worlds = if active || slide.is_some() {
+            self.atlas_page(animated)
+        } else {
+            blank()
+        };
+        stack![
+            motion(MotionFx::AtlasPlane(Plane::Sky, slide), sky),
+            motion(MotionFx::AtlasPlane(Plane::Catalog, slide), catalog),
+            motion(MotionFx::AtlasPlane(Plane::Atlas, slide), worlds)
+        ]
+        .width(Fill)
+        .height(Fill)
+        .clip(true)
+        .into()
+    }
+    fn atlas_page(&self, animated: bool) -> Element<'_, Message> {
+        let c = &self.cinema;
+        let content = match c.universe() {
             Some(u) => self.constellation(u, animated),
             None => self.directory(),
         };
-        let content = stack![recovery::cosmos(self.light_theme, animated), page]
-            .width(Fill)
-            .height(Fill);
         // Offscreen snapshots are one-shot draws without an event loop.
         #[cfg(test)]
         if self.demo {
-            return content.into();
+            return content;
         }
         motion(
             MotionFx::AtlasPosters(c.atlas.selection.is_none() && c.atlas.directory_offset <= 0.),
@@ -165,37 +275,23 @@ impl Shell {
     fn directory(&self) -> Element<'_, Message> {
         let c = &self.cinema;
         let a = &c.atlas;
-        let title = row![
-            self.atlas_menu(Menu::Mode, "Вселенные", 27.),
-            Space::new().width(Fill),
-            text_input("Вселенная, хронология или тайтл", &a.query)
-                .id("search")
-                .style(tokens::input)
-                .on_input(|q| send(Cmd::Find(q)))
-                .width(330)
-                .padding(10)
-                .size(14)
-        ]
-        .align_y(Center);
         let mut list = column![];
         let needle = a.query.trim().to_lowercase();
         let filtered: Vec<_> = c
             .universes()
             .iter()
-            .filter(|u| {
-                needle.is_empty()
-                    || u.name.to_lowercase().contains(&needle)
-                    || u.chapters
-                        .iter()
-                        .any(|ch| ch.name.to_lowercase().contains(&needle))
-                    || u.ids
-                        .iter()
-                        .any(|i| c.data.titles[i].name.to_lowercase().contains(&needle))
-            })
+            .filter(|u| a.scope.matches(u, &c.data, &needle))
             .collect();
-        let cols = (self.size.width / 339.).floor().clamp(2., 5.) as usize;
+        let title = row![
+            self.atlas_heading("Режим просмотра", "Вселенные"),
+            Space::new().width(Fill),
+            directory::search(self, filtered.len())
+        ]
+        .align_y(Center);
+        let cols = if self.size.width < 1020. { 2 } else { 3 };
+        let width = (self.size.width - 44. - (cols - 1) as f32 * 14.) / cols as f32;
         let count = filtered.len().div_ceil(cols);
-        let stride = 186.;
+        let stride = directory::STRIDE;
         let offset = a
             .directory_offset
             .min((count as f32 * stride - (self.size.height - 160.)).max(0.));
@@ -204,35 +300,7 @@ impl Shell {
             let group = &filtered[j * cols..((j + 1) * cols).min(filtered.len())];
             let mut r = row![].spacing(14);
             for u in group {
-                let id = u.ids[0];
-                let mut covers = row![].spacing(7);
-                for i in u.ids.iter().take(4) {
-                    covers = covers.push(self.poster(&c.data.titles[i], 52., 67., 8.));
-                }
-                let caption = column![
-                    covers,
-                    text(short(&u.name, 26)).size(17).height(46),
-                    text(format!(
-                        "Просмотрено {} из {}   ·   Веток {}",
-                        u.watched,
-                        u.ids.len(),
-                        u.branches.len()
-                    ))
-                    .size(12)
-                    .color(tokens::muted(self.light_theme))
-                ]
-                .spacing(9);
-                let card = button(caption)
-                    .width(Fill)
-                    .padding(12)
-                    .on_press(send(Cmd::Enter(id)))
-                    .style(|t, s| style(t, s, false));
-                let settings = tool(Icon::Settings, "Настроить ветки", Cmd::Configure(u.key));
-                r = r.push(
-                    container(row![card, container(settings).padding(6)])
-                        .width(Fill)
-                        .style(tokens::panel),
-                );
+                r = r.push(directory::card(self, u, width));
             }
             for _ in group.len()..cols {
                 r = r.push(Space::new().width(Fill))
@@ -280,9 +348,9 @@ impl Shell {
             container(icon(Icon::Check)).center(32)
         ];
         let pick = a.selection.unwrap_or(u.ids[0]);
-        let seasons = l.seasons(pick);
+        let seasons = a.detail().and_then(|id| l.seasons(id));
         // Reserve space for navigation, count, actions, spacing and the chevron.
-        let available = (self.size.width - if seasons.is_some() { 570. } else { 450. }).max(80.);
+        let available = (self.size.width - if seasons.is_some() { 592. } else { 472. }).max(80.);
         let heading = shorten_at(&u.name, available, 24.);
         let head = row![
             tool(
@@ -294,7 +362,7 @@ impl Shell {
                 },
                 Cmd::Back
             ),
-            self.atlas_menu(Menu::Mode, heading.as_deref().unwrap_or(&u.name), 24.),
+            self.atlas_heading("Вселенные", heading.as_deref().unwrap_or(&u.name)),
             iced::widget::rule::vertical(1),
             progress,
             column![
@@ -425,18 +493,56 @@ impl Shell {
                 Cmd::Fold,
                 !a.folded.is_empty() || !a.hidden.is_empty()
             ),
-            pill(Icon::Picture, "Обложки", Cmd::Covers, a.covers),
+            pill(Icon::Picture, "Обложки", Cmd::Covers, !a.hide_covers),
             navigation,
             tool(Icon::Minus, "Уменьшить", Cmd::Zoom(-1)),
             button(text(format!("{:.0}%", graph::scale(a.zoom) * 100.)).size(12))
                 .on_press(send(Cmd::Zoom(0)))
                 .style(button::text),
             tool(Icon::New, "Увеличить", Cmd::Zoom(1)),
-            tool(Icon::Reset, "Показать выбранный тайтл", Cmd::Center)
+            tool(
+                Icon::Reset,
+                if a.overview {
+                    "Вернуться к последнему тайтлу"
+                } else {
+                    "Показать выбранный тайтл"
+                },
+                Cmd::Center
+            )
         ]
         .spacing(9)
         .height(38)
         .align_y(Center);
+        let inset = |e: Element<'a, Message>| container(e).padding([0, 22]).width(Fill);
+        let h = graph::map_height(self.size.height, a.overview);
+        let slide = |el: Element<'a, Message>| {
+            if let Some(t) = a.expansion.as_ref().filter(|t| animated && t.active()) {
+                motion(
+                    MotionFx::AtlasExpand(
+                        t.timeline(),
+                        crate::ui::effects::atlas::Part::Controls(t.controls),
+                    ),
+                    el,
+                )
+            } else {
+                el
+            }
+        };
+        if a.overview {
+            return container(
+                column![
+                    inset(head.into()),
+                    graph::map(self, u, &l, h, animated),
+                    slide(container(legend).center_x(Fill).height(48).into()),
+                    slide(inset(bar.into()).into())
+                ]
+                .spacing(9),
+            )
+            .padding([10, 0])
+            .width(Fill)
+            .height(Fill)
+            .into();
+        }
         let t = &c.data.titles[&pick];
         let branch = match u.memberships.get(&pick).map(Vec::as_slice) {
             Some([k]) => short(&u.branches[*k].name, 26),
@@ -468,7 +574,7 @@ impl Shell {
         }
         if !compact
             && !a.all_links
-            && let Some(route) = l.route(c, pick, &u.name)
+            && let Some(route) = l.route(c, pick)
         {
             meta.push_str(&format!("   ·   {route}"));
         }
@@ -561,15 +667,14 @@ impl Shell {
             .style(tokens::panel)
             .width(Fill);
         // Reserve the same map bounds when selecting a film or a season.
-        let h = (self.size.height - tokens::HEADER_HEIGHT - 267.).max(304.);
-        let inset = |e: Element<'a, Message>| container(e).padding([0, 22]).width(Fill);
+
         container(
             column![
                 inset(head.into()),
                 graph::map(self, u, &l, h, animated),
-                container(legend).center_x(Fill).height(48),
-                inset(bar.into()),
-                inset(foot.into())
+                slide(container(legend).center_x(Fill).height(48).into()),
+                slide(inset(bar.into()).into()),
+                slide(inset(foot.into()).into())
             ]
             .spacing(if episodic { 3 } else { 9 }),
         )

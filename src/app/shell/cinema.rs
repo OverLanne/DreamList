@@ -5101,10 +5101,7 @@ impl Shell {
         )
     }
 
-    pub(super) fn cinema_page(&self) -> Element<'_, Message> {
-        if self.cinema.atlas.active {
-            return self.atlas_page();
-        }
+    fn cinema_catalog(&self) -> Element<'_, Message> {
         let c = &self.cinema;
         let counts = c.category_counts();
         let total: usize = counts.values().sum();
@@ -5139,11 +5136,7 @@ impl Shell {
         .width(Fill);
         let compact = self.size.width < 1100.;
         let mut heading = row![
-            self.atlas_menu(
-                atlas::Menu::Mode,
-                labels::KINOTEKA,
-                if compact { 24. } else { tokens::TITLE_SIZE }
-            ),
+            self.atlas_heading("Режим просмотра", labels::KINOTEKA),
             categories
         ]
         .spacing(tokens::SECTION_GAP)
