@@ -113,6 +113,7 @@ pub enum Effect {
     AtlasPlane(atlas::Plane, Option<atlas::Slide>),
     AtlasPiece(atlas::Piece),
     AtlasExpand(atlas::Flight, atlas::Part),
+    AtlasInspectorIdle,
     AtlasPosters(bool),
     AtlasGlass(Option<(atlas::Inspector, Option<atlas::Flight>)>),
     AtlasMoon(Vector, bool),
@@ -135,6 +136,14 @@ pub enum Effect {
     IconMenu(MenuIcons),
     // An outside click also activates the other control in the same card.
     InlineMenu,
+    SeasonScroll {
+        work: String,
+        selected: usize,
+        pitch: f32,
+        start: usize,
+    },
+    EpisodeScroll(String, f32),
+    SeasonRail(usize),
     Rail(usize),
     RailVertical(usize),
     Switch(usize, String),
@@ -165,9 +174,8 @@ pub enum Effect {
     TitleGhost,
     SectionMarker(f32, f32, u8, u8),
     Hover,
-    EpisodeStar {
-        left: Option<bool>,
-        right: Option<bool>,
+    EpisodeCell {
+        next: bool,
         watched: bool,
         ink: Color,
     },
@@ -664,9 +672,14 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             inset.set(node.size().height);
             return node;
         }
-        self.content
+        let node = self
+            .content
             .as_widget_mut()
-            .layout(&mut t.children[0], r, l)
+            .layout(&mut t.children[0], r, l);
+        if matches!(self.effect, SeasonScroll { .. } | EpisodeScroll(..)) {
+            self.place_strip(t, Layout::new(&node), r);
+        }
+        node
     }
     fn operate(&mut self, t: &mut Tree, l: Layout<'_>, r: &Renderer, o: &mut dyn Operation) {
         if self.outgoing_atlas_layer()
@@ -803,6 +816,15 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             return;
         }
         let c = self.cursor(s, c, l.bounds(), v);
+        if matches!(self.effect, SeasonScroll { .. }) {
+            let c = self.season_input(t, e, l, c, r, sh);
+            if !matches!(e, Event::Mouse(mouse::Event::WheelScrolled { .. })) {
+                self.content
+                    .as_widget_mut()
+                    .update(&mut t.children[0], e, l, c, r, cb, sh, v);
+            }
+            return;
+        }
         let was_captured = sh.is_event_captured();
         let previous_press = PRESSED.get();
         // The final bounds are no longer hit targets during the exit zoom.
@@ -836,6 +858,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         if matches!(
             self.effect,
             VirtualRows(..)
+                | EpisodeScroll(..)
                 | ClipBounds(_)
                 | ScrollFit
                 | MeasureInset(_)
@@ -844,6 +867,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 | AtlasPosters(_)
                 | AtlasPiece(_)
                 | AtlasGlass(_)
+                | AtlasInspectorIdle
         ) {
             return;
         }
@@ -1042,6 +1066,11 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                         s.at = None
                     }
                 }
+                return;
+            }
+            SeasonRail(_) => {
+                // The parent assigns a shared start time to the rail and scroll.
+                s.advance_season(now, sh);
                 return;
             }
             Rail(i) | RailVertical(i) => {
@@ -1249,7 +1278,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 s.index = Some(1);
                 280.
             }
-            Hover | EpisodeStar { .. } => {
+            Hover | EpisodeCell { .. } => {
                 s.target(
                     if c.is_over(b) && c.is_over(*v) {
                         1.
@@ -1690,74 +1719,37 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             }
             return;
         }
-        if let EpisodeStar {
-            left,
-            right,
-            watched,
-            ink,
-        } = self.effect
-        {
-            // Only the halo changes radius. Draw each half of the track at
-            // the same fixed baseline even during rapid pointer reversals.
-            let x = b.center_x();
-            let y = b.y + 11.;
-            let muted = super::theme::muted(super::theme::light(theme));
-            let surface = super::theme::surface(theme);
-            for (link, start) in [(left, b.x), (right, x)] {
-                if let Some(on) = link {
-                    r.fill_quad(
-                        renderer::Quad {
-                            bounds: Rectangle {
-                                x: start,
-                                y: y - 1.,
-                                width: b.width / 2. + 0.25,
-                                height: 2.,
-                            },
-                            ..Default::default()
-                        },
-                        if on { ink } else { muted.scale_alpha(0.27) },
-                    );
-                }
-            }
-            let circle = |radius: f32| renderer::Quad {
-                bounds: Rectangle {
-                    x: x - radius,
-                    y: y - radius,
-                    width: 2. * radius,
-                    height: 2. * radius,
-                },
-                border: iced::Border::default().rounded(radius),
-                ..Default::default()
-            };
-            let k = s.value.clamp(0., 1.);
-            r.fill_quad(circle(6.), surface);
-            if k > 0. {
-                let mut halo = circle(6.5 + 3.5 * k);
-                halo.border = halo.border.width(1.4).color(ink.scale_alpha(k * 0.86));
-                halo.shadow = iced::Shadow {
-                    color: ink.scale_alpha(k * 0.42),
-                    blur_radius: 8. * k,
-                    ..Default::default()
-                };
-                r.fill_quad(halo, surface);
-            }
-            r.fill_quad(
-                circle(6.),
-                if watched {
-                    ink.scale_alpha(0.19)
-                } else {
-                    muted.scale_alpha(0.12)
-                },
-            );
-            let mut point = circle(if watched { 4. } else { 3.5 });
-            if !watched {
-                point.border = point
-                    .border
-                    .width(1.4)
-                    .color(if k > 0. { ink } else { muted });
-            }
-            r.fill_quad(point, if watched { ink } else { surface });
+        if let EpisodeCell { watched, next, ink } = self.effect {
             draw(r);
+            let k = s.value.clamp(0., 1.);
+            if next || k > 0. {
+                r.fill_quad(
+                    renderer::Quad {
+                        bounds: b,
+                        border: iced::border::rounded(8)
+                            .width(1.)
+                            .color(ink.scale_alpha(if next { 1. } else { k * 0.82 })),
+                        ..Default::default()
+                    },
+                    Color::TRANSPARENT,
+                );
+            }
+            if watched {
+                let radius = 1.65 + k * 0.65;
+                r.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: b.x + b.width - 6. - radius,
+                            y: b.y + 6. - radius,
+                            width: 2. * radius,
+                            height: 2. * radius,
+                        },
+                        border: iced::border::rounded(radius),
+                        ..Default::default()
+                    },
+                    ink,
+                );
+            }
             return;
         }
         if let AtlasPosters(top) = self.effect {
@@ -1931,7 +1923,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 }
                 return;
             }
-            Rail(i) | RailVertical(i) => {
+            Rail(i) | SeasonRail(i) | RailVertical(i) => {
                 if matches!(self.effect, RailVertical(_)) {
                     if let Some(tab) = l.children().nth(i) {
                         let mut rect = tab.bounds();
@@ -1973,7 +1965,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                     draw(r);
                     return;
                 }
-                if dark {
+                if dark && !matches!(self.effect, SeasonRail(_)) {
                     quad(
                         r,
                         b.expand(4.),

@@ -7,6 +7,44 @@ fn fixture() -> Shell {
     shell
 }
 #[test]
+fn cinema_header_returns_directly_from_directory_and_map() {
+    let id = Uuid::from_u128(100);
+    for animated in [true, false] {
+        for map in [true, false] {
+            let mut shell = fixture();
+            shell.window_focused = true;
+            shell.reduce = !animated;
+            shell.system_reduce = false;
+            shell.cinema.query = "Орбита".into();
+            shell.cinema.list_offset = 300.;
+            let _ = shell.update(send(Command::Directory));
+            if map {
+                let _ = shell.update(send(Command::Enter(id)));
+                let _ = shell.update(send(Command::Select(id)));
+                assert_eq!(shell.cinema.atlas.detail(), Some(id));
+            }
+            assert!(shell.browsing_universes());
+            let click = Message::Navigate(Intent::Page(Page::Cinema));
+            let _ = shell.update(if animated {
+                Message::Animate(Box::new(click), false)
+            } else {
+                click
+            });
+            assert_eq!(shell.nav.page, Page::Cinema);
+            assert!(!shell.browsing_universes());
+            assert!(shell.pending_motion.is_none());
+            assert_eq!(shell.cinema.query, "Орбита");
+            assert_eq!(shell.cinema.list_offset, 300.);
+            if let Some(slide) = shell.cinema.atlas.slide {
+                assert!(!slide.to_atlas);
+                let _ = shell.update(send(Command::ModeSettled(slide.start)));
+            }
+            assert!(shell.cinema.atlas.selection.is_none());
+        }
+    }
+}
+
+#[test]
 fn atlas_navigation_and_settings_roundtrip() {
     let mut shell = fixture();
     let id = Uuid::from_u128(100);
@@ -352,21 +390,29 @@ fn selected_moon_and_footer_target_the_same_card() {
 }
 
 #[test]
-#[ignore = "Offscreen episode constellation"]
+#[ignore = "Offscreen episode grid"]
 fn render_episode_hover() {
     let mut shell = fixture();
     let id = Uuid::from_u128(100);
     let _ = shell.update(send(Command::Enter(id)));
     let render = super::super::super::visual_tests::render;
-    // The inspector opens on the page containing the next unwatched episode.
-    // Explicitly navigate to the page with the hover target.
-    let _ = shell.update(send(Command::EpisodePage(id, 5)));
     let before = render(&shell, "atlas-rest");
     let after = render(&shell, "atlas-hover");
     let panel = before.0["atlas-inspector"];
-    assert!(panel.contains(before.0["atlas-star-five"].center()));
+    assert!(panel.contains(before.0["atlas-episode-five"].center()));
     assert!((panel.x + panel.width + Inspector::GAP - shell.size.width).abs() < 1.);
-    assert_eq!(before.0["atlas-star-five"], after.0["atlas-star-five"]);
+    assert_eq!(
+        before.0["atlas-episode-five"],
+        after.0["atlas-episode-five"]
+    );
+    let card = before.0["atlas-open-card"];
+    let next = before.0["atlas-next-season"];
+    assert_eq!(card.center_y(), next.center_y());
+    assert!(card.x + card.width < next.x && next.x + next.width < panel.x + panel.width);
+    let _ = shell.update(send(Command::Select(Uuid::from_u128(106))));
+    let last = render(&shell, "atlas-final-season");
+    assert!(!last.0.contains_key("atlas-next-season"));
+    assert!(last.0["atlas-open-card"].width > card.width + next.width);
 }
 
 #[test]
@@ -671,6 +717,29 @@ fn render_atlas_directory() {
     shell.cinema.atlas.cache.get_mut().unwrap()[0].name = "Орбита тишины".to_owned();
     let _ = shell.update(send(Command::Select(Uuid::from_u128(100))));
     render(&shell, "universe-guide");
+    shell.size = Shell::MIN_WINDOW_SIZE;
+    shell.light_theme = true;
+    shell.cinema.atlas.order = Order::Manual;
+    let manual = render(&shell, "universe-manual");
+    let panel = manual.0["atlas-inspector"];
+    assert!(panel.height <= graph::map_height(shell.size.height) - 16.);
+    assert!(panel.contains(manual.0["atlas-episode-five"].center()));
+    let id = Uuid::from_u128(100);
+    let mut data = shell.cinema.data.clone();
+    data.titles
+        .get_mut(&id)
+        .unwrap()
+        .set_series_progress(73, Some(120));
+    shell.cinema.replace_data(data);
+    let _ = shell.update(send(Command::Enter(id)));
+    let compact = render(&shell, "atlas-long-small").0["atlas-inspector"];
+    shell.size = Size::new(1280., 850.);
+    shell.light_theme = false;
+    let tall = render(&shell, "atlas-long").0["atlas-inspector"];
+    assert!(tall.height > compact.height + 80.);
+    assert!(tall.height <= graph::map_height(shell.size.height) - 16.);
+    let _ = shell.update(send(Command::Mark(id, 80)));
+    assert!(shell.cinema.data.titles[&id].watched_episode(80));
 }
 
 #[test]
@@ -738,12 +807,25 @@ fn background_restores_map_and_keeps_season_navigation_local() {
         let _ = shell.update(send(action));
     }
     assert_eq!(shell.cinema.atlas.detail(), Some(b));
-    for action in [AllLinks(b), Overview(b), AllLinks(b), EpisodePage(b, 10)] {
+    for action in [
+        AllLinks(b),
+        Overview(b),
+        AllLinks(b),
+        EpisodeScroll(
+            b,
+            progress::Position {
+                offset: 10.,
+                columns: 6,
+                rows: 2,
+                anchor: 1,
+            },
+        ),
+    ] {
         let _ = shell.update(send(action));
     }
     let atlas = &shell.cinema.atlas;
     assert!(atlas.overview && !atlas.all_links && atlas.hide_covers);
-    assert!(atlas.episode_start.is_none());
+    assert!(atlas.episode_scroll.is_none());
     assert!(atlas.expansion.is_some());
     assert_eq!(atlas.zoom, 1);
     assert_eq!(atlas.selection, Some(b));
@@ -1187,4 +1269,139 @@ fn returning_to_scrolled_cinema_folds_only_after_the_header_arrives() {
     assert!(shell.cinema_scrolled());
     assert!(shell.show_catalog_top());
     assert!(!shell.returning_to_catalog());
+}
+
+#[test]
+fn settings_stage_secondary_appearances_without_changing_primary_order() {
+    use Command::*;
+    let mut shell = fixture();
+    let [title, incoming, hidden] = [100, 101, 102].map(Uuid::from_u128);
+    let key = shell.cinema.universe_of(title).unwrap().key;
+    let mut data = shell.cinema.data.clone();
+    data.catalog.trash.push(hidden);
+    data.universes.extra.entry(key).or_default().insert(hidden);
+    let links = data.links().clone();
+    let initial = data.universes.clone();
+    shell.cinema.replace_data(data);
+    let _ = shell.update(send(Enter(title)));
+    for finish in [Cancel, Save] {
+        for cmd in [
+            Configure(key),
+            Chronologies,
+            Membership(title),
+            Join(key),
+            Chronologies,
+            Membership(hidden),
+            Join(key),
+            Find("тест".into()),
+            Membership(incoming),
+            Join(key),
+            finish.clone(),
+        ] {
+            let _ = shell.update(send(cmd));
+        }
+        assert!(!shell.atlas_popup());
+        if matches!(finish, Cancel) {
+            assert_eq!(shell.cinema.data.universes, initial);
+        }
+    }
+    assert_eq!(
+        shell.cinema.data.universes.extra[&key],
+        [incoming, hidden].into()
+    );
+    assert_eq!(shell.cinema.data.universes.views, initial.views);
+    assert!(shell.cinema.universe().unwrap().ids.contains(&incoming));
+    for cmd in [
+        Configure(key),
+        Rename("Только свои".into()),
+        Chronologies,
+        Membership(incoming),
+        Join(key),
+        EditBranches,
+        Save,
+    ] {
+        let _ = shell.update(send(cmd));
+    }
+    assert_eq!(shell.cinema.data.links(), &links);
+    assert_eq!(shell.cinema.data.universes.extra, initial.extra);
+    assert_eq!(shell.cinema.universe().unwrap().name, "Только свои");
+    assert!(!shell.cinema.universe().unwrap().ids.contains(&incoming));
+}
+
+#[test]
+#[ignore = "offscreen universe settings and title card"]
+fn render_atlas_membership() {
+    use Command::*;
+    let render = super::super::super::visual_tests::render;
+    for light in [true, false] {
+        let mut shell = fixture();
+        shell.light_theme = light;
+        shell.reduce = true;
+        if light {
+            shell.size = Size::new(900., 640.);
+        }
+        let [id, a, b] = [100, 101, 102].map(Uuid::from_u128);
+        let mut data = shell.cinema.data.clone();
+        data.join(a, b);
+        let key = data.links().find(id).unwrap().0.id;
+        let other = data.links().find(a).unwrap().0.id;
+        data.catalog.links.set_crossover(key, other, true);
+        shell.cinema.replace_data(data);
+        let key = shell.cinema.universe_of(id).unwrap().key;
+        let _ = shell.update(msg(Action::Open(id)));
+        render(&shell, "atlas-card-links");
+        for (cmd, label) in [
+            (Enter(id), "atlas-panorama"),
+            (Configure(key), "atlas-branches"),
+            (Chronologies, "atlas-titles"),
+            (Membership(id), "atlas-membership"),
+        ] {
+            let _ = shell.update(send(cmd));
+            render(&shell, label);
+        }
+    }
+}
+
+#[test]
+fn settings_reopen_draft_title_and_keep_available_destinations_stable() {
+    use Command::*;
+    let mut shell = fixture();
+    let [title, incoming, other] = [100, 101, 102].map(Uuid::from_u128);
+    let mut data = shell.cinema.data.clone();
+    data.join(incoming, other);
+    let key = data.links().find(title).unwrap().0.id;
+    let primary = data.links().find(incoming).unwrap().0.id;
+    shell.cinema.replace_data(data);
+    for cmd in [
+        Enter(title),
+        Configure(key),
+        Chronologies,
+        Membership(incoming),
+        Join(key),
+        Chronologies,
+        Membership(incoming),
+        Join(primary),
+        Join(key),
+    ] {
+        let _ = shell.update(send(cmd));
+    }
+    let Some(Sheet::Branches {
+        page: SettingsPage::Membership(id, choices),
+        extra,
+        ..
+    }) = &shell.cinema.atlas.sheet
+    else {
+        panic!("missing membership settings")
+    };
+    assert_eq!(*id, incoming);
+    assert!(choices.iter().any(|c| c.key == primary && c.primary));
+    assert!(choices.iter().any(|c| c.key == key && !c.primary));
+    assert!(extra.is_empty());
+    let _ = shell.update(send(Join(key)));
+    let _ = shell.update(send(Save));
+    assert_eq!(shell.cinema.data.universes.extra[&key], [incoming].into());
+    assert_eq!(
+        shell.cinema.data.links().find(incoming).unwrap().0.id,
+        primary
+    );
 }

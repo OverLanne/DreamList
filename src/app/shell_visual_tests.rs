@@ -62,8 +62,10 @@ impl iced::advanced::widget::Operation for Bounds {
             "cinema-mark-watched",
             "cinema-watch-ring",
             "episode-counter",
-            "atlas-star-five",
+            "atlas-episode-five",
             "atlas-inspector",
+            "atlas-open-card",
+            "atlas-next-season",
             "list-sort",
             "view-Cards",
             "view-Compact",
@@ -363,7 +365,7 @@ pub(super) fn render_with_scroll_offset(
                 )));
             }
         }
-        let position = measured.0["atlas-star-five"].center();
+        let position = measured.0["atlas-episode-five"].center();
         let now = Instant::now();
         cursor = iced::mouse::Cursor::Available(position);
         for event in [

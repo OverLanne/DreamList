@@ -19,6 +19,18 @@ pub fn anchored<'a, M: Clone + 'a>(
     dismiss: M,
     reduce: bool,
 ) -> Element<'a, M> {
+    anchored_with_header(trigger, panel, open, dismiss, reduce, 0.)
+}
+
+/// Keep a persistent navigation bar clickable while dismissing this popover.
+pub(crate) fn anchored_with_header<'a, M: Clone + 'a>(
+    trigger: Element<'a, M>,
+    panel: Option<Content<'a, M>>,
+    open: bool,
+    dismiss: M,
+    reduce: bool,
+    header_height: f32,
+) -> Element<'a, M> {
     Element::new(Anchor {
         trigger,
         open: open && panel.is_some(),
@@ -26,6 +38,7 @@ pub fn anchored<'a, M: Clone + 'a>(
         builder: panel,
         panel: None,
         dismiss,
+        header_height,
     })
 }
 
@@ -36,6 +49,7 @@ struct Anchor<'a, M> {
     open: bool,
     dismiss: M,
     reduce: bool,
+    header_height: f32,
 }
 
 #[derive(Default)]
@@ -44,7 +58,7 @@ struct Reveal {
     progress: Transition,
     last: Option<Instant>,
     dismissed: bool,
-    trigger_pressed: bool,
+    base_pressed: bool,
 }
 
 impl Reveal {
@@ -185,6 +199,7 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Anchor<'_, M> {
             tree,
             reveal,
             dismiss: &self.dismiss,
+            header_height: self.header_height,
         })))
     }
 }
@@ -195,6 +210,7 @@ struct Panel<'a, M> {
     tree: &'a mut Tree,
     reveal: &'a mut Reveal,
     dismiss: &'a M,
+    header_height: f32,
 }
 
 fn position(anchor: Rectangle, size: Size, window: Size) -> Point {
@@ -281,17 +297,20 @@ impl<M: Clone> overlay::Overlay<M, Theme, Renderer> for Panel<'_, M> {
         );
         let clip = self.clip(l.bounds());
         let inside = cursor.is_over(clip);
-        // The trigger lives in the base tree. Let it finish its own gesture
+        let header = cursor
+            .position()
+            .is_some_and(|p| (0.0..self.header_height).contains(&p.y));
+        // The trigger and navigation live in the base tree. Let them finish their gesture
         // even when a drag ends over the menu, where iced hides the base cursor.
         match e {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
             | Event::Touch(iced::touch::Event::FingerPressed { .. }) => {
-                self.reveal.trigger_pressed = !inside && cursor.is_over(self.trigger);
+                self.reveal.base_pressed = !inside && (header || cursor.is_over(self.trigger));
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
             | Event::Touch(
                 iced::touch::Event::FingerLifted { .. } | iced::touch::Event::FingerLost { .. },
-            ) if std::mem::take(&mut self.reveal.trigger_pressed) => return,
+            ) if std::mem::take(&mut self.reveal.base_pressed) => return,
             _ => {}
         }
         if self.reveal.open && (wheel || (press && !inside && !cursor.is_over(self.trigger))) {
@@ -299,7 +318,11 @@ impl<M: Clone> overlay::Overlay<M, Theme, Renderer> for Panel<'_, M> {
                 sh.publish(self.dismiss.clone());
                 self.reveal.dismissed = true;
             }
-            sh.capture_event();
+            // A navigation click should both dismiss the menu and reach its
+            // button. Continue consuming wheel events and clicks on the map.
+            if wheel || !header {
+                sh.capture_event();
+            }
             return;
         }
         if self.reveal.open && !self.reveal.dismissed {
@@ -371,6 +394,103 @@ mod tests {
         state.target(false, false);
         state.target(false, true);
         assert!(!state.visible() && state.last.is_none());
+    }
+
+    #[test]
+    fn header_press_dismisses_the_menu_and_activates_navigation_in_one_click() {
+        let renderer = Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            crate::ui::fonts::FAMILY,
+            iced::Pixels(16.),
+        ));
+        let window = Rectangle::with_size(Size::new(340., 240.));
+        let limits = layout::Limits::new(Size::ZERO, window.size());
+        let mut button: Element<'_, u8> = iced::widget::button(Space::new())
+            .width(100)
+            .height(44)
+            .on_press(2)
+            .into();
+        let mut button_tree = Tree::new(&button);
+        let button_node = button
+            .as_widget_mut()
+            .layout(&mut button_tree, &renderer, &limits);
+        for (point, event, captured) in [
+            (
+                Point::new(20., 22.),
+                mouse::Event::ButtonPressed(mouse::Button::Left),
+                false,
+            ),
+            (
+                Point::new(20., 22.),
+                mouse::Event::WheelScrolled {
+                    delta: mouse::ScrollDelta::Lines { x: 0., y: 1. },
+                },
+                true,
+            ),
+            (
+                Point::new(20., 64.),
+                mouse::Event::ButtonPressed(mouse::Button::Left),
+                true,
+            ),
+        ] {
+            let mut popup = anchored_with_header(
+                Space::new().width(40).height(40).into(),
+                Some(Box::new(|| Space::new().width(100).height(90).into())),
+                true,
+                1u8,
+                true,
+                64.,
+            );
+            let mut tree = Tree::new(&popup);
+            let node = popup
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits)
+                .move_to(Point::new(120., 75.));
+            let mut overlay = popup
+                .as_widget_mut()
+                .overlay(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &window,
+                    Vector::ZERO,
+                )
+                .unwrap();
+            let layer = overlay.as_overlay_mut();
+            let panel = layer.layout(&renderer, window.size());
+            let mut messages = Vec::new();
+            let cursor = mouse::Cursor::Available(point);
+            let mut shell = Shell::new(&mut messages);
+            let event = Event::Mouse(event);
+            layer.update(
+                &event,
+                Layout::new(&panel),
+                cursor,
+                &renderer,
+                &mut Null,
+                &mut shell,
+            );
+            assert_eq!(shell.is_event_captured(), captured);
+            if captured {
+                assert_eq!(messages, [1]);
+                continue;
+            }
+            for e in [
+                event,
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ] {
+                button.as_widget_mut().update(
+                    &mut button_tree,
+                    &e,
+                    Layout::new(&button_node),
+                    cursor,
+                    &renderer,
+                    &mut Null,
+                    &mut Shell::new(&mut messages),
+                    &window,
+                );
+            }
+            assert_eq!(messages, [1, 2]);
+        }
     }
 
     #[test]

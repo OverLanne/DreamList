@@ -1,10 +1,11 @@
 //! Timelines shared by the layers of a cinema mode change.
 pub(super) mod header;
+pub(crate) mod strip;
 use super::Instant;
 pub use header::{Piece, scrollbar};
 use std::time::Duration;
 
-pub(crate) const SLIDE: Duration = Duration::from_millis(790);
+pub(crate) const SLIDE: Duration = Duration::from_millis(480);
 pub(crate) const EXPAND: Duration = Duration::from_millis(460);
 
 #[derive(Clone, Copy, Debug)]

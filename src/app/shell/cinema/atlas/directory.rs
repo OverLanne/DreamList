@@ -238,7 +238,11 @@ pub(super) fn card(shell: &Shell, u: &Universe, width: f32) -> Element<'static, 
         })
         .on_press(send(Command::Enter(u.ids[0])))
         .style(move |t, s| card_style(t, s, tint));
-    let settings = round_action(Icon::Settings, "Настроить ветки", Command::Configure(u.key));
+    let settings = round_action(
+        Icon::Settings,
+        "Ветки и хронологии",
+        Command::Configure(u.key),
+    );
     stack![
         link_hint(
             motion(MotionFx::BottomEdge(fraction, CARD_RADIUS), card),

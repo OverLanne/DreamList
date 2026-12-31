@@ -8,7 +8,7 @@ use iced::{
 };
 use std::{
     cell::OnceCell,
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
 };
 mod directory;
 mod graph;
@@ -61,7 +61,7 @@ pub enum Command {
     ExpandSeries(Uuid, iced::Point, f32),
     AllLinks(Uuid),
     Mark(Uuid, u32),
-    EpisodePage(Uuid, u32),
+    EpisodeScroll(Uuid, progress::Position),
     DirectoryScroll(f32),
     Find(String),
     Scope(SearchScope),
@@ -80,6 +80,9 @@ pub enum Command {
     Chapter(Uuid),
     Expand,
     Configure(Uuid),
+    EditBranches,
+    Chronologies,
+    MoreResults,
     Membership(Uuid),
     Tab(usize),
     Name(String),
@@ -98,6 +101,21 @@ fn send(c: Command) -> Message {
     msg(Action::Atlas(c))
 }
 
+#[derive(PartialEq, Eq)]
+struct ChapterChoice {
+    key: Uuid,
+    name: String,
+    search: String,
+    primary: bool,
+}
+
+#[derive(PartialEq, Eq)]
+enum SettingsPage {
+    Branches,
+    Titles,
+    Membership(Uuid, Vec<ChapterChoice>),
+}
+
 enum Sheet {
     Branches {
         key: Uuid,
@@ -106,10 +124,10 @@ enum Sheet {
         name: String,
         items: Vec<Branch>,
         tab: usize,
-    },
-    Membership {
-        id: Uuid,
-        extra: BTreeSet<Uuid>,
+        page: SettingsPage,
+        extra: BTreeMap<Uuid, BTreeSet<Uuid>>,
+        edited: bool,
+        limit: usize,
     },
     Fold,
 }
@@ -133,7 +151,7 @@ pub(super) struct Atlas {
     overview: bool,
     all_links: bool,
     last_season: HashMap<Uuid, Uuid>,
-    episode_start: Option<u32>,
+    episode_scroll: Option<progress::Position>,
     season_labels: OnceCell<HashMap<Uuid, seasons::Label>>,
     replay_cache: OnceCell<HashMap<Uuid, BTreeSet<u32>>>,
     origin: Option<Origin>,
@@ -170,7 +188,7 @@ impl Atlas {
         self.all_links = false;
         self.expansion = None;
         if self.selection != Some(id) {
-            self.episode_start = None;
+            self.episode_scroll = None;
         }
         self.selection = Some(id);
         if !data.titles[&id].film
@@ -306,6 +324,58 @@ fn season_chips(c: &State, ids: &[Uuid], pick: Uuid, count: usize) -> Vec<(Uuid,
         .collect()
 }
 
+const TITLE_BATCH: usize = 60;
+
+// For a title already on this map, allow appearances in other chronologies.
+// A title found elsewhere in the catalog can be added to this map only.
+fn membership_choices(
+    data: &Cinema,
+    scope: &BTreeSet<Uuid>,
+    extra: &BTreeMap<Uuid, BTreeSet<Uuid>>,
+    id: Uuid,
+) -> Vec<ChapterChoice> {
+    let assigned = |key: &Uuid| extra.get(key).is_some_and(|ids| ids.contains(&id));
+    let saved = |key: &Uuid| {
+        data.universes
+            .extra
+            .get(key)
+            .is_some_and(|ids| ids.contains(&id))
+    };
+    let local = data
+        .links()
+        .find(id)
+        .is_some_and(|(ch, _)| scope.contains(&ch.id))
+        || scope.iter().any(|key| assigned(key) || saved(key));
+    let mut choices = Vec::new();
+    for ch in &data.links().chronologies {
+        if !(local || scope.contains(&ch.id) || (assigned(&ch.id) && !saved(&ch.id))) {
+            continue;
+        }
+        if !saved(&ch.id) && !ch.order.iter().any(|i| !data.catalog.trash.contains(i)) {
+            continue;
+        }
+        let name = if ch.name.trim().is_empty() {
+            ch.order
+                .iter()
+                .find_map(|i| data.titles.get(i))
+                .map_or("Без названия", |t| t.name_in_links())
+        } else {
+            &ch.name
+        };
+        choices.push(ChapterChoice {
+            key: ch.id,
+            name: name.to_owned(),
+            search: name.to_lowercase(),
+            primary: ch.order.contains(&id),
+        });
+    }
+    // Keep order and scroll position stable while toggling or filtering.
+    choices.sort_by(|a, b| {
+        (!a.primary, !assigned(&a.key), &a.search).cmp(&(!b.primary, !assigned(&b.key), &b.search))
+    });
+    choices
+}
+
 fn toggle<T: Ord + Copy>(set: &mut BTreeSet<T>, id: T) {
     if !set.remove(&id) {
         set.insert(id);
@@ -380,6 +450,13 @@ impl Shell {
             }
             return Task::none();
         }
+        // Viewport notifications can arrive while a mark is being saved.
+        if let EpisodeScroll(id, pos) = action {
+            if c.atlas.active && c.atlas.detail() == Some(id) && pos.offset.is_finite() {
+                c.atlas.episode_scroll = Some(pos);
+            }
+            return Task::none();
+        }
         if c.saving
             || c.draft.is_some()
             || c.panel.is_some()
@@ -407,24 +484,20 @@ impl Shell {
             c.atlas.error.clear();
             return Task::none();
         }
-        if matches!(
-            action,
-            Membership(_) | Configure(_) | Move(_) | Save | Mark(..)
-        ) && c.data.needs_link_upgrade()
+        if matches!(action, Configure(_) | Move(_) | Save | Mark(..)) && c.data.needs_link_upgrade()
         {
             return self.cinema_update(Action::ShowLinkUpgrade(true));
         }
         if c.atlas.sheet.is_some() {
             return self.atlas_sheet_update(action);
         }
-        if c.current.is_some() && !matches!(action, Membership(_) | Enter(_)) {
+        if c.current.is_some() && !matches!(action, Enter(_)) {
             return Task::none();
         }
         let action = match action {
             Back if c.atlas.active && c.atlas.selection.is_none() => Catalog,
             Find(_) | Scope(_) | DirectoryScroll(_) if !directory => return Task::none(),
-            Catalog | Directory | Enter(_) | Find(_) | Scope(_) | DirectoryScroll(_)
-            | Membership(_) => action,
+            Catalog | Directory | Enter(_) | Find(_) | Scope(_) | DirectoryScroll(_) => action,
             Configure(_) if c.atlas.active => action,
             _ if !c.atlas.active || c.universe().is_none() => return Task::none(),
             _ => action,
@@ -544,10 +617,7 @@ impl Shell {
                 c.atlas.overview = true;
                 c.atlas.highlight = None;
                 c.atlas.all_links = false;
-                c.atlas.episode_start = None;
-            }
-            EpisodePage(id, first) if c.atlas.detail() == Some(id) => {
-                c.atlas.episode_start = Some(first.max(1));
+                c.atlas.episode_scroll = None;
             }
             Mark(id, n)
                 if c.atlas.detail() == Some(id)
@@ -557,15 +627,13 @@ impl Shell {
                 let Some(p) = progress::Progress::new(c, &c.data.titles[&id]) else {
                     return Task::none();
                 };
-                let (first, last) = p.window(Inspector::width(width), c.atlas.episode_start);
-                if !(first..=last).contains(&n) {
+                let replay = p.is_replay();
+                if !p.contains(n) {
                     return Task::none();
                 }
-                let replay = p.is_replay();
                 if !self.reserve_optimization_item(OptimizationItem::Title(id)) {
                     return Task::none();
                 }
-                self.cinema.atlas.episode_start = Some(first);
                 return self.save_episode(id, n, replay);
             }
             AllLinks(id) if c.atlas.detail() == Some(id) => {
@@ -743,22 +811,13 @@ impl Shell {
                         name: u.name.clone(),
                         items,
                         tab: 0,
+                        page: SettingsPage::Branches,
+                        extra: c.data.universes.extra.clone(),
+                        edited: false,
+                        limit: TITLE_BATCH,
                     });
                     c.atlas.search.clear();
                 }
-            }
-            Membership(id) if c.current == Some(id) => {
-                c.atlas.sheet = Some(Sheet::Membership {
-                    id,
-                    extra: c
-                        .data
-                        .universes
-                        .extra
-                        .iter()
-                        .filter_map(|(key, ids)| ids.contains(&id).then_some(*key))
-                        .collect(),
-                });
-                c.atlas.search.clear();
             }
             _ => {}
         }
@@ -819,7 +878,11 @@ impl Shell {
             return Task::none();
         }
         if let Some(Sheet::Branches {
-            key, items, tab, ..
+            key,
+            items,
+            tab,
+            page: SettingsPage::Branches,
+            ..
         }) = &c.atlas.sheet
             && matches!(a, Chain(_) | Work(_) | Title(_))
         {
@@ -893,7 +956,11 @@ impl Shell {
                 }
                 _ => return Task::none(),
             }
-            if let Some(Sheet::Branches { items, tab, .. }) = &mut c.atlas.sheet {
+            if let Some(Sheet::Branches {
+                items, tab, edited, ..
+            }) = &mut c.atlas.sheet
+            {
+                *edited |= items[*tab] != branch;
                 items[*tab] = branch;
             }
             c.atlas.error.clear();
@@ -906,34 +973,13 @@ impl Shell {
         };
         if let Find(value) = a {
             state.search = value;
-            return Task::none();
+            if let Sheet::Branches { limit, .. } = sheet {
+                *limit = TITLE_BATCH;
+            }
+            return restore_scroll("atlas-settings-list", 0.);
         }
         match sheet {
             Sheet::Fold => return Task::none(),
-            Sheet::Membership { id, extra } => {
-                if let Join(key) = a
-                    && c.data
-                        .links()
-                        .chronologies
-                        .iter()
-                        .any(|ch| ch.id == key && !ch.order.contains(id))
-                {
-                    toggle(extra, key)
-                }
-                if !matches!(a, Save) {
-                    return Task::none();
-                }
-                let mut next = c.data.clone();
-                for ids in next.universes.extra.values_mut() {
-                    ids.remove(id);
-                }
-                for &key in extra.iter() {
-                    next.universes.extra.entry(key).or_default().insert(*id);
-                }
-                next.universes.extra.retain(|_, v| !v.is_empty());
-                state.pending = true;
-                return self.persist_cinema(next, None, "Хронологии обновлены");
-            }
             Sheet::Branches {
                 key,
                 scope,
@@ -941,9 +987,53 @@ impl Shell {
                 name,
                 items,
                 tab,
+                page,
+                extra,
+                edited,
+                limit,
             } => {
+                if matches!(a, MoreResults) && *page != SettingsPage::Branches {
+                    *limit = limit.saturating_add(TITLE_BATCH);
+                    return Task::none();
+                }
+                let go = match a {
+                    EditBranches => Some(SettingsPage::Branches),
+                    Chronologies => Some(SettingsPage::Titles),
+                    Membership(id)
+                        if *page == SettingsPage::Titles
+                            && c.data.titles.contains_key(&id)
+                            && !c.data.catalog.trash.contains(&id) =>
+                    {
+                        Some(SettingsPage::Membership(
+                            id,
+                            membership_choices(&c.data, scope, extra, id),
+                        ))
+                    }
+                    _ => None,
+                };
+                if let Some(next) = go {
+                    *page = next;
+                    *limit = TITLE_BATCH;
+                    state.search.clear();
+                    return restore_scroll("atlas-settings-list", 0.);
+                }
+                if let SettingsPage::Membership(id, choices) = page
+                    && let Join(chapter) = a
+                    && choices.iter().any(|ch| ch.key == chapter && !ch.primary)
+                {
+                    let ids = extra.entry(chapter).or_default();
+                    toggle(ids, *id);
+                    if ids.is_empty() {
+                        extra.remove(&chapter);
+                    }
+                    return Task::none();
+                }
+                if *page != SettingsPage::Branches && !matches!(a, Save) {
+                    return Task::none();
+                }
                 let len = items.len();
                 let b = &mut items[*tab];
+                *edited |= matches!(a, Rename(_) | Name(_) | Paint(_) | Add | Remove);
                 match a {
                     Rename(v) => *name = v.chars().take(100).collect(),
                     Tab(n) if n < len => {
@@ -971,7 +1061,19 @@ impl Shell {
                         *tab = (*tab).min(items.len() - 1)
                     }
                     Save => {
+                        // Membership alone must not freeze automatically generated branches.
+                        if !*edited {
+                            if *extra == c.data.universes.extra {
+                                state.sheet = None;
+                                return Task::none();
+                            }
+                            let mut next = c.data.clone();
+                            next.universes.extra.clone_from(extra);
+                            state.pending = true;
+                            return self.persist_cinema(next, None, "Хронологии обновлены");
+                        }
                         if name.trim().is_empty() {
+                            *page = SettingsPage::Branches;
                             state.error = "Введите название вселенной".into();
                             return Task::none();
                         }
@@ -982,11 +1084,14 @@ impl Shell {
                                 || b.works.is_empty() && b.titles.is_empty()
                         }) {
                             *tab = n;
+                            *page = SettingsPage::Branches;
+                            state.search.clear();
                             state.error =
                                 "Укажите уникальное название и выберите хотя бы один тайтл".into();
                             return Task::none();
                         }
                         let mut next = c.data.clone();
+                        next.universes.extra.clone_from(extra);
                         let view = next.universes.views.entry(*key).or_default();
                         // A temporarily detached chapter may still have branches in
                         // unavailable. Keep their scope so rejoining cannot duplicate them.
@@ -998,7 +1103,7 @@ impl Shell {
                         }
                         view.branches.extend(unavailable.iter().cloned());
                         state.pending = true;
-                        return self.persist_cinema(next, None, "Ветки сохранены");
+                        return self.persist_cinema(next, None, "Настройки вселенной сохранены");
                     }
                     _ => {}
                 }

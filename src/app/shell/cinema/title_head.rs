@@ -44,25 +44,15 @@ impl Shell {
                 heading = heading.push(icon(labels::NAZAD, Icon::Earlier, Action::Back));
             }
             heading = heading.push(label(labels::KARTOCHKA_TAYTLA, 1.));
-            if c.data.links().find(t.id).is_some() {
+            let linked = c.data.links().find(t.id).is_some();
+            if linked {
                 heading = heading.push(self.rail_toggle());
             }
-            if !read_only
-                && (c.rail_hidden
-                    || c.data.links().find(t.id).is_none()
-                    || c.universe_of(t.id).is_none())
-            {
-                if c.universe_of(t.id).is_some() {
-                    heading = heading.push(icon(
-                        "Вся вселенная",
-                        Icon::Spark,
-                        Action::Atlas(atlas::Command::Enter(t.id)),
-                    ));
-                }
+            if !read_only && (c.rail_hidden || !linked) && c.universe_of(t.id).is_some() {
                 heading = heading.push(icon(
-                    "Хронологии тайтла",
-                    Icon::StackLayers,
-                    Action::Atlas(atlas::Command::Membership(t.id)),
+                    "Вселенная",
+                    Icon::Spark,
+                    Action::Atlas(atlas::Command::Enter(t.id)),
                 ));
             }
             head = head.push(if moving {

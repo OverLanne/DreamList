@@ -2032,6 +2032,39 @@ impl State {
         }
     }
 }
+fn rail_action(label: &'static str, glyph: Icon, action: Action) -> Element<'static, Message> {
+    button(
+        container(
+            row![
+                text(label).size(13),
+                glyph
+                    .view()
+                    .width(14)
+                    .height(14)
+                    .style(|t, _| iced::widget::svg::Style {
+                        color: Some(
+                            tokens::control(t, button::Status::Active, true, false).text_color
+                        ),
+                    })
+            ]
+            .spacing(4)
+            .align_y(iced::Alignment::Center),
+        )
+        .center_x(Fill),
+    )
+    .padding([6, 7])
+    .width(Fill)
+    .on_press(msg(action))
+    .style(|theme, status| {
+        let mut style = tokens::control(theme, status, true, false);
+        if status == button::Status::Active {
+            style.background = None;
+        }
+        style
+    })
+    .into()
+}
+
 fn tab_button(label: &'static str, a: Action, active: bool) -> Element<'static, Message> {
     button(text(label).size(14))
         .padding([6, 10])
@@ -7370,36 +7403,15 @@ impl Shell {
                             .clip(true)
                             .into()
                     };
-                    let switch = button(
-                        container(
-                            row![
-                                text(if c.related_open {
-                                    "Кроссоверы"
-                                } else {
-                                    "Хронология"
-                                })
-                                .size(13),
-                                Icon::Direction
-                                    .view()
-                                    .width(14)
-                                    .height(14)
-                                    .rotation(std::f32::consts::FRAC_PI_2)
-                            ]
-                            .spacing(4)
-                            .align_y(iced::Alignment::Center),
-                        )
-                        .center_x(Fill),
-                    )
-                    .padding([6, 7])
-                    .width(Fill)
-                    .on_press(msg(Action::CrossoverView(!c.related_open)))
-                    .style(|theme, status| {
-                        let mut style = tokens::control(theme, status, true, false);
-                        if status == button::Status::Active {
-                            style.background = None;
-                        }
-                        style
-                    });
+                    let switch = rail_action(
+                        if c.related_open {
+                            "Кроссоверы"
+                        } else {
+                            "Хронология"
+                        },
+                        Icon::Exchange,
+                        Action::CrossoverView(!c.related_open),
+                    );
                     column![container(viewport).height(Fill), switch]
                         .spacing(8)
                         .width(w)
@@ -7407,11 +7419,18 @@ impl Shell {
                         .into()
                 };
                 let rail = if !read_only && c.universe_of(t.id).is_some() {
-                    column![rail, atlas::view::rail(t.id)]
-                        .width(rail_width + scrollbar_gutter)
-                        .height(Fill)
-                        .spacing(7)
-                        .into()
+                    column![
+                        rail,
+                        rail_action(
+                            "Вселенная",
+                            Icon::Spark,
+                            Action::Atlas(atlas::Command::Enter(t.id))
+                        )
+                    ]
+                    .width(rail_width + scrollbar_gutter)
+                    .height(Fill)
+                    .spacing(8)
+                    .into()
                 } else {
                     rail
                 };
@@ -9433,25 +9452,31 @@ mod tests {
     }
 
     #[test]
-    fn atlas_sheet_handles_shortcuts_before_the_underlying_card() {
+    fn atlas_membership_is_only_available_in_settings_and_supports_save_shortcut() {
         use atlas::Command as Cmd;
         use iced::keyboard::{Key, Location, Modifiers, key};
         let mut shell = Shell::with_demo(true);
         shell.nav.page = Page::Cinema;
         let id = Uuid::from_u128(100);
         let _ = shell.update(msg(Action::Open(id)));
-        let _ = shell.update(msg(Action::Atlas(Cmd::Membership(id))));
-        let _ = shell.update(msg(Action::Close));
-        assert_eq!(shell.cinema.current, Some(id));
+        let key = shell.cinema.universe_of(id).unwrap().key;
+        for cmd in [Cmd::Configure(key), Cmd::Chronologies, Cmd::Membership(id)] {
+            let _ = shell.update(msg(Action::Atlas(cmd)));
+            assert!(!shell.atlas_popup());
+            assert_eq!(shell.cinema.current, Some(id));
+        }
+        let _ = shell.update(msg(Action::Atlas(Cmd::Enter(id))));
+        for cmd in [Cmd::Configure(key), Cmd::Chronologies, Cmd::Membership(id)] {
+            let _ = shell.update(msg(Action::Atlas(cmd)));
+        }
         assert!(shell.atlas_popup());
         let _ = shell.update(Message::Dismiss);
         assert!(!shell.atlas_popup());
-        assert_eq!(shell.cinema.current, Some(id));
-        let key = shell.cinema.universe_of(id).unwrap().key;
         for cmd in [
-            Cmd::Enter(id),
             Cmd::Configure(key),
             Cmd::Rename("Космос".into()),
+            Cmd::Chronologies,
+            Cmd::Membership(id),
         ] {
             let _ = shell.update(msg(Action::Atlas(cmd)));
         }

@@ -2686,6 +2686,11 @@ impl Shell {
             }
             if page == Some(self.nav.page) {
                 self.pending_motion = None;
+                // The Cinema tab also exits its nested universe views. Only the
+                // catalog slide should run, without a second page transition.
+                if self.browsing_universes() {
+                    return self.update(*action);
+                }
                 return Task::none();
             }
             let start = Instant::now();
@@ -2953,6 +2958,15 @@ impl Shell {
                     };
                 }
             }
+        }
+        if matches!(message, Message::Navigate(Intent::Page(Page::Cinema)))
+            && self.browsing_universes()
+            && !self.cinema_present()
+            && self.nav.overlay.is_none()
+            && self.nav.dialog.is_none()
+            && (!self.atlas_popup() || self.atlas_menu_open())
+        {
+            return self.cinema_update(cinema::Action::Atlas(cinema::atlas::Command::Catalog));
         }
         // Resolve global shortcuts before routing input to the topmost sheet.
         if self.atlas_popup() && self.nav.overlay.is_none() && self.nav.dialog.is_none() {
@@ -8212,11 +8226,7 @@ impl Shell {
                 iced::widget::Space::new().width(Fill).into()
             };
             let mut controls = row![
-                text(title).size(if self.size.width < 1100. {
-                    24.
-                } else {
-                    tokens::TITLE_SIZE
-                }),
+                text(title).size(self.catalog_title_size()),
                 collection_controls,
             ]
             .spacing(24)

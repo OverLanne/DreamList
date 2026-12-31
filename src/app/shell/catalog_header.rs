@@ -55,6 +55,14 @@ pub(super) fn glass_panel(theme: &iced::Theme, alpha: f32) -> container::Style {
 }
 
 impl Shell {
+    pub(super) fn catalog_title_size(&self) -> f32 {
+        if self.size.width < 1100. {
+            24.
+        } else {
+            tokens::TITLE_SIZE
+        }
+    }
+
     pub(super) fn catalog_reclaimed(&self) -> f32 {
         let pad = if self.size.width < 1100. {
             tokens::COMPACT_PADDING

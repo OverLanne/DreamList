@@ -412,7 +412,7 @@ pub(super) struct Transition {
     returning: Option<orbit::Orbit>,
     pub(super) inspector_from: f32,
     pub(super) leaving_route: Option<String>,
-    pub(super) leaving_page: Option<u32>,
+    pub(super) leaving_scroll: Option<progress::Position>,
     moon_phase: f32,
 }
 
@@ -522,7 +522,7 @@ impl Transition {
             leaving_route: (overview && !a.all_links)
                 .then(|| l.route(c, target))
                 .flatten(),
-            leaving_page: a.episode_start,
+            leaving_scroll: a.episode_scroll,
             moon_phase,
         }
     }
