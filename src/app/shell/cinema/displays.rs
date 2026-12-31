@@ -135,7 +135,7 @@ fn rating(score: Option<u16>, light: bool, sorted: bool) -> Element<'static, Mes
     if sorted {
         label = label.color(gold);
     }
-    row![text("★").size(14).color(gold), label]
+    row![Icon::StarFilled.tinted(14., gold), label]
         .align_y(Alignment::Center)
         .spacing(4)
         .into()
@@ -195,39 +195,28 @@ fn catalog_marks(
     priority: Option<Priority>,
     light: bool,
 ) -> Option<Element<'static, Message>> {
-    use std::sync::LazyLock;
-    fn filled(path: &str) -> svg::Handle {
-        svg::Handle::from_memory(format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><path d="{path}"/></svg>"#
-        ).into_bytes())
-    }
-    static HEART: LazyLock<svg::Handle> = LazyLock::new(|| {
-        filled("M10 18 2.6 10.6C-2.2 5.8 4.6-1.8 10 4.1 15.4-1.8 22.2 5.8 17.4 10.6Z")
-    });
-    static BOOKMARK: LazyLock<svg::Handle> =
-        LazyLock::new(|| filled("M3.5 19V3Q3.5 1 5.5 1H14.5Q16.5 1 16.5 3V19L10 15Z"));
     if !favorite && priority.is_none() {
         return None;
     }
-    let icon = |handle: &svg::Handle, color, label| {
-        let size = 18.;
-        let glyph = svg(handle.clone())
-            .width(size)
-            .height(size)
-            .style(move |_, _| svg::Style { color: Some(color) });
+    let icon = |symbol: Icon, color, label| {
+        let glyph = symbol.tinted(18., color);
         crate::ui::tooltip::hint(glyph, label, tooltip::Position::Top)
     };
     let mut marks = column![].spacing(2).align_x(Alignment::Center);
     if favorite {
         marks = marks.push(icon(
-            &HEART,
+            Icon::FavoriteFilled,
             tokens::accent(light),
             String::from("Избранное"),
         ));
     }
     if let Some(priority) = priority {
         let (label, color) = priority_label(priority, light);
-        marks = marks.push(icon(&BOOKMARK, color, format!("Приоритет · {label}")));
+        marks = marks.push(icon(
+            Icon::PriorityFilled,
+            color,
+            format!("Приоритет · {label}"),
+        ));
     }
     Some(marks.into())
 }
@@ -410,12 +399,8 @@ impl Shell {
             return None;
         };
         let color = tone(if own { REWATCHING } else { PLANNED }, self.light_theme);
-        static HORN: std::sync::LazyLock<svg::Handle> = std::sync::LazyLock::new(|| {
-            svg::Handle::from_memory(
-            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2" stroke-linejoin="round"><path d="M3 9h4l14-6v16L7 15H3zM7 9v6m-2 0 2 6h4l-2-5"/></svg>"#.as_slice())
-        });
         let icon = if own {
-            svg(HORN.clone())
+            Icon::Megaphone.view()
         } else {
             Icon::Links.view()
         };

@@ -107,13 +107,9 @@ impl Frame {
                 if self.directory {
                     let rect = b + offset * (1. - title);
                     pill(r, rect, 12., muted.scale_alpha(0.15));
-                    // Tiny-skia's SVG pipeline only supports axis-aligned
-                    // transforms. Rotate the path inside its viewBox there.
-                    let arrow = match r {
-                        Renderer::Primary(_) => Svg::new(Icon::ChevronDown.handle())
-                            .rotation(std::f32::consts::TAU * title),
-                        Renderer::Secondary(_) => software_arrow(title),
-                    };
+                    static ARROWS: crate::ui::icons::Rotation<60> =
+                        crate::ui::icons::Rotation::new(Icon::ChevronDown, 6.);
+                    let arrow = ARROWS.frame(r, title * 60.);
                     r.draw_svg(arrow.color(muted), rect.shrink(4.), rect);
                 }
             }
@@ -274,17 +270,6 @@ impl Frame {
             }
         }
     }
-}
-
-fn software_arrow(title: f32) -> Svg {
-    use iced::advanced::svg::Handle;
-    use std::sync::OnceLock;
-    static ARROWS: [OnceLock<Handle>; 60] = [const { OnceLock::new() }; 60];
-    let i = (title * 60.).round() as usize % 60;
-    let handle = ARROWS[i].get_or_init(|| Handle::from_memory(format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path transform="rotate({} 12 12)" d="m6 9 6 6 6-6" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#,i*6
-    ).into_bytes()));
-    Svg::new(handle.clone())
 }
 
 pub fn scrollbar(

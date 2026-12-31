@@ -687,10 +687,12 @@ pub(super) fn counter(t: &Title, replay: Option<usize>) -> Element<'static, Mess
             }
         }));
     }
-    let value = replay.map_or_else(
-        || text(progress(t)),
-        |n| text(format!("↻ {n} / {}", t.seen)).color(purple(false)),
-    );
+    let value = if let Some(n) = replay {
+        count = count.push(Icon::Repeat.tinted(14., purple(false)));
+        text(format!("{n} / {}", t.seen)).color(purple(false))
+    } else {
+        text(progress(t))
+    };
     let count =
         count
             .push(value.size(14))

@@ -60,7 +60,7 @@ pub const DLYA_OTKRYTIYA_ETOY_BIBLIOTEKI_NUZHNA: &str =
     "Для открытия этой библиотеки нужна более новая версия DreamList.";
 pub const DOBAVIT: &str = "Добавить";
 pub const DOBAVIT_CHAST: &str = "Добавить часть";
-pub const DOBAVIT_PROIZVEDENIE: &str = "＋ Добавить произведение";
+pub const DOBAVIT_PROIZVEDENIE: &str = "Добавить произведение";
 pub const DOBAVIT_PROIZVEDENIE_V_KHRONOLOGIYU: &str = "Добавить произведение в хронологию";
 pub const DOBAVIT_SEZON: &str = "Добавить сезон";
 pub const DOBAVIT_SEZON_ILI_CHAST_K: &str = "Добавить сезон или часть к этому произведению";
@@ -318,7 +318,6 @@ pub const SEZONOV: &str = "сезонов";
 pub const SEZONY: &str = "Сезоны";
 pub const SEZON_2: &str = "сезон";
 pub const SKACHANO: &str = "Скачано";
-pub const SKACHANO_2: &str = "Скачано  ×";
 pub const SKRYT_PODROBNOSTI: &str = "Скрыть подробности";
 pub const SLEDUYUSHCHEE_VLOZHENIE: &str = "Следующее вложение";
 pub const SLEDUYUSHCHIY_MESYATS: &str = "Следующий месяц";
@@ -367,7 +366,6 @@ pub const SZHAT_V_ZIP: &str = "Сжать в ZIP";
 pub const SZHIMAEM_VLOZHENIYA_I_OBLOZHKI_ETO: &str =
     "Сжимаем вложения и обложки. Это может занять несколько минут.";
 pub const S_ANONSOM_SEZONA: &str = "С анонсом сезона";
-pub const S_ANONSOM_SEZONA_2: &str = "С анонсом сезона  ×";
 pub const S_DD_MM_GGGG: &str = "С · ДД.ММ.ГГГГ";
 pub const TAYTLY_PO_ETIM_FIL_TRAM_NE: &str = "Тайтлы по этим фильтрам не найдены.";
 pub const TAYTL_MOZHNO_BUDET_VOSSTANOVIT_IZ: &str = "Тайтл можно будет восстановить из корзины.";
@@ -584,7 +582,7 @@ macro_rules! format_label {
         format!("{} коллекций" $(, $args)*)
     };
     (FORMAT_KROME [$label:expr] $(, $args:expr)* $(,)?) => {
-        format!("Кроме «{label}»  ×" $(, $args)*, label = $label)
+        format!("Кроме «{label}»" $(, $args)*, label = $label)
     };
     (FORMAT_MEDIA [] $(, $args:expr)* $(,)?) => {
         format!("№{} · {} · Медиа: {}" $(, $args)*)

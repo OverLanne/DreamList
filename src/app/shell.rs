@@ -6526,35 +6526,22 @@ impl Shell {
                     } else {
                         theme.palette().text
                     };
-                    iced::widget::svg::Style {
-                        color: Some(if enabled {
-                            color
-                        } else {
-                            color.scale_alpha(0.38)
-                        }),
-                    }
+                    iced::widget::svg::Style { color: Some(color) }
                 })
+                .opacity(if enabled { 1. } else { 0.38 })
         };
         let card_control = matches!(self.nav.overlay, Some(Overlay::NewCard | Overlay::Card(_)));
         let content: Element<'a, Message> = match icon {
-            Some(Icon::Discard) if tile_delete_opacity < 1. => container(
-                Icon::Discard
-                    .view()
-                    .style(move |theme, _| iced::widget::svg::Style {
-                        color: Some(theme.palette().text.scale_alpha(tile_delete_opacity)),
-                    }),
-            )
-            .center(24)
-            .into(),
+            Some(Icon::Discard) if tile_delete_opacity < 1. => {
+                container(Icon::Discard.view().opacity(tile_delete_opacity))
+                    .center(24)
+                    .into()
+            }
             Some(icon @ (Icon::Earlier | Icon::Next))
                 if (focus == Focus::MediaPrevious && self.adjacent_media(false).is_none())
                     || (focus == Focus::MediaNext && self.adjacent_media(true).is_none()) =>
             {
-                container(icon.view().style(|theme, _| iced::widget::svg::Style {
-                    color: Some(theme.palette().text.scale_alpha(0.38)),
-                }))
-                .center(24)
-                .into()
+                container(icon.view().opacity(0.38)).center(24).into()
             }
             Some(icon) if matches!(focus, Focus::Format(9..=12)) => {
                 let delete = matches!(icon, Icon::DeleteRow | Icon::DeleteColumn);
@@ -6569,14 +6556,9 @@ impl Shell {
                         } else {
                             iced::Color::from_rgb8(255, 170, 162)
                         };
-                        iced::widget::svg::Style {
-                            color: Some(if enabled {
-                                color
-                            } else {
-                                color.scale_alpha(0.38)
-                            }),
-                        }
+                        iced::widget::svg::Style { color: Some(color) }
                     })
+                    .opacity(if enabled { 1. } else { 0.38 })
                     .into()
             }
             Some(icon) if focus == Focus::CatalogTop => {
@@ -8764,7 +8746,7 @@ impl Shell {
                             archive.format.layout, archive.format.cinema
                         )
                     ),
-                    text("→").color(muted),
+                    Icon::Next.tinted(16., muted),
                     section(
                         Icon::Folder,
                         labels::V_OTDEL_NUYU_PAPKU,
@@ -9025,7 +9007,7 @@ impl Shell {
             row![
                 text(label).size(15),
                 crate::ui::tooltip::hint(
-                    text("ⓘ").size(14).color(tokens::muted(self.light_theme)),
+                    Icon::Info.tinted(14., tokens::muted(self.light_theme)),
                     help,
                     iced::widget::tooltip::Position::Top,
                 ),
@@ -9762,7 +9744,11 @@ impl Shell {
                 self.keyboard_focus && self.focus == Some(Focus::LinkDirection(direction));
             let action = Message::LinkDirection(direction);
             let caption = format!("{label} · {count}");
-            let arrow = if direction { "↙" } else { "↗" };
+            let arrow = if direction {
+                Icon::Incoming
+            } else {
+                Icon::Outgoing
+            };
             directions = directions.push(
                 self.accessible_control(
                     format!("link-direction:{direction}"),
@@ -9770,9 +9756,14 @@ impl Shell {
                     !self.nav.saving,
                     action.clone(),
                     button(
-                        text(format!("{arrow}  {caption}"))
-                            .size(13)
-                            .wrapping(iced::widget::text::Wrapping::None),
+                        row![
+                            arrow.inline(14.),
+                            text(caption.clone())
+                                .size(13)
+                                .wrapping(iced::widget::text::Wrapping::None)
+                        ]
+                        .spacing(6)
+                        .align_y(iced::Alignment::Center),
                     )
                     .padding([8, 10])
                     .on_press_maybe((!self.nav.saving).then_some(action))

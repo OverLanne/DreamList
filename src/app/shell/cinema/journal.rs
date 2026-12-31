@@ -1568,13 +1568,9 @@ impl Shell {
                     if p.adjacent_period(data, dir).is_some() {
                         icon(label, glyph, Shift(dir).into())
                     } else {
-                        container(glyph.view().width(17).height(17).style(|theme, _| {
-                            iced::widget::svg::Style {
-                                color: Some(theme.palette().text.scale_alpha(0.32)),
-                            }
-                        }))
-                        .center(32)
-                        .into()
+                        container(glyph.view().width(17).height(17).opacity(0.32))
+                            .center(32)
+                            .into()
                     }
                 };
                 row![

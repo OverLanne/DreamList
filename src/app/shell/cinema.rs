@@ -117,6 +117,7 @@ pub enum Action {
     Premiere(journal::Premiere),
     New,
     Open(Uuid),
+    StartWatching(Uuid),
     MarkWatched(Uuid),
     Hover(Uuid, bool),
     HoverQuickWatch(Uuid, bool),
@@ -195,6 +196,7 @@ pub enum Action {
     SetPriority(Uuid, Option<Priority>),
     HideUnranked(bool),
     HoverAnnouncement(Uuid, bool),
+    HoverUniverse(Uuid, bool),
     HoverTicket(Uuid, bool),
     HoverTileTicket(Uuid, TileTicket, bool),
     FilmWatched(bool),
@@ -605,6 +607,7 @@ pub(super) struct State {
     downloaded_only: bool,
     favorites_only: bool,
     announcement_reveal: Transition,
+    universe_hover: Transition,
     ticket_reveal: Transition,
     ticket_star: Transition,
     tile_tickets: HashMap<(Uuid, TileTicket), Transition>,
@@ -1129,13 +1132,14 @@ impl State {
                 } else if active {
                     t.palette().primary
                 } else {
-                    t.palette().text.scale_alpha(0.72)
+                    t.palette().text
                 }
             };
             let icon = move |g: Icon| {
                 g.view()
                     .width(16)
                     .height(16)
+                    .opacity(if active { 1. } else { 0.72 })
                     .style(move |t, _| iced::widget::svg::Style {
                         color: Some(tint(t)),
                     })
@@ -1571,6 +1575,7 @@ impl State {
             || self.related_motion.active()
             || self.format_motion.active()
             || self.announcement_reveal.active()
+            || self.universe_hover.active()
             || self.ticket_reveal.active()
             || self.ticket_star.active()
             || self.tile_tickets.values().any(Transition::active)
@@ -1599,6 +1604,7 @@ impl State {
         self.related_motion.tick(seconds);
         self.format_motion.tick(seconds);
         self.announcement_reveal.tick(seconds);
+        self.universe_hover.tick(seconds);
         self.ticket_reveal.tick(seconds);
         self.ticket_star.tick(seconds);
         self.tile_tickets.retain(|_, motion| {
@@ -1755,6 +1761,7 @@ impl State {
 
     fn reset_cover_motion(&mut self) {
         self.announcement_reveal = Transition::default();
+        self.universe_hover = Transition::default();
         self.ticket_reveal = Transition::default();
         self.ticket_star = Transition::default();
     }
@@ -2073,9 +2080,27 @@ fn tab_button(label: &'static str, a: Action, active: bool) -> Element<'static, 
         .into()
 }
 fn btn(label: impl Into<String>, a: Action, active: bool) -> Element<'static, Message> {
+    action_button(text(label.into()).size(14), a, active)
+}
+
+fn filter_chip(label: impl Into<String>, a: Action) -> Element<'static, Message> {
+    action_button(
+        row![text(label.into()).size(14), Icon::Close.inline(14.)]
+            .align_y(iced::Alignment::Center)
+            .spacing(6),
+        a,
+        true,
+    )
+}
+
+fn action_button(
+    content: impl Into<Element<'static, Message>>,
+    a: Action,
+    active: bool,
+) -> Element<'static, Message> {
     motion(
         MotionFx::Hover,
-        button(text(label.into()).size(14))
+        button(content)
             .padding([6, 10])
             .on_press(msg(a))
             .style(move |t, s| tokens::control(t, s, active, false)),
@@ -2529,13 +2554,7 @@ fn link_icon(
         .view()
         .width(15)
         .height(15)
-        .style(move |theme, _| iced::widget::svg::Style {
-            color: Some(if enabled {
-                theme.palette().text
-            } else {
-                theme.palette().text.scale_alpha(0.32)
-            }),
-        });
+        .opacity(if enabled { 1. } else { 0.32 });
     link_hint(
         button(container(glyph).center(size))
             .padding(0)
@@ -2577,7 +2596,8 @@ fn score(t: &Title, opacity: f32) -> Element<'static, Message> {
     };
     let n = score_label(value);
     row![
-        text("★").size(13).color(
+        Icon::StarFilled.tinted(
+            13.,
             if value >= 90 {
                 iced::Color::from_rgb8(244, 203, 108)
             } else {
@@ -2599,11 +2619,10 @@ fn stars(t: &Title, index: usize) -> Element<'static, Message> {
     for n in 1..=if index == 0 { 10 } else { 5 } {
         let on = n <= t.ratings[index];
         r = r.push(
-            button(
-                text(if on { "★" } else { "☆" })
-                    .size(if index == 0 { 22 } else { 16 })
-                    .color(if on { tokens::PRIMARY } else { tokens::MUTED }),
-            )
+            button((if on { Icon::StarFilled } else { Icon::Star }).tinted(
+                if index == 0 { 22. } else { 16. },
+                if on { tokens::PRIMARY } else { tokens::MUTED },
+            ))
             .padding([0, 1])
             .on_press(msg(Action::Rate(index, n)))
             .style(button::text),
@@ -2757,12 +2776,76 @@ const COVER_EDGE_INSET: f32 = 5.;
 const COVER_ZOOM_INSET: f32 = 8.;
 const COVER_BADGE_GAP: f32 = 6.;
 const COVER_SCORE_HEIGHT: f32 = 51.;
+const COVER_ACTION_HEIGHT: f32 = 34.;
 
 fn cover_control(theme: &iced::Theme, status: button::Status) -> button::Style {
     let mut style = tokens::control(theme, status, true, false);
     style.text_color = iced::Color::WHITE;
     style.background = Some(iced::Color::from_rgba(0.10, 0.11, 0.13, 0.94).into());
     style
+}
+
+fn cover_universe(id: Uuid, hover: f32, opacity: f32) -> Element<'static, Message> {
+    let orbit = Icon::orbit(hover, opacity);
+    let label = row![orbit, text("Вселенная").size(13)]
+        .spacing(6)
+        .align_y(iced::Alignment::Center);
+    let entry = button(
+        container(label)
+            .id("cover-universe")
+            .padding([0, 14])
+            .center_y(COVER_ACTION_HEIGHT),
+    )
+    .padding(0)
+    .on_press(msg(Action::Atlas(atlas::Command::Enter(id))))
+    .style(move |theme, status| {
+        let surface = tokens::surface(theme);
+        let accent = tokens::accent(tokens::light(theme));
+        let pressed = status == button::Status::Pressed;
+        let tint = if tokens::light(theme) {
+            tokens::selected_fill(theme, pressed, 0.)
+        } else {
+            iced::Color::from_rgb8(16, 46, 38)
+        };
+        let fade = |a: iced::Color, b: iced::Color| {
+            iced::Color::from_rgb(
+                a.r + (b.r - a.r) * hover,
+                a.g + (b.g - a.g) * hover,
+                a.b + (b.b - a.b) * hover,
+            )
+        };
+        let fill = fade(surface, tint);
+        button::Style {
+            background: Some(fill.scale_alpha(opacity).into()),
+            text_color: fade(theme.palette().text, accent).scale_alpha(opacity),
+            border: tokens::panel(theme)
+                .border
+                .rounded(COVER_ACTION_HEIGHT / 2.)
+                .color(
+                    (if pressed {
+                        accent
+                    } else {
+                        fade(tokens::panel(theme).border.color, tint)
+                    })
+                    .scale_alpha(opacity),
+                ),
+            ..Default::default()
+        }
+    });
+    let capsule = mouse_area(entry)
+        .on_enter(msg(Action::HoverUniverse(id, true)))
+        .on_exit(msg(Action::HoverUniverse(id, false)));
+    let line = || {
+        iced::widget::rule::horizontal(1).style(move |theme| iced::widget::rule::Style {
+            color: tokens::panel(theme).border.color.scale_alpha(opacity),
+            ..iced::widget::rule::default(theme)
+        })
+    };
+    row![line(), capsule, line()]
+        .spacing(9)
+        .align_y(iced::Alignment::Center)
+        .width(Fill)
+        .into()
 }
 
 fn announcement_mark(c: &State, id: Uuid, own: bool) -> Element<'static, Message> {
@@ -2935,7 +3018,7 @@ fn favorite_ticket(reveal: f32, star: f32, paired: bool) -> Element<'static, Mes
     ];
     if star > 0. {
         ticket = ticket.push(
-            container(text("★").size(8. + 11. * star).color(ink.scale_alpha(star)))
+            container(Icon::StarFilled.tinted(8. + 11. * star, ink.scale_alpha(star)))
                 .center_x((width - 7.).max(1.))
                 .center_y(height),
         );
@@ -3381,7 +3464,7 @@ impl Shell {
             }
         }
         // Validate stale clicks before reserving an item from the optimization queue.
-        if let Action::MarkWatched(id) = a {
+        if let Action::StartWatching(id) | Action::MarkWatched(id) = a {
             let c = &self.cinema;
             if c.saving
                 || c.trash_confirmation.is_some()
@@ -3390,7 +3473,10 @@ impl Shell {
                 || (c.current.is_none() && self.nav.page != Page::Cinema)
                 || c.data.needs_link_upgrade()
                 || c.data.catalog.trash.contains(&id)
-                || !c.data.titles.get(&id).is_some_and(can_mark_watched)
+                || !c.data.titles.get(&id).is_some_and(|t| match a {
+                    Action::StartWatching(_) => t.status == PLANNED,
+                    _ => can_mark_watched(t),
+                })
             {
                 return Task::none();
             }
@@ -3401,7 +3487,8 @@ impl Shell {
             | Action::Downloaded(_)
             | Action::Status(_)
             | Action::Rate(..) => self.cinema.current,
-            Action::MarkWatched(id)
+            Action::StartWatching(id)
+            | Action::MarkWatched(id)
             | Action::ToggleEpisode(id, _)
             | Action::SetPriority(id, _)
             | Action::Favorite(id, _)
@@ -3426,6 +3513,7 @@ impl Shell {
                     | Action::HoverTileTicket(..)
                     | Action::HoverRail(_)
                     | Action::HoverAnnouncement(..)
+                    | Action::HoverUniverse(..)
                     | Action::HoverTicket(..)
                     | Action::HoverReplay(_)
                     | Action::EpisodePanel(false)
@@ -4357,6 +4445,12 @@ impl Shell {
                     }
                 }
             }
+            Action::HoverUniverse(id, hover) => {
+                if c.current == Some(id) && c.draft.is_none() {
+                    c.universe_hover
+                        .target(f32::from(hover), 0.36, !motion_enabled);
+                }
+            }
             Action::HoverAnnouncement(id, hover) => {
                 if c.current == Some(id) && c.draft.is_none() {
                     c.announcement_reveal
@@ -4410,9 +4504,12 @@ impl Shell {
                     }
                 }
             }
-            Action::Status(_) | Action::ToggleReplay | Action::MarkWatched(_) => {
+            Action::Status(_)
+            | Action::ToggleReplay
+            | Action::StartWatching(_)
+            | Action::MarkWatched(_) => {
                 let selected = match a {
-                    Action::MarkWatched(id) => Some(id),
+                    Action::StartWatching(id) | Action::MarkWatched(id) => Some(id),
                     _ => c.current,
                 };
                 if c.draft.is_none()
@@ -4422,6 +4519,7 @@ impl Shell {
                     if let Some(t) = next.titles.get_mut(&id) {
                         let previous = t.status;
                         let v = match a {
+                            Action::StartWatching(_) => WATCHING,
                             Action::MarkWatched(_) => WATCHED,
                             Action::Status(v) if v == previous => return Task::none(),
                             Action::Status(v) => v,
@@ -4433,7 +4531,9 @@ impl Shell {
                         if t.status != v || t == &c.data.titles[&id] {
                             return Task::none();
                         }
-                        let notice = if matches!(a, Action::MarkWatched(_)) {
+                        let notice = if matches!(a, Action::StartWatching(_)) {
+                            "Статус изменён на «Смотрю»"
+                        } else if matches!(a, Action::MarkWatched(_)) {
                             "Отмечено как просмотренное"
                         } else if v == REWATCHING || previous == REWATCHING {
                             if v == REWATCHING {
@@ -5269,10 +5369,9 @@ impl Shell {
         if chips_visible {
             let mut chips = row![].spacing(8);
             if c.hide_unranked {
-                chips = chips.push(btn(
-                    "Только с приоритетом  ×",
+                chips = chips.push(filter_chip(
+                    "Только с приоритетом",
                     Action::HideUnranked(false),
-                    true,
                 ));
             }
             for (i, label) in STATUSES
@@ -5286,67 +5385,61 @@ impl Shell {
                         Action::Filter(Some(i)),
                     )
                 } else {
-                    (format!("{label}  ×"), Action::Filter(Some(i)))
+                    (label.to_string(), Action::Filter(Some(i)))
                 };
-                chips = chips.push(btn(label, action, true));
+                chips = chips.push(filter_chip(label, action));
             }
             if c.filter.excludes_series() {
-                chips = chips.push(btn("Весь сериал  ×", Action::WholeSeries(false), true));
+                chips = chips.push(filter_chip("Весь сериал", Action::WholeSeries(false)));
             }
             if c.filter.cover.is_some() {
-                chips = chips.push(btn(
-                    format!("{}  ×", cover_label(c.filter.cover)),
+                chips = chips.push(filter_chip(
+                    cover_label(c.filter.cover),
                     Action::FilterCover(None),
-                    true,
                 ));
             }
             if c.filter.premiere != journal::Premiere::All {
-                chips = chips.push(btn(
-                    format!("{}  ×", c.filter.premiere),
+                chips = chips.push(filter_chip(
+                    c.filter.premiere.to_string(),
                     Action::Premiere(journal::Premiere::All),
-                    true,
                 ));
             }
             for (i, name) in c.filter.announcements() {
-                chips = chips.push(btn(
-                    format!("{name}  ×"),
-                    Action::Announcement(i, None),
-                    true,
-                ));
+                chips = chips.push(filter_chip(name, Action::Announcement(i, None)));
             }
             if let Some(y) = c.filter.year {
-                chips = chips.push(btn(format!("{y}  ×"), Action::Year(None), true));
+                chips = chips.push(filter_chip(y.to_string(), Action::Year(None)));
             }
             if c.favorites_only {
-                chips = chips.push(btn("Избранное  ×", Action::FilterFavorite(false), true));
+                chips = chips.push(filter_chip("Избранное", Action::FilterFavorite(false)));
             }
             if c.downloaded_only {
-                chips = chips.push(btn(
-                    labels::SKACHANO_2,
+                chips = chips.push(filter_chip(
+                    labels::SKACHANO,
                     Action::FilterDownloaded(false),
-                    true,
                 ));
             }
             if !c.rating_query.trim().is_empty() {
-                chips = chips.push(btn(
+                chips = chips.push(filter_chip(
                     format!(
-                        "{} {} {}  ×",
+                        "{} {} {}",
                         labels::CINEMA_RATING_FILTER,
                         c.rating_operator,
                         c.rating_query.trim()
                     ),
                     Action::RatingQuery(String::new()),
-                    true,
                 ));
             }
             if ordered && !c.filters_open {
                 let direction = if matches!(c.sort_direction, Direction::Ascending) {
-                    "↑"
+                    Icon::Up
                 } else {
-                    "↓"
+                    Icon::Down
                 };
-                chips = chips.push(btn(
-                    format!("{} {direction}", c.sort),
+                chips = chips.push(action_button(
+                    row![text(c.sort.to_string()).size(14), direction.inline(14.)]
+                        .spacing(5)
+                        .align_y(iced::Alignment::Center),
                     Action::OpenSort,
                     false,
                 ));
@@ -5496,11 +5589,16 @@ impl Shell {
                     .width(16)
                     .height(16)
                     .style(move |_, _| iced::widget::svg::Style { color: Some(fg) });
+                let (action, hint) = if t.status == PLANNED {
+                    (Action::StartWatching(t.id), "Начать просмотр")
+                } else {
+                    (Action::MarkWatched(t.id), "Отметить просмотренным")
+                };
                 let control = button(
                     row![divider, container(mark).center(28)].align_y(iced::Alignment::Center),
                 )
                 .padding(0)
-                .on_press_maybe((!self.cinema.saving).then(|| msg(Action::MarkWatched(t.id))))
+                .on_press_maybe((!self.cinema.saving).then(|| msg(action)))
                 .style(move |_, status| button::Style {
                     background: matches!(status, button::Status::Hovered | button::Status::Pressed)
                         .then(|| fg.scale_alpha(0.16).into()),
@@ -5509,7 +5607,7 @@ impl Shell {
                 });
                 let mark = crate::ui::tooltip::hint(
                     container(control).id("cinema-mark-watched"),
-                    "Отметить просмотренным",
+                    hint,
                     tooltip::Position::Top,
                 );
                 // Keep the hit target still while a pointer is on the checkmark.
@@ -5861,7 +5959,7 @@ impl Shell {
                 results = results.push(text(labels::PODKHODYASHCHIKH_KARTOCHEK_NET).size(12));
             }
             for candidate in candidates.into_iter().take(40) {
-                let mut label = format!("＋ {}", candidate.name_in_links());
+                let mut label = candidate.name_in_links().to_string();
                 if let Some((other, _)) = c.draft_links.find(candidate.id)
                     && other.id != chronology.id
                     && other.works.len() > 1
@@ -5870,9 +5968,14 @@ impl Shell {
                 }
                 results = results.push(
                     button(
-                        text(label)
-                            .size(13)
-                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                        row![
+                            Icon::New.inline(14.),
+                            text(label)
+                                .size(13)
+                                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                        ]
+                        .spacing(5)
+                        .align_y(iced::Alignment::Center),
                     )
                     .width(Fill)
                     .padding([5, 8])
@@ -5910,8 +6013,13 @@ impl Shell {
             row![
                 name,
                 Space::new().width(Fill),
-                btn(
-                    labels::DOBAVIT_PROIZVEDENIE,
+                action_button(
+                    row![
+                        Icon::New.inline(15.),
+                        text(labels::DOBAVIT_PROIZVEDENIE).size(14)
+                    ]
+                    .align_y(iced::Alignment::Center)
+                    .spacing(5),
                     Action::LinkFinder(Some(LinkTarget::Chronology)),
                     settings.target == Some(LinkTarget::Chronology)
                 ),
@@ -6257,16 +6365,23 @@ impl Shell {
         if projects.is_empty() {
             let color = confirm::accent(self.light_theme, Tone::Primary);
             return rows.push(
-                button(text("＋ Добавить хронологию в кроссовер").size(14))
-                    .on_press(msg(Action::CrossoverPicker(true)))
-                    .style(move |theme, status| {
-                        let mut style = button::text(theme, status);
-                        if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-                            style = tokens::control(theme, status, true, false);
-                            confirm::tint_action(theme, &mut style, status, color, false);
-                        }
-                        style
-                    }),
+                button(
+                    row![
+                        Icon::New.inline(15.),
+                        text("Добавить хронологию в кроссовер").size(14)
+                    ]
+                    .spacing(5)
+                    .align_y(iced::Alignment::Center),
+                )
+                .on_press(msg(Action::CrossoverPicker(true)))
+                .style(move |theme, status| {
+                    let mut style = button::text(theme, status);
+                    if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                        style = tokens::control(theme, status, true, false);
+                        confirm::tint_action(theme, &mut style, status, color, false);
+                    }
+                    style
+                }),
             );
         }
         let key = crate::domain::model::name_key(&settings.active_filter);
@@ -6339,9 +6454,9 @@ impl Shell {
                 results = results.push(
                     button(
                         row![
-                            Icon::Links.view().width(15).height(15),
+                            Icon::Links.inline(15.),
                             text(name).size(14).width(Fill),
-                            Icon::New.view().width(15).height(15)
+                            Icon::New.inline(15.)
                         ]
                         .spacing(8)
                         .align_y(iced::Alignment::Center),
@@ -6692,7 +6807,7 @@ impl Shell {
                         .spacing(8),
                         p,
                         true,
-                        0.,
+                        0.115,
                     )),
                 );
             } else {
@@ -6955,11 +7070,13 @@ impl Shell {
                         status_colors(t.status),
                     )
                 });
-                fields = fields.push(cascade(
+                // The title moves through the status row on the way to its
+                // input. Fade the row in place before their bounds overlap.
+                fields = fields.push(shift(
                     badges.spacing(10).align_y(iced::Alignment::Center).wrap(),
-                    p,
-                    false,
-                    0.055,
+                    0.,
+                    0.,
+                    1. - part(p, 0.015, 0.225),
                 ));
             }
             if !editing {
@@ -6994,6 +7111,7 @@ impl Shell {
                 let dates = column![text(date_label).size(13).color(muted), text(dates).size(15)]
                     .spacing(4);
                 let mut facts = row![dates].spacing(30);
+                let facts_alpha = 1. - part(p, 0.10, 0.335);
                 if t.film || (total.is_none() && !t.upcoming) {
                     facts = facts.push(
                         column![
@@ -7011,14 +7129,17 @@ impl Shell {
                     ]
                     .spacing(4);
                     if total.is_none() && !t.upcoming {
-                        fields = fields
-                            .push(cascade(facts, p, false, 0.165))
-                            .push(cascade(state, p, false, 0.165));
+                        fields = fields.push(shift(facts, 0., 0., facts_alpha)).push(shift(
+                            state,
+                            0.,
+                            0.,
+                            facts_alpha,
+                        ));
                     } else {
-                        fields = fields.push(cascade(facts.push(state), p, false, 0.165));
+                        fields = fields.push(shift(facts.push(state), 0., 0., facts_alpha));
                     }
                 } else {
-                    fields = fields.push(cascade(facts, p, false, 0.165));
+                    fields = fields.push(shift(facts, 0., 0., facts_alpha));
                 }
             }
             if !c.error.is_empty() {
@@ -7117,7 +7238,7 @@ impl Shell {
                 if empty {
                     link_name = link_name.push(
                         container(crate::ui::tooltip::hint(
-                            text("ⓘ").size(15).color(muted),
+                            Icon::Info.tinted(15., muted),
                             "В связях будет показано основное название тайтла.",
                             tooltip::Position::Left,
                         ))
@@ -7131,8 +7252,11 @@ impl Shell {
                 let sliding = moving && p < 0.98;
                 let picker_label = |label: String| -> Element<'static, Message> {
                     container(
-                        row![text(label).size(12).width(Fill), text("▾").size(12)]
-                            .align_y(iced::Alignment::Center),
+                        row![
+                            text(label).size(12).width(Fill),
+                            Icon::ChevronDown.inline(12.)
+                        ]
+                        .align_y(iced::Alignment::Center),
                     )
                     .width(Fill)
                     .padding([6, 5])
@@ -7418,22 +7542,6 @@ impl Shell {
                         .height(Fill)
                         .into()
                 };
-                let rail = if !read_only && c.universe_of(t.id).is_some() {
-                    column![
-                        rail,
-                        rail_action(
-                            "Вселенная",
-                            Icon::Spark,
-                            Action::Atlas(atlas::Command::Enter(t.id))
-                        )
-                    ]
-                    .width(rail_width + scrollbar_gutter)
-                    .height(Fill)
-                    .spacing(8)
-                    .into()
-                } else {
-                    rail
-                };
                 let rail = shift(rail, 148. * part(p, 0., 0.48), 0., 1.);
                 if c.rail_motion.active() {
                     let visible = (rail_width + scrollbar_gutter) * (1. - c.rail_motion.value());
@@ -7636,7 +7744,18 @@ impl Shell {
         let mut cover_column = column![Space::new().height(cover_top), cover]
             .spacing(0)
             .width(w);
-        if p > 0.43 && t.cover {
+        // Share the space below the artwork with the editor's cover controls.
+        if p < 0.43 && existing && !read_only && c.universe_of(t.id).is_some() {
+            let exit = part(p, 0.02, 0.43);
+            cover_column = cover_column.push(shift(
+                container(cover_universe(t.id, c.universe_hover.value(), 1. - exit))
+                    .width(w)
+                    .padding(iced::Padding::ZERO.top(cover_actions_top)),
+                0.,
+                -8. * exit,
+                1.,
+            ));
+        } else if p > 0.43 && t.cover {
             let actions = row![
                 icon(labels::ZAMENIT_OBLOZHKU, Icon::Picture, Action::Attach),
                 icon(labels::UBRAT_OBLOZHKU, Icon::Discard, Action::RemoveCover),
@@ -7656,7 +7775,8 @@ impl Shell {
         // actions even when the film form is shorter than the cover column.
         let mut cover_offset = Space::new().width(w - 132.);
         if editing || existing {
-            cover_offset = cover_offset.height(cover_top + h + cover_actions_top + 32.);
+            cover_offset =
+                cover_offset.height(cover_top + h + cover_actions_top + COVER_ACTION_HEIGHT);
         }
         let mut frame = stack![row![cover_offset, panel], cover_column];
         if p < 0.45 && (total.is_some() || (existing && !read_only && can_mark_watched(t))) {
@@ -7953,7 +8073,8 @@ mod tests {
         let _ = shell.update(msg(Action::Hover(id, true)));
         shell.cinema.tick(1.);
         assert!(shell.cinema.tile_motion.contains_key(&id));
-        let _ = shell.update(msg(Action::MarkWatched(id)));
+        let _ = shell.update(msg(Action::StartWatching(id)));
+        assert_eq!(shell.cinema.data.titles[&id].status, WATCHING);
         assert!(!shell.cinema.data.plans.contains_key(&id));
         assert!(shell.cinema.tile_motion.is_empty());
         let _ = shell.update(msg(Action::Journal(journal::Command::Undo)));
@@ -8048,9 +8169,29 @@ mod tests {
             let art = rects["cinema-cover-art"];
             let ring = rects["cinema-watch-ring"];
             let count = rects["episode-counter"];
+            let universe = rects["cover-universe"];
+            assert!((universe.center_x() - art.center_x()).abs() < 0.5);
+            assert!((110. ..160.).contains(&universe.width));
+            assert_eq!(universe.y, art.y + art.height + 8.);
+            assert_eq!(universe.height, COVER_ACTION_HEIGHT);
+            assert!(universe.y + universe.height <= shell.size.height);
             assert!(count.x + count.width < ring.x);
             assert!(ring.x + ring.width < art.x + art.width - COVER_ZOOM_SIZE - COVER_ZOOM_INSET);
         }
+        let film = shell.cinema.data.titles.get_mut(&id).unwrap();
+        film.film = true;
+        film.set_viewing_status(WATCHED);
+        let rects = measure(shell.cinema_overlay());
+        assert!(!rects.contains_key("episode-counter"));
+        assert!(!rects.contains_key("cinema-watch-ring"));
+        let entry = rects["cover-universe"];
+        let art = rects["cinema-cover-art"];
+        assert!((entry.center_x() - art.center_x()).abs() < 0.5);
+        assert!((110. ..160.).contains(&entry.width));
+        assert_eq!(entry.y, art.y + art.height + 12.);
+        assert_eq!(entry.height, COVER_ACTION_HEIGHT);
+        let _ = shell.update(msg(Action::Edit));
+        assert!(!measure(shell.cinema_overlay()).contains_key("cover-universe"));
     }
 
     #[test]
@@ -8070,9 +8211,80 @@ mod tests {
         assert_eq!(shell.cinema.tile_motion[&id].value(), 1.);
     }
 
-    #[test]
-    fn quick_watch_targets_complete_planned_and_in_progress_titles() {
+    fn click_events(shell: &Shell, mut view: Element<'_, Message>, target: &str) -> Vec<Message> {
         use iced::mouse::{Button, Cursor, Event};
+        let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            crate::ui::fonts::FAMILY,
+            iced::Pixels(16.),
+        ));
+        let mut tree = Tree::new(view.as_widget());
+        let node =
+            view.as_widget_mut()
+                .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, shell.size));
+        let mut measured = super::super::visual_tests::Bounds::default();
+        view.as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut measured);
+        let center = measured.0[target].center();
+        let mut events = vec![];
+        for event in [
+            Event::ButtonPressed(Button::Left),
+            Event::ButtonReleased(Button::Left),
+        ] {
+            view.as_widget_mut().update(
+                &mut tree,
+                &iced::Event::Mouse(event),
+                Layout::new(&node),
+                Cursor::Available(center),
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut iced::advanced::Shell::new(&mut events),
+                &iced::Rectangle::with_size(shell.size),
+            );
+        }
+        events
+    }
+
+    fn click_target(shell: &Shell, view: Element<'_, Message>, target: &str) -> Message {
+        let mut events = click_events(shell, view, target);
+        assert_eq!(events.len(), 1, "{events:?}");
+        events.pop().unwrap()
+    }
+
+    #[test]
+    fn cover_universe_opens_the_current_title_with_either_rail_state() {
+        let mut shell = Shell::with_demo(true);
+        shell.size = Size::new(1120., 760.);
+        shell.nav.page = Page::Cinema;
+        shell.reduce = true;
+        let id = Uuid::from_u128(100);
+        let _ = shell.update(msg(Action::Open(id)));
+        for hidden in [false, true] {
+            if shell.cinema.rail_hidden != hidden {
+                let _ = shell.update(msg(Action::ToggleRail));
+            }
+            assert_eq!(shell.cinema.rail_hidden, hidden);
+            let click = click_target(&shell, shell.cinema_overlay(), "cover-universe");
+            assert!(
+                matches!(click, Message::Cinema(Action::Atlas(atlas::Command::Enter(key))) if key == id)
+            );
+            let _ = shell.update(click);
+            assert!(shell.browsing_universes());
+            let _ = shell.update(msg(Action::Atlas(atlas::Command::Back)));
+            assert_eq!(shell.cinema.current, Some(id));
+        }
+        let _ = shell.update(msg(Action::EpisodePanel(true)));
+        shell.cinema.tick(1.);
+        assert!(shell.cinema.episode_panel);
+        let events = click_events(&shell, shell.cinema_overlay(), "cover-universe");
+        assert!(
+            !events
+                .iter()
+                .any(|m| matches!(m, Message::Cinema(Action::Atlas(_))))
+        );
+    }
+
+    #[test]
+    fn quick_watch_badge_advances_one_step_and_cover_ring_finishes() {
         let mut shell = Shell::with_demo(true);
         shell.size = Size::new(1120., 760.);
         shell.nav.page = Page::Cinema;
@@ -8087,39 +8299,14 @@ mod tests {
         shell.cinema.data.titles.insert(id, t);
         shell.cinema.data.catalog.ids.push(id);
 
-        let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
-            crate::ui::fonts::FAMILY,
-            iced::Pixels(16.),
-        ));
-        let check = |shell: &Shell, mut view: Element<'_, Message>, target: &str| {
-            let mut tree = Tree::new(view.as_widget());
-            let node = view.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &Limits::new(Size::ZERO, shell.size),
-            );
-            let mut measured = super::super::visual_tests::Bounds::default();
-            view.as_widget_mut()
-                .operate(&mut tree, Layout::new(&node), &renderer, &mut measured);
-            let center = measured.0[target].center();
-            let mut events = vec![];
-            for event in [
-                Event::ButtonPressed(Button::Left),
-                Event::ButtonReleased(Button::Left),
-            ] {
-                view.as_widget_mut().update(
-                    &mut tree,
-                    &iced::Event::Mouse(event),
-                    Layout::new(&node),
-                    Cursor::Available(center),
-                    &renderer,
-                    &mut iced::advanced::clipboard::Null,
-                    &mut iced::advanced::Shell::new(&mut events),
-                    &iced::Rectangle::with_size(shell.size),
-                );
+        let check = |shell: &Shell, view: Element<'_, Message>, target: &str| {
+            let event = click_target(shell, view, target);
+            if target == "cinema-mark-watched" && shell.cinema.data.titles[&id].status == PLANNED {
+                assert!(matches!(event, Message::Cinema(Action::StartWatching(key)) if key==id));
+            } else {
+                assert!(matches!(event, Message::Cinema(Action::MarkWatched(key)) if key==id));
             }
-            assert_eq!(events.len(), 1, "{events:?}");
-            assert!(matches!(events[0], Message::Cinema(Action::MarkWatched(key)) if key==id));
+            event
         };
 
         let mark = "cinema-mark-watched";
@@ -8135,20 +8322,56 @@ mod tests {
             check(&shell, shell.cinema_block(t, 340.), mark);
             check(&shell, shell.cinema_entry(t, 840., true, true), mark);
             let _ = shell.update(msg(Action::Open(id)));
-            check(&shell, shell.cinema_overlay(), mark);
+            let click = check(&shell, shell.cinema_overlay(), mark);
             check(&shell, shell.cinema_overlay(), ring);
             if status == PLANNED {
                 let _ = shell.update(msg(Action::Close));
             }
-            let _ = shell.update(msg(Action::MarkWatched(id)));
+            let _ = shell.update(click);
             assert_eq!(shell.cinema.current, (status == WATCHING).then_some(id));
             let t = &shell.cinema.data.titles[&id];
-            assert_eq!((t.status, t.seen), (WATCHED, 11));
-            assert!(shell.quick_watch_ring(t).is_none());
+            if status == PLANNED {
+                assert_eq!((t.status, t.seen), (WATCHING, 0));
+                assert!(shell.quick_watch_ring(t).is_some());
+            } else {
+                assert_eq!((t.status, t.seen), (WATCHED, 11));
+                assert!(shell.quick_watch_ring(t).is_none());
+            }
         }
         let _ = shell.update(msg(Action::Status(3)));
         let _ = shell.update(msg(Action::MarkWatched(id)));
         assert_eq!(shell.cinema.data.titles[&id].status, 3);
+    }
+
+    #[test]
+    fn quick_watch_start_preserves_progress_and_rejects_late_clicks() {
+        for (film, total) in [(true, Some(1)), (false, Some(12)), (false, None)] {
+            let mut shell = Shell::with_demo(true);
+            shell.nav.page = Page::Cinema;
+            let id = Uuid::from_u128(100);
+            let t = shell.cinema.data.titles.get_mut(&id).unwrap();
+            t.film = film;
+            if !film {
+                t.set_series_progress(5, total);
+                assert!(t.toggle_episode(2));
+            }
+            t.set_viewing_status(PLANNED);
+            let _ = shell.update(msg(Action::Open(id)));
+            let _ = shell.update(msg(Action::StartWatching(id)));
+            let t = &shell.cinema.data.titles[&id];
+            assert_eq!(shell.cinema.current, Some(id));
+            assert_eq!(
+                (t.status, t.seen, t.episodes),
+                (WATCHING, if film { 0 } else { 4 }, total)
+            );
+            if !film {
+                assert!(!t.watched_episode(2));
+                assert!(t.watched_episode(5));
+            }
+            let _ = shell.update(msg(Action::Status(WATCHED)));
+            let _ = shell.update(msg(Action::StartWatching(id)));
+            assert_eq!(shell.cinema.data.titles[&id].status, WATCHED);
+        }
     }
 
     #[test]
@@ -8235,6 +8458,7 @@ mod tests {
         view.as_widget_mut()
             .operate(&mut tree, Layout::new(&node), &renderer, &mut measured);
         let art = measured.0["cinema-cover-art"];
+        assert!(!measured.0.contains_key("cover-universe"));
         let x = art.x + 33.;
         let y = art.y + art.height - 31.;
         drop(view);
@@ -10170,6 +10394,31 @@ mod tests {
         assert_eq!(progress(&shell.cinema.data.titles[&id]), "1 / 1");
         let _ = shell.update(msg(Action::Status(0)));
         assert_eq!(progress(&shell.cinema.data.titles[&id]), "0 / 1");
+    }
+
+    #[test]
+    fn universe_hover_reverses_and_settles_without_moving_the_card() {
+        let mut shell = Shell::with_demo(true);
+        shell.reduce = false;
+        shell.system_reduce = false;
+        shell.window_focused = true;
+        let id = Uuid::from_u128(100);
+        let _ = shell.cinema_update(Action::Open(id));
+        let _ = shell.cinema_update(Action::HoverUniverse(id, true));
+        shell.cinema.tick(0.08);
+        let mid = shell.cinema.universe_hover.value();
+        assert!(mid > 0. && mid < 1.);
+        let _ = shell.cinema_update(Action::HoverUniverse(id, false));
+        assert_eq!(shell.cinema.universe_hover.value(), mid);
+        shell.cinema.tick(0.5);
+        assert!(!shell.cinema.universe_hover.active());
+        assert_eq!(shell.cinema.universe_hover.value(), 0.);
+        shell.reduce = true;
+        let _ = shell.cinema_update(Action::HoverUniverse(id, true));
+        assert_eq!(shell.cinema.universe_hover.value(), 1.);
+        assert!(!shell.cinema.universe_hover.active());
+        let _ = shell.cinema_update(Action::Edit);
+        assert_eq!(shell.cinema.universe_hover.value(), 0.);
     }
 
     #[test]

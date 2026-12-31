@@ -2241,20 +2241,13 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 return;
             }
             Spinner => {
-                use iced::advanced::svg::{Renderer as _, Svg};
+                use crate::ui::icons::{Icon, Rotation};
+                use iced::advanced::svg::Renderer as _;
+                static SPINNER: Rotation<60> = Rotation::new(Icon::Loader, 6.);
                 if let Some(clip) = b.intersection(v) {
-                    let angle = if self.reduce {
-                        0.
-                    } else {
-                        s.phase.fract() * std::f32::consts::TAU
-                    };
-                    r.draw_svg(
-                        Svg::new(super::icons::Icon::Loader.handle())
-                            .color(primary)
-                            .rotation(angle),
-                        b,
-                        clip,
-                    );
+                    let phase = if self.reduce { 0. } else { s.phase.fract() };
+                    let svg = SPINNER.frame(r, phase * 60.);
+                    r.draw_svg(svg.color(primary), b, clip);
                 }
                 return;
             }

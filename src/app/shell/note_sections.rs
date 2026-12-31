@@ -57,10 +57,14 @@ impl Shell {
         }
         if self.editing {
             tags = tags.push(
-                button(text("+ Тег").size(13))
-                    .on_press(Message::CardSection(4))
-                    .style(tokens::note_card)
-                    .padding(7),
+                button(
+                    row![Icon::New.inline(13.), text("Тег").size(13)]
+                        .spacing(4)
+                        .align_y(iced::Alignment::Center),
+                )
+                .on_press(Message::CardSection(4))
+                .style(tokens::note_card)
+                .padding(7),
             );
         }
         scrollable(tags)
@@ -347,13 +351,17 @@ impl Shell {
                 self.cascade(1, notes),
                 self.cascade(
                     2,
-                    button(text("+ Заметка").size(14))
-                        .padding(10)
-                        .on_press_maybe(
-                            (self.notes.is_some() && !self.nav.saving)
-                                .then_some(Message::NoteOpen(None))
-                        )
-                        .style(tokens::note_card)
+                    button(
+                        row![Icon::New.inline(14.), text("Заметка").size(14)]
+                            .spacing(4)
+                            .align_y(iced::Alignment::Center)
+                    )
+                    .padding(10)
+                    .on_press_maybe(
+                        (self.notes.is_some() && !self.nav.saving)
+                            .then_some(Message::NoteOpen(None))
+                    )
+                    .style(tokens::note_card)
                 )
             ]
             .spacing(16)
@@ -962,13 +970,20 @@ impl Shell {
                 .get(&id)
                 .is_some_and(|d| d.mode == crate::storage::media_quality::Mode::Original);
             let video = item.kind == crate::domain::model::MediaKind::Video;
-            let caption = item
-                .duration_ms
-                .map(|d| format!("▶ {}:{:02}", d / 60000, d / 1000 % 60))
-                .unwrap_or_else(|| labels::FOTO.into());
+            let duration = item.duration_ms.filter(|_| video);
+            let caption = match duration {
+                Some(d) => format!("{}:{:02}", d / 60000, d / 1000 % 60),
+                None if video => labels::VIDEO.into(),
+                None => labels::FOTO.into(),
+            };
             let accessible_name = format!(
-                "{} · {}{}{}",
+                "{} · {}{}{}{}",
                 item.original_name,
+                if duration.is_some() {
+                    "Видео · "
+                } else {
+                    ""
+                },
                 caption,
                 if marked { " · Обложка" } else { "" },
                 if protected {
@@ -1003,10 +1018,13 @@ impl Shell {
                 let mut badges = row![].spacing(5).align_y(iced::Alignment::Center);
                 if self.attachment_grid && marked {
                     badges =
-                        badges.push(text("★").size(12).color(tokens::accent(self.light_theme)));
+                        badges.push(Icon::StarFilled.tinted(12., tokens::accent(self.light_theme)));
                 }
                 if self.attachment_grid && protected {
                     badges = badges.push(shield());
+                }
+                if video {
+                    badges = badges.push(Icon::Play.inline(11.));
                 }
                 badges = badges.push(text(caption).size(11));
                 stack![
@@ -1059,9 +1077,14 @@ impl Shell {
                 .align_y(iced::Alignment::Center);
                 if marked {
                     title = title.push(
-                        text("★ Обложка")
-                            .size(12)
-                            .color(tokens::accent(self.light_theme)),
+                        row![
+                            Icon::StarFilled.tinted(12., tokens::accent(self.light_theme)),
+                            text("Обложка")
+                                .size(12)
+                                .color(tokens::accent(self.light_theme))
+                        ]
+                        .align_y(iced::Alignment::Center)
+                        .spacing(4),
                     );
                 }
                 if protected {

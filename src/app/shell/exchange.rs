@@ -1031,70 +1031,74 @@ impl State {
         let next = if self.backup {
             "Сохранить в ZIP…"
         } else if self.step == 0 {
-            "К формату →"
+            "К формату"
         } else if self.step == 1 {
-            "К проверке →"
+            "К проверке"
         } else if self.importing {
             "Импортировать"
         } else {
             "Сохранить…"
         };
-        let footer = row![
-            control(
-                if self.step == 0 {
-                    "Отмена"
-                } else {
-                    "Назад"
-                },
-                if self.step == 0 {
-                    Action::Close
-                } else {
-                    Action::Step(self.step - 1)
-                },
-                false
-            ),
-            Space::new().width(Fill),
-            text(if self.busy {
-                "Обработка…".to_owned()
-            } else if self.backup {
-                String::new()
-            } else {
-                format!(
-                    "{}   ·   {}   ·   Выбрано: {}",
-                    self.section.label(),
-                    self.format,
-                    self.count()
-                )
-            })
-            .size(13)
-            .color(muted),
-            button(text(next).size(14).color(
-                if self.busy || !self.backup && !self.can_advance() {
-                    muted
-                } else {
-                    accent
-                }
-            ))
-            .style(move |t, status| {
-                let mut style = tokens::control(t, status, true, false);
-                if status != button::Status::Disabled {
-                    style.text_color = accent;
-                }
-                style
-            })
-            .padding([7, 12])
-            .on_press_maybe(
-                (!self.busy && (self.backup || self.can_advance())).then(|| msg(
-                    if self.step == 2 || self.backup {
-                        Action::Finish
+        let next_color = if self.busy || !self.backup && !self.can_advance() {
+            muted
+        } else {
+            accent
+        };
+        let mut next_label = row![text(next).size(14).color(next_color)]
+            .align_y(iced::Alignment::Center)
+            .spacing(5);
+        if !self.backup && self.step < 2 {
+            next_label = next_label.push(Icon::Next.tinted(14., next_color));
+        }
+        let footer =
+            row![
+                control(
+                    if self.step == 0 {
+                        "Отмена"
                     } else {
-                        Action::Step(self.step + 1)
-                    }
-                ))
-            )
-        ]
-        .spacing(8)
-        .align_y(iced::Alignment::Center);
+                        "Назад"
+                    },
+                    if self.step == 0 {
+                        Action::Close
+                    } else {
+                        Action::Step(self.step - 1)
+                    },
+                    false
+                ),
+                Space::new().width(Fill),
+                text(if self.busy {
+                    "Обработка…".to_owned()
+                } else if self.backup {
+                    String::new()
+                } else {
+                    format!(
+                        "{}   ·   {}   ·   Выбрано: {}",
+                        self.section.label(),
+                        self.format,
+                        self.count()
+                    )
+                })
+                .size(13)
+                .color(muted),
+                button(next_label)
+                    .style(move |t, status| {
+                        let mut style = tokens::control(t, status, true, false);
+                        if status != button::Status::Disabled {
+                            style.text_color = accent;
+                        }
+                        style
+                    })
+                    .padding([7, 12])
+                    .on_press_maybe((!self.busy && (self.backup || self.can_advance())).then(
+                        || msg(if self.step == 2 || self.backup {
+                            Action::Finish
+                        } else {
+                            Action::Step(self.step + 1)
+                        })
+                    ))
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center);
         let caption = |message: &'static str| text(message).size(12).color(muted);
         let mut hint = None;
         let mut main = column![].spacing(12);
@@ -1158,11 +1162,7 @@ impl State {
             .spacing(5)
             .align_x(iced::Alignment::Center);
 
-            let icons: [&[u8]; 3] = [
-                include_bytes!("../../../assets/icons/lucide/list-filter.svg"),
-                include_bytes!("../../../assets/icons/lucide/file-cog.svg"),
-                include_bytes!("../../../assets/icons/lucide/list-checks.svg"),
-            ];
+            let icons = [Icon::SourceFilter, Icon::FileOptions, Icon::ListChecks];
             for (i, label) in [
                 if self.importing {
                     "Источник"
@@ -1200,10 +1200,7 @@ impl State {
                         .color(color.scale_alpha(0.65)),
                     ..Default::default()
                 });
-                let glyph = iced::widget::svg(iced::widget::svg::Handle::from_memory(icons[i]))
-                    .width(16)
-                    .height(16)
-                    .style(move |_, _| iced::widget::svg::Style { color: Some(color) });
+                let glyph = icons[i].tinted(16., color);
                 let detail = match i {
                     0 if self.importing && self.file.is_none() => "Выберите файл".into(),
                     0 => format!("Выбрано: {}", self.count()),
@@ -1471,12 +1468,15 @@ impl State {
                             let link = if self.review {
                                 "Вернуться ко всей выборке"
                             } else {
-                                "Проверить совпадения ›"
+                                "Проверить совпадения"
                             };
                             main = main.push(notice(column![
                                 text(format!("Совпадения в описаниях и комментариях · {}",self.warnings.len())).size(14).font(bold),
                                 text("Строка защищена отступом. Если удалить его вручную, импорт может разделить текст неверно.").size(12),
-                                button(text(link).size(13).font(bold)).padding(0).style(button::text).on_press(msg(Action::Review))
+                                button(row![
+                                    text(link).size(13).font(bold),
+                                    (!self.review).then(|| Icon::ChevronRight.inline(14.))
+                                ].align_y(iced::Alignment::Center).spacing(3)).padding(0).style(button::text).on_press(msg(Action::Review))
                             ].spacing(3),shell.light_theme));
                         }
                     } else if self.format == "ZIP" {
@@ -1512,7 +1512,12 @@ impl State {
                                     .font(bold)
                                     .size(14)
                                     .color(accent),
-                                text(if open { "▴" } else { "▾" }).size(15)
+                                (if open {
+                                    Icon::ChevronUp
+                                } else {
+                                    Icon::ChevronDown
+                                })
+                                .tinted(15., accent)
                             ]
                             .spacing(9)
                             .align_y(iced::Alignment::Center),
@@ -1732,16 +1737,22 @@ impl State {
                                     column![
                                         text("Есть совпадение с разделителем").font(bold).size(14),
                                         button(
-                                            text(if self.review {
-                                                "Вернуться ко всей выборке".to_owned()
-                                            } else {
-                                                format!(
-                                                    "Проверить записи с совпадениями · {}  ›",
-                                                    self.warnings.len()
-                                                )
-                                            })
-                                            .size(13)
-                                            .color(warn)
+                                            row![
+                                                text(if self.review {
+                                                    "Вернуться ко всей выборке".to_owned()
+                                                } else {
+                                                    format!(
+                                                        "Проверить записи с совпадениями · {}",
+                                                        self.warnings.len()
+                                                    )
+                                                })
+                                                .size(13)
+                                                .color(warn),
+                                                (!self.review)
+                                                    .then(|| Icon::ChevronRight.tinted(14., warn))
+                                            ]
+                                            .align_y(iced::Alignment::Center)
+                                            .spacing(3)
                                         )
                                         .padding(0)
                                         .style(button::text)
@@ -1859,13 +1870,12 @@ impl State {
                 if warning {
                     item = item.push(
                         button(
-                            text(if self.inspect == Some(i) {
-                                "⌄"
+                            (if self.inspect == Some(i) {
+                                Icon::ChevronDown
                             } else {
-                                "›"
+                                Icon::ChevronRight
                             })
-                            .size(17)
-                            .color(warn),
+                            .tinted(16., warn),
                         )
                         .padding([4, 8])
                         .style(button::text)
@@ -1927,13 +1937,13 @@ impl State {
                     .size(12)
                     .color(muted)
                     .width(Fill),
-                    button(text("‹").size(15))
+                    button(Icon::ChevronLeft.inline(15.))
                         .style(|t, s| tokens::control(t, s, false, false))
                         .on_press_maybe(
                             (self.page > 0).then(|| msg(Action::Page(self.page.saturating_sub(1))))
                         ),
                     text(format!("{} / {}", self.page + 1, total.div_ceil(PAGE))).size(12),
-                    button(text("›").size(15))
+                    button(Icon::ChevronRight.inline(15.))
                         .style(|t, s| tokens::control(t, s, false, false))
                         .on_press_maybe(
                             ((self.page + 1) * PAGE < total)

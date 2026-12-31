@@ -1349,7 +1349,27 @@ fn render_atlas_membership() {
         shell.cinema.replace_data(data);
         let key = shell.cinema.universe_of(id).unwrap().key;
         let _ = shell.update(msg(Action::Open(id)));
-        render(&shell, "atlas-card-links");
+        let resting = render(&shell, "atlas-card-links").0;
+        let _ = shell.update(msg(Action::HoverUniverse(id, true)));
+        let hovered = render(&shell, "atlas-card-universe-hover").0;
+        for key in ["cover-universe", "cinema-cover-art", "episode-counter"] {
+            assert_eq!(resting[key], hovered[key]);
+        }
+        let _ = shell.update(msg(Action::HoverUniverse(id, false)));
+        shell.reduce = false;
+        shell.system_reduce = false;
+        shell.window_focused = true;
+        let _ = shell.update(msg(Action::Edit));
+        shell.cinema.tick(0.29);
+        let entering = render(&shell, "atlas-card-enter-edit").0;
+        assert_eq!(resting["cinema-cover-art"], entering["cinema-cover-art"]);
+        shell.cinema.tick(1.);
+        let _ = shell.update(msg(Action::Close));
+        shell.cinema.tick(0.55);
+        let exiting = render(&shell, "atlas-card-leave-edit").0;
+        assert_eq!(resting["cinema-cover-art"], exiting["cinema-cover-art"]);
+        shell.cinema.tick(1.);
+        shell.reduce = true;
         for (cmd, label) in [
             (Enter(id), "atlas-panorama"),
             (Configure(key), "atlas-branches"),

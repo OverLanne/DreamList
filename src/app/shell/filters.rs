@@ -148,9 +148,10 @@ fn detail_tile(
                 color: Some(match tag_id {
                     Some(id) => tokens::tag_color(theme, id),
                     None if active => theme.palette().primary,
-                    None => theme.palette().text.scale_alpha(0.68),
+                    None => theme.palette().text,
                 })
-            }),
+            })
+            .opacity(if compact || active { 1. } else { 0.68 }),
         container(text(label).size(12).wrapping(text::Wrapping::None)).clip(true)
     ]
     .extend(detail.map(|value| {
@@ -218,15 +219,19 @@ pub(super) fn paired_choice(
         let (icon, label) = choices[second as usize];
         crate::ui::tooltip::hint(
             button(
-                container(icon.view().width(16).height(16).style(move |theme, _| {
-                    iced::widget::svg::Style {
-                        color: Some(if active {
-                            theme.palette().primary
-                        } else {
-                            theme.palette().text.scale_alpha(0.66)
-                        }),
-                    }
-                }))
+                container(
+                    icon.view()
+                        .width(16)
+                        .height(16)
+                        .style(move |theme, _| iced::widget::svg::Style {
+                            color: Some(if active {
+                                theme.palette().primary
+                            } else {
+                                theme.palette().text
+                            }),
+                        })
+                        .opacity(if active { 1. } else { 0.66 }),
+                )
                 .center_x(38.5)
                 .center_y(33),
             )

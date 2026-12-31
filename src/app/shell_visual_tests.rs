@@ -59,6 +59,7 @@ impl iced::advanced::widget::Operation for Bounds {
             "cover-announcement",
             "cover-score",
             "cinema-cover-art",
+            "cover-universe",
             "cinema-mark-watched",
             "cinema-watch-ring",
             "episode-counter",
@@ -711,6 +712,22 @@ pub(super) fn render_with_scroll_offset(
     // The software compositor writes BGRA while the PNG encoder expects RGBA.
     for pixel in pixmap.data_mut().chunks_exact_mut(4) {
         pixel.swap(0, 2);
+    }
+    if name == "atlas-card-universe-hover" {
+        // Moving the SVG outside the button is invisible to bounds checks.
+        let capsule = measured.0["cover-universe"];
+        let x = capsule.x as u32 + 14;
+        let y = capsule.center_y() as u32 - 9;
+        let mut ink = 0;
+        for i in x..x + 18 {
+            for j in y..y + 18 {
+                let p = pixmap.pixel(i, j).unwrap();
+                if p.green().saturating_sub(p.red()) > 50 {
+                    ink += 1;
+                }
+            }
+        }
+        assert!(ink > 16, "missing orbit in hovered button: {ink} pixels");
     }
     if let Some(n) = stats_row {
         // Sample the rendered dot and outline independently. A shifted ring or

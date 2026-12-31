@@ -602,7 +602,19 @@ impl Shell {
                 let focused = self.keyboard_focus && self.focus == Some(Focus::Quality(action));
                 let b = button(
                     row![
-                        text(if active { "◉" } else { "○" }).size(17),
+                        (if active {
+                            Icon::RadioOn
+                        } else {
+                            Icon::RadioOff
+                        })
+                        .tinted(
+                            17.,
+                            if active {
+                                tokens::accent(self.light_theme)
+                            } else {
+                                muted
+                            }
+                        ),
                         column![text(title).size(14), text(detail).size(12).color(muted)]
                             .spacing(2)
                     ]

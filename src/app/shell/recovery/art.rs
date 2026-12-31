@@ -362,13 +362,15 @@ impl Art {
                 );
                 let light = Point::new(land.x + side * 276. / 450., land.y + side * 152. / 450.);
                 let ray = centered(light, side * 1.2, side * 1.2);
-                r.draw_svg(
-                    Svg::from(&*BEAM)
-                        .color(mint)
-                        .rotation(0.29 * (t * 0.53).sin()),
-                    ray,
-                    ray,
-                );
+                let phase = (t * 0.53).sin();
+                let beam = Svg::from(&*BEAM).color(mint);
+                // A full-size raster for each angle would thrash the software
+                // renderer's cache. Modulate the light at its fixed origin.
+                let beam = match r {
+                    Renderer::Primary(_) => beam.rotation(0.29 * phase),
+                    Renderer::Secondary(_) => beam.opacity(0.85 + 0.15 * phase),
+                };
+                r.draw_svg(beam, ray, ray);
                 r.draw_svg(Svg::from(&*LAND).color(mint), land, land);
             }
             Style::Archive => {
@@ -461,7 +463,11 @@ fn orbit(r: &mut Renderer, p: Point, palette: &Palette, base: Color, t: f32) {
     disc(r, p, 42., base);
     disc(r, p, 42., mint.scale_alpha(0.12));
     let folder = centered(Point::new(p.x, p.y - 2.7 * (0.8 * t).sin()), 40., 40.);
-    r.draw_svg(Svg::from(&*FOLDER).color(mint), folder, folder);
+    r.draw_svg(
+        Svg::new(crate::ui::icons::Icon::FolderSearch.handle()).color(mint),
+        folder,
+        folder,
+    );
     for (radius, period, angle, size) in [(59., 13., -0.86, 3.5), (71., -20., 2.12, 2.6)] {
         let (sin, cos) = (angle + TAU * t / period).sin_cos();
         let pos = Point::new(p.x + radius * cos, p.y + radius * sin);
@@ -481,10 +487,6 @@ static ORBIT: LazyLock<Handle> = LazyLock::new(|| {
 static CODE: LazyLock<Handle> = LazyLock::new(|| {
     Handle::from_memory(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 80">
 {FOUR}<ellipse cx="100" cy="39.5" rx="22" ry="32" stroke="white" stroke-width="15" fill="none"/><g transform="translate(137 0)">{FOUR}</g></svg>"#).into_bytes())
-});
-static FOLDER: LazyLock<Handle> = LazyLock::new(|| {
-    Handle::from_memory(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none">
-<path d="M10 20H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v3M19 19l3 3"/><circle cx="16.4" cy="16.4" r="3.7"/></svg>"#.as_bytes())
 });
 static CARDS: LazyLock<Handle> = LazyLock::new(|| {
     Handle::from_memory(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 118 76">
