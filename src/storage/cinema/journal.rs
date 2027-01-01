@@ -320,6 +320,40 @@ pub enum IssueKind {
     Duplicate,
 }
 
+/// Only corrections that leave the dates and the exact set of viewed episodes intact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AuditFix {
+    ClearAnnouncement,
+    Watching,
+    Watched,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct AuditIssue {
+    pub id: Uuid,
+    pub kind: IssueKind,
+    pub reason: String,
+    pub fix: Option<AuditFix>,
+}
+
+impl Title {
+    pub(crate) fn audit_fix(&self, today: NaiveDate) -> Option<AuditFix> {
+        if !self.film && self.seen > 0 {
+            if matches!(self.status, PLANNED | WATCHING) && self.replay_ready() {
+                return Some(AuditFix::Watched);
+            }
+            if self.status == PLANNED && self.episodes.is_none_or(|total| self.seen < total) {
+                return Some(AuditFix::Watching);
+            }
+        }
+        (self.upcoming
+            && (self.premiere_due(today)
+                || self.seen > 0
+                || matches!(self.status, WATCHED | WATCHING)))
+        .then_some(AuditFix::ClearAnnouncement)
+    }
+}
+
 impl Cinema {
     pub fn matches_alias(&self, id: Uuid, needle: &str) -> bool {
         self.journal
@@ -367,6 +401,14 @@ impl Cinema {
     }
 
     pub fn check_titles(&self, today: NaiveDate) -> Vec<(Uuid, IssueKind, String)> {
+        self.audit_titles(today)
+            .1
+            .into_iter()
+            .map(|i| (i.id, i.kind, i.reason))
+            .collect()
+    }
+
+    pub(crate) fn audit_titles(&self, today: NaiveDate) -> (usize, Vec<AuditIssue>) {
         use crate::domain::model::name_key;
         use IssueKind::*;
         let mut issues = Vec::new();
@@ -374,38 +416,60 @@ impl Cinema {
         let mut groups: HashMap<String, Vec<Uuid>> = HashMap::new();
         let mut works = HashMap::new();
         let mut groups_by_title = HashMap::new();
+        let mut unresolved = HashSet::new();
+        let trash: HashSet<_> = self.catalog.trash.iter().copied().collect();
+        let mut checked = 0;
         for c in &self.links().chronologies {
             for w in &c.works {
+                if w.unresolved {
+                    unresolved.insert(w.id);
+                }
                 for &id in &w.titles {
                     works.insert(id, w.id);
                     groups_by_title.insert(id, c.id);
                 }
             }
         }
-        for t in self.active_titles() {
-            let mut warn = |kind, s: &str| issues.push((t.id, kind, s.to_owned()));
-            if t.upcoming && t.premiere_due(today) {
-                warn(Release, "Проверьте дату премьеры и закладку анонса");
-            }
-            if t.upcoming && (t.seen > 0 || matches!(t.status, WATCHED | WATCHING)) {
-                warn(Release, "Есть анонс и признаки просмотра");
+        for t in self.titles.values().filter(|t| !trash.contains(&t.id)) {
+            checked += 1;
+            let id = t.id;
+            let fix = t.audit_fix(today);
+            let mut warn = |kind, reason: &str, fix| {
+                issues.push(AuditIssue {
+                    id,
+                    kind,
+                    reason: reason.into(),
+                    fix,
+                })
+            };
+            // Changing viewing status also clears the title's announcement, so a
+            // single title never appears twice in a batch of quick corrections.
+            if fix == Some(AuditFix::ClearAnnouncement) {
+                warn(
+                    Release,
+                    if t.premiere_due(today) {
+                        "Проверьте дату премьеры и закладку анонса"
+                    } else {
+                        "Есть анонс и признаки просмотра"
+                    },
+                    fix,
+                );
             }
             if !t.film
-                && t.episodes
-                    .is_some_and(|n| matches!(t.status, WATCHED | REWATCHING) != (n == t.seen))
+                && (t.seen > 0 && t.status == PLANNED
+                    || t.episodes
+                        .is_some_and(|n| matches!(t.status, WATCHED | REWATCHING) != (n == t.seen)))
             {
                 warn(
                     Progress,
                     &format!(
                         "Отмечено {} из {} серий, статус «{}»",
                         t.seen,
-                        t.episodes.unwrap(),
+                        t.episodes.map_or_else(|| "?".into(), |n| n.to_string()),
                         STATUSES[t.status]
                     ),
+                    fix.filter(|f| *f != AuditFix::ClearAnnouncement),
                 );
-            }
-            if !t.film && t.seen > 0 && t.status == PLANNED {
-                warn(Progress, "В планах уже отмечены просмотренные серии");
             }
             if (!t.premiere.is_empty() && t.premiere_date().is_none())
                 || (!t.end.is_empty() && date_bound(&t.end, true).is_none())
@@ -415,7 +479,7 @@ impl Cinema {
                         .zip(date_bound(&t.end, true))
                         .is_some_and(|(a, b)| b < a))
             {
-                warn(Release, "Проверьте даты выпуска");
+                warn(Release, "Проверьте даты выпуска", None);
             }
             let name = name_key(&t.name);
             names.entry((name.clone(), t.film)).or_default().push(t.id);
@@ -434,10 +498,12 @@ impl Cinema {
             }
         }
         for ids in names.values().filter(|v| v.len() > 1) {
-            issues.extend(
-                ids.iter()
-                    .map(|&id| (id, Duplicate, "Возможный дубликат названия".into())),
-            );
+            issues.extend(ids.iter().map(|&id| AuditIssue {
+                id,
+                kind: Duplicate,
+                reason: "Возможный дубликат названия".into(),
+                fix: None,
+            }));
         }
         for ids in groups.values().filter(|v| v.len() > 1) {
             let mut seen = HashSet::new();
@@ -448,49 +514,69 @@ impl Cinema {
                 .collect();
             representatives.sort_by_key(|id| &self.titles[id].name);
             if let [first, rest @ ..] = representatives.as_slice() {
+                let name = &self.titles[first].name;
                 for &id in rest {
-                    issues.push((
+                    let same_chapter = groups_by_title
+                        .get(&id)
+                        .is_some_and(|group| Some(group) == groups_by_title.get(first));
+                    let reason = if same_chapter {
+                        format!(
+                            "В одной хронологии с «{name}», но в разных произведениях. Проверьте, отдельный ли это тайтл."
+                        )
+                    } else {
+                        format!("Похожие названия. Проверьте связь с «{name}»")
+                    };
+                    issues.push(AuditIssue {
                         id,
-                        Links,
-                        if groups_by_title.get(&id).is_some_and(|group|Some(group)==groups_by_title.get(first)){
-                            format!("В одной хронологии с «{}», но в разных произведениях. Проверьте, отдельный ли это тайтл.",self.titles[first].name)
-                        }else{format!("Похожие названия. Проверьте связь с «{}»", self.titles[first].name)},
-                    ));
+                        kind: Links,
+                        fix: None,
+                        reason,
+                    });
                 }
             }
         }
+        // Walk each chronology once, even when hundreds of works are interleaved.
         for c in &self.links().chronologies {
-            for w in &c.works {
-                if w.unresolved
-                    && let Some(id) = c
-                        .ordered_parts(w)
-                        .find(|id| !self.catalog.trash.contains(id))
-                {
-                    issues.push((id, Links, "Не подтверждено объединение сезонов".into()));
+            let mut previous = HashMap::new();
+            for &id in &c.order {
+                let Some(&work) = works.get(&id) else {
+                    continue;
+                };
+                if trash.contains(&id) || !self.titles.contains_key(&id) {
+                    continue;
                 }
-                let mut previous = None;
-                for id in c
-                    .ordered_parts(w)
-                    .filter(|id| !self.catalog.trash.contains(id))
-                {
-                    if let Some(n) = self.season_numbers.get(&id) {
-                        let key = (n.season.get(), n.part.map_or(0, |v| v.get()));
-                        if previous
-                            .is_some_and(|p: (u16, u16)| key <= p || key.0 > p.0.saturating_add(1))
-                        {
-                            issues.push((
-                                id,
-                                Links,
-                                "Проверьте порядок и нумерацию сезонов".into(),
-                            ));
-                        }
-                        previous = Some(key);
+                if unresolved.remove(&work) {
+                    issues.push(AuditIssue {
+                        id,
+                        kind: Links,
+                        reason: "Не подтверждено объединение сезонов".into(),
+                        fix: None,
+                    });
+                }
+                if let Some(n) = self.season_numbers.get(&id) {
+                    let key = (n.season.get(), n.part.map_or(0, |v| v.get()));
+                    if previous
+                        .insert(work, key)
+                        .is_some_and(|p| key <= p || key.0 > p.0.saturating_add(1))
+                    {
+                        issues.push(AuditIssue {
+                            id,
+                            kind: Links,
+                            reason: "Проверьте порядок и нумерацию сезонов".into(),
+                            fix: None,
+                        });
                     }
                 }
             }
         }
-        issues.sort_by_key(|(id, _, s)| (s.clone(), self.titles[id].name.clone()));
-        issues
+        issues.sort_by(|a, b| {
+            (&a.reason, &self.titles[&a.id].name, a.id).cmp(&(
+                &b.reason,
+                &self.titles[&b.id].name,
+                b.id,
+            ))
+        });
+        (checked, issues)
     }
 }
 
@@ -515,6 +601,49 @@ impl Title {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn audit_checks_seasons_per_work_in_chronological_order_ignoring_trash() {
+        let mut data = Cinema::default();
+        let [a, b, c, d, e, f] = [1, 2, 3, 4, 5, 6].map(Uuid::from_u128);
+        for (id, season) in [(a, 1), (b, 1), (c, 2), (d, 2), (e, 3), (f, 1)] {
+            let mut title = Title::new("Сериалы".into());
+            title.name = format!("Тайтл {id}");
+            title.film = false;
+            title.id = id;
+            data.titles.insert(id, title);
+            data.season_numbers.insert(
+                id,
+                SeasonNumber {
+                    season: std::num::NonZeroU16::new(season).unwrap(),
+                    part: None,
+                },
+            );
+        }
+        let work = |titles: Vec<Uuid>| Work {
+            id: Uuid::new_v4(),
+            short: String::new(),
+            unresolved: titles.len() == 1,
+            titles,
+        };
+        data.catalog.ids = vec![a, b, c, d, e, f];
+        data.catalog.links.chronologies.push(Chronology {
+            id: Uuid::new_v4(),
+            name: "Вместе".into(),
+            order: data.catalog.ids.clone(),
+            works: vec![work(vec![e, c, a]), work(vec![d, b]), work(vec![f])],
+        });
+        data.catalog.trash = vec![c, f];
+        let (checked, issues) = data.audit_titles(Local::now().date_naive());
+        assert_eq!(checked, 4);
+        let numbering: Vec<_> = issues
+            .iter()
+            .filter(|i| i.reason.contains("нумерацию"))
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(numbering, [e]);
+        assert!(issues.iter().all(|i| !data.catalog.trash.contains(&i.id)));
+    }
+
     #[test]
     fn journal_handles_gaps_bulk_completion_removal_and_repeats() {
         let mut t = Title::new("Сериалы".into());

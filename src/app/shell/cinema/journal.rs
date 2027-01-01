@@ -1,3 +1,4 @@
+mod audit;
 use super::*;
 use crate::storage::cinema::Runtime;
 use crate::storage::cinema::{IssueKind, Profile, Visit};
@@ -72,8 +73,7 @@ pub enum Command {
     Correct(usize),
     ToggleRun(usize),
     CorrectPart(usize, u32, u32),
-    Filter(Option<IssueKind>),
-    Select(usize),
+    Check(audit::Cmd),
     Stats,
     Audit,
     Close,
@@ -94,7 +94,6 @@ pub enum Command {
 
     Range(StatsRange),
     Shift(i32),
-    Page(usize),
     StatsScroll(f32),
 }
 impl From<Command> for Action {
@@ -304,11 +303,8 @@ pub(super) struct Panel {
     correction: Option<(usize, u32, u32, bool)>,
     period: NaiveDate,
     range: StatsRange,
-    page: usize,
     stats_offset: f32,
-    issues: Vec<(Uuid, IssueKind, String)>,
-    filter: Option<IssueKind>,
-    selected: usize,
+    report: audit::Report,
     pub(super) dirty: bool,
     pub(super) confirm: bool,
     deleting: Option<usize>,
@@ -447,12 +443,7 @@ impl Panel {
     pub(super) fn restore(mut self, c: &mut State) -> Task<Message> {
         let mut task = Task::none();
         if self.tab == Tab::Audit {
-            self.issues = c.data.check_titles(Local::now().date_naive());
-            if !self.issues.iter().any(|(_, k, _)| Some(*k) == self.filter) {
-                self.filter = None;
-            }
-            self.selected = self.selected.min(self.filtered().count().saturating_sub(1));
-            self.page = self.selected / PAGE;
+            self.report.refresh(&c.data);
         } else if self.tab == Tab::Stats && self.stats_offset > 0. {
             // Opening a card unmounts the scrollable. Restore its physical offset
             // along with the virtual window, even when returning mid-row.
@@ -470,11 +461,6 @@ impl Panel {
         }
         c.panel = Some(self);
         task
-    }
-    fn filtered(&self) -> impl Iterator<Item = &(Uuid, IssueKind, String)> {
-        self.issues
-            .iter()
-            .filter(|(_, k, _)| self.filter.is_none_or(|v| v == *k))
     }
     fn new(tab: Tab, c: &State) -> Self {
         let today = Local::now().date_naive();
@@ -507,14 +493,11 @@ impl Panel {
             repeat: true,
             period: today.with_day(1).unwrap(),
             range: StatsRange::Month,
-            page: 0,
             stats_offset: 0.,
-            filter: None,
-            selected: 0,
-            issues: if tab == Tab::Audit {
-                c.data.check_titles(today)
+            report: if tab == Tab::Audit {
+                audit::Report::new(&c.data)
             } else {
-                vec![]
+                Default::default()
             },
             dirty: false,
             confirm: false,
@@ -655,13 +638,22 @@ impl Panel {
 }
 
 pub(super) struct Undo {
-    pub(super) owner: Uuid,
+    pub(super) owner: Option<Uuid>,
+    audit: bool,
+    changes: Vec<Before>,
+}
+struct Before {
     title: Title,
     profile: Option<Profile>,
     plan: Option<PlanEntry>,
 }
 pub(super) fn undo_button(c: &State, size: u16) -> Element<'static, Message> {
-    let name = &c.undo.as_ref().unwrap().title.name;
+    let changes = &c.undo.as_ref().unwrap().changes;
+    let name = if let [item] = changes.as_slice() {
+        item.title.name.clone()
+    } else {
+        format!("Проверка кинотеки · {}", changes.len())
+    };
     toolbar_icon(
         format!("Отменить последнее изменение · {name}"),
         Icon::Undo,
@@ -702,8 +694,17 @@ impl State {
                 }
             }
             if simple {
-                self.pending_undo = Some(Undo {
-                    owner: self.current.unwrap_or(id),
+                let undo = self.pending_undo.get_or_insert_with(|| Undo {
+                    owner: Some(self.current.unwrap_or(id)),
+                    audit: self.panel.as_ref().is_some_and(|p| p.tab == Tab::Audit),
+                    changes: vec![],
+                });
+                if !undo.changes.is_empty() {
+                    // A batch belongs to the report and the catalog, not to any
+                    // one title that happens to appear first in storage order.
+                    undo.owner = None;
+                }
+                undo.changes.push(Before {
                     title: old.clone(),
                     profile: self.data.journal.get(&id).cloned(),
                     plan: self.data.plans.get(&id).copied().or_else(|| {
@@ -718,10 +719,15 @@ impl State {
         }
     }
     pub(super) fn saved_panel(&mut self) {
-        if let Some(p) = self.panel.take()
-            && matches!(p.tab, Tab::History | Tab::Entry)
-        {
-            self.panel = Some(Panel::new(Tab::History, self));
+        if let Some(mut p) = self.panel.take() {
+            match p.tab {
+                Tab::Audit => {
+                    p.report.refresh(&self.data);
+                    self.panel = Some(p);
+                }
+                Tab::History | Tab::Entry => self.panel = Some(Panel::new(Tab::History, self)),
+                _ => {}
+            }
         }
     }
 }
@@ -757,13 +763,58 @@ impl Shell {
         {
             return Task::none();
         }
-        if matches!(cmd, Save | Remove(_) | Undo) {
-            let id = if matches!(cmd, Undo) {
-                c.undo.as_ref().map(|u| u.title.id)
-            } else {
-                c.current
+        if let Check(event) = cmd {
+            return self.audit_action(event);
+        }
+        if matches!(cmd, Close)
+            && let Some(panel) = &mut c.panel
+            && panel.tab == Tab::Audit
+            && panel.report.back()
+        {
+            return audit::top();
+        }
+        if matches!(cmd, Undo) {
+            let Some(undo) = &c.undo else {
+                return Task::none();
             };
-            let Some(id) = id else { return Task::none() };
+            if c.saving
+                || c.data.needs_link_upgrade()
+                || c.panel
+                    .as_ref()
+                    .is_some_and(|p| p.tab == Tab::Audit && (!undo.audit || p.report.in_detail()))
+            {
+                return Task::none();
+            }
+            let ids = undo.changes.iter().map(|s| s.title.id).collect::<Vec<_>>();
+            if !self.reserve_audit_titles(&ids) {
+                return Task::none();
+            }
+            let c = &mut self.cinema;
+            let mut next = c.data.clone();
+            for item in &c.undo.as_ref().unwrap().changes {
+                let id = item.title.id;
+                let Some(t) = next.titles.get_mut(&id) else {
+                    return Task::none();
+                };
+                *t = item.title.clone();
+                if let Some(profile) = &item.profile {
+                    next.journal.insert(id, profile.clone());
+                } else {
+                    next.journal.remove(&id);
+                }
+                if let Some(plan) = item.plan {
+                    next.plans.insert(id, plan);
+                } else {
+                    next.plans.remove(&id);
+                }
+            }
+            c.undoing = true;
+            return self.persist_cinema(next, None, "Последнее изменение отменено");
+        }
+        if matches!(cmd, Save | Remove(_)) {
+            let Some(id) = c.current else {
+                return Task::none();
+            };
             if c.data.needs_link_upgrade()
                 || !self.reserve_optimization_item(OptimizationItem::Title(id))
             {
@@ -771,24 +822,8 @@ impl Shell {
             }
             let c = &mut self.cinema;
             let mut next = c.data.clone();
-            let Some(t) = next.titles.get_mut(&id) else {
+            if !next.titles.contains_key(&id) {
                 return Task::none();
-            };
-            if matches!(cmd, Undo) {
-                let u = c.undo.as_ref().unwrap();
-                *t = u.title.clone();
-                if let Some(p) = &u.profile {
-                    next.journal.insert(id, p.clone());
-                } else {
-                    next.journal.remove(&id);
-                }
-                if let Some(plan) = u.plan {
-                    next.plans.insert(id, plan);
-                } else {
-                    next.plans.remove(&id);
-                }
-                c.undoing = true;
-                return self.persist_cinema(next, None, "Последнее изменение отменено");
             }
             let Some(panel) = &c.panel else {
                 return Task::none();
@@ -947,15 +982,6 @@ impl Shell {
                     Close if p.dirty => p.confirm = true,
                     Close if p.tab == Tab::Entry => c.panel = Some(Panel::new(Tab::History, c)),
                     Close => c.panel = None,
-                    Filter(v) => {
-                        p.filter = v;
-                        p.selected = 0;
-                        p.page = 0;
-                    }
-                    Select(i) => {
-                        p.selected = i;
-                        p.page = i / PAGE;
-                    }
                     Stay => p.confirm = false,
                     Note(a) => {
                         p.dirty |= a.is_edit();
@@ -1004,10 +1030,6 @@ impl Shell {
                             p.period = period;
                             return p.reset_feed();
                         }
-                    }
-                    Page(v) => {
-                        p.page = v;
-                        p.selected = v * PAGE;
                     }
                     _ => {}
                 }
@@ -1280,189 +1302,6 @@ fn marker(repeat: bool, light: bool, index: usize, len: usize) -> Element<'stati
     .align_x(iced::Alignment::Center)
     .into()
 }
-fn audit<'a>(p: &'a Panel, data: &'a Cinema, light: bool) -> Element<'a, Message> {
-    use Command::*;
-    use IssueKind::*;
-    let name = |k| match k {
-        Links => "Связи",
-        Progress => "Прогресс",
-        Release => "Выпуск",
-        Duplicate => "Дубликаты",
-    };
-    let glyph = |k| {
-        if k == Links {
-            Icon::Links
-        } else {
-            Icon::Warning
-        }
-        .view()
-        .width(17)
-        .height(17)
-        .style(move |_, _| iced::widget::svg::Style {
-            color: Some(if light {
-                iced::Color::from_rgb8(165, 90, 15)
-            } else {
-                iced::Color::from_rgb8(245, 187, 99)
-            }),
-        })
-    };
-    let mut top = column![row![
-        text(format!(
-            "Проверено карточек · {}",
-            data.active_titles().count()
-        ))
-        .size(14)
-        .color(tokens::accent(light)),
-        Space::new().width(Fill),
-        hint(format!("Замечаний · {}", p.issues.len()), light)
-    ]]
-    .spacing(14);
-    let issues: Vec<_> = p.filtered().collect();
-    let Some(&(id, k, ref reason)) = issues.get(p.selected).copied() else {
-        return top.push(text("Замечаний нет")).into();
-    };
-    let mut tabs = row![action(
-        format!("Все · {}", p.issues.len()),
-        Filter(None),
-        p.filter.is_none()
-    )]
-    .spacing(6);
-    for kind in [Links, Progress, Release, Duplicate] {
-        let n = p.issues.iter().filter(|(_, k, _)| *k == kind).count();
-        if n > 0 {
-            tabs = tabs.push(action(
-                format!("{} · {n}", name(kind)),
-                Filter(Some(kind)),
-                p.filter == Some(kind),
-            ));
-        }
-    }
-    let mut list = column![].spacing(5);
-    for (i, &&(id, k, ref reason)) in issues.iter().enumerate().skip(p.page * PAGE).take(PAGE) {
-        let selected = i == p.selected;
-        let title = &data.titles[&id].name;
-        let clip = |s: &str, size| shorten_at(s, 305., size).unwrap_or_else(|| s.into());
-        let row = row![
-            glyph(k),
-            column![
-                text(clip(title, 14.)).size(14),
-                hint(clip(reason, 13.), light)
-            ]
-            .width(Fill)
-            .spacing(4),
-            Icon::ChevronRight.view().width(14).height(14)
-        ]
-        .spacing(10)
-        .align_y(iced::Alignment::Center);
-        list = list.push(
-            button(row)
-                .width(Fill)
-                .padding(10)
-                .style(move |t, s| {
-                    let mut b = tokens::control(t, s, selected, false);
-                    if selected {
-                        b.background = Some(t.palette().primary.scale_alpha(0.09).into());
-                        b.border.color = t.palette().primary.scale_alpha(0.35);
-                    } else if s == button::Status::Active {
-                        b.background = None;
-                    }
-                    b.text_color = t.palette().text;
-                    b
-                })
-                .on_press(send(Select(i))),
-        );
-    }
-    let t = &data.titles[&id];
-    let mut info = column![
-        text(&t.name).size(18),
-        text(reason).size(14),
-        status_badge(t.status),
-        hint(
-            if t.film {
-                "Фильм".into()
-            } else {
-                format!("{} серий", progress(t))
-            },
-            light
-        )
-    ]
-    .spacing(12);
-    if !t.premiere.is_empty() {
-        info = info.push(hint(format!("Премьера · {}", t.premiere), light));
-    }
-    let i = p.selected;
-    let controls = row![
-        framed_icon(
-            "Предыдущее замечание",
-            Icon::Earlier,
-            i.checked_sub(1).map(|v| send(Select(v))),
-            false
-        ),
-        Space::new().width(Fill),
-        primary("Открыть карточку", Open(id)),
-        Space::new().width(Fill),
-        framed_icon(
-            "Следующее замечание",
-            Icon::Next,
-            (i + 1 < issues.len()).then(|| send(Select(i + 1))),
-            false
-        )
-    ]
-    .align_y(iced::Alignment::Center);
-    let right = container(
-        column![
-            row![
-                glyph(k),
-                hint(name(k), light),
-                Space::new().width(Fill),
-                hint(format!("{} / {}", i + 1, issues.len()), light)
-            ]
-            .spacing(8)
-            .align_y(iced::Alignment::Center),
-            scrollable(
-                container(info)
-                    .padding(iced::Padding::ZERO.right(12))
-                    .width(Fill)
-            )
-            .height(Fill),
-            controls
-        ]
-        .spacing(12),
-    )
-    .padding(16)
-    .style(tokens::card_frame)
-    .width(iced::Length::FillPortion(4))
-    .height(Fill);
-    top = top.push(tabs).push(
-        row![
-            scrollable(
-                container(list)
-                    .width(Fill)
-                    .padding(iced::Padding::ZERO.right(12))
-            )
-            .height(Fill)
-            .width(iced::Length::FillPortion(5)),
-            right
-        ]
-        .spacing(14),
-    );
-    top.into()
-}
-fn page_nav(page: usize, len: usize) -> Element<'static, Message> {
-    let pages = len.div_ceil(PAGE).max(1);
-    if pages == 1 {
-        return Space::new().into();
-    }
-    row![
-        (page > 0).then(|| action("Назад", Command::Page(page - 1), false)),
-        Space::new().width(Fill),
-        text(format!("{} / {pages}", page + 1)).size(13),
-        Space::new().width(Fill),
-        (page + 1 < pages).then(|| action("Далее", Command::Page(page + 1), false))
-    ]
-    .align_y(iced::Alignment::Center)
-    .into()
-}
 impl Shell {
     pub(in crate::app::shell) fn journal_stays_open(&self) -> bool {
         self.cinema.panel.is_some() && !self.closing_journal()
@@ -1471,15 +1310,14 @@ impl Shell {
         self.cinema
             .panel
             .as_ref()
-            .is_some_and(|p| !p.dirty && !p.confirm && p.tab != Tab::Entry)
+            .is_some_and(|p| !p.dirty && !p.confirm && p.tab != Tab::Entry && !p.report.in_detail())
     }
     pub(in crate::app::shell) fn journal_over_title(&self) -> bool {
         self.cinema.current.is_some() && self.cinema.panel.is_some()
     }
-    fn audit_success(&self) -> Element<'static, Message> {
+    fn audit_success(&self, count: usize) -> Element<'static, Message> {
         use iced::Alignment::Center;
         let accent = tokens::accent(self.light_theme);
-        let count = self.cinema.data.active_titles().count();
         let bold = iced::Font {
             weight: iced::font::Weight::Bold,
             ..crate::ui::fonts::FAMILY
@@ -1504,7 +1342,7 @@ impl Shell {
             check,
             text("Всё в порядке").size(23).font(bold),
             hint(
-                format!("Проверено карточек: {count}  ·  Замечаний нет"),
+                format!("Проверено карточек · {count}  ·  Замечаний нет"),
                 self.light_theme
             )
         ]
@@ -1532,8 +1370,8 @@ impl Shell {
     }
     pub(super) fn journal_panel<'a>(&'a self, p: &'a Panel) -> Element<'a, Message> {
         use Command::*;
-        if p.tab == Tab::Audit && p.issues.is_empty() && self.cinema.error.is_empty() {
-            return self.audit_success();
+        if p.tab == Tab::Audit {
+            return self.audit_panel(&p.report);
         }
         let c = &self.cinema;
         let data = &c.data;
@@ -1598,7 +1436,9 @@ impl Shell {
             if p.tab == Tab::History
                 && p.deleting.is_none()
                 && !p.dirty
-                && c.undo.as_ref().is_some_and(|u| Some(u.owner) == c.current)
+                && c.undo
+                    .as_ref()
+                    .is_some_and(|u| u.owner.is_some() && u.owner == c.current)
             {
                 header = header.push(undo_button(c, 32));
             }
@@ -2054,10 +1894,7 @@ impl Shell {
                         entries,
                     ));
                 }
-                Tab::Audit => {
-                    body = body.push(audit(p, data, light));
-                    footer = footer.push(page_nav(p.page, p.filtered().count()));
-                }
+                Tab::Audit => unreachable!(),
                 Tab::Stats => {
                     let stats = p.stats(data);
                     let rows = &stats.feed.rows;
@@ -2319,8 +2156,9 @@ mod tests {
         let mut shell = Shell::with_demo(true);
         shell.nav.page = Page::Cinema;
         shell.size = Size::new(900., 640.);
+        let id = shell.cinema.data.catalog.ids[0];
+        shell.cinema.data.titles.get_mut(&id).unwrap().upcoming = false;
         let _ = shell.journal_action(Command::Audit);
-        shell.cinema.panel.as_mut().unwrap().issues.clear();
         for light in [false, true] {
             shell.light_theme = light;
             let layout = render(
@@ -2335,12 +2173,9 @@ mod tests {
             assert_eq!(rect.width, 410.);
             assert!(rect.height < 340.);
         }
-        let id = shell.cinema.data.catalog.ids[0];
-        shell.cinema.panel.as_mut().unwrap().issues.push((
-            id,
-            IssueKind::Progress,
-            "Проверьте прогресс".into(),
-        ));
+        shell.cinema.data.titles.get_mut(&id).unwrap().upcoming = true;
+        shell.cinema.data.titles.get_mut(&id).unwrap().premiere = "2000".into();
+        let _ = shell.journal_action(Command::Audit);
         assert!(
             !render(&shell, "audit-issues")
                 .0
@@ -2880,18 +2715,8 @@ mod tests {
         render(&shell, "sort-year");
         act(&mut shell, Audit);
         render(&shell, "audit-first");
-        act(&mut shell, Select(1));
+        act(&mut shell, Check(audit::Cmd::Filter(audit::Scope::Manual)));
         render(&shell, "audit");
-        act(&mut shell, Filter(Some(IssueKind::Progress)));
-        assert!(
-            shell
-                .cinema
-                .panel
-                .as_ref()
-                .unwrap()
-                .filtered()
-                .all(|(_, k, _)| *k == IssueKind::Progress)
-        );
         act(&mut shell, Open(id));
         let _ = shell.update(msg(Action::Close));
         assert!(shell.cinema.panel.is_some());

@@ -15,6 +15,7 @@ mod journal;
 mod links;
 pub(crate) mod universes;
 pub(super) const UNIVERSES: &str = ".dreamlist/universes.json";
+pub(crate) use journal::{AuditFix, AuditIssue};
 pub use journal::{IssueKind, Profile, Runtime, Visit};
 pub(super) const JOURNAL: &str = ".dreamlist/viewing.json";
 pub mod review;

@@ -226,6 +226,19 @@ impl Shell {
             && matches!(self.nav.dialog, None | Some(Dialog::Storage))
     }
 
+    // Publishing a cover takes the cinema write lock. Don't acquire it
+    // between the start of an exit and the deferred Close command.
+    fn defer_cover_commit(&self) -> bool {
+        self.pending_motion
+            .as_ref()
+            .is_some_and(PendingMotion::closing)
+            && (self.cinema_present() || self.atlas_popup())
+            && self
+                .optimization
+                .as_ref()
+                .is_some_and(|run| matches!(run.phase, Phase::Ready(Item::Title(_), ..)))
+    }
+
     pub(super) fn needs_optimization_pulse(&self) -> bool {
         self.startup_optimization_running()
             && self.optimization.as_ref().is_some_and(|run| {
@@ -236,7 +249,9 @@ impl Shell {
                 // phase resumes when its blocker closes, without polling it.
                 match run.phase {
                     Phase::AwaitingQuality(_) => self.can_show_quality_forecast(),
-                    Phase::Idle | Phase::Ready(..) => !self.nav.saving && !self.cinema.saving,
+                    Phase::Idle | Phase::Ready(..) => {
+                        !self.nav.saving && !self.cinema.saving && !self.defer_cover_commit()
+                    }
                     Phase::Finished => false,
                     // Workers publish their own results. Poll only for visible progress.
                     _ => self.window_focused,
@@ -371,6 +386,24 @@ impl Shell {
     }
 
     /// Claim the card for the user for the rest of this run.
+    pub(super) fn reserve_audit_titles(&mut self, ids: &[Uuid]) -> bool {
+        if !self.startup_optimization_running() {
+            return true;
+        }
+        let run = self.optimization.as_mut().unwrap();
+        if let Some((Item::Title(active), _)) = run.active()
+            && ids.contains(&active)
+        {
+            // Reject the whole change before touching any other queued cover.
+            return self.reserve_optimization_item(Item::Title(active));
+        }
+        run.excluded.extend(ids.iter().copied().map(Item::Title));
+        let before = run.queue.len();
+        run.queue.retain(|item| !run.excluded.contains(item));
+        run.skipped += before - run.queue.len();
+        true
+    }
+
     pub(super) fn reserve_optimization_item(&mut self, item: Item) -> bool {
         if !self.startup_optimization_running() {
             return true;
@@ -527,7 +560,7 @@ impl Shell {
                             run.first_error.get_or_insert(warning);
                         }
                         if let Some(data) = applied.cinema {
-                            self.cinema.replace_data(data);
+                            self.cinema.replace_optimized_cinema(data);
                         }
                         if let Some(manifest) = applied.manifest
                             && let LoadState::Ready(session) = &mut self.loader.state
@@ -608,6 +641,7 @@ impl Shell {
 
     fn advance_optimization(&mut self) -> Task<Message> {
         let animate = self.motion_enabled();
+        let defer_cover = self.defer_cover_commit();
         let Some(run) = &mut self.optimization else {
             return Task::none();
         };
@@ -705,7 +739,7 @@ impl Shell {
             }
             return Task::none();
         }
-        if self.nav.saving || self.cinema.saving {
+        if self.nav.saving || self.cinema.saving || defer_cover {
             return Task::none();
         }
         let session = session.unwrap();
@@ -1088,6 +1122,34 @@ mod tests {
         let _ = shell.update_quality(quality::Action::Back);
         let _ = shell.update_quality(quality::Action::Back);
         assert!(!shell.startup_optimization_running());
+    }
+
+    #[test]
+    fn cover_publication_waits_for_audit_exit_without_polling() {
+        use cinema::journal::Command::{Audit, Close};
+        let settings = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::connect(settings.path(), root.path(), true, false).unwrap();
+        let mut shell = Shell::with_demo(false);
+        shell.system_reduce = false;
+        let mut run = Run::new(session.path.clone());
+        run.phase = Phase::Ready(
+            Item::Title(Uuid::new_v4()),
+            Instant::now(),
+            Arc::new(Prepared::Unchanged),
+        );
+        shell.optimization = Some(run);
+        shell.loader.state = LoadState::Ready(session);
+        let _ = shell.update(Message::Cinema(cinema::Action::Journal(Audit)));
+        let close = Message::Cinema(cinema::Action::Journal(Close));
+        let _ = shell.update(Message::Animate(Box::new(close), false));
+        let end = shell.pending_motion.as_ref().unwrap().end;
+        assert!(!shell.needs_optimization_pulse());
+        let _ = shell.advance_optimization();
+        assert!(!shell.cinema.saving);
+        let _ = shell.update(Message::Tick(end));
+        assert!(!shell.cinema_present());
+        assert!(shell.needs_optimization_pulse());
     }
 
     #[test]

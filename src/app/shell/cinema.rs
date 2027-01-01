@@ -896,7 +896,7 @@ impl State {
     }
 
     pub(super) fn replace_data(&mut self, data: Cinema) {
-        self.atlas.changed(&data);
+        self.atlas.changed(&self.data, &data);
         self.announced.take();
         self.home_counts.take();
         self.home_choices.take();

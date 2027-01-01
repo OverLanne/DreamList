@@ -1,4 +1,5 @@
 mod inspector;
+mod studio;
 use super::*;
 use crate::ui::effects::atlas::Piece;
 use Command as Cmd;
@@ -12,6 +13,20 @@ pub(super) fn short(s: &str, n: usize) -> String {
         s.to_owned()
     }
 }
+fn settings_title(c: &State, title: &Title) -> String {
+    let mut name = title.name.trim_end().to_owned();
+    if !title.film
+        && let Some(season) = c.atlas_season(title.id)
+    {
+        let label = season.long();
+        if !name.to_lowercase().ends_with(&label.to_lowercase()) {
+            name.push_str(" · ");
+            name.push_str(&label);
+        }
+    }
+    name
+}
+
 pub(super) fn icon(i: Icon) -> iced::widget::Svg<'static> {
     i.view().width(16).height(16)
 }
@@ -56,13 +71,6 @@ fn choice(label: &str, i: Icon, cmd: Command, on: bool) -> Element<'static, Mess
     .on_press(send(cmd))
     .style(move |t, s| style(t, s, on))
     .into()
-}
-fn strip<'a>(r: iced::widget::Row<'a, Message>, id: &'static str) -> Element<'a, Message> {
-    scrollable(r)
-        .id(id)
-        .direction(Scroll::Horizontal(scrollbar()))
-        .width(Fill)
-        .into()
 }
 impl Shell {
     // The catalog drawer gives the heading exactly 40 px. Keep the same
@@ -667,10 +675,7 @@ impl Shell {
                 }
                 for id in ids.iter().take(*limit) {
                     let title = &c.data.titles[id];
-                    let mut label = title.name.clone();
-                    if let Some(season) = c.atlas_season(*id) {
-                        label = format!("{label} · {}", season.long());
-                    }
+                    let mut label = settings_title(c, title);
                     let count = extra.values().filter(|ids| ids.contains(id)).count();
                     if count != 0 {
                         label.push_str(&format!(" · +{count}"));
@@ -706,10 +711,7 @@ impl Shell {
                 ..
             } => {
                 heading = "Хронологии тайтла";
-                let name = short(&c.data.titles.get(id)?.name, 52);
-                let label = c
-                    .atlas_season(*id)
-                    .map_or_else(|| name.clone(), |s| format!("{name} · {}", s.long()));
+                let label = short(&settings_title(c, c.data.titles.get(id)?), 70);
                 main = main.push(
                     row![
                         tool(Icon::Earlier, "К тайтлам", Cmd::Chronologies),
@@ -754,135 +756,11 @@ impl Shell {
                 name,
                 items,
                 tab,
+                studio,
                 ..
             } => {
                 let u = c.universes().iter().find(|u| u.key == *key)?;
-                heading = "Настройка вселенной";
-                main = main.push(
-                    text_input("Название вселенной", name)
-                        .style(tokens::input)
-                        .on_input(|v| send(Cmd::Rename(v)))
-                        .size(15)
-                        .padding(8),
-                );
-                let mut tabs = row![].align_y(Center).spacing(4);
-                for (i, b) in items.iter().enumerate() {
-                    tabs = tabs.push(pill(
-                        Icon::Bookmark,
-                        &short(&b.name, 18),
-                        Cmd::Tab(i),
-                        i == *tab,
-                    ))
-                }
-                main = main.push(
-                    row![
-                        strip(tabs, "atlas-tabs"),
-                        tool(Icon::New, "Добавить ветку", Cmd::Add)
-                    ]
-                    .spacing(6),
-                );
-                let b = &items[*tab];
-                let mut edit = row![
-                    text_input("Название ветки", &b.name)
-                        .style(tokens::input)
-                        .on_input(|v| send(Cmd::Name(v)))
-                        .size(14)
-                        .padding(8)
-                ]
-                .spacing(9)
-                .align_y(Center);
-                for i in 0..6 {
-                    let tint = graph::color(i, self.light_theme);
-                    let content: Element<'_, Message> = if i == b.color % 6 {
-                        icon(Icon::Check).into()
-                    } else {
-                        Space::new().width(16).height(16).into()
-                    };
-                    edit = edit.push(
-                        button(content)
-                            .padding(4)
-                            .style(move |t, _| button::Style {
-                                background: Some(tint.into()),
-                                text_color: t.palette().background,
-                                border: iced::Border::default().rounded(16),
-                                ..Default::default()
-                            })
-                            .on_press(send(Cmd::Paint(i))),
-                    )
-                }
-                main = main.push(edit).push(
-                    text("Выберите хронологии, произведения или отдельные тайтлы для этой ветки.")
-                        .size(12),
-                );
-                let members = u.members(b);
-                let mut listed = HashSet::new();
-                for ch in &u.chapters {
-                    let mut group = column![].spacing(3);
-                    let mut found = false;
-                    for (work, title, parts) in &ch.works {
-                        if title.to_lowercase().contains(&search)
-                            || parts
-                                .iter()
-                                .any(|i| c.data.titles[i].name.to_lowercase().contains(&search))
-                        {
-                            found = true;
-                            group = group.push(choice(
-                                title,
-                                Icon::StackLayers,
-                                Cmd::Work(*work),
-                                parts.iter().all(|i| members.contains(i)),
-                            ));
-                            if parts.len() > 1 || parts.iter().any(|i| b.titles.contains(i)) {
-                                for id in parts {
-                                    listed.insert(*id);
-                                    group = group.push(
-                                        container(choice(
-                                            &c.data.titles[id].name,
-                                            Icon::Film,
-                                            Cmd::Title(*id),
-                                            members.contains(id),
-                                        ))
-                                        .padding(
-                                            iced::Padding {
-                                                left: 26.,
-                                                ..Default::default()
-                                            },
-                                        ),
-                                    );
-                                }
-                            } else {
-                                listed.extend(parts.iter().copied());
-                            }
-                        }
-                    }
-                    if found || ch.name.to_lowercase().contains(&search) {
-                        rows = rows
-                            .push(choice(
-                                &format!("{} · {}", ch.name, ch.ids.len()),
-                                Icon::Links,
-                                Cmd::Chain(ch.id),
-                                ch.ids.iter().all(|id| members.contains(id)),
-                            ))
-                            .push(container(group).padding(iced::Padding {
-                                left: 16.,
-                                ..Default::default()
-                            }));
-                    }
-                }
-                for i in &u.ids {
-                    if !listed.contains(i) && c.data.titles[i].name.to_lowercase().contains(&search)
-                    {
-                        rows = rows.push(choice(
-                            &c.data.titles[i].name,
-                            Icon::Film,
-                            Cmd::Title(*i),
-                            b.titles.contains(i),
-                        ))
-                    }
-                }
-                if items.len() > 1 {
-                    actions = actions.push(pill(Icon::Minus, "Убрать ветку", Cmd::Remove, false))
-                }
+                return Some(self.branch_studio(u, name, items, *tab, studio));
             }
         }
         if editable {
@@ -905,7 +783,7 @@ impl Shell {
         }
         actions = actions.push(Space::new().width(Fill));
         if editable {
-            actions = actions.push(pill(Icon::Cancel, "Отмена", Cmd::Cancel, false));
+            actions = actions.push(pill(Icon::Cancel, "Отмена", Cmd::RequestClose, false));
         }
         actions = actions.push(pill(
             Icon::Check,
@@ -916,25 +794,33 @@ impl Shell {
             } else {
                 "Сохранить"
             },
-            if editable { Cmd::Save } else { Cmd::Cancel },
+            if editable {
+                Cmd::Save
+            } else {
+                Cmd::RequestClose
+            },
             true,
         ));
         let mut title = row![text(heading).size(21).width(Fill)]
             .align_y(Center)
             .spacing(8);
-        if let Sheet::Branches { page, .. } = sheet {
-            title = title.push(if *page == SettingsPage::Branches {
-                pill(Icon::StackLayers, "Хронологии", Cmd::Chronologies, false)
-            } else {
-                pill(Icon::Bookmark, "К веткам", Cmd::EditBranches, false)
-            });
+        if let Sheet::Branches {
+            studio, items, tab, ..
+        } = sheet
+        {
+            title = title.push(pill(Icon::Bookmark, "К веткам", Cmd::EditBranches, false));
+            if let Some(prompt) = studio.prompt {
+                actions = studio::prompt_actions(prompt, &items[*tab])
+                    .align_y(Center)
+                    .spacing(8);
+            }
         }
-        let title = title.push(tool(Icon::Close, "Закрыть", Cmd::Cancel));
+        let title = title.push(tool(Icon::Close, "Закрыть", Cmd::RequestClose));
         let panel = container(column![title, main.height(Fill), actions].spacing(12))
             .padding(20)
             .style(tokens::panel)
             .width(620)
             .height((self.size.height - 70.).min(680.));
-        Some(self.backdrop_with(panel.into(), send(Cmd::Cancel)))
+        Some(self.backdrop_with(panel.into(), send(Cmd::RequestClose)))
     }
 }

@@ -17,7 +17,7 @@ impl Shell {
         let editing = c.draft.is_some();
         let moving = p != f32::from(editing);
         let read_only = c.data.needs_link_upgrade();
-        let undo = c.undo.as_ref().is_some_and(|u| u.owner == t.id);
+        let undo = c.undo.as_ref().is_some_and(|u| u.owner == Some(t.id));
         let has_note = c
             .data
             .journal

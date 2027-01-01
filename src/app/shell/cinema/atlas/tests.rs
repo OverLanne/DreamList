@@ -1373,6 +1373,8 @@ fn render_atlas_membership() {
         for (cmd, label) in [
             (Enter(id), "atlas-panorama"),
             (Configure(key), "atlas-branches"),
+            (Matrix(true), "atlas-branches-matrix"),
+            (Matrix(false), "atlas-branches-return"),
             (Chronologies, "atlas-titles"),
             (Membership(id), "atlas-membership"),
         ] {
@@ -1424,4 +1426,319 @@ fn settings_reopen_draft_title_and_keep_available_destinations_stable() {
         shell.cinema.data.links().find(incoming).unwrap().0.id,
         primary
     );
+}
+
+#[test]
+fn studio_matrix_and_preview_edit_the_same_draft_without_touching_other_branches() {
+    use Command::*;
+    let mut shell = fixture();
+    let id = Uuid::from_u128(100);
+    let u = shell.cinema.universe_of(id).unwrap();
+    let key = u.key;
+    let original = shell.cinema.data.universes.clone();
+    let branches = u.branches.len();
+    let links = shell.cinema.data.links().clone();
+    let old = u.members(&u.branches[0]);
+    for cmd in [
+        Enter(id),
+        Configure(key),
+        Matrix(true),
+        Add,
+        Name("Важные".into()),
+        Tab(0),
+        Cell(branches, Assignment::Title(id)),
+        Matrix(false),
+        Paint(4),
+        PreviewPage(2),
+        Title(id),
+        Save,
+    ] {
+        let _ = shell.update(send(cmd));
+    }
+    assert_eq!(original, shell.cinema.data.universes);
+    assert!(!shell.cinema.atlas.error.is_empty());
+    let Some(Sheet::Branches {
+        studio, items, tab, ..
+    }) = &shell.cinema.atlas.sheet
+    else {
+        panic!()
+    };
+    assert_eq!(branches, *tab);
+    assert!(!studio.matrix);
+    assert!(items[*tab].titles.is_empty());
+    for cmd in [
+        Title(id),
+        Matrix(true),
+        Cell(usize::MAX, Assignment::Title(id)),
+        Save,
+    ] {
+        let _ = shell.update(send(cmd));
+    }
+    assert!(!shell.atlas_popup());
+    let u = shell.cinema.universe_of(id).unwrap();
+    assert_eq!(u.members(&u.branches[0]), old);
+    assert_eq!(u.branches[branches].name, "Важные");
+    assert_eq!(u.branches[branches].color, 4);
+    assert_eq!(u.members(&u.branches[branches]), HashSet::from([id]));
+    assert_eq!(shell.cinema.data.links(), &links);
+}
+
+#[test]
+fn studio_animated_exit_only_runs_for_the_last_step() {
+    use Command::*;
+    use iced::keyboard::{Key, Location, Modifiers, key};
+    let shortcut = |save: bool| {
+        let (key, code, modifiers) = if save {
+            (
+                Key::Character("s".into()),
+                key::Code::KeyS,
+                Modifiers::COMMAND,
+            )
+        } else {
+            (
+                Key::Named(key::Named::Escape),
+                key::Code::Escape,
+                Modifiers::empty(),
+            )
+        };
+        Message::Key(iced::keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: key::Physical::Code(code),
+            location: Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        })
+    };
+    let click = |cmd| Message::Animate(Box::new(send(cmd)), false);
+    let mut shell = fixture();
+    shell.system_reduce = false;
+    let id = Uuid::from_u128(100);
+    let key = shell.cinema.universe_of(id).unwrap().key;
+    let _ = shell.update(send(Enter(id)));
+    for exit in [
+        click(RequestClose),
+        shortcut(false),
+        shortcut(true),
+        click(Save),
+    ] {
+        let _ = shell.update(send(Configure(key)));
+        let _ = shell.update(exit);
+        let end = shell.pending_motion.as_ref().unwrap().end;
+        assert!(shell.atlas_popup());
+        for event in [
+            shortcut(false),
+            shortcut(true),
+            click(RequestClose),
+            send(Add),
+        ] {
+            let _ = shell.update(event);
+            assert_eq!(shell.pending_motion.as_ref().unwrap().end, end);
+        }
+        let _ = shell.update(Message::Tick(end));
+        assert!(!shell.atlas_popup());
+        assert!(shell.pending_motion.is_none());
+    }
+    let _ = shell.update(send(Configure(key)));
+    let _ = shell.update(send(Rename("Новый мир".into())));
+    let _ = shell.update(shortcut(false));
+    assert!(shell.atlas_popup());
+    assert!(shell.pending_motion.is_none());
+    let _ = shell.update(shortcut(true));
+    assert!(shell.pending_motion.is_none());
+    let _ = shell.update(click(DiscardDraft));
+    let end = shell.pending_motion.as_ref().unwrap().end;
+    let _ = shell.update(Message::Tick(end));
+    assert!(!shell.atlas_popup());
+    assert_ne!(shell.cinema.universe_of(id).unwrap().name, "Новый мир");
+
+    let _ = shell.update(send(Configure(key)));
+    shell.reduce = true;
+    let _ = shell.update(shortcut(false));
+    assert!(!shell.atlas_popup());
+    assert!(shell.pending_motion.is_none());
+}
+
+#[test]
+fn studio_confirmation_guards_shortcuts_and_cancel_keeps_library_intact() {
+    use Command::*;
+    let mut shell = fixture();
+    let id = Uuid::from_u128(100);
+    let u = shell.cinema.universe_of(id).unwrap();
+    let key = u.key;
+    let initial = u.branches.len();
+    let saved = shell.cinema.data.universes.clone();
+    for cmd in [
+        Enter(id),
+        Configure(key),
+        Add,
+        AskRemove,
+        Save,
+        Resume,
+        AskRemove,
+        Remove,
+        Rename("Новый мир".into()),
+        RequestClose,
+        Save,
+    ] {
+        let _ = shell.update(send(cmd));
+    }
+    let Some(Sheet::Branches { studio, items, .. }) = &shell.cinema.atlas.sheet else {
+        panic!()
+    };
+    assert_eq!(items.len(), initial);
+    assert!(studio.prompt == Some(Prompt::Discard));
+    let _ = shell.update(send(DiscardDraft));
+    assert!(!shell.atlas_popup());
+    assert_eq!(shell.cinema.data.universes, saved);
+}
+
+#[test]
+fn studio_reverted_edits_do_not_freeze_generated_branches() {
+    use Command::*;
+    let mut shell = fixture();
+    let id = Uuid::from_u128(100);
+    let key = shell.cinema.universe_of(id).unwrap().key;
+    let saved = shell.cinema.data.universes.clone();
+    let _ = shell.update(send(Enter(id)));
+    for action in [RequestClose, Save] {
+        for cmd in [
+            Configure(key),
+            Title(id),
+            Matrix(true),
+            Cell(0, Assignment::Title(id)),
+            Add,
+            AskRemove,
+            Remove,
+            action,
+        ] {
+            let _ = shell.update(send(cmd));
+        }
+        assert!(!shell.atlas_popup());
+        assert!(!shell.cinema.saving);
+        assert_eq!(shell.cinema.data.universes, saved);
+    }
+}
+
+#[test]
+fn studio_keeps_whole_work_when_reverting_one_season_alongside_other_edits() {
+    use Command::*;
+    let mut shell = fixture();
+    let id = Uuid::from_u128(100);
+    let [a, b] = [101, 102].map(Uuid::from_u128);
+    let mut data = shell.cinema.data.clone();
+    data.join(a, b);
+    let key = data.links().find(id).unwrap().0.id;
+    let other = data.links().find(a).unwrap().0.id;
+    data.catalog.links.set_crossover(key, other, true);
+    shell.cinema.replace_data(data);
+    let u = shell.cinema.universe_of(id).unwrap();
+    let key = u.key;
+    let start = u.branches[0].clone();
+    let assigned = u.members(&start);
+    let other = *u.ids.iter().find(|i| !assigned.contains(i)).unwrap();
+    assert!(!start.works.is_empty());
+    for cmd in [
+        Enter(id),
+        Configure(key),
+        Title(other),
+        Title(id),
+        Title(id),
+    ] {
+        let _ = shell.update(send(cmd));
+    }
+    let Some(Sheet::Branches { items, .. }) = &shell.cinema.atlas.sheet else {
+        panic!()
+    };
+    assert_eq!(items[0].works, start.works);
+    assert!(items[0].titles.contains(&other));
+}
+
+#[test]
+fn studio_background_reload_never_leaves_an_invisible_modal() {
+    use Command::*;
+    let mut shell = fixture();
+    let id = Uuid::from_u128(100);
+    let other = Uuid::from_u128(105);
+    let key = shell.cinema.universe_of(id).unwrap().key;
+    for cmd in [
+        Enter(id),
+        Configure(key),
+        Rename("Черновик".into()),
+        Add,
+        Title(id),
+        Title(other),
+        Chronologies,
+        Membership(other),
+    ] {
+        let _ = shell.update(send(cmd));
+    }
+    let Some(Sheet::Branches {
+        page: SettingsPage::Membership(..),
+        studio,
+        tab,
+        ..
+    }) = &shell.cinema.atlas.sheet
+    else {
+        panic!("expected the membership editor");
+    };
+    assert_eq!(studio.counts[*tab], 2);
+    let mut data = shell.cinema.data.clone();
+    data.catalog.trash.push(other);
+    shell.cinema.replace_data(data);
+    let Some(Sheet::Branches {
+        page: SettingsPage::Titles,
+        studio,
+        tab,
+        ..
+    }) = &shell.cinema.atlas.sheet
+    else {
+        panic!("the title list should remain open");
+    };
+    assert_eq!(studio.counts[*tab], 1, "count only live draft members");
+    assert!(shell.atlas_overlay().is_some());
+    shell.cinema.replace_data(Cinema::default());
+    assert!(!shell.atlas_popup());
+}
+
+#[test]
+fn studio_preserves_external_memberships_and_rejects_stale_branch_writes() {
+    use Command::*;
+    let mut shell = fixture();
+    let [id, local, external] = [100, 101, 102].map(Uuid::from_u128);
+    let key = shell.cinema.universe_of(id).unwrap().key;
+    for cmd in [
+        Enter(id),
+        Configure(key),
+        Chronologies,
+        Membership(local),
+        Join(key),
+    ] {
+        let _ = shell.update(send(cmd));
+    }
+    let mut reload = shell.cinema.data.clone();
+    reload
+        .universes
+        .extra
+        .entry(key)
+        .or_default()
+        .insert(external);
+    shell.cinema.replace_data(reload);
+    let _ = shell.update(send(Save));
+    assert_eq!(
+        shell.cinema.data.universes.extra[&key],
+        [external, local].into()
+    );
+
+    for cmd in [Configure(key), Rename("Локальное имя".into())] {
+        let _ = shell.update(send(cmd));
+    }
+    let mut reload = shell.cinema.data.clone();
+    reload.universes.views.entry(key).or_default().name = "Другое имя".into();
+    shell.cinema.replace_data(reload);
+    let _ = shell.update(send(Save));
+    assert_eq!(shell.cinema.data.universes.views[&key].name, "Другое имя");
+    assert!(shell.atlas_popup());
+    assert!(!shell.cinema.atlas.error.is_empty());
 }

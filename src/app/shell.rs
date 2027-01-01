@@ -2619,7 +2619,11 @@ impl Shell {
             return Task::none();
         }
         if let Message::Animate(action, nested) = message {
-            if self.atlas_popup() && self.nav.overlay.is_none() && self.nav.dialog.is_none() {
+            if self.atlas_popup()
+                && self.nav.overlay.is_none()
+                && self.nav.dialog.is_none()
+                && !self.closing_atlas_studio(&action)
+            {
                 return self.update(*action);
             }
             if self.browsing_universes()
@@ -2671,7 +2675,11 @@ impl Shell {
                 || self.cinema.saving
                     && matches!(
                         *action,
-                        Message::Cinema(cinema::Action::Close) | Message::Dismiss
+                        Message::Cinema(
+                            cinema::Action::Close
+                                | cinema::Action::Journal(cinema::journal::Command::Close)
+                                | cinema::Action::Atlas(_)
+                        ) | Message::Dismiss
                     )
                 || self.nav.dirty
                     && self.nav.dialog.is_none()
@@ -2742,7 +2750,21 @@ impl Shell {
             } else if matches!(
                 message,
                 Message::Key(..) | Message::AxPress(..) | Message::Dismiss
-            ) {
+            ) || p.closing()
+                && matches!(
+                    message,
+                    Message::Save
+                        | Message::Cinema(cinema::Action::Journal(_))
+                        | Message::Cinema(cinema::Action::Atlas(_))
+                )
+                && !matches!(
+                    message,
+                    Message::Cinema(cinema::Action::Atlas(
+                        cinema::atlas::Command::ModeSettled(_)
+                            | cinema::atlas::Command::EpisodeScroll(..)
+                    ))
+                )
+            {
                 return Task::none();
             }
         }
@@ -2957,6 +2979,23 @@ impl Shell {
                         Message::Save
                     };
                 }
+            }
+            // Target the sheet rather than replaying a global shortcut after
+            // the exit. A refresh may remove this universe in the meantime.
+            if self.atlas_popup()
+                && !self.atlas_menu_open()
+                && self.nav.overlay.is_none()
+                && self.nav.dialog.is_none()
+                && self.motion_enabled()
+                && matches!(message, Message::Dismiss | Message::Save)
+            {
+                let cmd = if matches!(message, Message::Save) {
+                    cinema::atlas::Command::Save
+                } else {
+                    cinema::atlas::Command::RequestClose
+                };
+                let action = Message::Cinema(cinema::Action::Atlas(cmd));
+                return self.update(Message::Animate(Box::new(action), false));
             }
         }
         if matches!(message, Message::Navigate(Intent::Page(Page::Cinema)))
@@ -8022,6 +8061,7 @@ impl Shell {
                             ))
                         )
                         || creating && matches!(m, Message::CancelEdit)
+                        || self.closing_atlas_studio(&m)
                         || matches!(
                             m,
                             Message::Dismiss
@@ -10219,6 +10259,31 @@ mod tests {
         assert!(shell.pending_motion.is_none());
     }
 
+    #[test]
+    fn audit_close_never_animates_an_ignored_action_during_save() {
+        use cinema::journal::Command::{Audit, Close};
+        let mut shell = Shell::with_demo(true);
+        shell.system_reduce = false;
+        shell.nav.page = Page::Cinema;
+        let journal = |cmd| Message::Cinema(cinema::Action::Journal(cmd));
+        let close = || Message::Animate(Box::new(journal(Close)), false);
+        let _ = shell.update(journal(Audit));
+        assert!(shell.closing_journal());
+        shell.cinema.saving = true;
+        for action in [close(), Message::Animate(Box::new(Message::Dismiss), false)] {
+            let _ = shell.update(action);
+            assert!(shell.pending_motion.is_none());
+            assert!(shell.closing_journal());
+        }
+        shell.cinema.saving = false;
+        let _ = shell.update(close());
+        let end = shell.pending_motion.as_ref().unwrap().end;
+        let _ = shell.update(close());
+        assert_eq!(shell.pending_motion.as_ref().unwrap().end, end);
+        let _ = shell.update(Message::Tick(end));
+        assert!(shell.pending_motion.is_none());
+        assert!(!shell.cinema_present());
+    }
     #[test]
     fn nested_exit_retains_parent_and_does_not_dismiss_replacement() {
         let mut shell = Shell::with_demo(true);

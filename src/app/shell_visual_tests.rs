@@ -12,9 +12,22 @@ impl iced::advanced::widget::Operation for Bounds {
         id: Option<&iced::advanced::widget::Id>,
         bounds: iced::Rectangle,
         content_bounds: iced::Rectangle,
-        _translation: iced::Vector,
+        translation: iced::Vector,
         _state: &mut dyn iced::advanced::widget::operation::Scrollable,
     ) {
+        for key in ["cinema-audit-rows", "atlas-settings-list", "atlas-tabs"] {
+            if id == Some(&iced::advanced::widget::Id::new(key)) {
+                self.0.insert(key, bounds);
+                self.0.insert(
+                    match key {
+                        "cinema-audit-rows" => "audit-scrolled",
+                        "atlas-tabs" => "branches-scrolled",
+                        _ => "settings-scrolled",
+                    },
+                    content_bounds - translation,
+                );
+            }
+        }
         if id == Some(&iced::advanced::widget::Id::new("extra-episode-lengths")) {
             self.0.insert("extra-episode-lengths", bounds);
         }
@@ -48,6 +61,7 @@ impl iced::advanced::widget::Operation for Bounds {
     fn container(&mut self, id: Option<&iced::advanced::widget::Id>, bounds: iced::Rectangle) {
         for key in [
             "audit-success",
+            "audit-panel",
             "exchange-mode",
             "exchange-step-0",
             "exchange-step-1",
@@ -2360,6 +2374,92 @@ fn grip_hover_reaches_tabs_and_closes_over_search() {
             assert_eq!(app.catalog_header.hovered, expected, "{page:?} at {x},{y}");
         }
     }
+}
+
+#[test]
+#[ignore = "scroll long cinema checks and branch lists at minimum window size"]
+fn render_cinema_sheet_scroll() {
+    use crate::storage::cinema::{Cinema, Title};
+    use cinema::{Action, atlas::Command as Atlas, journal::Command as Journal};
+
+    let mut app = Shell::with_demo(true);
+    app.nav.page = Page::Cinema;
+    app.reduce = true;
+    resize(&mut app, 900., 640.);
+    let mut data = Cinema::default();
+    for n in 1..=32 {
+        let mut t = Title::new("Сериалы".into());
+        t.film = false;
+        t.name = format!("Между звёздами · Сезон {n}");
+        t.upcoming = true;
+        t.premiere = "2020-10-02".into();
+        data.catalog.ids.push(t.id);
+        data.titles.insert(t.id, t);
+    }
+    let first = data.catalog.ids[0];
+    for n in 1..data.catalog.ids.len() {
+        data.join(first, data.catalog.ids[n]);
+    }
+    let key = data.links().find(first).unwrap().0.id;
+    app.cinema.replace_data(data);
+    let check = |app: &Shell, name: &str, id: &'static str, shifted: &str| {
+        let offset = Some((
+            iced::widget::Id::new(id),
+            iced::widget::operation::AbsoluteOffset {
+                x: None,
+                y: Some(100_000.),
+            },
+        ));
+        let positions = render_with_scroll_offset(app, name, offset).0;
+        let viewport = positions[id];
+        let content = positions[shifted];
+        assert!(
+            viewport.height > 40. && viewport.y + viewport.height < app.size.height,
+            "{name}: {viewport:?}"
+        );
+        assert!(
+            content.y < viewport.y
+                && (content.y + content.height - viewport.y - viewport.height).abs() < 1.,
+            "{name}: {viewport:?} {content:?}"
+        );
+    };
+    let _ = app.update(Message::Cinema(Action::Journal(Journal::Audit)));
+    check(&app, "audit-bottom", "cinema-audit-rows", "audit-scrolled");
+    let _ = app.update(Message::Cinema(Action::Journal(Journal::Close)));
+    let atlas = |cmd| Message::Cinema(Action::Atlas(cmd));
+    for cmd in [Atlas::Enter(first), Atlas::Configure(key)] {
+        let _ = app.update(atlas(cmd));
+    }
+    check(
+        &app,
+        "branch-bottom",
+        "atlas-settings-list",
+        "settings-scrolled",
+    );
+    for _ in 0..14 {
+        let _ = app.update(atlas(Atlas::Add));
+    }
+    check(
+        &app,
+        "branch-tabs-bottom",
+        "atlas-tabs",
+        "branches-scrolled",
+    );
+    app.light_theme = true;
+    let _ = app.update(atlas(Atlas::Matrix(true)));
+    check(
+        &app,
+        "matrix-bottom",
+        "atlas-settings-list",
+        "settings-scrolled",
+    );
+    let _ = app.update(atlas(Atlas::Chronologies));
+    check(
+        &app,
+        "chapters-bottom",
+        "atlas-settings-list",
+        "settings-scrolled",
+    );
 }
 
 #[test]
